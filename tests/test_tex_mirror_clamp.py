@@ -168,7 +168,7 @@ class EmulatorMirrorClampTests(unittest.TestCase):
                              f32_bits(u), f32_bits(v))
         bank = bytearray(base_bank)
         rts.put_desc(image, bank, filt=1, wu=4, wv=4, mip_count=4,
-                     flags=2)
+                     flags=2 | (15 << 23))
         ref = self._run(prog, bytes(image), bank)
         tex = RefTex(base_image, rts.TEX_ADDR, 8, 8, 32, mips=4)
         for lane in range(32):

@@ -636,9 +636,14 @@ bool is_s8_uint_format(VkFormat format) {
 bool format_single_mip_for_usage(VkFormat format, VkImageUsageFlags usage) {
     if (is_rgba32f_image_format(format))
         return true;  // bounded RGBA32F render target stays single-mip
-    if (format == VK_FORMAT_D16_UNORM &&
-        !format_uses_depth_aspect(format, usage))
-        return false;  // bounded D16 shadow sampled/transfer mip ladder
+    if (is_shadow_sample_format(format)) {
+        // R8/R16/D16/D32 shadow sampled/transfer images keep the packed mip
+        // ladder; only the depth-attachment role is bounded to one mip.
+        const bool depth_attachment_role =
+            is_depth_image_format(format) &&
+            (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+        return depth_attachment_role;
+    }
     const bool sampled = (usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
     const bool depth_attachment =
         is_depth_image_format(format) &&

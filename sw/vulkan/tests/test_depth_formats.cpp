@@ -433,9 +433,9 @@ void test_format_queries(Ctx& c) {
                   VK_IMAGE_USAGE_SAMPLED_BIT |
                       VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                   0, &d32) == VK_SUCCESS &&
-                  d32.maxMipLevels == 1 &&
+                  d32.maxMipLevels == 13 &&
                   d32.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
-              "D32 shadow query is single-mip 1x");
+              "D32 shadow query preserves mip ladder");
         VkImageFormatProperties d32_3d{};
         CHECK(vkGetPhysicalDeviceImageFormatProperties(
                   c.phys, VK_FORMAT_D32_SFLOAT, VK_IMAGE_TYPE_3D,
@@ -443,9 +443,9 @@ void test_format_queries(Ctx& c) {
                   VK_IMAGE_USAGE_SAMPLED_BIT |
                       VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                   0, &d32_3d) == VK_SUCCESS &&
-                  d32_3d.maxMipLevels == 1 &&
+                  d32_3d.maxMipLevels == 13 &&
                   d32_3d.maxArrayLayers == 1,
-              "D32 3D volume query matches single-mip create");
+              "D32 3D sampled volume query preserves mip ladder");
         Image d16_mip2{};
         CHECK(try_create_image(
                   c, VK_FORMAT_D16_UNORM, VK_IMAGE_TYPE_2D, 4, 4, 1, 2, 1,
@@ -461,8 +461,8 @@ void test_format_queries(Ctx& c) {
                   1,
                   VK_IMAGE_USAGE_SAMPLED_BIT |
                       VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                  VK_IMAGE_LAYOUT_UNDEFINED, &d32_mip2) != VK_SUCCESS,
-              "D32 shadow mip2 create rejected consistent with query");
+                  VK_IMAGE_LAYOUT_UNDEFINED, &d32_mip2) == VK_SUCCESS,
+              "D32 shadow mip2 create accepted consistent with query");
         if (d32_mip2.image) destroy_image(c, d32_mip2);
     }
 

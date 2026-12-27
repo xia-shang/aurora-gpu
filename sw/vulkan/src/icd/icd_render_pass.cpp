@@ -2328,11 +2328,7 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
                   static_cast<int>(mag), static_cast<int>(min));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (mag != min) {
-        ICD_ERROR("vkCreateSampler: magFilter and minFilter must match (the "
-                  "TEX unit has one filter mode per descriptor)");
-        return VK_ERROR_FEATURE_NOT_PRESENT;
-    }
+
     auto is_mirror_clamp = [](VkSamplerAddressMode m) {
         return m == VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
     };
@@ -2459,7 +2455,9 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
     if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
     s->h.type = ObjType::Sampler;
     s->device = reinterpret_cast<VkDevice_T*>(device);
-    s->filter = mag;
+    s->filter = min;
+    s->min_filter = min;
+    s->mag_filter = mag;
     s->address_u = pCreateInfo->addressModeU;
     s->address_v = pCreateInfo->addressModeV;
     s->address_w = pCreateInfo->addressModeW;

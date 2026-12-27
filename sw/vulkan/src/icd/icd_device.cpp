@@ -37,6 +37,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     }
     bool ycbcr_ext_enabled = false;
     bool host_query_reset_ext_enabled = false;
+    bool sampler_filter_minmax_ext_enabled = false;
     std::set<std::string> enabled_ext_names;
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
         const char* name = pCreateInfo->ppEnabledExtensionNames[i];
@@ -62,6 +63,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             device_group_ext_enabled = true;
         if (std::strcmp(name, "VK_EXT_host_query_reset") == 0)
             host_query_reset_ext_enabled = true;
+        if (std::strcmp(name, "VK_EXT_sampler_filter_minmax") == 0)
+            sampler_filter_minmax_ext_enabled = true;
     }
     const bool core_1_1_instance =
         phys_dev->instance_api_version >= VK_API_VERSION_1_1;
@@ -1712,7 +1715,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->shader_storage_image_array_non_uniform_indexing =
         di_shader_storage_image_nonuniform;
     dev->pipeline_statistics = pipeline_stats_requested;
-    dev->sampler_filter_minmax = sampler_filter_minmax_requested;
+    // VK_EXT_sampler_filter_minmax has no separate feature struct on a
+    // Vulkan 1.1/1.0 device; enabling the extension enables MIN/MAX
+    // reduction.  On 1.2+ the core samplerFilterMinmax feature can also
+    // request it through VkPhysicalDeviceVulkan12Features.
+    dev->sampler_filter_minmax =
+        sampler_filter_minmax_requested ||
+        sampler_filter_minmax_ext_enabled;
     dev->sampler_mirror_clamp_to_edge =
         sampler_mirror_clamp_requested || mirror_clamp_ext_enabled;
     dev->sampler_ycbcr_conversion = sampler_ycbcr_requested;

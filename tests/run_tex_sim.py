@@ -674,35 +674,37 @@ def build_grad_data() -> tuple[assembler.AssembledProgram, bytes, bytes]:
     return prog, bytes(image), bank
 
 
-def grad_sample_mip(desc: int, mag_index: int) -> tuple[float, float]:
-    """Expected (mip_a, weight) for the fixed-point G6.6f contract."""
-    lod = [0.0, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0][mag_index]
+def grad_sample_mip(desc: int, mag_index: int) -> tuple[int, int]:
+    """Expected (mip_a, weight Q16) for the fixed-point G6.6f contract.
+
+    GRAD_MAGS are normalized per-pixel derivatives over an 8-texel ladder,
+    so rho = mag * 8 * 65536 in Q16.16."""
+    rho = int(round(GRAD_MAGS[mag_index] * 8 * 65536))
+    lod_q = _ref_lod_from_rho(rho)
     if desc == 0:              # nearest mip
-        return float(min(max(int(lod + 0.5), 0), 3)), 0.0
-    if desc == 1:              # trilinear
-        pass
-    elif desc == 2:            # +0.5 Q4.4 bias
-        lod += 0.5
+        return min((lod_q + 0x8000) >> 16, 3), 0
+    if desc == 2:              # +0.5 Q4.4 bias
+        lod_q += 0x8000
     elif desc == 3:            # -0.5 Q4.4 bias
-        lod -= 0.5
+        lod_q -= 0x8000
     elif desc == 4:            # minLod=1, maxLod=2
-        lod = min(max(lod, 1.0), 2.0)
-    lod = min(max(lod, 0.0), 3.0)
-    a = int(lod)
-    frac = lod - a
+        lod_q = min(max(lod_q, 1 << 16), 2 << 16)
+    lod_q = min(max(lod_q, 0), 3 << 16)
+    a = lod_q >> 16
+    frac = lod_q & 0xFFFF
     if a >= 3:
-        return 3.0, 0.0
-    return float(a), frac
+        return 3, 0
+    return a, frac
 
 
-def encode_grad(level: float, weight: float) -> tuple[int, int, int, int]:
+def encode_grad(level: int, weight: int) -> tuple[int, int, int, int]:
     a = int(level)
     ca = GRAD_LEVELS[a]
-    if weight == 0.0 or a >= 3:
+    if weight == 0 or a >= 3:
         c = ca
     else:
         cb = GRAD_LEVELS[a + 1]
-        f = int(weight * 65536)
+        f = weight
         c = tuple((ca[k] * (65536 - f) + cb[k] * f + 32768) >> 16
                   for k in range(4))
     return tuple(struct.unpack("<I", struct.pack("<f", c[k] / 255.0))[0]
@@ -830,12 +832,35 @@ def _ref_ellipse(a: int, b: int, c: int, d: int,
     return taps, cos_q, (-sin_abs if vy < 0 else sin_abs), minor_len
 
 
+_REF_LOG2_Q16 = [
+    0, 736, 1466, 2190, 2909, 3623, 4331, 5034, 5732, 6425, 7112, 7795,
+    8473, 9146, 9814, 10477, 11136, 11791, 12440, 13086, 13727, 14363, 14996, 15624,
+    16248, 16868, 17484, 18096, 18704, 19308, 19909, 20505, 21098, 21687, 22272, 22854,
+    23433, 24007, 24579, 25146, 25711, 26272, 26830, 27384, 27936, 28484, 29029, 29571,
+    30109, 30645, 31178, 31707, 32234, 32758, 33279, 33797, 34312, 34825, 35334, 35841,
+    36346, 36847, 37346, 37842, 38336, 38827, 39316, 39802, 40286, 40767, 41246, 41722,
+    42196, 42667, 43137, 43603, 44068, 44530, 44990, 45448, 45904, 46357, 46809, 47258,
+    47705, 48150, 48593, 49034, 49472, 49909, 50344, 50776, 51207, 51636, 52063, 52488,
+    52911, 53332, 53751, 54169, 54584, 54998, 55410, 55820, 56229, 56635, 57040, 57443,
+    57845, 58245, 58643, 59039, 59434, 59827, 60219, 60609, 60997, 61384, 61769, 62152,
+    62534, 62915, 63294, 63671, 64047, 64421, 64794, 65166, 65536,
+]
+
+
 def _ref_lod_from_rho(rho: int) -> int:
     if rho < (1 << 16):
         return 0
     msb = rho.bit_length() - 1
-    idx = (rho >> (msb - 8)) & 0xFF
-    return ((msb - 16) << 16) | (idx << 8)
+    norm = rho >> (msb - 16)
+    x = norm - (1 << 16)
+    idx = x >> 9
+    rem = x & 0x1FF
+    base = _REF_LOG2_Q16[idx]
+    diff = _REF_LOG2_Q16[idx + 1] - base
+    frac = base + ((diff * rem + 256) >> 9)
+    if frac > 65535:
+        frac = 65535
+    return ((msb - 16) << 16) | frac
 
 
 def _ref_aniso_volume(a: int, b: int, c: int, d: int, e: int, f: int,
@@ -1343,14 +1368,19 @@ def main() -> int:
     check_astc_decode()
     mprog, mbase_image, mbase_bank = build_mip_data()
     mip_cases = [
-        ("mip nearest selection", dict(filt=0, mip_count=4)),
-        ("mip trilinear blend", dict(filt=1, mip_count=4, flags=2)),
+        ("mip nearest selection", dict(filt=0, mip_count=4,
+                                       flags=15 << 23)),
+        ("mip trilinear blend", dict(filt=1, mip_count=4,
+                                     flags=2 | (15 << 23))),
         ("mip strided ladder", dict(filt=0, mip_count=4,
+                                    flags=15 << 23,
                                     mip_stride=MIP_STRIDE)),
         ("mip descriptor LOD bias", dict(filt=0, mip_count=4,
-                                         flags=(0x10 << 8))),
-        ("sRGB nearest mip decode", dict(filt=0, mip_count=4, fmt=1)),
-        ("sRGB trilinear decode", dict(filt=1, mip_count=4, fmt=1, flags=2)),
+                                         flags=(0x10 << 8) | (15 << 23))),
+        ("sRGB nearest mip decode", dict(filt=0, mip_count=4, fmt=1,
+                                         flags=15 << 23)),
+        ("sRGB trilinear decode", dict(filt=1, mip_count=4, fmt=1,
+                                       flags=2 | (15 << 23))),
         ("aniso 1x nearest", dict(filt=0, mip_count=1, wu=0, wv=0,
                                   flags=0)),
         ("aniso 2x nearest", dict(filt=0, mip_count=1, wu=0, wv=0,
@@ -1364,23 +1394,25 @@ def main() -> int:
         ("aniso 4x border white", dict(filt=0, mip_count=1, wu=3, wv=3,
                                        flags=(2 << 4) | (2 << 2))),
         ("mip mirror clamp trilinear",
-         dict(filt=1, mip_count=4, wu=4, wv=4, flags=2)),
+         dict(filt=1, mip_count=4, wu=4, wv=4,
+              flags=2 | (15 << 23))),
         ("aniso 2x trilinear", dict(filt=1, mip_count=4,
-                                    flags=2 | (1 << 4))),
+                                    flags=2 | (1 << 4) | (15 << 23))),
         ("aniso 4x trilinear", dict(filt=1, mip_count=4,
-                                    flags=2 | (2 << 4))),
+                                    flags=2 | (2 << 4) | (15 << 23))),
         # MIN/MAX reduction with mip selection and linear mipmap blending
         # (including nearest-filter footprints across mip levels).
         ("mip nearest MIN reduction", dict(filt=0, mip_count=4,
-                                           flags=1 << 16)),
+                                           flags=(1 << 16) | (15 << 23))),
         ("mip nearest MAX reduction", dict(filt=0, mip_count=4,
-                                           flags=2 << 16)),
+                                           flags=(2 << 16) | (15 << 23))),
         ("mip trilinear MIN reduction", dict(filt=1, mip_count=4,
-                                             flags=2 | (1 << 16))),
+                                             flags=2 | (1 << 16) | (15 << 23))),
         ("mip trilinear MAX reduction", dict(filt=1, mip_count=4,
-                                             flags=2 | (2 << 16))),
+                                             flags=2 | (2 << 16) | (15 << 23))),
         ("mip nearest-filter linear-mip MIN",
-         dict(filt=0, mip_count=4, flags=2 | (1 << 16))),
+         dict(filt=0, mip_count=4,
+              flags=2 | (1 << 16) | (15 << 23))),
         ("aniso 4x linear MIN reduction",
          dict(filt=1, mip_count=1, wu=0, wv=0, flags=(2 << 4) | (1 << 16))),
         ("aniso 4x linear MAX reduction",

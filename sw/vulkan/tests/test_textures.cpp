@@ -776,18 +776,49 @@ float lerp(float a, float b, float t) { return a + (b - a) * t; }
 // the caller passes that coordinate.
 void cpu_sample(float u, float v, bool linear, int wrap_mode, uint8_t out[4],
                 int border_mode = 0) {
-    if (wrap_mode == 3 && (!(u == u) || !(v == v) || u < 0.0f ||
-                           u > 1.0f || v < 0.0f || v > 1.0f)) {
-        out[0] = out[1] = out[2] = 0;
-        out[3] = border_mode == 0 ? 0 : 255;
-        if (border_mode == 2) out[0] = out[1] = out[2] = 255;
-        return;
+    // Per-tap addressing: REPEAT wraps neighbouring taps across the seam and
+    // CLAMP_TO_BORDER uses the border colour for an out-of-range tap even
+    // when the filter's centre lies inside [0,1].
+    auto tap_coord = [&](int64_t i, int64_t n, bool* is_border) -> uint32_t {
+        *is_border = false;
+        if (wrap_mode == 1) {
+            i %= n;
+            if (i < 0) i += n;
+            return static_cast<uint32_t>(i);
+        }
+        if (wrap_mode == 2) {
+            const int64_t period = 2 * n;
+            i %= period;
+            if (i < 0) i += period;
+            return static_cast<uint32_t>(i < n ? i : period - 1 - i);
+        }
+        if (wrap_mode == 3 && (i < 0 || i >= n)) {
+            *is_border = true;
+            return 0;
+        }
+        if (i < 0) i = 0;
+        if (i >= n) i = n - 1;
+        return static_cast<uint32_t>(i);
+    };
+    auto border_px = [&](int c) -> uint8_t {
+        if (border_mode == 2) return 255;
+        if (c == 3 && border_mode == 1) return 255;
+        return 0;
+    };
+    if (wrap_mode != 3) {
+        u = wrap_coord_mode(u, wrap_mode);
+        v = wrap_coord_mode(v, wrap_mode);
     }
-    u = wrap_coord_mode(u, wrap_mode);
-    v = wrap_coord_mode(v, wrap_mode);
     if (!linear) {
-        const uint32_t x = clamp_index(u * static_cast<float>(kTex), kTex);
-        const uint32_t y = clamp_index(v * static_cast<float>(kTex), kTex);
+        bool bx = false, by = false;
+        const uint32_t x =
+            tap_coord(static_cast<int64_t>(std::floor(u * kTex)), kTex, &bx);
+        const uint32_t y =
+            tap_coord(static_cast<int64_t>(std::floor(v * kTex)), kTex, &by);
+        if (bx || by) {
+            for (int c = 0; c < 4; ++c) out[c] = border_px(c);
+            return;
+        }
         cpu_texel(x, y, out);
         return;
     }
@@ -797,23 +828,29 @@ void cpu_sample(float u, float v, bool linear, int wrap_mode, uint8_t out[4],
     const float y0f = std::floor(fy);
     const float tx = fx - x0f;
     const float ty = fy - y0f;
-    const uint32_t x0 = clamp_index(x0f, kTex);
-    const uint32_t x1 = clamp_index(x0f + 1.0f, kTex);
-    const uint32_t y0 = clamp_index(y0f, kTex);
-    const uint32_t y1 = clamp_index(y0f + 1.0f, kTex);
-    uint8_t c00[4], c10[4], c01[4], c11[4];
-    cpu_texel(x0, y0, c00);
-    cpu_texel(x1, y0, c10);
-    cpu_texel(x0, y1, c01);
-    cpu_texel(x1, y1, c11);
-    for (int c = 0; c < 4; ++c) {
-        const float top = lerp(c00[c] / 255.0f, c10[c] / 255.0f, tx);
-        const float bot = lerp(c01[c] / 255.0f, c11[c] / 255.0f, tx);
+    uint8_t c[2][2][4];
+    for (int ky = 0; ky < 2; ++ky) {
+        for (int kx = 0; kx < 2; ++kx) {
+            bool bx = false, by = false;
+            const uint32_t sx = tap_coord(
+                static_cast<int64_t>(x0f) + kx, kTex, &bx);
+            const uint32_t sy = tap_coord(
+                static_cast<int64_t>(y0f) + ky, kTex, &by);
+            if (bx || by) {
+                for (int ch = 0; ch < 4; ++ch) c[ky][kx][ch] = border_px(ch);
+            } else {
+                cpu_texel(sx, sy, c[ky][kx]);
+            }
+        }
+    }
+    for (int ch = 0; ch < 4; ++ch) {
+        const float top = lerp(c[0][0][ch] / 255.0f, c[0][1][ch] / 255.0f, tx);
+        const float bot = lerp(c[1][0][ch] / 255.0f, c[1][1][ch] / 255.0f, tx);
         const float value = lerp(top, bot, ty);
         float scaled = value * 255.0f;
         if (!(scaled > 0.0f)) scaled = 0.0f;
         if (scaled > 255.0f) scaled = 255.0f;
-        out[c] = static_cast<uint8_t>(std::lround(scaled));
+        out[ch] = static_cast<uint8_t>(std::lround(scaled));
     }
 }
 
@@ -1071,8 +1108,11 @@ std::vector<uint8_t> cpu_aniso_reference(uint32_t aniso, bool linear,
     const int32_t d = aurora::abi::texture_scaled_deriv_signed(
         deriv_bits(span_v / static_cast<float>(size)), kTex);
     const auto ep = aurora::abi::texture_aniso_ellipse(a, b, c, d, aniso);
-    const uint32_t eff = ep.taps;
-    const bool ellipse = aniso > 1;
+    auto abs_i = [](int32_t v) { return v < 0 ? -v : v; };
+    const bool magnify = std::max(abs_i(a), std::max(abs_i(b),
+                                   std::max(abs_i(c), abs_i(d)))) <= 65536;
+    const uint32_t eff = magnify ? 1u : ep.taps;
+    const bool ellipse = aniso > 1 && !magnify;
     auto texel = [](int64_t x, int64_t y, uint8_t out[4]) {
         if (x < 0) x = 0;
         if (y < 0) y = 0;
@@ -3177,7 +3217,8 @@ bool test_1d(Ctx& ctx, const char* out_path) {
                                              true, b);
                                 for (int c = 0; c < 4; ++c)
                                     out[c] = static_cast<uint8_t>(
-                                        (a[c] * 32768 + b[c] * 32768 + 32768) >>
+                                        (a[c] * (65536 - 38336) + b[c] * 38336 +
+                                         32768) >>
                                         16);
                             } else {
                                 for (int c = 0; c < 4; ++c) out[c] = a[c];
@@ -5813,15 +5854,15 @@ bool test_aniso(Ctx& ctx, const char* out_path) {
         float max_aniso;
     };
     const Case cases[] = {
-        {"aniso 8x nearest U-major", 1.0f, 0.125f, VK_FILTER_NEAREST, 8.0f},
-        {"aniso 8x nearest V-major", 0.125f, 1.0f, VK_FILTER_NEAREST, 8.0f},
-        {"aniso 8x linear U-major", 1.0f, 0.125f, VK_FILTER_LINEAR, 8.0f},
-        {"aniso 8x linear V-major", 0.125f, 1.0f, VK_FILTER_LINEAR, 8.0f},
-        {"aniso 4x ratio3 U -> 2 taps", 0.375f, 0.125f,
+        {"aniso 8x nearest U-major", 8.0f, 1.0f, VK_FILTER_NEAREST, 8.0f},
+        {"aniso 8x nearest V-major", 1.0f, 8.0f, VK_FILTER_NEAREST, 8.0f},
+        {"aniso 8x linear U-major", 8.0f, 1.0f, VK_FILTER_LINEAR, 8.0f},
+        {"aniso 8x linear V-major", 1.0f, 8.0f, VK_FILTER_LINEAR, 8.0f},
+        {"aniso 4x ratio3 U -> 2 taps", 3.0f, 1.0f,
          VK_FILTER_LINEAR, 4.0f},
-        {"aniso 4x ratio3 V -> 2 taps", 0.125f, 0.375f,
+        {"aniso 4x ratio3 V -> 2 taps", 1.0f, 3.0f,
          VK_FILTER_LINEAR, 4.0f},
-        {"aniso 8x cap U -> 2 taps", 1.0f, 0.5f, VK_FILTER_LINEAR, 8.0f},
+        {"aniso 8x cap U -> 2 taps", 8.0f, 4.0f, VK_FILTER_LINEAR, 8.0f},
         {"aniso 1x isotropic -> 1 tap", 0.125f, 0.125f,
          VK_FILTER_LINEAR, 1.0f},
     };
@@ -10456,11 +10497,11 @@ bool test_volume(Ctx& ctx, const char* out_path) {
             VkFilter filter;
             float max_aniso;
         } acases[] = {
-            {"volume aniso 4x U-major nearest", 0.0625f, 0.25f,
+            {"volume aniso 4x U-major nearest", 1.5f, 6.0f,
              VK_FILTER_NEAREST, 4.0f},
-            {"volume aniso 4x U-major linear", 0.0625f, 0.25f,
+            {"volume aniso 4x U-major linear", 1.5f, 6.0f,
              VK_FILTER_LINEAR, 4.0f},
-            {"volume aniso 8x V/W-major linear", 0.0625f, 1.0f,
+            {"volume aniso 8x V/W-major linear", 1.5f, 24.0f,
              VK_FILTER_LINEAR, 8.0f},
         };
         auto fbits = [](float f) -> uint32_t {
@@ -10527,6 +10568,12 @@ bool test_volume(Ctx& ctx, const char* out_path) {
                     const UV uv = interp_uv(px, py, kSize, c.span_u,
                                             c.span_v);
                     const float w0 = 0.25f + 8.0f * uv.u;
+                    auto clamp01f = [](float x) {
+                        return std::min(1.0f, std::max(0.0f, x));
+                    };
+                    const float bu = clamp01f(uv.u);
+                    const float bv = clamp01f(uv.v);
+                    const float bw = clamp01f(w0);
                     uint32_t sum[4] = {0, 0, 0, 0};
                     for (uint32_t sw = 0; sw < vol.w_taps; ++sw) {
                         const int32_t dw =
@@ -10547,9 +10594,9 @@ bool test_volume(Ctx& ctx, const char* out_path) {
                             };
                             uint8_t t[4] = {0, 0, 0, 0};
                             cpu_vol_sample(
-                                0, uv.u + shift(du, kTexDim),
-                                uv.v + shift(dv, kTexDim),
-                                w0 + shift(dw, kBaseDepth), linear, t);
+                                0, bu + shift(du, kTexDim),
+                                bv + shift(dv, kTexDim),
+                                bw + shift(dw, kBaseDepth), linear, t);
                             for (uint32_t ch = 0; ch < 4; ++ch)
                                 sum[ch] += t[ch];
                         }
@@ -12317,6 +12364,51 @@ int main() {
             if (mismatches == 0)
                 std::printf("ok   nearest sample (8x8, CLAMP_TO_EDGE): %u/%u "
                             "pixels match\n", kW * kH, kW * kH);
+            // Component mapping: BGR + alpha ONE view over the same image.
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = tex.image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vi.components.r = VK_COMPONENT_SWIZZLE_B;
+            vi.components.g = VK_COMPONENT_SWIZZLE_G;
+            vi.components.b = VK_COMPONENT_SWIZZLE_R;
+            vi.components.a = VK_COMPONENT_SWIZZLE_ONE;
+            VkImageView swz_view = VK_NULL_HANDLE;
+            if (vkCreateImageView(ctx.device, &vi, nullptr, &swz_view) ==
+                VK_SUCCESS) {
+                Image swz_tex = tex;
+                swz_tex.view = swz_view;
+                std::vector<uint8_t> got_swz;
+                const bool drew = draw_textured(ctx, &sample_pipe, rp, fb,
+                                                target, swz_tex, nearest_clamp,
+                                                vb, rb, rb_mem, &got_swz);
+                const std::vector<uint8_t> base = cpu_reference(0, false, false);
+                std::vector<uint8_t> want_swz = base;
+                for (size_t i = 0; i + 3 < want_swz.size(); i += 4) {
+                    const uint8_t r0 = base[i + 0];
+                    const uint8_t b0 = base[i + 2];
+                    want_swz[i + 0] = b0;
+                    want_swz[i + 2] = r0;
+                    want_swz[i + 3] = 255;
+                }
+                uint32_t swz_mm = 0;
+                const bool swz_ok =
+                    drew && compare_images(got_swz, want_swz, 0,
+                                           "nearest/swizzle", &swz_mm) &&
+                    swz_mm == 0;
+                EXPECT(swz_ok,
+                       "view component swizzle BGR+ONE matches the reference");
+                if (swz_ok)
+                    std::printf("ok   view component swizzle BGR+ONE: "
+                                "%u/%u pixels match\n", kW * kH, kW * kH);
+                ok = ok && swz_ok;
+                vkDestroyImageView(ctx.device, swz_view, nullptr);
+            } else {
+                EXPECT(false, "component-swizzled view creation");
+                ok = false;
+            }
         }
 
         // 2. Linear + clamp.
@@ -12617,8 +12709,71 @@ int main() {
             si.magFilter = VK_FILTER_NEAREST;
             si.minFilter = VK_FILTER_LINEAR;
             EXPECT(vkCreateSampler(ctx.device, &si, nullptr, &s) ==
-                       VK_ERROR_FEATURE_NOT_PRESENT,
-                   "mismatched mag/min filters rejected");
+                       VK_SUCCESS,
+                   "independent mag/min filters accepted");
+            if (s) vkDestroySampler(ctx.device, s, nullptr);
+            s = VK_NULL_HANDLE;
+            si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+            si.minLod = 0.25f;
+            si.maxLod = 2.75f;
+            EXPECT(vkCreateSampler(ctx.device, &si, nullptr, &s) ==
+                       VK_SUCCESS,
+                   "fractional minLod/maxLod clamp accepted");
+            if (s) vkDestroySampler(ctx.device, s, nullptr);
+            // Focused view component-mapping / VK_EXT_image_view_min_lod
+            // validation on the live sampled texture.
+            {
+                VkImageViewCreateInfo vi{};
+                vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                vi.image = tex.image;
+                vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+                vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vi.components.r = VK_COMPONENT_SWIZZLE_B;
+                vi.components.g = VK_COMPONENT_SWIZZLE_G;
+                vi.components.b = VK_COMPONENT_SWIZZLE_R;
+                vi.components.a = VK_COMPONENT_SWIZZLE_ONE;
+                VkImageView v = VK_NULL_HANDLE;
+                EXPECT(vkCreateImageView(ctx.device, &vi, nullptr, &v) ==
+                           VK_SUCCESS,
+                       "component-swizzled image view accepted");
+                if (v) vkDestroyImageView(ctx.device, v, nullptr);
+                vi.components.r = static_cast<VkComponentSwizzle>(99);
+                v = VK_NULL_HANDLE;
+                EXPECT(vkCreateImageView(ctx.device, &vi, nullptr, &v) !=
+                           VK_SUCCESS,
+                       "invalid component swizzle enum rejected");
+                if (v) vkDestroyImageView(ctx.device, v, nullptr);
+                vi.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
+                VkImageViewMinLodCreateInfoEXT ml{};
+                ml.sType =
+                    VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT;
+                ml.minLod = 0.0f;
+                vi.pNext = &ml;
+                v = VK_NULL_HANDLE;
+                EXPECT(vkCreateImageView(ctx.device, &vi, nullptr, &v) ==
+                           VK_SUCCESS,
+                       "zero VkImageViewMinLodCreateInfoEXT accepted");
+                if (v) vkDestroyImageView(ctx.device, v, nullptr);
+                ml.minLod = 1.0f;
+                v = VK_NULL_HANDLE;
+                EXPECT(vkCreateImageView(ctx.device, &vi, nullptr, &v) !=
+                           VK_SUCCESS,
+                       "nonzero unadvertised view minLod rejected loudly");
+                if (v) vkDestroyImageView(ctx.device, v, nullptr);
+                vi.pNext = nullptr;
+                vi.components.r = vi.components.g = vi.components.b =
+                    vi.components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
+                vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                       VK_REMAINING_MIP_LEVELS, 0,
+                                       VK_REMAINING_ARRAY_LAYERS};
+                v = VK_NULL_HANDLE;
+                EXPECT(vkCreateImageView(ctx.device, &vi, nullptr, &v) ==
+                           VK_SUCCESS,
+                       "VK_REMAINING_* view subresource range accepted");
+                if (v) vkDestroyImageView(ctx.device, v, nullptr);
+                vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            }
         }
 
         // 7b. G6.6d format validation: BC1 advertises sampled + linear

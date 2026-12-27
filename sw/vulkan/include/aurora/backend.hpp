@@ -294,9 +294,102 @@ constexpr uint32_t TEXTURE_TEXEL_BASE = 0x00;   // u64 device address
 constexpr uint32_t TEXTURE_WIDTH = 0x08;        // u32
 constexpr uint32_t TEXTURE_HEIGHT = 0x0c;       // u32
 constexpr uint32_t TEXTURE_ROW_PITCH = 0x10;    // u32 bytes per row (mip 0)
-constexpr uint32_t TEXTURE_FILTER = 0x14;       // u32 0 nearest, 1 linear
-constexpr uint32_t TEXTURE_ADDRESS_U = 0x18;    // u32 0 clamp, 1 repeat
+// u32 filter encoding.  The legacy contract keeps words 0 (nearest) and
+// 1 (linear) meaning the same minification and magnification filter.  When
+// the sampler has distinct minFilter/magFilter, bit 8 is set and bits 0/1
+// carry the independent minification/magnification linear selectors.
+// Descriptors written before split filtering existed remain byte-identical.
+constexpr uint32_t TEXTURE_FILTER = 0x14;
+constexpr uint32_t TEXTURE_FILTER_LINEAR = 1u << 0;
+constexpr uint32_t TEXTURE_FILTER_MAG_LINEAR = 1u << 1;
+constexpr uint32_t TEXTURE_FILTER_SPLIT = 1u << 8;
+// Optional 8-bit fractional mip-level parts of the sampler [minLod, maxLod]
+// clamp.  The integer mip parts stay in FLAGS bits 19..26 (legacy contract),
+// so descriptors whose clamps are exact integers remain byte-identical.
+// Bits 9..15 remain reserved/zero.
+constexpr uint32_t TEXTURE_FILTER_MIN_FRAC_SHIFT = 16;
+constexpr uint32_t TEXTURE_FILTER_MAX_FRAC_SHIFT = 24;
+constexpr uint32_t TEXTURE_FILTER_FRAC_MASK = 0xffff0000u;
+inline uint32_t texture_filter_min_frac(uint32_t filter) {
+    return (filter >> TEXTURE_FILTER_MIN_FRAC_SHIFT) & 0xffu;
+}
+inline uint32_t texture_filter_max_frac(uint32_t filter) {
+    return (filter >> TEXTURE_FILTER_MAX_FRAC_SHIFT) & 0xffu;
+}
+inline uint32_t texture_filter_encode(bool min_linear, bool mag_linear) {
+    if (min_linear == mag_linear)
+        return min_linear ? TEXTURE_FILTER_LINEAR : 0u;
+    return TEXTURE_FILTER_SPLIT |
+           (min_linear ? TEXTURE_FILTER_LINEAR : 0u) |
+           (mag_linear ? TEXTURE_FILTER_MAG_LINEAR : 0u);
+}
+inline bool texture_filter_decode(uint32_t filter, bool* min_linear,
+                                  bool* mag_linear) {
+    const uint32_t allowed = TEXTURE_FILTER_SPLIT | TEXTURE_FILTER_LINEAR |
+                             TEXTURE_FILTER_MAG_LINEAR |
+                             TEXTURE_FILTER_FRAC_MASK;
+    if ((filter & ~allowed) != 0) return false;
+    if ((filter & TEXTURE_FILTER_SPLIT) != 0) {
+        *min_linear = (filter & TEXTURE_FILTER_LINEAR) != 0;
+        *mag_linear = (filter & TEXTURE_FILTER_MAG_LINEAR) != 0;
+        return true;
+    }
+    if ((filter & TEXTURE_FILTER_MAG_LINEAR) != 0) return false;
+    *min_linear = (filter & TEXTURE_FILTER_LINEAR) != 0;
+    *mag_linear = *min_linear;
+    return true;
+}
+constexpr uint32_t TEXTURE_ADDRESS_U = 0x18;    // u32 low bits mode 0 clamp, 1 repeat
 constexpr uint32_t TEXTURE_ADDRESS_V = 0x1c;    // u32 0 clamp, 1 repeat
+// VkImageView component mapping is packed into ADDRESS_U bits 16..27 (four
+// 3-bit VkComponentSwizzle codes R,G,B,A; 0 = identity is the default and
+// leaves old descriptors byte-identical).  Bits 8..15 and 28..31 are reserved.
+constexpr uint32_t TEXTURE_SWIZZLE_SHIFT = 16;
+constexpr uint32_t TEXTURE_ADDRESS_MODE_MASK = 0xffu;
+inline uint32_t texture_swizzle_pack(uint32_t r, uint32_t g, uint32_t b,
+                                     uint32_t a) {
+    return (r & 7u) | ((g & 7u) << 3) | ((b & 7u) << 6) | ((a & 7u) << 9);
+}
+inline uint32_t texture_swizzle_r(uint32_t word) { return word & 7u; }
+inline uint32_t texture_swizzle_g(uint32_t word) { return (word >> 3) & 7u; }
+inline uint32_t texture_swizzle_b(uint32_t word) { return (word >> 6) & 7u; }
+inline uint32_t texture_swizzle_a(uint32_t word) { return (word >> 9) & 7u; }
+inline bool texture_swizzle_valid(uint32_t word) {
+    return texture_swizzle_r(word) <= 6u && texture_swizzle_g(word) <= 6u &&
+           texture_swizzle_b(word) <= 6u && texture_swizzle_a(word) <= 6u;
+}
+
+// Shared accurate Q16.16 log2 for implicit-LOD footprints.  The 129-entry
+// table covers log2(1 + i/128) for normalized rho in [65536, 131072); linear
+// interpolation over the 9-bit remainder matches the RTL ROM and the Python
+// emulator bit-for-bit (max error 2 Q16 LSB, exact at powers of two).  rho is
+// a Q16.16 derivative magnitude scaled to texel units (0 for rho < 1).
+inline int64_t texture_lod_from_rho_q16(uint64_t rho) {
+    if (rho < (1ull << 16)) return 0;
+    static constexpr uint32_t kLog2Q16[129] = {
+        0u, 736u, 1466u, 2190u, 2909u, 3623u, 4331u, 5034u, 5732u, 6425u, 7112u, 7795u, 8473u, 9146u, 9814u, 10477u,
+        11136u, 11791u, 12440u, 13086u, 13727u, 14363u, 14996u, 15624u, 16248u, 16868u, 17484u, 18096u, 18704u, 19308u, 19909u, 20505u,
+        21098u, 21687u, 22272u, 22854u, 23433u, 24007u, 24579u, 25146u, 25711u, 26272u, 26830u, 27384u, 27936u, 28484u, 29029u, 29571u,
+        30109u, 30645u, 31178u, 31707u, 32234u, 32758u, 33279u, 33797u, 34312u, 34825u, 35334u, 35841u, 36346u, 36847u, 37346u, 37842u,
+        38336u, 38827u, 39316u, 39802u, 40286u, 40767u, 41246u, 41722u, 42196u, 42667u, 43137u, 43603u, 44068u, 44530u, 44990u, 45448u,
+        45904u, 46357u, 46809u, 47258u, 47705u, 48150u, 48593u, 49034u, 49472u, 49909u, 50344u, 50776u, 51207u, 51636u, 52063u, 52488u,
+        52911u, 53332u, 53751u, 54169u, 54584u, 54998u, 55410u, 55820u, 56229u, 56635u, 57040u, 57443u, 57845u, 58245u, 58643u, 59039u,
+        59434u, 59827u, 60219u, 60609u, 60997u, 61384u, 61769u, 62152u, 62534u, 62915u, 63294u, 63671u, 64047u, 64421u, 64794u, 65166u,
+        65536u
+    };
+    int msb = 63;
+    while (((rho >> msb) & 1ull) == 0) --msb;
+    const uint64_t norm = rho >> (msb - 16);  // 17-bit [0x10000,0x1ffff]
+    const uint64_t x = norm - (1ull << 16);
+    const uint32_t idx = static_cast<uint32_t>(x >> 9);
+    const uint32_t rem = static_cast<uint32_t>(x & 0x1ffu);
+    const uint32_t base = kLog2Q16[idx];
+    const uint32_t diff = kLog2Q16[idx + 1] - base;
+    uint64_t frac = base + ((static_cast<uint64_t>(diff) * rem + 256u) >> 9);
+    if (frac > 65535u) frac = 65535u;
+    return (static_cast<int64_t>(msb - 16) << 16) |
+           static_cast<int64_t>(frac);
+}
 constexpr uint32_t TEXTURE_FORMAT = 0x20;       // u32 0 UNORM, 1 sRGB
 // u32: low 16 bits = mip count (0/1 = one level, <=13); high 16 bits =
 // array layer count (1..256 when TEXTURE_FLAG_ARRAYED is set, else 0).  Older

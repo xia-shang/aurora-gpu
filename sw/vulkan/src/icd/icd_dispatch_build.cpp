@@ -843,9 +843,20 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 std::memset(d, 0, aurora::abi::TEXTURE_DESCRIPTOR_BYTES);
                 const uint64_t base = image->device_address;
                 const uint32_t fmt = ycbcr_internal_format(image->info.format);
-                const uint32_t filter =
-                    img.sampler->filter == VK_FILTER_LINEAR ? 1u : 0u;
+                const uint32_t filter = aurora::abi::texture_filter_encode(
+                    img.sampler->min_filter == VK_FILTER_LINEAR,
+                    img.sampler->mag_filter == VK_FILTER_LINEAR);
                 const uint32_t wrap = aurora::abi::TEXTURE_ADDRESS_CLAMP;
+                auto swz_code = [](VkComponentSwizzle s) -> uint32_t {
+                    return static_cast<uint32_t>(s);
+                };
+                const uint32_t swz_word = aurora::abi::texture_swizzle_pack(
+                    swz_code(img.view->components.r),
+                    swz_code(img.view->components.g),
+                    swz_code(img.view->components.b),
+                    swz_code(img.view->components.a));
+                const uint32_t wrap_u_word =
+                    wrap | (swz_word << aurora::abi::TEXTURE_SWIZZLE_SHIFT);
                 const uint32_t mip_word = 1u;
                 const uint32_t mip_stride = img.view->ycbcr.config_word;
                 const uint32_t flags = 0u;
@@ -854,7 +865,8 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 std::memcpy(d + aurora::abi::TEXTURE_HEIGHT, &yh, 4);
                 std::memcpy(d + aurora::abi::TEXTURE_ROW_PITCH, &yw, 4);
                 std::memcpy(d + aurora::abi::TEXTURE_FILTER, &filter, 4);
-                std::memcpy(d + aurora::abi::TEXTURE_ADDRESS_U, &wrap, 4);
+                std::memcpy(d + aurora::abi::TEXTURE_ADDRESS_U, &wrap_u_word,
+                            4);
                 std::memcpy(d + aurora::abi::TEXTURE_ADDRESS_V, &wrap, 4);
                 std::memcpy(d + aurora::abi::TEXTURE_FORMAT, &fmt, 4);
                 std::memcpy(d + aurora::abi::TEXTURE_MIP_COUNT, &mip_word,
@@ -971,10 +983,12 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     *error = "integer sampled image is missing its sampler";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
-                if (img.sampler->filter != VK_FILTER_NEAREST) {
+                if (img.sampler->min_filter != VK_FILTER_NEAREST ||
+                    img.sampler->mag_filter != VK_FILTER_NEAREST) {
                     *error = "integer sampled images require "
-                             "VK_FILTER_NEAREST (linear filtering is invalid "
-                             "for integer formats)";
+                             "VK_FILTER_NEAREST for both min and mag "
+                             "(linear filtering is invalid for integer "
+                             "formats)";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 if (img.sampler->mipmap_mode !=
@@ -1008,7 +1022,8 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     *error = "ASTC HDR SFLOAT images require a sampler";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
-                if (img.sampler->filter != VK_FILTER_NEAREST ||
+                if (img.sampler->min_filter != VK_FILTER_NEAREST ||
+                    img.sampler->mag_filter != VK_FILTER_NEAREST ||
                     img.sampler->mipmap_mode !=
                         VK_SAMPLER_MIPMAP_MODE_NEAREST) {
                     *error = "ASTC HDR SFLOAT images require nearest "
@@ -1084,11 +1099,33 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 depth = vg.depth;
                 row_pitch = static_cast<uint32_t>(vg.row_pitch);
             }
-            const uint32_t filter = !view_ms && img.sampler &&
-                                            img.sampler->filter ==
-                                                VK_FILTER_LINEAR
-                                        ? 1u
-                                        : 0u;
+            uint32_t filter =
+                (!view_ms && img.sampler)
+                    ? aurora::abi::texture_filter_encode(
+                          img.sampler->min_filter == VK_FILTER_LINEAR,
+                          img.sampler->mag_filter == VK_FILTER_LINEAR)
+                    : 0u;
+            auto clamp_lod_q8 = [](float x, float fallback) -> uint32_t {
+                if (!(x == x)) x = fallback;  // NaN
+                if (x < 0.0f) x = 0.0f;
+                if (x > 15.0f) x = 15.0f;
+                const uint32_t q =
+                    static_cast<uint32_t>(std::lround(x * 256.0f));
+                return std::min(q, 15u * 256u);
+            };
+            uint32_t min_lod_q8 = clamp_lod_q8(
+                img.sampler ? img.sampler->min_lod : 0.0f, 0.0f);
+            uint32_t max_lod_q8 = clamp_lod_q8(
+                img.sampler ? img.sampler->max_lod : 15.0f, 15.0f);
+            if (min_lod_q8 > max_lod_q8) min_lod_q8 = max_lod_q8;
+            const uint32_t min_lod = min_lod_q8 >> 8;
+            const uint32_t max_lod = max_lod_q8 >> 8;
+            if (!view_ms) {
+                filter |= (min_lod_q8 & 0xffu)
+                          << aurora::abi::TEXTURE_FILTER_MIN_FRAC_SHIFT;
+                filter |= (max_lod_q8 & 0xffu)
+                          << aurora::abi::TEXTURE_FILTER_MAX_FRAC_SHIFT;
+            }
             auto wrap_mode = [](VkSamplerAddressMode m) -> uint32_t {
                 switch (m) {
                     case VK_SAMPLER_ADDRESS_MODE_REPEAT:
@@ -1120,13 +1157,23 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 (view_volume && !view_ms && img.sampler)
                     ? wrap_mode(img.sampler->address_w)
                     : aurora::abi::TEXTURE_ADDRESS_CLAMP;
+            auto swz_code = [](VkComponentSwizzle s) -> uint32_t {
+                return static_cast<uint32_t>(s);
+            };
+            const uint32_t swz_word = aurora::abi::texture_swizzle_pack(
+                swz_code(img.view->components.r),
+                swz_code(img.view->components.g),
+                swz_code(img.view->components.b),
+                swz_code(img.view->components.a));
+            const uint32_t wrap_u_word =
+                wrap_u | (swz_word << aurora::abi::TEXTURE_SWIZZLE_SHIFT);
             uint8_t* d = constants->data() + tex;
             std::memcpy(d + aurora::abi::TEXTURE_TEXEL_BASE, &base, 8);
             std::memcpy(d + aurora::abi::TEXTURE_WIDTH, &width, 4);
             std::memcpy(d + aurora::abi::TEXTURE_HEIGHT, &height, 4);
             std::memcpy(d + aurora::abi::TEXTURE_ROW_PITCH, &row_pitch, 4);
             std::memcpy(d + aurora::abi::TEXTURE_FILTER, &filter, 4);
-            std::memcpy(d + aurora::abi::TEXTURE_ADDRESS_U, &wrap_u, 4);
+            std::memcpy(d + aurora::abi::TEXTURE_ADDRESS_U, &wrap_u_word, 4);
             std::memcpy(d + aurora::abi::TEXTURE_ADDRESS_V, &wrap_v, 4);
             uint32_t format = aurora::abi::TEXTURE_FORMAT_RGBA8_UNORM;
             bool srgb = false;
@@ -1414,17 +1461,6 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             const int32_t bias_q44 = static_cast<int32_t>(std::lround(bias * 16.0f));
             flags |= static_cast<uint32_t>(bias_q44 & 0xff)
                      << aurora::abi::TEXTURE_LOD_BIAS_SHIFT;
-            auto clamp_lod = [](float x, float fallback) -> uint32_t {
-                if (!(x == x)) x = fallback;  // NaN
-                if (x < 0.0f) x = 0.0f;
-                if (x > 15.0f) x = 15.0f;
-                return static_cast<uint32_t>(std::lround(x));
-            };
-            uint32_t min_lod = clamp_lod(
-                img.sampler ? img.sampler->min_lod : 0.0f, 0.0f);
-            uint32_t max_lod = clamp_lod(
-                img.sampler ? img.sampler->max_lod : 15.0f, 15.0f);
-            if (min_lod > max_lod) min_lod = max_lod;
             flags |= min_lod << aurora::abi::TEXTURE_MIN_LOD_SHIFT;
             flags |= max_lod << aurora::abi::TEXTURE_MAX_LOD_SHIFT;
             std::memcpy(d + aurora::abi::TEXTURE_FLAGS, &flags, 4);

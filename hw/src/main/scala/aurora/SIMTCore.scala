@@ -3056,6 +3056,9 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
       // G6.6j array layer coordinate: additive slot ra+7 (F32 for TEX/TXL/
       // TEX.GRAD, signed i32 for TLD).  Non-arrayed descriptors ignore it.
       bits.layer(l) := srcVal((d.ra +& 7.U)(4, 0), d.raUni, l)
+      val texImm = d.imm.asUInt
+      bits.bias(l) := Mux(texImm(5),
+        srcVal(texImm(4, 0), false.B, l), 0.U(32.W))
     }
     bits.cachePolicy := (if (c.shaderCachePolicy) {
       Cat(d.sat, d.absA, d.negA)
@@ -3947,10 +3950,13 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
         faultLaneThis := firstLane.pad(6)
         faultAddrThis := Cat(0.U((64 - c.addrBits).W), descAddr)
         faultAccessThis := 1.U
+        val texImmRaw = d.imm.asUInt
+        val texBiasBad = texImmRaw(17, 6).orR ||
+          (!texImmRaw(5) && texImmRaw(4, 0).orR)
         when(!isTex && !isTxl && !isTld && !isGrad) {
           faultThis := true.B
           faultCodeThis := 1.U
-        }.elsewhen(!rdOk || texPolicyBad) {
+        }.elsewhen(!rdOk || texPolicyBad || texBiasBad) {
           faultThis := true.B
           faultCodeThis := 1.U
         }.elsewhen(execMask === 0.U) {
@@ -4571,6 +4577,7 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
     io.treq.bits.dyu(l) := 0.U; io.treq.bits.dyv(l) := 0.U
     io.treq.bits.dxw(l) := 0.U; io.treq.bits.dyw(l) := 0.U
     io.treq.bits.layer(l) := 0.U
+    io.treq.bits.bias(l) := 0.U
   }
   io.tresp.ready := false.B
   if (c.tmuSlices == 1) {

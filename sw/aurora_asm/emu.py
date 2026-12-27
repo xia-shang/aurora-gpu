@@ -260,6 +260,41 @@ def _f32_bits(value: float) -> int:
     except OverflowError:
         return 0x7F800000 if value > 0 else 0xFF800000
 
+_LOG2_Q16_TABLE = [
+    0, 736, 1466, 2190, 2909, 3623, 4331, 5034, 5732, 6425, 7112, 7795,
+    8473, 9146, 9814, 10477, 11136, 11791, 12440, 13086, 13727, 14363, 14996, 15624,
+    16248, 16868, 17484, 18096, 18704, 19308, 19909, 20505, 21098, 21687, 22272, 22854,
+    23433, 24007, 24579, 25146, 25711, 26272, 26830, 27384, 27936, 28484, 29029, 29571,
+    30109, 30645, 31178, 31707, 32234, 32758, 33279, 33797, 34312, 34825, 35334, 35841,
+    36346, 36847, 37346, 37842, 38336, 38827, 39316, 39802, 40286, 40767, 41246, 41722,
+    42196, 42667, 43137, 43603, 44068, 44530, 44990, 45448, 45904, 46357, 46809, 47258,
+    47705, 48150, 48593, 49034, 49472, 49909, 50344, 50776, 51207, 51636, 52063, 52488,
+    52911, 53332, 53751, 54169, 54584, 54998, 55410, 55820, 56229, 56635, 57040, 57443,
+    57845, 58245, 58643, 59039, 59434, 59827, 60219, 60609, 60997, 61384, 61769, 62152,
+    62534, 62915, 63294, 63671, 64047, 64421, 64794, 65166, 65536,
+]
+
+
+def _lod_from_rho_q16(rho: int) -> int:
+    """Accurate Q16.16 log2 of a Q16.16 rho footprint (shared table).
+
+    Mirrors backend.hpp texture_lod_from_rho_q16 and the RTL TMU ROM: 129
+    entries over log2(1 + i/128) with 9-bit linear interpolation.
+    """
+    if rho < (1 << 16):
+        return 0
+    msb = rho.bit_length() - 1
+    norm = rho >> (msb - 16)
+    x = norm - (1 << 16)
+    idx = x >> 9
+    rem = x & 0x1FF
+    base = _LOG2_Q16_TABLE[idx]
+    diff = _LOG2_Q16_TABLE[idx + 1] - base
+    frac = base + ((diff * rem + 256) >> 9)
+    if frac > 65535:
+        frac = 65535
+    return ((msb - 16) << 16) | frac
+
 
 def _f16(bits: int) -> float:
     return struct.unpack("<e", struct.pack("<H", bits & 0xFFFF))[0]
@@ -1993,8 +2028,12 @@ class _Sim:
         width = int.from_bytes(bank[desc_off + 8:desc_off + 12], "little")
         height = int.from_bytes(bank[desc_off + 12:desc_off + 16], "little")
         pitch = int.from_bytes(bank[desc_off + 16:desc_off + 20], "little")
-        filt = int.from_bytes(bank[desc_off + 20:desc_off + 24], "little")
-        wrap_u = int.from_bytes(bank[desc_off + 24:desc_off + 28], "little")
+        filter_word = int.from_bytes(
+            bank[desc_off + 20:desc_off + 24], "little")
+        address_u_word = int.from_bytes(
+            bank[desc_off + 24:desc_off + 28], "little")
+        wrap_u = address_u_word & 0xFF
+        swizzle_word = (address_u_word >> 16) & 0xFFF
         wrap_v = int.from_bytes(bank[desc_off + 28:desc_off + 32], "little")
         fmt = int.from_bytes(bank[desc_off + 32:desc_off + 36], "little")
         mip_count_word = int.from_bytes(
@@ -2036,11 +2075,43 @@ class _Sim:
         reduction_reserved = (not compare_flag) and bool(flags & (1 << 18))
         aniso_code = (flags >> 4) & 3
         aniso = (1, 2, 4, 8)[aniso_code]
-        if (width == 0 or height == 0 or width > 4096 or height > 4096 or
-                filt > 1 or wrap_u > 4 or wrap_v > 4):
+        if ((address_u_word & 0x0000FF00) != 0 or
+                (address_u_word & 0xF0000000) != 0 or
+                wrap_u > 4 or wrap_v > 4 or
+                any(((swizzle_word >> (3 * i)) & 7) > 6
+                    for i in range(4))):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                         "TEX descriptor is invalid (1..4096, filter 0/1, "
-                         "wrap 0..4)")
+                         "TEX ADDRESS_U word has an invalid address mode, "
+                         "component swizzle, or reserved bits")
+        if (filter_word & ~0xFFFF0103) != 0:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"TEX filter word 0x{filter_word:08x} is not a valid "
+                         "shared or split min/mag encoding")
+        if filter_word & 0x100:
+            min_linear = bool(filter_word & 1)
+            mag_linear = bool(filter_word & 2)
+        else:
+            if filter_word & 2:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"TEX filter word 0x{filter_word:08x} has mag "
+                             "linear without the split flag")
+            min_linear = mag_linear = bool(filter_word & 1)
+        any_linear = min_linear or mag_linear
+        min_lod_frac = (filter_word >> 16) & 0xFF
+        max_lod_frac = (filter_word >> 24) & 0xFF
+        # Optional dynamic shader Bias operand: imm18 bit 5 = present,
+        # bits 4..0 = GPR index; other bits reserved zero.
+        if (inst.imm18 & ~0x3F) != 0 or (
+                not (inst.imm18 & 0x20) and (inst.imm18 & 0x1F) != 0):
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"TEX imm18 0x{inst.imm18:x} has reserved Bias "
+                         "bits")
+        if width == 0 or height == 0 or width > 4096 or height > 4096:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"TEX descriptor is invalid (off={desc_off} "
+                         f"width={width} "
+                         f"height={height} wrapU={wrap_u} wrapV={wrap_v}; "
+                         "1..4096, wrap 0..4)")
         if fmt > 91 or 60 <= fmt <= 63:
             extra = (" (BC6/BC7 IDs 92..95 are outside the bounded subset)"
                      if 92 <= fmt <= 95 else "")
@@ -2083,7 +2154,7 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX BC base/pitch/mip stride must be aligned to "
                          f"{block_bytes} bytes")
-        if integer and (filt != 0 or (flags & 0x3) or
+        if integer and (any_linear or (flags & 0x3) or
                         (1 if mip_count <= 1 else mip_count) > 1 or
                         txl or grad or aniso_code != 0):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
@@ -2110,7 +2181,7 @@ class _Sim:
         if compare and (tld or txl):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX depth compare supports TEX only (no TLD/TXL)")
-        if compare and filt == 1:
+        if compare and any_linear:
             pass  # 2x2 PCF is the documented linear-compare contract
         mips = 1 if mip_count <= 1 else mip_count
         if mips > 13:
@@ -2122,7 +2193,7 @@ class _Sim:
                          f"TEX mip stride {mip_stride} must be 0 or a "
                          "multiple of 4")
         if astc_hdr_f16:
-            if (filt != 0 or mips > 1 or txl or
+            if (any_linear or mips > 1 or txl or
                     (flags & ((1 << 0) | (1 << 1) | (1 << 6) | (1 << 7) |
                               (1 << 27))) != 0 or hdr_profile or
                     aniso_code != 0 or (not volume and layer_count_raw != 0)):
@@ -2237,17 +2308,17 @@ class _Sim:
                          f"TEX border colour {((flags >> 2) & 0x3)} is not "
                          "supported (0 transparent black, 1 opaque black, "
                          "2 opaque white)")
-        min_lod = (flags >> 19) & 0xF
-        max_lod = (flags >> 23) & 0xF
-        if min_lod > max_lod:
+        min_lod_q8 = (((flags >> 19) & 0xF) << 8) | min_lod_frac
+        max_lod_q8 = (((flags >> 23) & 0xF) << 8) | max_lod_frac
+        if min_lod_q8 > max_lod_q8:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                         f"TEX minLod {min_lod} exceeds maxLod {max_lod}")
+                         f"TEX minLod {min_lod_q8 >> 8} exceeds maxLod "
+                         f"{max_lod_q8 >> 8}")
         srgb_decode = (fmt in (1, 5, 7, 9) or
                        (astc_fmt and (fmt & 1) != 0 and not hdr_profile) or
                        bool(flags & 0x1))
-        trilinear = (bool(flags & 0x2) and
-                     (filt == 1 or reduction != 0) and mips > 1)
-        lod_bias = isa.sign_extend((flags >> 8) & 0xFF, 8) / 16.0
+        trilinear = bool(flags & 0x2) and mips > 1
+        lod_bias_q44 = isa.sign_extend((flags >> 8) & 0xFF, 8)
         border_mode = (flags >> 2) & 0x3
 
         def q16(x: float, repeat: bool) -> int:
@@ -2273,6 +2344,16 @@ class _Sim:
                 return q16(x, True)
             if mode == 2:
                 return q16_mirror(x)
+            if mode == 3:
+                # CLAMP_TO_BORDER keeps the signed coordinate unclamped so
+                # linear/anisotropic taps just outside [0,1] blend with the
+                # border colour; clamp the magnitude to a small footprint.
+                if math.isnan(x):
+                    return 0
+                if math.isinf(x):
+                    x = 3.0 if x > 0.0 else -2.0
+                x = min(max(x, -2.0), 3.0)
+                return int(math.floor(x * 65536.0))
             if mode == 4:
                 # MIRROR_CLAMP_TO_EDGE: |x| then clamp to [0,1].
                 if math.isnan(x):
@@ -2589,7 +2670,7 @@ class _Sim:
             shared bounded 3D/volume contract (backend.hpp
             texture_aniso_volume).
             """
-            budget = 4 if filt == 1 else 8
+            budget = 4 if min_linear else 8
             if not grad:
                 if volume:
                     uv = min(aniso, budget)
@@ -2753,73 +2834,102 @@ class _Sim:
                         out[ch] = v[ch]
             return tuple(out)
 
+        def wrap_index(i: int, n: int, mode: int) -> int:
+            if mode == 1:
+                return i % n
+            return clamp_index(i, n)
+
+        def border_tap8() -> tuple[int, int, int, int]:
+            if compare:
+                white = border_mode == 2
+                if fmt == 15:
+                    raw = _f32_bits(1.0) if white else 0
+                else:
+                    raw = cmp_max if white else 0
+                b = cmp_bit(raw, ref_bits, ref_float)
+                return (b, b, b, b)
+            if integer:
+                if border_mode == 2:
+                    return (1, 1, 1, 1)
+                return (0, 0, 0, 0 if border_mode == 0 else 1)
+            if border_mode == 2:
+                return (255, 255, 255, 255)
+            return (0, 0, 0, 0 if border_mode == 0 else 255)
+
         def sample_level(i: int, qu: int, qv: int, lane: int,
-                         layer: int, du: int = 0, dv: int = 0,
+                         layer: int, linear: bool,
+                         du: int = 0, dv: int = 0,
                          qw: int = 0,
                          dw: int = 0) -> tuple[int, int, int, int]:
             w, h = level_dims(i)
             if volume:
                 d = level_depth(i)
-                if filt == 0:
-                    x = clamp_index((qu * w + du) >> 16, w)
-                    y = clamp_index((qv * h + dv) >> 16, h)
-                    z = clamp_index((qw * d + dw) >> 16, d)
+                sx = qu * w + du
+                sy = qv * h + dv
+                sz = qw * d + dw
+                if not linear:
+                    rx = sx >> 16
+                    ry = sy >> 16
+                    rz = sz >> 16
+                    if ((wrap_u == 3 and (rx < 0 or rx >= w)) or
+                            (wrap_v == 3 and (ry < 0 or ry >= h)) or
+                            (wrap_w == 3 and (rz < 0 or rz >= d))):
+                        return border_tap8()
+                    x = wrap_index(rx, w, wrap_u)
+                    y = wrap_index(ry, h, wrap_v)
+                    z = wrap_index(rz, d, wrap_w)
                     if compare:
                         b = cmp_bit(texel_raw(i, x, y, lane, 0, z),
                                     ref_bits, ref_float)
                         return (b, b, b, b)
                     return texel(i, x, y, lane, 0, z)
-                fxs = qu * w + du - 32768
-                fys = qv * h + dv - 32768
-                fzs = qw * d + dw - 32768
+                fxs = sx - 32768
+                fys = sy - 32768
+                fzs = sz - 32768
                 x0 = fxs >> 16
                 y0 = fys >> 16
                 z0 = fzs >> 16
                 tx = fxs & 0xFFFF
                 ty = fys & 0xFFFF
                 tz = fzs & 0xFFFF
-                ix0 = clamp_index(x0, w)
-                ix1 = clamp_index(x0 + 1, w)
-                iy0 = clamp_index(y0, h)
-                iy1 = clamp_index(y0 + 1, h)
-                iz0 = clamp_index(z0, d)
-                iz1 = clamp_index(z0 + 1, d)
+
+                def tap_at_raw(rx: int, ry: int, rz: int):
+                    if ((wrap_u == 3 and (rx < 0 or rx >= w)) or
+                            (wrap_v == 3 and (ry < 0 or ry >= h)) or
+                            (wrap_w == 3 and (rz < 0 or rz >= d))):
+                        return border_tap8()
+                    x = wrap_index(rx, w, wrap_u)
+                    y = wrap_index(ry, h, wrap_v)
+                    z = wrap_index(rz, d, wrap_w)
+                    if compare:
+                        b = cmp_bit(texel_raw(i, x, y, lane, 0, z),
+                                    ref_bits, ref_float)
+                        return (b, b, b, b)
+                    return texel(i, x, y, lane, 0, z)
 
                 if reduction != 0:
-                    taps = [
-                        texel(i, ix0, iy0, lane, 0, iz0),
-                    ]
+                    taps = [tap_at_raw(x0, y0, z0)]
                     if tx != 0:
-                        taps.append(texel(i, ix1, iy0, lane, 0, iz0))
+                        taps.append(tap_at_raw(x0 + 1, y0, z0))
                     if ty != 0:
-                        taps.append(texel(i, ix0, iy1, lane, 0, iz0))
+                        taps.append(tap_at_raw(x0, y0 + 1, z0))
                     if tx != 0 and ty != 0:
-                        taps.append(texel(i, ix1, iy1, lane, 0, iz0))
+                        taps.append(tap_at_raw(x0 + 1, y0 + 1, z0))
                     if tz != 0:
-                        taps.append(texel(i, ix0, iy0, lane, 0, iz1))
+                        taps.append(tap_at_raw(x0, y0, z0 + 1))
                         if tx != 0:
-                            taps.append(texel(i, ix1, iy0, lane, 0, iz1))
+                            taps.append(tap_at_raw(x0 + 1, y0, z0 + 1))
                         if ty != 0:
-                            taps.append(texel(i, ix0, iy1, lane, 0, iz1))
+                            taps.append(tap_at_raw(x0, y0 + 1, z0 + 1))
                         if tx != 0 and ty != 0:
-                            taps.append(texel(i, ix1, iy1, lane, 0, iz1))
+                            taps.append(tap_at_raw(x0 + 1, y0 + 1, z0 + 1))
                     return reduce_texels(taps, reduction == 2)
 
                 def bilin_slice(z: int) -> tuple[int, int, int, int]:
-                    if compare:
-                        def bit(x: int, y: int) -> tuple[int, int, int, int]:
-                            b = cmp_bit(texel_raw(i, x, y, lane, 0, z),
-                                        ref_bits, ref_float)
-                            return (b, b, b, b)
-                        c00 = bit(ix0, iy0)
-                        c10 = bit(ix1, iy0)
-                        c01 = bit(ix0, iy1)
-                        c11 = bit(ix1, iy1)
-                    else:
-                        c00 = texel(i, ix0, iy0, lane, 0, z)
-                        c10 = texel(i, ix1, iy0, lane, 0, z)
-                        c01 = texel(i, ix0, iy1, lane, 0, z)
-                        c11 = texel(i, ix1, iy1, lane, 0, z)
+                    c00 = tap_at_raw(x0, y0, z)
+                    c10 = tap_at_raw(x0 + 1, y0, z)
+                    c01 = tap_at_raw(x0, y0 + 1, z)
+                    c11 = tap_at_raw(x0 + 1, y0 + 1, z)
                     vals = []
                     for ch in range(4):
                         h0 = c00[ch] * (65536 - tx) + c10[ch] * tx
@@ -2828,8 +2938,8 @@ class _Sim:
                         vals.append((val + (1 << 31)) >> 32)
                     return tuple(vals)  # type: ignore[return-value]
 
-                b0 = bilin_slice(iz0)
-                b1 = bilin_slice(iz1)
+                b0 = bilin_slice(z0)
+                b1 = bilin_slice(z0 + 1)
                 return tuple(
                     (b0[ch] * (65536 - tz) + b1[ch] * tz + 32768) >> 16
                     for ch in range(4))  # type: ignore[return-value]
@@ -2842,44 +2952,33 @@ class _Sim:
                 if cube:
                     nf, mx, my = cube_seamless_tap(cube_face, tx, ty, w)
                     return mx, my, cube_base + nf
-                return clamp_index(tx, w), clamp_index(ty, h), layer
+                return (wrap_index(tx, w, wrap_u),
+                        wrap_index(ty, h, wrap_v), layer)
 
-            if filt == 0:
-                if cube and (du != 0 or dv != 0):
-                    x, y, tl = tap_addr(sx >> 16, sy >> 16)
-                else:
-                    x = clamp_index(sx >> 16, w)
-                    y = clamp_index(sy >> 16, h)
-                    tl = layer
+            def tap_xy(tx: int, ty: int):
+                if not cube and (
+                        (wrap_u == 3 and (tx < 0 or tx >= w)) or
+                        (wrap_v == 3 and (ty < 0 or ty >= h))):
+                    return border_tap8()
+                xx, yy, tl = tap_addr(tx, ty)
                 if compare:
-                    b = cmp_bit(texel_raw(i, x, y, lane, tl), ref_bits,
+                    b = cmp_bit(texel_raw(i, xx, yy, lane, tl), ref_bits,
                                 ref_float)
                     return (b, b, b, b)
-                return texel(i, x, y, lane, tl)
+                return texel(i, xx, yy, lane, tl)
+
+            if not linear:
+                return tap_xy(sx >> 16, sy >> 16)
             fxs = sx - 32768
             fys = sy - 32768
             x0 = fxs >> 16
             y0 = fys >> 16
             tx = fxs & 0xFFFF
             ty = fys & 0xFFFF
-            if compare:
-                def bit(qx: int, qy: int) -> tuple[int, int, int, int]:
-                    xx, yy, tl = tap_addr(qx, qy)
-                    b = cmp_bit(texel_raw(i, xx, yy, lane, tl), ref_bits,
-                                ref_float)
-                    return (b, b, b, b)
-                c00 = bit(x0, y0)
-                c10 = bit(x0 + 1, y0)
-                c01 = bit(x0, y0 + 1)
-                c11 = bit(x0 + 1, y0 + 1)
-            else:
-                def fetch(qx: int, qy: int) -> tuple[int, int, int, int]:
-                    xx, yy, tl = tap_addr(qx, qy)
-                    return texel(i, xx, yy, lane, tl)
-                c00 = fetch(x0, y0)
-                c10 = fetch(x0 + 1, y0)
-                c01 = fetch(x0, y0 + 1)
-                c11 = fetch(x0 + 1, y0 + 1)
+            c00 = tap_xy(x0, y0)
+            c10 = tap_xy(x0 + 1, y0)
+            c01 = tap_xy(x0, y0 + 1)
+            c11 = tap_xy(x0 + 1, y0 + 1)
             if reduction != 0:
                 taps = [c00]
                 if tx != 0:
@@ -2898,18 +2997,14 @@ class _Sim:
             return tuple(out)  # type: ignore[return-value]
 
         def lod_from_rho(rho: int) -> int:
-            if rho < (1 << 16):
-                return 0
-            msb = rho.bit_length() - 1
-            idx = (rho >> (msb - 8)) & 0xFF
-            return ((msb - 16) << 16) | (idx << 8)
+            return _lod_from_rho_q16(rho)
 
         def grad_rho(lane: int) -> int:
             return max(grad_components(lane))
 
         def aniso_level(i: int, qu: int, qv: int, lane: int, layer: int,
                         ellipse: bool, cos_q: int, sin_q: int, uv_n: int,
-                        w_n: int = 1,
+                        linear: bool, w_n: int = 1,
                         qw: int = 0) -> tuple[int, int, int, int]:
             totals = [0, 0, 0, 0]
             minmax_vals = []
@@ -2921,7 +3016,8 @@ class _Sim:
                         du, dv = rotate_offset(cos_q, sin_q, off)
                     else:
                         du, dv = fixed_offset(uv_n, idx), 0
-                    s = sample_level(i, qu, qv, lane, layer, du, dv, qw, dw)
+                    s = sample_level(i, qu, qv, lane, layer, linear,
+                                     du, dv, qw, dw)
                     if reduction != 0:
                         minmax_vals.append(s)
                     else:
@@ -2955,6 +3051,8 @@ class _Sim:
                 return one, one, one, one
             return zero, zero, zero, (zero if border_mode == 0 else one)
 
+        has_shader_bias = bool(inst.imm18 & 0x20)
+        shader_bias_reg = inst.imm18 & 0x1F
         for lane in _lanes(mask):
             layer = 0
             cur_ms_sample = 0
@@ -3041,10 +3139,10 @@ class _Sim:
                         ref_bits = (self._read_reg(warp, lane, ref_reg,
                                                    inst.ra_uni) & MASK32)
                     ref_float = _f32(ref_bits)
-                if (not cube and
-                        ((wrap_u == 3 and outside01(u)) or
-                         (wrap_v == 3 and outside01(v)) or
-                         (volume and wrap_w == 3 and outside01(w_f)))):
+                if astc_hdr_f16 and not cube and (
+                        (wrap_u == 3 and outside01(u)) or
+                        (wrap_v == 3 and outside01(v)) or
+                        (volume and wrap_w == 3 and outside01(w_f))):
                     if compare:
                         out = [encode(v) for v in border_rgba()]
                     else:
@@ -3061,31 +3159,61 @@ class _Sim:
                     qv = cube_qv if cube else coord_q16(v, wrap_v)
                     qw = coord_q16(w_f, wrap_w) if volume else 0
                     lodf = 0.0
+                    magnify = True
                     if txl:
                         lodf = _f32(self._read_reg(warp, lane, inst.ra + 2,
                                                    inst.ra_uni))
                         if not math.isfinite(lodf):
                             lodf = 0.0
+                        magnify = lodf <= 0.0
                     lodf = min(max(lodf, 0.0), 32.0)
                     ellipse_en, aniso_uv, aniso_w, aniso_cos, aniso_sin, \
                         aniso_rho = grad_info(lane)
                     if grad:
+                        if aniso <= 1:
+                            magnify = grad_rho(lane) <= (1 << 16)
+                        else:
+                            def g_mag(regidx: int, dim: int) -> int:
+                                bits = self._read_reg(
+                                    warp, lane, regidx, False)
+                                return abs(scaled_deriv_signed(bits, dim))
+                            maxd = max(g_mag(inst.ra + 2, width),
+                                       g_mag(inst.ra + 3, height),
+                                       g_mag(inst.ra + 4, width),
+                                       g_mag(inst.ra + 5, height))
+                            if volume:
+                                maxd = max(
+                                    maxd,
+                                    g_mag(inst.rc, depth),
+                                    g_mag((inst.rc + 1) & 31, depth))
+                            magnify = maxd <= (1 << 16)
                         lq = lod_from_rho(aniso_rho)
                     else:
                         lq = int(math.floor(lodf * 65536.0))
-                    # The descriptor bias is Q4.4: value/16 in real units, so
-                    # convert to Q16.16 by multiplying by 65536 (not 4096).
-                    lq += int(round(lod_bias * 65536.0))
-                    max_lq = (mips - 1) << 16
-                    if grad:
-                        # Vulkan applies [minLod, maxLod] after mipLodBias for
-                        # implicit sampling only.  The descriptor stores the
-                        # clamp quantized to integer mip levels.
-                        lo = min(min_lod, mips - 1) << 16
-                        hi = min(max_lod, mips - 1) << 16
-                        lq = min(max(lq, min(lo, hi)), hi)
-                    else:
-                        lq = min(max(lq, 0), max_lq)
+                    if has_shader_bias:
+                        bx = _f32(self._read_reg(
+                            warp, lane, shader_bias_reg, False) & MASK32)
+                        if math.isnan(bx):
+                            bq = 0
+                        else:
+                            bx = min(max(bx, -16.0), 16.0)
+                            bq = int(math.floor(bx * 65536.0))
+                        lq += bq
+                    lq += lod_bias_q44 * 4096
+                    max_lq16 = (mips - 1) << 16
+                    lo = min(min_lod_q8 << 8, max_lq16)
+                    hi = min(max_lod_q8 << 8, max_lq16)
+                    lq = min(max(lq, min(lo, hi)), hi)
+                    eff_linear = mag_linear if magnify else min_linear
+                    if magnify:
+                        # Anisotropic multi-tap reconstruction applies only
+                        # during minification; magnification collapses to the
+                        # single mag-filtered lookup.
+                        ellipse_en = False
+                        aniso_uv = 1
+                        aniso_w = 1
+                        aniso_cos = 65536
+                        aniso_sin = 0
                     if trilinear:
                         a = lq >> 16
                         wgt = lq & 0xFFFF
@@ -3094,10 +3222,10 @@ class _Sim:
                             wgt = 0
                         ca = aniso_level(a, qu, qv, lane, layer,
                                          ellipse_en, aniso_cos, aniso_sin,
-                                         aniso_uv, aniso_w, qw)
+                                         aniso_uv, eff_linear, aniso_w, qw)
                         cb = aniso_level(b, qu, qv, lane, layer,
                                          ellipse_en, aniso_cos, aniso_sin,
-                                         aniso_uv, aniso_w, qw)
+                                         aniso_uv, eff_linear, aniso_w, qw)
                         if reduction != 0:
                             if wgt == 0:
                                 c = ca
@@ -3116,11 +3244,22 @@ class _Sim:
                         mip = min((lq + 0x8000) >> 16, mips - 1)
                         c = aniso_level(mip, qu, qv, lane, layer,
                                         ellipse_en, aniso_cos, aniso_sin,
-                                        aniso_uv, aniso_w, qw)
+                                        aniso_uv, eff_linear, aniso_w, qw)
                     if astc_hdr_f16:
                         out = [astc.half_to_f32_bits(v) for v in c]
                     else:
                         out = [encode(v) for v in c]
+            # Apply the VkImageView component mapping to the final sample.
+            swz = [(swizzle_word >> (3 * i)) & 7 for i in range(4)]
+            if swz != [0, 0, 0, 0]:
+                src = list(out)
+                for ch, code in enumerate(swz):
+                    if code == 1:
+                        out[ch] = 0
+                    elif code == 2:
+                        out[ch] = 1 if integer else _f32_bits(1.0)
+                    elif 3 <= code <= 6:
+                        out[ch] = src[code - 3]
             for n in range(4):
                 self._write_reg(warp, lane, inst.rd + n, out[n])
 

@@ -672,16 +672,16 @@ namespace spirv_detail {
                  "declare float @aurora.texture_sample_cube_array"
                  "(i32, float, float, float, float, i32)",
                  "declare float @aurora.texture_sample_grad"
-                 "(i32, float, float, float, float, float, float, i32)",
+                 "(i32, float, float, float, float, float, float, i32, float)",
                  "declare float @aurora.texture_sample_grad_array"
-                 "(i32, float, float, float, float, float, float, float, i32)",
+                 "(i32, float, float, float, float, float, float, float, i32, float)",
                  "declare float @aurora.texture_sample_grad_3d"
                  "(i32, float, float, float, float, float, float, float, float, "
-                 "float, i32)",
+                 "float, i32, float)",
                  "declare float @aurora.texture_sample_grad_cube"
-                 "(i32, float, float, float, float, float, float, float, i32)",
+                 "(i32, float, float, float, float, float, float, float, i32, float)",
                  "declare float @aurora.texture_sample_grad_cube_array"
-                 "(i32, float, float, float, float, float, float, float, float, i32)",
+                 "(i32, float, float, float, float, float, float, float, float, i32, float)",
                  "declare float @aurora.texture_sample_dref"
                  "(i32, float, float, float)",
                  "declare float @aurora.texture_sample_dref_array"
@@ -693,17 +693,17 @@ namespace spirv_detail {
                  "declare float @aurora.texture_sample_dref_cube_array"
                  "(i32, float, float, float, float, float)",
                  "declare float @aurora.texture_sample_dref_grad"
-                 "(i32, float, float, float, float, float, float, float)",
-                 "declare float @aurora.texture_sample_dref_grad_array"
                  "(i32, float, float, float, float, float, float, float, float)",
+                 "declare float @aurora.texture_sample_dref_grad_array"
+                 "(i32, float, float, float, float, float, float, float, float, float)",
                  "declare float @aurora.texture_sample_dref_grad_3d"
                  "(i32, float, float, float, float, float, float, float, float, "
-                 "float, float)",
+                 "float, float, float)",
                  "declare float @aurora.texture_sample_dref_grad_cube"
-                 "(i32, float, float, float, float, float, float, float, float)",
+                 "(i32, float, float, float, float, float, float, float, float, float)",
                  "declare float @aurora.texture_sample_dref_grad_cube_array"
                  "(i32, float, float, float, float, float, float, float, float, "
-                 "float)",
+                 "float, float)",
                  "declare float @aurora.texture_sample_lod"
                  "(i32, float, float, float, i32)",
                  "declare float @aurora.texture_sample_lod_array"

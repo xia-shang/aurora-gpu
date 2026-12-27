@@ -441,6 +441,19 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
                                            uint32_t dxwBits = 0,
                                            uint32_t dywBits = 0) {
   const uint32_t mips = d.mipCount <= 1 ? 1 : d.mipCount;
+  (void)bilinear;
+  // Filter word: legacy 0/1 shares min/mag; split bit 8 + bits 0/1 select
+  // independent linear min/mag filters.  Fractional [minLod,maxLod] live in
+  // bits 16..23 and 24..31.
+  const bool min_linear = (d.filter & 1u) != 0;
+  const bool mag_linear = (d.filter & 0x100u) != 0
+                              ? ((d.filter & 2u) != 0)
+                              : min_linear;
+  bool lane_linear = min_linear;
+  const uint32_t min_lod_q8 =
+      (((d.flags >> 19) & 0xfu) << 8) | ((d.filter >> 16) & 0xffu);
+  const uint32_t max_lod_q8 =
+      (((d.flags >> 23) & 0xfu) << 8) | ((d.filter >> 24) & 0xffu);
   const bool bc = is_bc(d.format);
   const bool astc_ldr = is_astc_ldr(d.format);
   const bool hdr_f16 = is_astc_f16(d.format);
@@ -572,9 +585,10 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   std::memcpy(&u, &uBits, 4);
   std::memcpy(&v, &vBits, 4);
   if (volume) std::memcpy(&w, &layerBits, 4);
-  if (!cube && ((d.wrapU == 3 && outside01(u)) ||
-                (d.wrapV == 3 && outside01(v)) ||
-                (volume && ww == 3 && outside01(w)))) {
+  if (hdr_f16 && !cube &&
+      ((d.wrapU == 3 && outside01(u)) ||
+       (d.wrapV == 3 && outside01(v)) ||
+       (volume && ww == 3 && outside01(w)))) {
     if (cmp) {
       const uint32_t border = (d.flags >> 2) & 0x3;
       const uint32_t white = border == 2 ? 1u : 0u;
@@ -594,9 +608,19 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     if (border == 2) return {one, one, one, one};
     return {zero, zero, zero, border == 0 ? zero : one};
   }
-  const uint32_t qu = cube ? cubeQu : coord_q16(u, d.wrapU);
-  const uint32_t qv = cube ? cubeQv : coord_q16(v, d.wrapV);
-  const uint32_t qw = volume ? coord_q16(w, ww) : 0u;
+  auto coord_signed_q16 = [&](float x, uint32_t mode) -> int64_t {
+    if (mode != 3) return static_cast<int64_t>(coord_q16(x, mode));
+    if (std::isnan(x)) return 0;
+    if (std::isinf(x)) x = x > 0.0f ? 3.0f : -2.0f;
+    x = std::min(3.0f, std::max(-2.0f, x));
+    return static_cast<int64_t>(
+        std::floor(static_cast<double>(x) * 65536.0));
+  };
+  const int64_t qu = cube ? static_cast<int64_t>(cubeQu)
+                          : coord_signed_q16(u, d.wrapU);
+  const int64_t qv = cube ? static_cast<int64_t>(cubeQv)
+                          : coord_signed_q16(v, d.wrapV);
+  const int64_t qw = volume ? coord_signed_q16(w, ww) : 0;
   if (hdr_f16) {
     const uint32_t x = clampIndex(
         static_cast<int64_t>((static_cast<uint64_t>(qu) * d.width) >> 16),
@@ -631,6 +655,38 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   bool ellipse = false;
   int32_t ellipse_cos = 65536, ellipse_sin = 0;
   uint64_t aniso_rho = 0;
+  float txlLodRaw = 0.0f;
+  if (op == 1) {
+    std::memcpy(&txlLodRaw, &lodBits, 4);
+    if (!std::isfinite(txlLodRaw)) txlLodRaw = 0.0f;
+  }
+  bool magnify = true;
+  if (op == 6 || op == 9) {
+    const int32_t sa0 = aurora::abi::texture_scaled_deriv_signed(
+        dxuBits, d.width);
+    const int32_t sb0 = aurora::abi::texture_scaled_deriv_signed(
+        dxvBits, d.height);
+    const int32_t sc0 = aurora::abi::texture_scaled_deriv_signed(
+        dyuBits, d.width);
+    const int32_t sd0 = aurora::abi::texture_scaled_deriv_signed(
+        dyvBits, d.height);
+    auto abs32 = [](int32_t v) -> uint64_t {
+      return v < 0 ? static_cast<uint64_t>(-static_cast<int64_t>(v))
+                   : static_cast<uint64_t>(v);
+    };
+    uint64_t maxd = std::max(std::max(abs32(sa0), abs32(sb0)),
+                             std::max(abs32(sc0), abs32(sd0)));
+    if (volume) {
+      const int32_t se0 = aurora::abi::texture_scaled_deriv_signed(
+          dxwBits, d.layerCount);
+      const int32_t sf0 = aurora::abi::texture_scaled_deriv_signed(
+          dywBits, d.layerCount);
+      maxd = std::max(maxd, std::max(abs32(se0), abs32(sf0)));
+    }
+    magnify = maxd <= 65536ull;
+  } else if (op == 1) {
+    magnify = txlLodRaw <= 0.0f;
+  }
   if (op == 6 || op == 9) {
     const uint64_t da = scaled(dxuBits, d.width);
     const uint64_t db = scaled(dxvBits, d.height);
@@ -657,7 +713,7 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
             dywBits, d.layerCount);
         const auto vol = aurora::abi::texture_aniso_volume(
             sa, sb, sc, sd, se, sf, an,
-            aurora::abi::texture_aniso_budget(bilinear ? 1u : 0u));
+            aurora::abi::texture_aniso_budget(min_linear ? 1u : 0u));
         eff_taps = vol.subsamples;
         uv_taps = vol.uv_taps;
         w_taps = vol.w_taps;
@@ -679,12 +735,47 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     }
   } else if (volume && an > 1) {
     const auto vol = aurora::abi::texture_aniso_volume_fixed(
-        an, aurora::abi::texture_aniso_budget(bilinear ? 1u : 0u));
+        an, aurora::abi::texture_aniso_budget(min_linear ? 1u : 0u));
     eff_taps = vol.subsamples;
     uv_taps = vol.uv_taps;
     w_taps = 1;
     ellipse = false;
   }
+  if (magnify) {
+    eff_taps = 1;
+    uv_taps = 1;
+    w_taps = 1;
+    ellipse = false;
+    ellipse_cos = 65536;
+    ellipse_sin = 0;
+  }
+  lane_linear = magnify ? mag_linear : min_linear;
+  auto wrap_idx = [&](int64_t i, uint32_t n, uint32_t mode) -> uint32_t {
+    if (mode == 1) {
+      i %= static_cast<int64_t>(n);
+      if (i < 0) i += static_cast<int64_t>(n);
+      return static_cast<uint32_t>(i);
+    }
+    return clampIndex(i, n);
+  };
+  auto border_tap8 = [&]() -> std::array<uint8_t, 4> {
+    const uint32_t border = (d.flags >> 2) & 0x3u;
+    if (cmp) {
+      const bool white = border == 2;
+      uint32_t raw;
+      if (d.format == 15) raw = white ? f2b(1.0f) : 0u;
+      else raw = white ? (d.format == 12 ? 255u : 65535u) : 0u;
+      const uint32_t b = cmp_bit(d, raw, refBits);
+      return {static_cast<uint8_t>(b), static_cast<uint8_t>(b),
+              static_cast<uint8_t>(b), static_cast<uint8_t>(b)};
+    }
+    if (integer_fmt) {
+      if (border == 2) return {1, 1, 1, 1};
+      return {0, 0, 0, static_cast<uint8_t>(border == 0 ? 0 : 1)};
+    }
+    if (border == 2) return {255, 255, 255, 255};
+    return {0, 0, 0, static_cast<uint8_t>(border == 0 ? 0 : 255)};
+  };
   auto sampleMip = [&](uint32_t mip, int32_t du, int32_t dv,
                        int32_t dw) {
     Level l = levelOf(d, mip, layer);
@@ -692,10 +783,15 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
       const int64_t sx = static_cast<int64_t>(qu) * l.w + du;
       const int64_t sy = static_cast<int64_t>(qv) * l.h + dv;
       const int64_t sz = static_cast<int64_t>(qw) * l.d + dw;
-      if (!bilinear) {
-        const uint32_t x = clampIndex(sx >> 16, l.w);
-        const uint32_t y = clampIndex(sy >> 16, l.h);
-        const uint32_t z = clampIndex(sz >> 16, l.d);
+      auto tap_at_raw = [&](int64_t rx, int64_t ry, int64_t rz)
+          -> std::array<uint8_t, 4> {
+        if ((d.wrapU == 3 && (rx < 0 || rx >= l.w)) ||
+            (d.wrapV == 3 && (ry < 0 || ry >= l.h)) ||
+            (ww == 3 && (rz < 0 || rz >= l.d)))
+          return border_tap8();
+        const uint32_t x = wrap_idx(rx, l.w, d.wrapU);
+        const uint32_t y = wrap_idx(ry, l.h, d.wrapV);
+        const uint32_t z = wrap_idx(rz, l.d, ww);
         if (cmp) {
           const uint32_t b =
               cmp_bit(d, fetch_raw(mip, x, y, layer, z), refBits);
@@ -704,6 +800,9 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
                                         static_cast<uint8_t>(b), 255};
         }
         return fetch(mip, x, y, layer, z);
+      };
+      if (!lane_linear) {
+        return tap_at_raw(sx >> 16, sy >> 16, sz >> 16);
       }
       const int64_t fxs = sx - 32768;
       const int64_t fys = sy - 32768;
@@ -712,31 +811,12 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
       const uint32_t tx = static_cast<uint32_t>(fxs) & 0xffffu;
       const uint32_t ty = static_cast<uint32_t>(fys) & 0xffffu;
       const uint32_t tz = static_cast<uint32_t>(fzs) & 0xffffu;
-      const uint32_t ix0 = clampIndex(x0, l.w),
-                     ix1 = clampIndex(x0 + 1, l.w);
-      const uint32_t iy0 = clampIndex(y0, l.h),
-                     iy1 = clampIndex(y0 + 1, l.h);
-      const uint32_t iz0 = clampIndex(z0, l.d),
-                     iz1 = clampIndex(z0 + 1, l.d);
       const int64_t invx = 65536 - tx, invy = 65536 - ty;
-      auto bilin = [&](uint32_t z) {
-        std::array<uint8_t, 4> c00, c10, c01, c11;
-        if (cmp) {
-          auto bit = [&](uint32_t xi, uint32_t yi) {
-            const uint32_t b =
-                cmp_bit(d, fetch_raw(mip, xi, yi, layer, z), refBits);
-            return std::array<uint8_t, 4>{static_cast<uint8_t>(b),
-                                          static_cast<uint8_t>(b),
-                                          static_cast<uint8_t>(b), 255};
-          };
-          c00 = bit(ix0, iy0); c10 = bit(ix1, iy0);
-          c01 = bit(ix0, iy1); c11 = bit(ix1, iy1);
-        } else {
-          c00 = fetch(mip, ix0, iy0, layer, z);
-          c10 = fetch(mip, ix1, iy0, layer, z);
-          c01 = fetch(mip, ix0, iy1, layer, z);
-          c11 = fetch(mip, ix1, iy1, layer, z);
-        }
+      auto bilin = [&](int64_t zraw) {
+        const auto c00 = tap_at_raw(x0, y0, zraw);
+        const auto c10 = tap_at_raw(x0 + 1, y0, zraw);
+        const auto c01 = tap_at_raw(x0, y0 + 1, zraw);
+        const auto c11 = tap_at_raw(x0 + 1, y0 + 1, zraw);
         std::array<uint8_t, 4> o{};
         for (int c = 0; c < 4; c++) {
           int64_t h0 = static_cast<int64_t>(c00[c]) * invx +
@@ -749,7 +829,7 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
         }
         return o;
       };
-      const auto b0 = bilin(iz0), b1 = bilin(iz1);
+      const auto b0 = bilin(z0), b1 = bilin(z0 + 1);
       std::array<uint8_t, 4> out{};
       for (int c = 0; c < 4; c++)
         out[c] = static_cast<uint8_t>(
@@ -766,14 +846,30 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
         CubeTap ct = cubeSeamlessTap(cubeFace, tx, ty, l.w);
         *ox = ct.x; *oy = ct.y; *ol = cubeBase + ct.face;
       } else {
-        *ox = clampIndex(tx, l.w);
-        *oy = clampIndex(ty, l.h);
+        *ox = wrap_idx(tx, l.w, d.wrapU);
+        *oy = wrap_idx(ty, l.h, d.wrapV);
         *ol = layer;
       }
     };
-    if (!bilinear) {
+    auto tap2d = [&](int64_t xi, int64_t yi) -> std::array<uint8_t, 4> {
+      if (!cube &&
+          ((d.wrapU == 3 && (xi < 0 || xi >= l.w)) ||
+           (d.wrapV == 3 && (yi < 0 || yi >= l.h))))
+        return border_tap8();
+      uint32_t mx = 0, my = 0, tl = layer;
+      tapAddr(xi, yi, &mx, &my, &tl);
+      if (cmp) {
+        const uint32_t b = cmp_bit(d, fetch_raw(mip, mx, my, tl), refBits);
+        return std::array<uint8_t, 4>{static_cast<uint8_t>(b),
+                                      static_cast<uint8_t>(b),
+                                      static_cast<uint8_t>(b), 255};
+      }
+      return fetch(mip, mx, my, tl);
+    };
+    if (!lane_linear) {
+      if (!cube) return tap2d(sx >> 16, sy >> 16);
       uint32_t x = 0, y = 0, tl = layer;
-      if (cube && (du != 0 || dv != 0)) {
+      if (du != 0 || dv != 0) {
         tapAddr(sx >> 16, sy >> 16, &x, &y, &tl);
       } else {
         x = clampIndex(sx >> 16, l.w);
@@ -793,26 +889,10 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     int64_t y0 = fys >> 16;
     uint32_t tx = static_cast<uint32_t>(fxs) & 0xffffu;
     uint32_t ty = static_cast<uint32_t>(fys) & 0xffffu;
-    std::array<uint8_t, 4> c00, c10, c01, c11;
-    if (cmp) {
-      auto bit = [&](int64_t xi, int64_t yi) {
-        uint32_t mx = 0, my = 0, tl = layer;
-        tapAddr(xi, yi, &mx, &my, &tl);
-        const uint8_t b = static_cast<uint8_t>(
-            cmp_bit(d, fetch_raw(mip, mx, my, tl), refBits));
-        return std::array<uint8_t, 4>{b, b, b, 255};
-      };
-      c00 = bit(x0, y0); c10 = bit(x0 + 1, y0);
-      c01 = bit(x0, y0 + 1); c11 = bit(x0 + 1, y0 + 1);
-    } else {
-      auto tap = [&](int64_t xi, int64_t yi) {
-        uint32_t mx = 0, my = 0, tl = layer;
-        tapAddr(xi, yi, &mx, &my, &tl);
-        return fetch(mip, mx, my, tl);
-      };
-      c00 = tap(x0, y0); c10 = tap(x0 + 1, y0);
-      c01 = tap(x0, y0 + 1); c11 = tap(x0 + 1, y0 + 1);
-    }
+    const auto c00 = tap2d(x0, y0);
+    const auto c10 = tap2d(x0 + 1, y0);
+    const auto c01 = tap2d(x0, y0 + 1);
+    const auto c11 = tap2d(x0 + 1, y0 + 1);
     std::array<uint8_t, 4> out{};
     const int64_t invx = 65536 - tx, invy = 65536 - ty;
     for (int c = 0; c < 4; c++) {
@@ -855,37 +935,23 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     return out;
   };
 
-  float lodf = 0.0f;
-  if (op == 1) std::memcpy(&lodf, &lodBits, 4);
-  if (!std::isfinite(lodf)) lodf = 0.0f;
+  float lodf = txlLodRaw;
   lodf = std::min(std::max(lodf, 0.0f), 32.0f);
   const int32_t biasQ = static_cast<int8_t>((d.flags >> 8) & 0xff) * 4096;
   int64_t lq;
   if (op == 6 || op == 9) {
-    // G6.6f/o: rho is the L-infinity derivative for 1x or the minor-axis
-    // ellipse footprint length when anisotropy is enabled.
-    const uint64_t rho = aniso_rho;
-    if (rho < (1ull << 16)) {
-      lq = 0;
-    } else {
-      int msb = 0;
-      for (uint64_t t = rho; t > 1; t >>= 1) ++msb;
-      lq = (static_cast<int64_t>(msb - 16) << 16) |
-           static_cast<int64_t>(((rho >> (msb - 8)) & 0xffu) << 8);
-    }
-    lq += biasQ;
-    const uint32_t minLod = (d.flags >> 19) & 0xfu;
-    const uint32_t maxLod = (d.flags >> 23) & 0xfu;
-    const int64_t lo = static_cast<int64_t>(std::min(minLod, mips - 1)) << 16;
-    const int64_t hi = static_cast<int64_t>(std::min(maxLod, mips - 1)) << 16;
-    lq = std::min(std::max(lq, std::min(lo, hi)), hi);
+    lq = aurora::abi::texture_lod_from_rho_q16(aniso_rho) + biasQ;
   } else {
     lq = static_cast<int64_t>(std::floor(static_cast<double>(lodf) *
                                          65536.0)) + biasQ;
-    lq = std::min<int64_t>(std::max<int64_t>(lq, 0),
-                           static_cast<int64_t>(mips - 1) << 16);
   }
-  const bool tri = (d.flags & 2u) && bilinear && mips > 1;
+  const int64_t max_lq16 = static_cast<int64_t>(mips - 1) << 16;
+  const int64_t lo =
+      std::min(static_cast<int64_t>(min_lod_q8) << 8, max_lq16);
+  const int64_t hi =
+      std::min(static_cast<int64_t>(max_lod_q8) << 8, max_lq16);
+  lq = std::min(std::max(lq, std::min(lo, hi)), hi);
+  const bool tri = (d.flags & 2u) && op != 3 && mips > 1;
   std::array<uint8_t, 4> c{};
   if (tri) {
     const uint32_t a = static_cast<uint32_t>(lq >> 16);
@@ -1452,7 +1518,7 @@ int main(int argc, char **argv) {
   // ------------------------------------------------------------------
   Desc dm = d;
   dm.base = 0x4000; dm.width = 8; dm.height = 8; dm.pitch = 32;
-  dm.mipCount = 4; dm.mipStride = 0;
+  dm.mipCount = 4; dm.mipStride = 0; dm.flags = 15u << 23;
   // Distinct content per level so a wrong mip selection cannot pass.
   for (uint32_t y = 0; y < 8; y++)
     for (uint32_t x = 0; x < 8; x++)
@@ -1490,7 +1556,7 @@ int main(int argc, char **argv) {
                true, lodBits);
 
   Desc dmt = dm;
-  dmt.filter = 1; dmt.flags = 2u;  // trilinear
+  dmt.filter = 1; dmt.flags = 2u | (15u << 23);  // trilinear
   writeDesc(0x900, dmt);
   pulseInvalidate();
   runModelCase("TXL trilinear mip blend", dmt, false, true, 0x3ff, u, v, true,
@@ -1572,11 +1638,11 @@ int main(int argc, char **argv) {
   // Descriptor LOD bias: TEX with +1.0 bias and nearest filtering picks mip 1
   // without a TXL operand.  Zero bias is the unchanged increment-1 path.
   Desc dmb = dm;
-  dmb.flags = (0x10u << 8);  // Q4.4 +1.0
+  dmb.flags = (0x10u << 8) | (15u << 23);  // Q4.4 +1.0
   writeDesc(0x900, dmb);
   pulseInvalidate();
   runModelCase("TEX descriptor LOD bias", dmb, false, false, 0xf, u, v);
-  dmb.flags = (0xf0u << 8);  // Q4.4 -1.0 clamps to mip 0
+  dmb.flags = (0xf0u << 8) | (15u << 23);  // Q4.4 -1.0 clamps to mip 0
   writeDesc(0x900, dmb);
   pulseInvalidate();
   runModelCase("TEX negative LOD bias clamps", dmb, false, false, 0xf, u, v);
@@ -2700,7 +2766,7 @@ int main(int argc, char **argv) {
 
   // Loud rejection of unsupported formats, mip counts, strides and flags.
   struct Bad { Desc d; const char *what; };
-  Desc df = d; df.format = 12;  // beyond the BC1..BC5 range
+  Desc df = d; df.format = 92;  // BC6/BC7 reserved IDs are rejected
   Desc dmi = d; dmi.mipCount = 14;
   Desc dst = d; dst.mipStride = 2;
   Desc dfl = d; dfl.flags = 1u << 31;  // reserved bit 31
@@ -4507,8 +4573,8 @@ int main(int argc, char **argv) {
     {
       Desc d = badBase(); d.flags = 1u << 6;
       bads.push_back({"compare on colour RGBA8", d, false, false});
-      d = badBase(); d.format = 12;
-      bads.push_back({"depth format 12 without compare", d, false, false});
+      d = badBase(); d.format = 13;
+      bads.push_back({"depth format 13 without compare", d, false, false});
       d = badBase(); d.format = 2; d.flags = 1u << 4;
       bads.push_back({"anisotropy on integer format", d, false, false});
       d = badBase(); d.format = 4; d.width = 8; d.height = 8; d.pitch = 16;

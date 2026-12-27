@@ -7,6 +7,46 @@ namespace aurora {
 namespace llvm_backend {
 namespace spirv_detail {
 
+    // Bounded 32-bit float 2^x used to fold an implicit-LOD Bias operand
+    // into the explicit screen-space gradients: scaling both derivatives by
+    // 2^bias shifts the TMU's log2(derivative) LOD by bias without changing
+    // the filter footprint ratio (anisotropy).  Same range-reduced IEEE
+    // exponent + degree-5 polynomial contract as GLSL.std.450 Exp2.
+    std::string Frontend::exp2_expr(const std::string& x) {
+        auto flit = [&](float v) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return float_literal_bits(b);
+        };
+        const std::string n = tmp_expr(
+            "call float @aurora.ffloor(float " + x + ")");
+        const std::string t = tmp_expr("fsub float " + x + ", " + n);
+        std::string poly = flit(0.00133335581f);
+        for (float c : {0.00961812911f, 0.05550410866f, 0.24022650696f,
+                        0.69314718056f}) {
+            const std::string prod =
+                tmp_expr("fmul float " + t + ", " + poly);
+            poly = tmp_expr("fadd float " + flit(c) + ", " + prod);
+        }
+        {
+            const std::string prod =
+                tmp_expr("fmul float " + t + ", " + poly);
+            poly = tmp_expr("fadd float " + flit(1.0f) + ", " + prod);
+        }
+        const std::string nc = tmp_expr(
+            "call float @aurora.fmin(float " +
+            tmp_expr("call float @aurora.fmax(float " + n + ", float " +
+                     flit(-126.0f) + ")") +
+            ", float " + flit(127.0f) + ")");
+        const std::string ni =
+            tmp_expr("fptosi float " + nc + " to i32");
+        const std::string bits = tmp_expr(
+            "shl i32 " + tmp_expr("add i32 " + ni + ", 127") + ", 23");
+        const std::string pow2n =
+            tmp_expr("bitcast i32 " + bits + " to float");
+        return tmp_expr("fmul float " + poly + ", " + pow2n);
+    }
+
     bool Frontend::image_result_type(uint32_t type_id, const char* what,
                            std::string* error) {
         const Type* t = type_of(type_id);
@@ -101,7 +141,8 @@ namespace spirv_detail {
         // (explicit screen-space gradients -> TEX.GRAD) operands.
         bool use_txl = false;
         bool use_explicit_grad = false;
-        uint32_t lod_id = 0, gradx_id = 0, grady_id = 0;
+        bool has_bias = false;
+        uint32_t lod_id = 0, gradx_id = 0, grady_id = 0, bias_id = 0;
         if (explicit_lod) {
             if (ins.args.size() < 6)
                 return fail(error, std::string(what) +
@@ -130,9 +171,33 @@ namespace spirv_detail {
                                 " supports only Lod or Grad image operands");
             }
         } else if (ins.args.size() > 4 && ins.args[4] != 0) {
-            return fail(error,
-                        "OpImageSampleImplicitLod image operands (bias, "
-                        "gradients, offsets) are not supported");
+            const uint32_t mask = ins.args[4];
+            size_t operand_index = 5;
+            // Image operand order follows the SPIR-V ImageOperands bit order:
+            // Bias (0x1), Lod (0x2), Grad (0x4), ConstOffset (0x8),
+            // Offset (0x10), ConstOffsets (0x20), Sample (0x40), MinLod
+            // (0x80).
+            if (mask & 0x1u) {
+                if (operand_index >= ins.args.size())
+                    return fail(error,
+                                "OpImageSampleImplicitLod Bias operand is "
+                                "missing");
+                bias_id = ins.args[operand_index++];
+                has_bias = true;
+            }
+            if (mask != 0x1u) {
+                std::string unsupported;
+                if (mask & ~0x1u)
+                    unsupported = " (unsupported operands: Grad/offset/"
+                                  "MinLod/Sample)";
+                return fail(error,
+                            "OpImageSampleImplicitLod image operands" +
+                                unsupported + " are not supported");
+            }
+            if (operand_index != ins.args.size())
+                return fail(error,
+                            "OpImageSampleImplicitLod has trailing operands "
+                            "after Bias");
         }
         Emitted lod_val;
         Emitted gradx, grady;
@@ -233,6 +298,16 @@ namespace spirv_detail {
                 }
             }
         }
+        std::string bias_arg = "0.000000e+00";
+        if (has_bias) {
+            Emitted bias_val;
+            if (!operand(bias_id, &bias_val, error)) return false;
+            if (bias_val.is_vector() || bias_val.ty != "float")
+                return fail(error,
+                            "OpImageSampleImplicitLod Bias operand must be a "
+                            "32-bit float scalar");
+            bias_arg = bias_val.text;
+        }
         Emitted out;
         const bool int_result = image.sampled_int;
         out.ty = int_result ? "i32" : "float";
@@ -319,7 +394,8 @@ namespace spirv_detail {
                               ", float " + cz + ", float " + gxu +
                               ", float " + gxv + ", float " + gyu +
                               ", float " + gyv + ", float " + gxw +
-                              ", float " + gyw + ", i32 " + ci + ")");
+                              ", float " + gyw + ", i32 " + ci + ", float " +
+                              bias_arg + ")");
             } else if (cube) {
                 ce.text = tmp_expr(
                     lod0_form
@@ -339,13 +415,14 @@ namespace spirv_detail {
                                      ", float " + cz + ", float " + layer +
                                      ", float " + gxu + ", float " + gxv +
                                      ", float " + gyu + ", float " + gyv +
-                                     ", i32 " + ci + ")"
+                                     ", i32 " + ci + ", float " + bias_arg + ")"
                                : "call float "
                                  "@aurora.texture_sample_grad_cube(i32 " +
                                      desc + ", float " + cx + ", float " + cy +
                                      ", float " + cz + ", float " + gxu +
                                      ", float " + gxv + ", float " + gyu +
-                                     ", float " + gyv + ", i32 " + ci + ")"));
+                                     ", float " + gyv + ", i32 " + ci +
+                                     ", float " + bias_arg + ")"));
             } else if (arrayed) {
                 ce.text = tmp_expr(
                     lod0_form
@@ -356,7 +433,8 @@ namespace spirv_detail {
                               desc + ", float " + cx + ", float " + cy +
                               ", float " + layer + ", float " + gxu +
                               ", float " + gxv + ", float " + gyu +
-                              ", float " + gyv + ", i32 " + ci + ")");
+                              ", float " + gyv + ", i32 " + ci + ", float " +
+                              bias_arg + ")");
             } else {
                 ce.text = tmp_expr(
                     lod0_form
@@ -367,7 +445,7 @@ namespace spirv_detail {
                               desc + ", float " + cx + ", float " + cy +
                               ", float " + gxu + ", float " + gxv +
                               ", float " + gyu + ", float " + gyv +
-                              ", i32 " + ci + ")");
+                              ", i32 " + ci + ", float " + bias_arg + ")");
             }
             out.comps.push_back(ce);
         }
@@ -436,7 +514,8 @@ namespace spirv_detail {
             return fail(error, std::string(what) +
                                    " reference must be a float");
         bool use_explicit_grad = false;
-        uint32_t lod_id = 0, gradx_id = 0, grady_id = 0;
+        bool has_bias = false;
+        uint32_t lod_id = 0, gradx_id = 0, grady_id = 0, bias_id = 0;
         if (explicit_lod) {
             if (ins.args.size() < 7)
                 return fail(error, std::string(what) +
@@ -464,11 +543,21 @@ namespace spirv_detail {
                             std::string(what) +
                                 " supports only Lod or Grad image operands");
             }
-        } else if (ins.args.size() > 5) {
-            if (ins.args[5] != 0)
+        } else if (ins.args.size() > 5 && ins.args[5] != 0) {
+            const uint32_t mask = ins.args[5];
+            size_t operand_index = 6;
+            if (mask & 0x1u) {
+                if (operand_index >= ins.args.size())
+                    return fail(error,
+                                std::string(what) +
+                                    " Bias operand is missing");
+                bias_id = ins.args[operand_index++];
+                has_bias = true;
+            }
+            if (mask != 0x1u || operand_index != ins.args.size())
                 return fail(error,
                             std::string(what) +
-                                " image operands (bias/gradients/offsets) "
+                                " image operands (gradients/offsets/MinLod) "
                                 "are not supported");
         }
         Emitted gradx, grady;
@@ -551,6 +640,16 @@ namespace spirv_detail {
                 }
             }
         }
+        std::string bias_arg = "0.000000e+00";
+        if (has_bias) {
+            Emitted bias_val;
+            if (!operand(bias_id, &bias_val, error)) return false;
+            if (bias_val.is_vector() || bias_val.ty != "float")
+                return fail(error,
+                            std::string(what) +
+                                " Bias operand must be a 32-bit float scalar");
+            bias_arg = bias_val.text;
+        }
         Emitted out;
         out.ty = "float";
         out.uniform = false;
@@ -596,7 +695,8 @@ namespace spirv_detail {
                     desc + ", float " + cx + ", float " + cy + ", float " +
                     cz + ", float " + gxu + ", float " + gxv + ", float " +
                     gyu + ", float " + gyv + ", float " + gxw + ", float " +
-                    gyw + ", float " + dref.text + ")");
+                    gyw + ", float " + dref.text + ", float " + bias_arg +
+                    ")");
             } else if (cube) {
                 out.text = tmp_expr(
                     arrayed
@@ -606,26 +706,28 @@ namespace spirv_detail {
                               ", float " + cz + ", float " + layer +
                               ", float " + gxu + ", float " + gxv +
                               ", float " + gyu + ", float " + gyv +
-                              ", float " + dref.text + ")"
+                              ", float " + dref.text + ", float " + bias_arg +
+                              ")"
                         : "call float "
                           "@aurora.texture_sample_dref_grad_cube(i32 " +
                               desc + ", float " + cx + ", float " + cy +
                               ", float " + cz + ", float " + gxu +
                               ", float " + gxv + ", float " + gyu +
-                              ", float " + gyv + ", float " + dref.text + ")");
+                              ", float " + gyv + ", float " + dref.text +
+                              ", float " + bias_arg + ")");
             } else if (arrayed) {
                 out.text = tmp_expr(
                     "call float @aurora.texture_sample_dref_grad_array("
                     "i32 " + desc + ", float " + cx + ", float " + cy +
                     ", float " + layer + ", float " + gxu + ", float " + gxv +
                     ", float " + gyu + ", float " + gyv + ", float " +
-                    dref.text + ")");
+                    dref.text + ", float " + bias_arg + ")");
             } else {
                 out.text = tmp_expr(
                     "call float @aurora.texture_sample_dref_grad(i32 " + desc +
                     ", float " + cx + ", float " + cy + ", float " + gxu +
                     ", float " + gxv + ", float " + gyu + ", float " + gyv +
-                    ", float " + dref.text + ")");
+                    ", float " + dref.text + ", float " + bias_arg + ")");
             }
         }
         values_[result_id] = out;

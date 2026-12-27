@@ -1222,21 +1222,25 @@ namespace spirv_detail {
                 const std::string sp = tmp_expr(
                     "call ptr @aurora.stage_in(i32 " +
                     std::to_string(4 * c) + ")");
+                out->ty = "float";
+                out->uniform = false;
                 if (c < 2) {
                     const std::string iv =
                         tmp_expr("load i32, ptr " + sp + ", align 4");
                     const std::string fv =
                         tmp_expr("sitofp i32 " + iv + " to float");
-                    out->ty = "float";
-                    out->uniform = false;
                     out->text = tmp_expr("fadd float " + fv +
                                          ", 5.000000e-01");
                 } else {
-                    out->ty = "float";
-                    out->uniform = false;
                     out->text =
                         tmp_expr("load float, ptr " + sp + ", align 4");
                 }
+                // gl_FragCoord is a per-pixel builtin, not an interpolated
+                // varying; within the bounded TMU contract its screen-space
+                // derivative is zero (same as helper-less single-fragment
+                // quads), so implicit sampling uses LOD 0 plus explicit bias.
+                out->gx = float_literal_bits(0u);
+                out->gy = float_literal_bits(0u);
                 return true;
             };
             if (rt->kind == Type::Vector) {

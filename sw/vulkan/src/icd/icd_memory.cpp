@@ -1667,6 +1667,7 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     VkImageUsageFlags view_usage = 0;
     bool has_view_usage_info = false;
     const VkSamplerYcbcrConversionInfo* ycbcr_info = nullptr;
+    const VkImageViewMinLodCreateInfoEXT* view_min_lod = nullptr;
     int chain_count = 0;
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
@@ -1705,8 +1706,30 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
             s = next;
             continue;
         }
+        if (s->sType ==
+            VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT) {
+            if (view_min_lod) {
+                ICD_ERROR("vkCreateImageView: duplicate "
+                          "VkImageViewMinLodCreateInfoEXT in pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            view_min_lod =
+                reinterpret_cast<const VkImageViewMinLodCreateInfoEXT*>(s);
+            s = next;
+            continue;
+        }
         ICD_ERROR("vkCreateImageView: unsupported pNext structure sType %u",
                   static_cast<unsigned>(s->sType));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    // VK_EXT_image_view_min_lod is not advertised.  A zero minLod is a
+    // semantic no-op (the core default); reject non-zero requests loudly
+    // rather than silently ignoring an unimplemented LOD clamp.
+    if (view_min_lod && view_min_lod->minLod != 0.0f) {
+        ICD_ERROR("vkCreateImageView: VkImageViewMinLodCreateInfoEXT "
+                  "minLod=%f requires the unadvertised VK_EXT_image_view_min_lod "
+                  "extension",
+                  static_cast<double>(view_min_lod->minLod));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     VkImage_T* img = reinterpret_cast<VkImage_T*>(pCreateInfo->image);
@@ -1960,9 +1983,9 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                   image_allowed_aspect_mask(img) == VK_IMAGE_ASPECT_COLOR_BIT
                       ? "colour"
                       : "depth/stencil",
-                  r.baseMipLevel, static_cast<unsigned>(r.levelCount),
+                  r.baseMipLevel, static_cast<unsigned>(resolved_levels),
                   image_mips, r.baseArrayLayer,
-                  static_cast<unsigned>(r.layerCount),
+                  static_cast<unsigned>(resolved_layers),
                   view_3d_2d_array ? mip_depth_for_view : image_layers);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
@@ -2006,19 +2029,17 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
         }
     }
     const VkComponentMapping& cm = pCreateInfo->components;
-    const bool identity_or_rgba =
-        (cm.r == VK_COMPONENT_SWIZZLE_IDENTITY ||
-         cm.r == VK_COMPONENT_SWIZZLE_R) &&
-        (cm.g == VK_COMPONENT_SWIZZLE_IDENTITY ||
-         cm.g == VK_COMPONENT_SWIZZLE_G) &&
-        (cm.b == VK_COMPONENT_SWIZZLE_IDENTITY ||
-         cm.b == VK_COMPONENT_SWIZZLE_B) &&
-        (cm.a == VK_COMPONENT_SWIZZLE_IDENTITY ||
-         cm.a == VK_COMPONENT_SWIZZLE_A);
-    if (!identity_or_rgba) {
-        ICD_ERROR("vkCreateImageView: component swizzles other than identity/"
-                  "RGBA mapping are not supported");
-        return VK_ERROR_FEATURE_NOT_PRESENT;
+    auto swizzle_ok = [](VkComponentSwizzle s) {
+        return s >= VK_COMPONENT_SWIZZLE_IDENTITY &&
+               s <= VK_COMPONENT_SWIZZLE_A;
+    };
+    if (!swizzle_ok(cm.r) || !swizzle_ok(cm.g) || !swizzle_ok(cm.b) ||
+        !swizzle_ok(cm.a)) {
+        ICD_ERROR("vkCreateImageView: invalid component swizzle "
+                  "(r=%d g=%d b=%d a=%d)",
+                  static_cast<int>(cm.r), static_cast<int>(cm.g),
+                  static_cast<int>(cm.b), static_cast<int>(cm.a));
+        return VK_ERROR_INITIALIZATION_FAILED;
     }
     bool view_has_ycbcr = false;
     YcbcrConfig view_ycbcr{};
@@ -2110,6 +2131,7 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     v->image = img;
     v->format = pCreateInfo->format;
     v->view_type = pCreateInfo->viewType;
+    v->components = cm;
     v->base_mip_level = r.baseMipLevel;
     v->mip_levels = r.levelCount ? resolved_levels : 1;
     v->base_array_layer = r.baseArrayLayer;

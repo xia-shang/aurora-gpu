@@ -81,7 +81,12 @@ VkPhysicalDevice_T* physical_device() {
         l.maxComputeWorkGroupSize[1] = aurora::kAisaMaxWorkgroupSizeAxis;
         l.maxComputeWorkGroupSize[2] = aurora::kAisaMaxWorkgroupSizeAxis;
         l.subPixelPrecisionBits = 4;
-        l.subTexelPrecisionBits = 4;
+        // The TMU coordinate path uses signed/unsigned Q16.16 throughout
+        // (RefBackend, Python emulator and RTL TextureUnit), so the honest
+        // sub-texel weight precision is 16 bits.  Reporting the minimum 4
+        // understates the contract and misleads conformance tolerance
+        // checks for non-power-of-two sizes.
+        l.subTexelPrecisionBits = 16;
         l.mipmapPrecisionBits = 4;
         // UINT32 indices are supported; the backend stages a contiguous
         // effective vertex range of at most 2^16 entries, which is a range

@@ -910,8 +910,8 @@ bool test_buffer_image_sampler(Ctx& ctx) {
         s = sci;
         s.magFilter = VK_FILTER_LINEAR;
         EXPECT_RESULT(vkCreateSampler(ctx.device, &s, nullptr, &sampler),
-                      VK_ERROR_FEATURE_NOT_PRESENT,
-                      "sampler mag/min mismatch rejected");
+                      VK_SUCCESS,
+                      "sampler mag/min mismatch accepted");
         s = sci;
         s.addressModeU = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
         EXPECT_RESULT(vkCreateSampler(ctx.device, &s, nullptr, &sampler),

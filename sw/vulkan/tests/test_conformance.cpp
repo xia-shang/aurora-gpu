@@ -2278,10 +2278,10 @@ bool test_sampler_limits(Ctx& ctx) {
            VK_SAMPLER_MIPMAP_MODE_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT,
            VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, 0.0f, 15.0f, 0.0f, true, 0.5f,
            false);
-    create("mag/min mismatch rejected", VK_FILTER_LINEAR, VK_FILTER_NEAREST,
+    create("mag/min mismatch accepted", VK_FILTER_LINEAR, VK_FILTER_NEAREST,
            VK_SAMPLER_MIPMAP_MODE_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT,
            VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, 0.0f, 15.0f, 0.0f, false, 1.0f,
-           false);
+           true);
     create("mip bias 9 rejected", VK_FILTER_LINEAR, VK_FILTER_LINEAR,
            VK_SAMPLER_MIPMAP_MODE_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT,
            VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, 0.0f, 15.0f, 9.0f, false, 1.0f,

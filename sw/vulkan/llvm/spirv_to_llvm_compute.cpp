@@ -1469,9 +1469,16 @@ namespace spirv_detail {
             std::memcpy(&rb, &inv, 4);
             Emitted e;
             e.ty = "float";
-            e.text = tmp_expr("fmul float " + a.text + ", " +
-                              float_literal_bits(rb));
+            const std::string rec = float_literal_bits(rb);
+            e.text = tmp_expr("fmul float " + a.text + ", " + rec);
             e.uniform = a.uniform && b.uniform;
+            e.deriv_uses_flat = a.deriv_uses_flat;
+            std::string ax, ay;
+            if (value_derivative(a, false, &ax, error) &&
+                value_derivative(a, true, &ay, error)) {
+                e.gx = tmp_expr("fmul float " + ax + ", " + rec);
+                e.gy = tmp_expr("fmul float " + ay + ", " + rec);
+            }
             *out = e;
             return true;
         }
@@ -1481,32 +1488,77 @@ namespace spirv_detail {
         e.ty = ty;
         e.text = text;
         e.uniform = a.uniform && b.uniform;
+        if (is_float && op == OpFDiv && b.uniform) {
+            // Quotient rule with a uniform denominator: d(a/b) = da/b.
+            std::string ax, ay;
+            if (value_derivative(a, false, &ax, error) &&
+                value_derivative(a, true, &ay, error)) {
+                e.gx = tmp_expr("fdiv float " + ax + ", " + b.text);
+                e.gy = tmp_expr("fdiv float " + ay + ", " + b.text);
+            }
+        }
         if (is_float && (op == OpFAdd || op == OpFSub || op == OpFMul)) {
             e.deriv_uses_flat = a.deriv_uses_flat || b.deriv_uses_flat;
             std::string ax, ay, bx, by;
-            if (value_derivative(a, false, &ax, error) &&
-                value_derivative(a, true, &ay, error) &&
-                value_derivative(b, false, &bx, error) &&
-                value_derivative(b, true, &by, error)) {
+            const bool da = value_derivative(a, false, &ax, error) &&
+                            value_derivative(a, true, &ay, error);
+            const bool db = value_derivative(b, false, &bx, error) &&
+                            value_derivative(b, true, &by, error);
+            // A uniform/constant operand has zero screen-space derivative;
+            // fold it into the other operand's derivative so coordinate
+            // expressions like v_uv + constant_offset keep their gradients.
+            const bool da0 = da || a.uniform;
+            const bool db0 = db || b.uniform;
+            if (da0 && db0 && (da || db)) {
                 if (op == OpFMul) {
-                    // Product rule: d(a*b) = da*b + a*db.  `opt` folds the
-                    // constant half of the usual coordinate scaling.
-                    const std::string gx0 =
-                        tmp_expr("fmul float " + ax + ", " + b.text);
-                    const std::string gx1 =
-                        tmp_expr("fmul float " + a.text + ", " + bx);
-                    const std::string gy0 =
-                        tmp_expr("fmul float " + ay + ", " + b.text);
-                    const std::string gy1 =
-                        tmp_expr("fmul float " + a.text + ", " + by);
-                    e.gx = tmp_expr("fadd float " + gx0 + ", " + gx1);
-                    e.gy = tmp_expr("fadd float " + gy0 + ", " + gy1);
+                    std::string gx, gy;
+                    if (da) {
+                        const std::string gx0 =
+                            tmp_expr("fmul float " + ax + ", " + b.text);
+                        const std::string gy0 =
+                            tmp_expr("fmul float " + ay + ", " + b.text);
+                        gx = gx0;
+                        gy = gy0;
+                    }
+                    if (db) {
+                        const std::string gx1 =
+                            tmp_expr("fmul float " + a.text + ", " + bx);
+                        const std::string gy1 =
+                            tmp_expr("fmul float " + a.text + ", " + by);
+                        gx = gx.empty()
+                                 ? gx1
+                                 : tmp_expr("fadd float " + gx + ", " + gx1);
+                        gy = gy.empty()
+                                 ? gy1
+                                 : tmp_expr("fadd float " + gy + ", " + gy1);
+                    }
+                    e.gx = gx;
+                    e.gy = gy;
                 } else {
                     const char* gop = op == OpFAdd ? "fadd" : "fsub";
-                    e.gx = tmp_expr(std::string(gop) + " float " + ax + ", " +
-                                    bx);
-                    e.gy = tmp_expr(std::string(gop) + " float " + ay + ", " +
-                                    by);
+                    const std::string zero = float_literal_bits(0u);
+                    const std::string axv = da ? ax : zero;
+                    const std::string ayv = da ? ay : zero;
+                    const std::string bxv = db ? bx : zero;
+                    const std::string byv = db ? by : zero;
+                    if (!da && db) {
+                        // d(const - b) = -db; d(const + b) = +db.
+                        if (op == OpFSub) {
+                            e.gx = tmp_expr("fsub float " + zero + ", " + bx);
+                            e.gy = tmp_expr("fsub float " + zero + ", " + by);
+                        } else {
+                            e.gx = bx;
+                            e.gy = by;
+                        }
+                    } else if (da && !db) {
+                        e.gx = ax;
+                        e.gy = ay;
+                    } else {
+                        e.gx = tmp_expr(std::string(gop) + " float " + axv +
+                                        ", " + bxv);
+                        e.gy = tmp_expr(std::string(gop) + " float " + ayv +
+                                        ", " + byv);
+                    }
                 }
             }
             // Otherwise the gradient stays unknown; an implicit texture

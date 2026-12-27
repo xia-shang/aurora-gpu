@@ -1598,13 +1598,19 @@ void test_graphics() {
         CHECK(lod.result.listing.find("TEX.GRAD") != std::string::npos,
               "implicit texture LOD lowers to TEX.GRAD");
     }
-    aurora::LlvmCompileResult badlod =
+    // gl_FragCoord has zero screen-space derivatives (matches the TMU/
+    // Lavapipe contract for the max_sampler_lod_bias shader-bias case), so
+    // an implicit sample from gl_FragCoord is accepted with a zero gradient.
+    aurora::LlvmCompileResult fragilelod =
         llvm_compile(shader("texture_lod_bad.frag.spv"));
-    CHECK(!badlod.result.ok,
-          "implicit texture LOD without a UV gradient is rejected");
-    CHECK(badlod.result.error.find("needs the fragment UV derivatives") !=
-              std::string::npos,
-          "the implicit-LOD rejection names the missing derivatives");
+    CHECK(fragilelod.result.ok,
+          ("gl_FragCoord implicit-LOD sample: " +
+           fragilelod.result.error)
+              .c_str());
+    if (fragilelod.result.ok) {
+        CHECK(fragilelod.result.graphics.has_derivatives,
+              "gl_FragCoord implicit LOD marks zero derivative metadata");
+    }
     // G6.6r: Dref explicit Lod supports only Lod 0 (compare+TXL is
     // unsupported and rejected loudly at pipeline creation).
     aurora::LlvmCompileResult badshadowlod =

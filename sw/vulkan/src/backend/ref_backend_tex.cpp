@@ -61,13 +61,29 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
 
     uint64_t base = 0;
     std::memcpy(&base, bank.data() + desc_off + abi::TEXTURE_TEXEL_BASE, 8);
+    if ((i.imm18 & ~0x3fu) != 0u ||
+        ((i.imm18 & 0x20u) == 0u && (i.imm18 & 0x1fu) != 0u)) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX imm18 reserved Bias bits are non-zero");
+    }
     const uint32_t width = bank_u32(desc_off + abi::TEXTURE_WIDTH);
     const uint32_t height = bank_u32(desc_off + abi::TEXTURE_HEIGHT);
     const uint32_t row_pitch = bank_u32(desc_off + abi::TEXTURE_ROW_PITCH);
     const uint32_t filter = bank_u32(desc_off + abi::TEXTURE_FILTER);
-    const uint32_t wrap_u = bank_u32(desc_off + abi::TEXTURE_ADDRESS_U);
+    const uint32_t address_u_word =
+        bank_u32(desc_off + abi::TEXTURE_ADDRESS_U);
+    const uint32_t wrap_u = address_u_word & abi::TEXTURE_ADDRESS_MODE_MASK;
+    const uint32_t swizzle_word =
+        (address_u_word >> abi::TEXTURE_SWIZZLE_SHIFT) & 0xfffu;
     const uint32_t wrap_v = bank_u32(desc_off + abi::TEXTURE_ADDRESS_V);
     const uint32_t format = bank_u32(desc_off + abi::TEXTURE_FORMAT);
+    if ((address_u_word & 0x0000ff00u) != 0 ||
+        (address_u_word & 0xf0000000u) != 0 ||
+        !abi::texture_swizzle_valid(swizzle_word) || wrap_u > 4) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX ADDRESS_U word has an invalid address mode, "
+                     "component swizzle, or reserved bits");
+    }
     const uint32_t mip_count_word =
         bank_u32(desc_off + abi::TEXTURE_MIP_COUNT);
     const uint32_t mip_count_raw = mip_count_word & 0xffffu;
@@ -189,6 +205,69 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         }
         return true;
     }
+    bool min_linear = false, mag_linear = false;
+    if (!abi::texture_filter_decode(filter, &min_linear, &mag_linear)) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX filter word " + std::to_string(filter) +
+                         " is not a valid shared or split min/mag filter "
+                         "encoding");
+    }
+    const bool any_linear = min_linear || mag_linear;
+    // Optional dynamic implicit-LOD Bias operand appended by the compiler:
+    // imm18 bit 5 = present, bits 4..0 = GPR index.  Signed Q16.16 additive
+    // LOD offset (clamped to +/-16 levels, NaN -> 0), matching the RTL
+    // TextureUnit contract.
+    const bool has_shader_bias = (i.imm18 & 0x20u) != 0;
+    const uint32_t shader_bias_reg = i.imm18 & 31u;
+    auto shader_bias_q16 = [](uint32_t bits) -> int64_t {
+        const float x = as_float(bits);
+        if (!(x == x)) return 0;
+        double v = static_cast<double>(x);
+        if (v > 16.0) v = 16.0;
+        if (v < -16.0) v = -16.0;
+        return static_cast<int64_t>(std::floor(v * 65536.0));
+    };
+    // Border-addressed coordinates must stay unclamped so linear/border taps
+    // just outside [0,1] blend with the border color instead of pinning to
+    // the edge texel.  Keep the Q16 value in two's complement int32 within a
+    // small range (anything farther outside is wholly out of footprint).
+    auto border_q16_bits = [](float x) -> uint32_t {
+        if (!(x == x)) return 0u;
+        if (std::isinf(x)) x = x > 0.0f ? 3.0f : -2.0f;
+        if (x < -2.0f) x = -2.0f;
+        if (x > 3.0f) x = 3.0f;
+        return static_cast<uint32_t>(static_cast<int32_t>(
+            std::floor(static_cast<double>(x) * 65536.0)));
+    };
+    auto q16_signed = [](uint32_t q, uint32_t mode) -> int64_t {
+        if (mode == abi::TEXTURE_ADDRESS_BORDER)
+            return static_cast<int64_t>(static_cast<int32_t>(q));
+        return static_cast<int64_t>(q);
+    };
+    // Apply VkImageView component mapping in place to an RGBA result (words
+    // are either F32 bit patterns or raw integer/signed texel values).
+    auto apply_swizzle_words = [&](uint32_t v[4], bool is_int) {
+        const uint32_t swz[4] = {abi::texture_swizzle_r(swizzle_word),
+                                 abi::texture_swizzle_g(swizzle_word),
+                                 abi::texture_swizzle_b(swizzle_word),
+                                 abi::texture_swizzle_a(swizzle_word)};
+        if (swz[0] == 0 && swz[1] == 0 && swz[2] == 0 && swz[3] == 0)
+            return;
+        uint32_t in[4] = {v[0], v[1], v[2], v[3]};
+        for (int c = 0; c < 4; ++c) {
+            const uint32_t code = swz[c];
+            if (code == 0)
+                v[c] = in[c];
+            else if (code == 1)
+                v[c] = 0u;
+            else if (code == 2)
+                v[c] = is_int ? 1u : as_bits(1.0f);
+            else if (code >= 3 && code <= 6)
+                v[c] = in[code - 3];
+            else
+                v[c] = in[c];
+        }
+    };
     if ((format & abi::TEXTURE_FORMAT_VULKAN_MAGIC) != 0) {
         // Generic sampled-format path for the mandatory Vulkan 1.1 colour
         // format table.  The descriptor FORMAT word carries the VkFormat;
@@ -220,7 +299,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         const uint32_t g_mips = mip_count_raw <= 1 ? 1 : mip_count_raw;
         const uint32_t g_layer_raw = layer_count_raw;
         if (g_bpp == 0 || width == 0 || height == 0 || width > 4096 ||
-            height > 4096 || row_pitch < width * g_bpp || filter > 1 ||
+            height > 4096 || row_pitch < width * g_bpp ||
             wrap_u > 4 || wrap_v > 4 || g_mips > abi::TEXTURE_MAX_MIPS ||
             mip_stride != 0 || (flags & abi::TEXTURE_FLAG_COMPARE) != 0 ||
             (flags & abi::TEXTURE_FLAG_ASTC_HDR) != 0 ||
@@ -281,14 +360,14 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "TEX layer count must be 0 for non-arrayed");
         }
-        if (g_integer && (filter != 0 || g_mips > 1 ||
+        if (g_integer && (any_linear || g_mips > 1 ||
                           op == aisa::tex::TXL || grad_op ||
                           (flags & abi::TEXTURE_FLAG_TRILINEAR) != 0)) {
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "TEX integer formats need nearest filtering, one "
                          "mip and no LOD sampling");
         }
-        if (!g_integer && filter == 1 &&
+        if (!g_integer && any_linear &&
             !aurora::fmt::has_linear_filter_feature(vkfmt)) {
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "TEX linear filtering is not supported for format " +
@@ -303,12 +382,18 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         const uint32_t g_reduction =
             (flags >> abi::TEXTURE_REDUCTION_SHIFT) &
             abi::TEXTURE_REDUCTION_MASK;
+        const uint32_t g_min_frac = abi::texture_filter_min_frac(filter);
+        const uint32_t g_max_frac = abi::texture_filter_max_frac(filter);
         const uint32_t g_min_lod =
-            (flags >> abi::TEXTURE_MIN_LOD_SHIFT) &
-            abi::TEXTURE_LOD_CLAMP_MASK;
+            (((flags >> abi::TEXTURE_MIN_LOD_SHIFT) &
+              abi::TEXTURE_LOD_CLAMP_MASK)
+             << 8) |
+            g_min_frac;
         const uint32_t g_max_lod =
-            (flags >> abi::TEXTURE_MAX_LOD_SHIFT) &
-            abi::TEXTURE_LOD_CLAMP_MASK;
+            (((flags >> abi::TEXTURE_MAX_LOD_SHIFT) &
+              abi::TEXTURE_LOD_CLAMP_MASK)
+             << 8) |
+            g_max_frac;
         if (g_border_mode > 2 || g_reduction > 2 || g_min_lod > g_max_lod)
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "TEX generic descriptor flags are invalid");
@@ -389,17 +474,20 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             return static_cast<uint32_t>(std::min<uint64_t>(val, 0x400000u));
         };
         auto lod_from_rho_g = [](uint64_t rho) -> int64_t {
-            if (rho < (1ull << 16)) return 0;
-            int msb = 0;
-            for (uint64_t t = rho; t > 1; t >>= 1) ++msb;
-            const uint64_t idx = (rho >> (msb - 8)) & 0xffu;
-            return (static_cast<int64_t>(msb - 16) << 16) |
-                   static_cast<int64_t>(idx << 8);
+            return abi::texture_lod_from_rho_q16(rho);
         };
         auto clamp_idx = [](int64_t i, uint32_t n) -> uint32_t {
             if (i < 0) i = 0;
             if (static_cast<uint64_t>(i) >= n) i = n - 1;
             return static_cast<uint32_t>(i);
+        };
+        auto tap_idx = [&](int64_t i, uint32_t n, uint32_t mode) -> uint32_t {
+            if (mode == abi::TEXTURE_ADDRESS_REPEAT) {
+                i %= static_cast<int64_t>(n);
+                if (i < 0) i += n;
+                return static_cast<uint32_t>(i);
+            }
+            return clamp_idx(i, n);
         };
         auto read_bytes = [&](uint32_t l, uint32_t x, uint32_t y, uint32_t z,
                               uint32_t layer, uint32_t lane, uint8_t* out) {
@@ -435,14 +523,16 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         auto sample_level_f32 = [&](uint32_t l, uint32_t qu, uint32_t qv,
                                     uint32_t qw, uint32_t layer,
                                     uint32_t cube_face, uint32_t lane,
+                                    bool linear,
                                     std::array<float, 4>& out) -> bool {
             const uint32_t lw = g_lw(l);
             const uint32_t lh = g_lh(l);
             const uint32_t ld = g_ld(l);
             const uint32_t cube_base = layer - cube_face;
-            const int64_t sx = static_cast<int64_t>(qu) * lw;
-            const int64_t sy = static_cast<int64_t>(qv) * lh;
-            const int64_t sz = static_cast<int64_t>(qw) * ld;
+            const int64_t sx = q16_signed(qu, wrap_u) * lw;
+            const int64_t sy = q16_signed(qv, wrap_v) * lh;
+            const int64_t sz = g_volume ? q16_signed(qw, g_wrap_w) * ld
+                                        : static_cast<int64_t>(qw) * ld;
             auto idx_x = [&](int64_t i, uint32_t* ox, uint32_t* ol) -> bool {
                 if (g_cube) {
                     const auto ct = abi::texture_cube_seamless_tap(
@@ -457,10 +547,27 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 return true;
             };
             (void)idx_x;
-            if (filter == 0) {
+            if (!linear) {
                 const int64_t rx = sx >> 16;
                 const int64_t ry = sy >> 16;
                 const int64_t rz = sz >> 16;
+                const bool nearest_border =
+                    !g_cube &&
+                    ((wrap_u == abi::TEXTURE_ADDRESS_BORDER &&
+                      (rx < 0 || static_cast<uint64_t>(rx) >= lw)) ||
+                     (wrap_v == abi::TEXTURE_ADDRESS_BORDER &&
+                      (ry < 0 || static_cast<uint64_t>(ry) >= lh)) ||
+                     (g_volume &&
+                      g_wrap_w == abi::TEXTURE_ADDRESS_BORDER &&
+                      (rz < 0 || static_cast<uint64_t>(rz) >= ld)));
+                if (nearest_border) {
+                    for (int c = 0; c < 4; ++c)
+                        out[c] = (g_border_mode == 2 ||
+                                  (c == 3 && g_border_mode == 1))
+                                     ? 1.0f
+                                     : 0.0f;
+                    return true;
+                }
                 uint32_t x = 0, y = 0, tl = layer;
                 if (g_cube) {
                     const auto ct = abi::texture_cube_seamless_tap(
@@ -503,8 +610,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             const uint32_t tz = static_cast<uint32_t>(fz) & 0xffffu;
             const bool z_linear = g_volume;
             const int ztaps = z_linear ? 2 : 1;
-            const uint32_t zs[2] = {static_cast<uint32_t>(z0),
-                                    static_cast<uint32_t>(z0 + 1)};
+            const int64_t zs[2] = {z0, z0 + 1};
             std::array<float, 4> acc{0, 0, 0, 0};
             bool have = false;
             std::array<float, 4> minv{}, maxv{};
@@ -515,7 +621,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                                  : tz / 65536.0)
                                       : 1.0;
                 if (wz == 0.0) continue;
-                const uint32_t iz = g_volume ? clamp_idx(zs[kz], ld) : 0;
+                const uint32_t iz =
+                    g_volume ? tap_idx(zs[kz], ld, g_wrap_w) : 0;
                 for (int ky = 0; ky < 2; ++ky) {
                     const double wy =
                         ky == 0 ? (65536.0 - ty) / 65536.0 : ty / 65536.0;
@@ -527,6 +634,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                         const int64_t qx =
                             x0 + kx + (kx == 0 ? 0 : 0);
                         const int64_t qy = y0 + ky;
+                        bool border_oob = false;
                         uint32_t x = 0, y = 0, tl = layer;
                         if (g_cube) {
                             const auto ct = abi::texture_cube_seamless_tap(
@@ -535,11 +643,31 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                             y = ct.y;
                             tl = cube_base + ct.face;
                         } else {
-                            x = clamp_idx(qx, lw);
-                            y = clamp_idx(qy, lh);
+                            border_oob =
+                                (wrap_u == abi::TEXTURE_ADDRESS_BORDER &&
+                                 (qx < 0 ||
+                                  static_cast<uint64_t>(qx) >= lw)) ||
+                                (wrap_v == abi::TEXTURE_ADDRESS_BORDER &&
+                                 (qy < 0 ||
+                                  static_cast<uint64_t>(qy) >= lh));
+                            x = tap_idx(qx, lw, wrap_u);
+                            y = tap_idx(qy, lh, wrap_v);
                         }
+                        if (g_volume &&
+                            g_wrap_w == abi::TEXTURE_ADDRESS_BORDER &&
+                            (static_cast<int64_t>(zs[kz]) < 0 ||
+                             zs[kz] >= ld))
+                            border_oob = true;
                         float f[4];
-                        if (!tap_f32(l, x, y, iz, tl, lane, f)) return false;
+                        if (border_oob) {
+                            for (int c = 0; c < 4; ++c)
+                                f[c] = (g_border_mode == 2 ||
+                                        (c == 3 && g_border_mode == 1))
+                                           ? 1.0f
+                                           : 0.0f;
+                        } else if (!tap_f32(l, x, y, iz, tl, lane, f)) {
+                            return false;
+                        }
                         if (g_reduction == 1 || g_reduction == 2) {
                             if (!have) {
                                 for (int c = 0; c < 4; ++c)
@@ -578,9 +706,26 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             const uint32_t lw = g_lw(l);
             const uint32_t lh = g_lh(l);
             const uint32_t ld = g_ld(l);
-            const int64_t rx = (static_cast<int64_t>(qu) * lw) >> 16;
-            const int64_t ry = (static_cast<int64_t>(qv) * lh) >> 16;
-            const int64_t rz = (static_cast<int64_t>(qw) * ld) >> 16;
+            const int64_t rx = (q16_signed(qu, wrap_u) * lw) >> 16;
+            const int64_t ry = (q16_signed(qv, wrap_v) * lh) >> 16;
+            const int64_t rz = (g_volume ? q16_signed(qw, g_wrap_w) * ld
+                                         : static_cast<int64_t>(qw) * ld) >>
+                               16;
+            if (!g_cube &&
+                ((wrap_u == abi::TEXTURE_ADDRESS_BORDER &&
+                  (rx < 0 || static_cast<uint64_t>(rx) >= lw)) ||
+                 (wrap_v == abi::TEXTURE_ADDRESS_BORDER &&
+                  (ry < 0 || static_cast<uint64_t>(ry) >= lh)) ||
+                 (g_volume && g_wrap_w == abi::TEXTURE_ADDRESS_BORDER &&
+                  (rz < 0 || static_cast<uint64_t>(rz) >= ld)))) {
+                for (int c = 0; c < 4; ++c) {
+                    outu[c] = g_border_mode == 2 ? 1u
+                              : (c == 3 && g_border_mode == 1) ? 1u
+                                                               : 0u;
+                    outs[c] = static_cast<int32_t>(outu[c]);
+                }
+                return true;
+            }
             uint32_t x = 0, y = 0, tl = layer;
             if (g_cube) {
                 const auto ct = abi::texture_cube_seamless_tap(
@@ -669,6 +814,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                     for (int c = 0; c < 4; ++c)
                         out_words[c] = as_bits(f[c]);
                 }
+                apply_swizzle_words(out_words, g_integer);
                 for (int c = 0; c < 4; ++c)
                     w.r[(i.rd + c) & 31][lane] = out_words[c];
                 continue;
@@ -713,33 +859,21 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             const float fu = as_float(raw_u);
             const float fv = as_float(raw_v);
             const float fw = as_float(raw_w);
-            if (!g_cube &&
-                ((wrap_u == abi::TEXTURE_ADDRESS_BORDER && out01(fu)) ||
-                 (wrap_v == abi::TEXTURE_ADDRESS_BORDER && out01(fv)) ||
-                 (g_volume && g_wrap_w == abi::TEXTURE_ADDRESS_BORDER &&
-                  out01(fw)))) {
-                if (g_integer) {
-                    for (int c = 0; c < 4; ++c) {
-                        const int32_t v =
-                            static_cast<int32_t>(border_int(c));
-                        out_words[c] = g_sint
-                                           ? static_cast<uint32_t>(v)
-                                           : static_cast<uint32_t>(
-                                                 border_int(c));
-                    }
-                } else {
-                    for (int c = 0; c < 4; ++c)
-                        out_words[c] = as_bits(border_val(c));
-                }
-                for (int c = 0; c < 4; ++c)
-                    w.r[(i.rd + c) & 31][lane] = out_words[c];
-                continue;
-            }
-            const uint32_t qu = g_cube ? cube_coord.s_q16
-                                       : q16c(fu, wrap_u);
-            const uint32_t qv = g_cube ? cube_coord.t_q16
-                                       : q16c(fv, wrap_v);
-            const uint32_t qw = g_volume ? q16c(fw, g_wrap_w) : 0u;
+            const uint32_t qu =
+                g_cube ? cube_coord.s_q16
+                       : (wrap_u == abi::TEXTURE_ADDRESS_BORDER
+                              ? border_q16_bits(fu)
+                              : q16c(fu, wrap_u));
+            const uint32_t qv =
+                g_cube ? cube_coord.t_q16
+                       : (wrap_v == abi::TEXTURE_ADDRESS_BORDER
+                              ? border_q16_bits(fv)
+                              : q16c(fv, wrap_v));
+            const uint32_t qw =
+                g_volume ? (g_wrap_w == abi::TEXTURE_ADDRESS_BORDER
+                                ? border_q16_bits(fw)
+                                : q16c(fw, g_wrap_w))
+                         : 0u;
             if (g_integer) {
                 const uint32_t mip = 0;
                 uint32_t u[4];
@@ -749,6 +883,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                     return false;
                 for (int c = 0; c < 4; ++c)
                     out_words[c] = g_sint ? static_cast<uint32_t>(s[c]) : u[c];
+                apply_swizzle_words(out_words, true);
                 for (int c = 0; c < 4; ++c)
                     w.r[(i.rd + c) & 31][lane] = out_words[c];
                 continue;
@@ -756,6 +891,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             const int8_t bias_q44 = static_cast<int8_t>(
                 (flags >> abi::TEXTURE_LOD_BIAS_SHIFT) & 0xff);
             int64_t lq = 0;
+            bool magnify = true;
             if (grad_op) {
                 const uint64_t da = std::min<uint64_t>(
                     static_cast<uint64_t>(
@@ -777,30 +913,38 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                         deriv_mag_g(w.r[(i.ra + 5) & 31][lane])) *
                         height,
                     0xffffffffull);
-                lq = lod_from_rho_g(
-                    std::max(std::max(da, db), std::max(dc, dd)));
+                const uint64_t rho =
+                    std::max(std::max(da, db), std::max(dc, dd));
+                lq = lod_from_rho_g(rho);
+                magnify = rho <= (1ull << 16);
             } else if (op == aisa::tex::TXL) {
                 float lodf = as_float(w.r[(i.ra + 2) & 31][lane]);
                 if (!std::isfinite(lodf)) lodf = 0.0f;
+                magnify = lodf <= 0.0f;
                 lodf = std::min(std::max(lodf, 0.0f), 32.0f);
                 lq = static_cast<int64_t>(std::floor(lodf * 65536.0f));
             }
+            const bool eff_linear = magnify ? mag_linear : min_linear;
+            if (has_shader_bias)
+                lq += shader_bias_q16(w.r[shader_bias_reg][lane]);
             lq += static_cast<int64_t>(bias_q44) * 4096;
-            if (grad_op) {
-                const int64_t lo =
-                    static_cast<int64_t>(std::min(g_min_lod, g_mips - 1))
-                    << 16;
-                const int64_t hi =
-                    static_cast<int64_t>(std::min(g_max_lod, g_mips - 1))
-                    << 16;
+            {
+                const uint64_t max_lod_q16 =
+                    static_cast<uint64_t>(g_mips - 1) << 16;
+                const uint64_t lo_u =
+                    std::min<uint64_t>(
+                        static_cast<uint64_t>(g_min_lod) << 8,
+                        max_lod_q16);
+                const uint64_t hi_u =
+                    std::min<uint64_t>(
+                        static_cast<uint64_t>(g_max_lod) << 8,
+                        max_lod_q16);
+                const int64_t lo = static_cast<int64_t>(lo_u);
+                const int64_t hi = static_cast<int64_t>(hi_u);
                 lq = std::min(std::max(lq, std::min(lo, hi)), hi);
-            } else {
-                lq = std::min<int64_t>(
-                    std::max<int64_t>(lq, 0), (g_mips - 1) << 16);
             }
             const bool trilinear =
-                (flags & abi::TEXTURE_FLAG_TRILINEAR) != 0 && filter == 1 &&
-                g_mips > 1;
+                (flags & abi::TEXTURE_FLAG_TRILINEAR) != 0 && g_mips > 1;
             std::array<float, 4> c{0, 0, 0, 0};
             if (trilinear) {
                 const uint32_t a = static_cast<uint32_t>(lq >> 16);
@@ -809,23 +953,31 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 if (a == b) wgt = 0;
                 std::array<float, 4> ca{}, cb{};
                 if (!sample_level_f32(a, qu, qv, qw, layer, cube_face, lane,
-                                      ca) ||
+                                      eff_linear, ca) ||
                     !sample_level_f32(b, qu, qv, qw, layer, cube_face, lane,
-                                      cb))
+                                      eff_linear, cb))
                     return false;
-                for (int c2 = 0; c2 < 4; ++c2)
-                    c[c2] = static_cast<float>(
-                        ca[c2] * (65536.0 - wgt) / 65536.0 +
-                        cb[c2] * wgt / 65536.0);
+                if (g_reduction == 1 || g_reduction == 2) {
+                    for (int c2 = 0; c2 < 4; ++c2)
+                        c[c2] = g_reduction == 1 ? std::min(ca[c2], cb[c2])
+                                                  : std::max(ca[c2], cb[c2]);
+                } else {
+                    for (int c2 = 0; c2 < 4; ++c2)
+                        c[c2] = static_cast<float>(
+                            ca[c2] * (65536.0 - wgt) / 65536.0 +
+                            cb[c2] * wgt / 65536.0);
+                }
             } else {
                 const uint32_t mip = std::min<uint32_t>(
                     static_cast<uint32_t>((lq + 0x8000) >> 16), g_mips - 1);
                 if (!sample_level_f32(mip, qu, qv, qw, layer, cube_face, lane,
-                                      c))
+                                      eff_linear, c))
                     return false;
             }
+            for (int n = 0; n < 4; ++n) out_words[n] = as_bits(c[n]);
+            apply_swizzle_words(out_words, false);
             for (int n = 0; n < 4; ++n)
-                w.r[(i.rd + n) & 31][lane] = as_bits(c[n]);
+                w.r[(i.rd + n) & 31][lane] = out_words[n];
         }
         return true;
     }
@@ -864,7 +1016,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         if (width == 0 || height == 0 || width > 4096 || height > 4096 ||
             (ycbcr_xsub && (width & 1u) != 0) ||
             (ycbcr_ysub && (height & 1u) != 0) ||
-            row_pitch != width || filter > 1 || wrap_u > 0 || wrap_v > 0 ||
+            row_pitch != width || wrap_u > 0 || wrap_v > 0 ||
             flags != 0 || mip_count_word != 1u ||
             (mip_stride & ~ycbcr::TEXTURE_YCBCR_CONFIG_VALID) != 0 ||
             !model_ok || !swizzle_ok || (base & 63u) != 0) {
@@ -890,7 +1042,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             (mip_stride & ycbcr::TEXTURE_YCBCR_FLAG_Y_COSITED) != 0;
         const bool chroma_linear =
             (mip_stride & ycbcr::TEXTURE_YCBCR_FLAG_CHROMA_LINEAR) != 0;
-        const bool luma_linear = filter == 1;
+        const bool luma_linear = any_linear;
         auto q16_clamp = [](uint32_t bits) -> uint32_t {
             const float x = as_float(bits);
             if (std::isnan(x) || x <= 0.0f) return 0u;
@@ -1046,6 +1198,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             }
             uint32_t out[4] = {0, 0, 0, 0};
             ycbcr::texture_ycbcr_sample_bits(mip_stride, y8, cb8, cr8, out);
+            apply_swizzle_words(out, false);
             for (int n = 0; n < 4; ++n)
                 w.r[(rd + n) & 31][lane] = out[n];
         }
@@ -1112,9 +1265,9 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             ? ((width + block_w - 1) / block_w) * block_bytes
             : width * bpp;
     if (width == 0 || height == 0 || width > 4096 || height > 4096 ||
-        row_pitch < row_bytes || filter > 1 || wrap_u > 4 || wrap_v > 4) {
+        row_pitch < row_bytes || wrap_u > 4 || wrap_v > 4) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                     "TEX descriptor is invalid (1..4096, filter 0/1, "
+                     "TEX descriptor is invalid (1..4096, valid filter, "
                      "wrap 0..4, rowPitch >= the row size)");
     }
     if (volume && (flags & abi::TEXTURE_FLAG_ASTC_HDR) != 0 &&
@@ -1320,7 +1473,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     const uint32_t depth = volume ? layer_count_raw : 1u;
     const uint32_t mips = mip_count_raw <= 1 ? 1 : mip_count_raw;
     if (integer_fmt &&
-        (filter != 0 ||
+        (any_linear ||
          (flags & (abi::TEXTURE_FLAG_SRGB | abi::TEXTURE_FLAG_TRILINEAR)) !=
              0 ||
          mips > 1 || op == aisa::tex::TXL || grad_op)) {
@@ -1338,7 +1491,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             abi::TEXTURE_FLAG_SRGB | abi::TEXTURE_FLAG_TRILINEAR |
             abi::TEXTURE_FLAG_COMPARE | abi::TEXTURE_FLAG_ARRAYED |
             abi::TEXTURE_FLAG_CUBE;
-        if (filter != 0 || (flags & bad_flags) != 0 || astc_hdr_profile ||
+        if (any_linear || (flags & bad_flags) != 0 || astc_hdr_profile ||
             (mip_count_raw > 1) || op == aisa::tex::TXL ||
             aniso_code != 0 || (!volume && layer_count_raw != 0)) {
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
@@ -1370,11 +1523,19 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                      "TEX border colour " + std::to_string(border_mode) +
                          " is not supported (0/1/2)");
     }
-    const uint32_t min_lod =
-        (flags >> abi::TEXTURE_MIN_LOD_SHIFT) & abi::TEXTURE_LOD_CLAMP_MASK;
-    const uint32_t max_lod =
-        (flags >> abi::TEXTURE_MAX_LOD_SHIFT) & abi::TEXTURE_LOD_CLAMP_MASK;
-    if (min_lod > max_lod) {
+    const uint32_t min_lod_q8 =
+        (((flags >> abi::TEXTURE_MIN_LOD_SHIFT) &
+          abi::TEXTURE_LOD_CLAMP_MASK)
+         << 8) |
+        abi::texture_filter_min_frac(filter);
+    const uint32_t max_lod_q8 =
+        (((flags >> abi::TEXTURE_MAX_LOD_SHIFT) &
+          abi::TEXTURE_LOD_CLAMP_MASK)
+         << 8) |
+        abi::texture_filter_max_frac(filter);
+    const uint32_t min_lod = min_lod_q8 >> 8;
+    const uint32_t max_lod = max_lod_q8 >> 8;
+    if (min_lod_q8 > max_lod_q8) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX minLod " + std::to_string(min_lod) +
                          " exceeds maxLod " + std::to_string(max_lod));
@@ -1385,11 +1546,11 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                       format == abi::TEXTURE_FORMAT_BC3_SRGB ||
                       (astc_fmt && (format & 1u) != 0) ||
                       (flags & abi::TEXTURE_FLAG_SRGB) != 0;
-    // Mipmap LINEAR blends the two mip levels after per-level filtering.  The
-    // historical weighted-average path keeps its linear-filter gate; MIN/MAX
-    // reduction also blends nearest-filter footprints across mips.
+    // Mipmap LINEAR blends the two selected mip levels after per-level
+    // minification/magnification filtering; reduction MIN/MAX combines the
+    // two mip footprints instead of averaging them.
     const bool trilinear = (flags & abi::TEXTURE_FLAG_TRILINEAR) != 0 &&
-                           (filter == 1 || reduction != 0) && mips > 1;
+                           mips > 1;
     const int8_t bias_q44 =
         static_cast<int8_t>((flags >> abi::TEXTURE_LOD_BIAS_SHIFT) & 0xff);
 
@@ -1427,7 +1588,14 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             return abi::texture_mip_offset_compressed(
                 width, height, row_pitch, block_w, block_h, block_bytes, l);
         }
-        return abi::texture_mip_offset(width, height, row_pitch, l);
+        uint64_t off = 0;
+        for (uint32_t i = 0; i < l; ++i) {
+            const uint32_t w = level_width(i);
+            const uint32_t h = level_height(i);
+            const uint32_t pitch = i == 0 ? row_pitch : w * bpp;
+            off += static_cast<uint64_t>(pitch) * h;
+        }
+        return off;
     };
     // Array layout: each layer holds a complete mip ladder at
     // base + layer * layerStride (mipStride*mips for a strided ladder or the
@@ -1718,13 +1886,9 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                   0xffffffffull);
     };
     auto lod_from_rho = [](uint64_t rho) -> int64_t {
-        if (rho < (1ull << 16)) return 0;
-        int msb = 0;
-        for (uint64_t t = rho; t > 1; t >>= 1) ++msb;
-        const uint64_t idx = (rho >> (msb - 8)) & 0xffu;
-        return (static_cast<int64_t>(msb - 16) << 16) |
-               static_cast<int64_t>(idx << 8);
+        return abi::texture_lod_from_rho_q16(rho);
     };
+    bool lane_linear = min_linear;  // per-lane min/mag filter selection
     auto exact_level = [&](uint32_t level, uint32_t qu, uint32_t qv,
                            int32_t off_u, int32_t off_v, uint32_t lane,
                            uint32_t layer, uint32_t ref_bits,
@@ -1736,6 +1900,34 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             if (i < 0) i = 0;
             if (static_cast<uint64_t>(i) >= n) i = n - 1;
             return static_cast<uint32_t>(i);
+        };
+        auto wrap_index = [&](int64_t i, uint32_t n, uint32_t mode)
+            -> uint32_t {
+            if (mode == abi::TEXTURE_ADDRESS_REPEAT) {
+                i %= static_cast<int64_t>(n);
+                if (i < 0) i += n;
+                return static_cast<uint32_t>(i);
+            }
+            return clamp_index(i, n);
+        };
+        auto border_tap = [&]() -> std::array<uint8_t, 4> {
+            if (compare) {
+                const uint32_t white = border_mode == 2 ? 1u : 0u;
+                uint32_t raw;
+                if (format == abi::TEXTURE_FORMAT_D32_SFLOAT)
+                    raw = white ? as_bits(1.0f) : 0u;
+                else
+                    raw = white ? cmp_max : 0u;
+                const uint8_t b = cmp_bit(raw, ref_bits);
+                return {b, b, b, b};
+            }
+            if (integer_fmt) {
+                if (border_mode == 2) return {1, 1, 1, 1};
+                return {0, 0, 0,
+                        static_cast<uint8_t>(border_mode == 0 ? 0 : 1)};
+            }
+            if (border_mode == 2) return {255, 255, 255, 255};
+            return {0, 0, 0, static_cast<uint8_t>(border_mode == 0 ? 0 : 255)};
         };
         auto reduce_tap = [&](std::array<uint8_t, 4>& acc, bool& have,
                               const std::array<uint8_t, 4>& v) {
@@ -1766,13 +1958,23 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                     return std::array<uint8_t, 4>{0, 0, 0, 0};
                 return std::array<uint8_t, 4>{c[0], c[1], c[2], c[3]};
             };
-            const int64_t sx = static_cast<int64_t>(qu) * lw + off_u;
-            const int64_t sy = static_cast<int64_t>(qv) * lh + off_v;
-            const int64_t sz = static_cast<int64_t>(qw) * ld + off_w;
-            if (filter == 0) {
-                const uint32_t x = clamp_index(sx >> 16, lw);
-                const uint32_t y = clamp_index(sy >> 16, lh);
-                const uint32_t z = clamp_index(sz >> 16, ld);
+            const int64_t sx = q16_signed(qu, wrap_u) * lw + off_u;
+            const int64_t sy = q16_signed(qv, wrap_v) * lh + off_v;
+            const int64_t sz = q16_signed(qw, wrap_w) * ld + off_w;
+            if (!lane_linear) {
+                const int64_t rx = sx >> 16;
+                const int64_t ry = sy >> 16;
+                const int64_t rz = sz >> 16;
+                if ((wrap_u == abi::TEXTURE_ADDRESS_BORDER &&
+                     (rx < 0 || static_cast<uint64_t>(rx) >= lw)) ||
+                    (wrap_v == abi::TEXTURE_ADDRESS_BORDER &&
+                     (ry < 0 || static_cast<uint64_t>(ry) >= lh)) ||
+                    (wrap_w == abi::TEXTURE_ADDRESS_BORDER &&
+                     (rz < 0 || static_cast<uint64_t>(rz) >= ld)))
+                    return border_tap();
+                const uint32_t x = wrap_index(rx, lw, wrap_u);
+                const uint32_t y = wrap_index(ry, lh, wrap_v);
+                const uint32_t z = wrap_index(rz, ld, wrap_w);
                 return tap_at(x, y, z);
             }
             const int64_t fxs = sx - 32768;
@@ -1784,38 +1986,53 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             const uint32_t tx = static_cast<uint32_t>(fxs) & 0xffffu;
             const uint32_t ty = static_cast<uint32_t>(fys) & 0xffffu;
             const uint32_t tz = static_cast<uint32_t>(fzs) & 0xffffu;
-            const uint32_t ix0 = clamp_index(x0, lw),
-                           ix1 = clamp_index(x0 + 1, lw);
-            const uint32_t iy0 = clamp_index(y0, lh),
-                           iy1 = clamp_index(y0 + 1, lh);
-            const uint32_t iz0 = clamp_index(z0, ld),
-                           iz1 = clamp_index(z0 + 1, ld);
+            auto tap_at_raw = [&](int64_t rx, int64_t ry, int64_t rz)
+                -> std::array<uint8_t, 4> {
+                if ((wrap_u == abi::TEXTURE_ADDRESS_BORDER &&
+                     (rx < 0 || static_cast<uint64_t>(rx) >= lw)) ||
+                    (wrap_v == abi::TEXTURE_ADDRESS_BORDER &&
+                     (ry < 0 || static_cast<uint64_t>(ry) >= lh)) ||
+                    (wrap_w == abi::TEXTURE_ADDRESS_BORDER &&
+                     (rz < 0 || static_cast<uint64_t>(rz) >= ld)))
+                    return border_tap();
+                return tap_at(wrap_index(rx, lw, wrap_u),
+                              wrap_index(ry, lh, wrap_v),
+                              wrap_index(rz, ld, wrap_w));
+            };
+            const uint32_t ix0 = wrap_index(x0, lw, wrap_u),
+                           ix1 = wrap_index(x0 + 1, lw, wrap_u);
+            const uint32_t iy0 = wrap_index(y0, lh, wrap_v),
+                           iy1 = wrap_index(y0 + 1, lh, wrap_v);
+            const uint32_t iz0 = wrap_index(z0, ld, wrap_w),
+                           iz1 = wrap_index(z0 + 1, ld, wrap_w);
+            (void)ix0; (void)ix1; (void)iy0; (void)iy1;
+            (void)iz0; (void)iz1;
             if (reduction != 0) {
                 // Component-wise MIN/MAX over the 2x2x2 filter footprint,
                 // excluding taps with a zero bilinear weight (fraction 0).
                 std::array<uint8_t, 4> acc{};
                 bool have = false;
-                auto add = [&](uint32_t ix, uint32_t iy, uint32_t iz,
+                auto add = [&](int64_t ix, int64_t iy, int64_t iz,
                                bool valid) {
                     if (!valid) return;
-                    reduce_tap(acc, have, tap_at(ix, iy, iz));
+                    reduce_tap(acc, have, tap_at_raw(ix, iy, iz));
                 };
-                add(ix0, iy0, iz0, true);
-                add(ix1, iy0, iz0, tx != 0);
-                add(ix0, iy1, iz0, ty != 0);
-                add(ix1, iy1, iz0, tx != 0 && ty != 0);
-                add(ix0, iy0, iz1, tz != 0);
-                add(ix1, iy0, iz1, tz != 0 && tx != 0);
-                add(ix0, iy1, iz1, tz != 0 && ty != 0);
-                add(ix1, iy1, iz1, tz != 0 && tx != 0 && ty != 0);
+                add(x0, y0, z0, true);
+                add(x0 + 1, y0, z0, tx != 0);
+                add(x0, y0 + 1, z0, ty != 0);
+                add(x0 + 1, y0 + 1, z0, tx != 0 && ty != 0);
+                add(x0, y0, z0 + 1, tz != 0);
+                add(x0 + 1, y0, z0 + 1, tz != 0 && tx != 0);
+                add(x0, y0 + 1, z0 + 1, tz != 0 && ty != 0);
+                add(x0 + 1, y0 + 1, z0 + 1, tz != 0 && tx != 0 && ty != 0);
                 return acc;
             }
             const int64_t invx = 65536 - tx, invy = 65536 - ty;
-            auto bilin = [&](uint32_t iz) {
-                const auto c00 = tap_at(ix0, iy0, iz);
-                const auto c10 = tap_at(ix1, iy0, iz);
-                const auto c01 = tap_at(ix0, iy1, iz);
-                const auto c11 = tap_at(ix1, iy1, iz);
+            auto bilin = [&](int64_t rz) {
+                const auto c00 = tap_at_raw(x0, y0, rz);
+                const auto c10 = tap_at_raw(x0 + 1, y0, rz);
+                const auto c01 = tap_at_raw(x0, y0 + 1, rz);
+                const auto c11 = tap_at_raw(x0 + 1, y0 + 1, rz);
                 std::array<uint8_t, 4> out{};
                 for (int c = 0; c < 4; ++c) {
                     const int64_t h0 = static_cast<int64_t>(c00[c]) * invx +
@@ -1828,16 +2045,16 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 }
                 return out;
             };
-            const auto b0 = bilin(iz0);
-            const auto b1 = bilin(iz1);
+            const auto b0 = bilin(z0);
+            const auto b1 = bilin(z0 + 1);
             std::array<uint8_t, 4> out{};
             for (int c = 0; c < 4; ++c)
                 out[c] = static_cast<uint8_t>(
                     (b0[c] * (65536 - tz) + b1[c] * tz + 32768) >> 16);
             return out;
         }
-        const int64_t sx = static_cast<int64_t>(qu) * lw + off_u;
-        const int64_t sy = static_cast<int64_t>(qv) * lh + off_v;
+        const int64_t sx = q16_signed(qu, wrap_u) * lw + off_u;
+        const int64_t sy = q16_signed(qv, wrap_v) * lh + off_v;
         // G6.6n seamless cube taps: only the face offset changes inside the
         // same cube base layer; non-cube descriptors keep their layer.
         const uint32_t cube_face = cube ? (layer % abi::TEXTURE_CUBE_FACES) : 0u;
@@ -1851,20 +2068,26 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 *oy = ct.y;
                 *olayer = cube_layer + ct.face;
             } else {
-                *ox = clamp_index(tx, lw);
-                *oy = clamp_index(ty, lh);
+                *ox = wrap_index(tx, lw, wrap_u);
+                *oy = wrap_index(ty, lh, wrap_v);
                 *olayer = layer;
             }
         };
-        if (filter == 0) {
+        if (!lane_linear) {
             const int64_t raw_x = sx >> 16;
             const int64_t raw_y = sy >> 16;
+            if (!cube &&
+                ((wrap_u == abi::TEXTURE_ADDRESS_BORDER &&
+                  (raw_x < 0 || static_cast<uint64_t>(raw_x) >= lw)) ||
+                 (wrap_v == abi::TEXTURE_ADDRESS_BORDER &&
+                  (raw_y < 0 || static_cast<uint64_t>(raw_y) >= lh))))
+                return border_tap();
             uint32_t x = 0, y = 0, tl = layer;
             if (cube && (off_u != 0 || off_v != 0)) {
                 tap_addr(raw_x, raw_y, &x, &y, &tl);
             } else {
-                x = clamp_index(raw_x, lw);
-                y = clamp_index(raw_y, lh);
+                x = wrap_index(raw_x, lw, wrap_u);
+                y = wrap_index(raw_y, lh, wrap_v);
                 tl = layer;
             }
             if (compare) {
@@ -1885,6 +2108,12 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         const uint32_t tx = static_cast<uint32_t>(fxs) & 0xffffu;
         const uint32_t ty = static_cast<uint32_t>(fys) & 0xffffu;
         auto tap = [&](int64_t qx, int64_t qy) {
+            if (!cube &&
+                ((wrap_u == abi::TEXTURE_ADDRESS_BORDER &&
+                  (qx < 0 || static_cast<uint64_t>(qx) >= lw)) ||
+                 (wrap_v == abi::TEXTURE_ADDRESS_BORDER &&
+                  (qy < 0 || static_cast<uint64_t>(qy) >= lh))))
+                return border_tap();
             uint32_t x = 0, y = 0, tl = layer;
             tap_addr(qx, qy, &x, &y, &tl);
             if (compare) {
@@ -1996,15 +2225,53 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                          uint32_t layer, uint8_t* out) {
         const uint32_t lw = level_width(level);
         const uint32_t lh = level_height(level);
-        auto clamp_index = [](float f, uint32_t n) -> uint32_t {
+        auto wrap_index = [&](float f, uint32_t n, uint32_t mode)
+            -> uint32_t {
             int64_t i = static_cast<int64_t>(std::floor(f));
+            if (mode == abi::TEXTURE_ADDRESS_REPEAT) {
+                i %= static_cast<int64_t>(n);
+                if (i < 0) i += n;
+                return static_cast<uint32_t>(i);
+            }
             if (i < 0) i = 0;
             if (static_cast<uint64_t>(i) >= n) i = n - 1;
             return static_cast<uint32_t>(i);
         };
-        if (filter == 0) {
-            const uint32_t x = clamp_index(u * static_cast<float>(lw), lw);
-            const uint32_t y = clamp_index(v * static_cast<float>(lh), lh);
+        auto border8 = [&](uint8_t* dst) {
+            if (border_mode == 2) {
+                dst[0] = dst[1] = dst[2] = dst[3] = 255;
+            } else {
+                dst[0] = dst[1] = dst[2] = 0;
+                dst[3] = border_mode == 0 ? 0 : 255;
+            }
+        };
+        auto tap8 = [&](float fx, float fy, uint8_t* dst) -> bool {
+            const int64_t ix = static_cast<int64_t>(std::floor(fx));
+            const int64_t iy = static_cast<int64_t>(std::floor(fy));
+            if ((wrap_u == abi::TEXTURE_ADDRESS_BORDER &&
+                 (ix < 0 || static_cast<uint64_t>(ix) >= lw)) ||
+                (wrap_v == abi::TEXTURE_ADDRESS_BORDER &&
+                 (iy < 0 || static_cast<uint64_t>(iy) >= lh))) {
+                border8(dst);
+                return true;
+            }
+            return load_texel(level, wrap_index(fx, lw, wrap_u),
+                              wrap_index(fy, lh, wrap_v), lane, layer, dst);
+        };
+        if (!lane_linear) {
+            const float ux = u * static_cast<float>(lw);
+            const float vy = v * static_cast<float>(lh);
+            const int64_t ix = static_cast<int64_t>(std::floor(ux));
+            const int64_t iy = static_cast<int64_t>(std::floor(vy));
+            if ((wrap_u == abi::TEXTURE_ADDRESS_BORDER &&
+                 (ix < 0 || static_cast<uint64_t>(ix) >= lw)) ||
+                (wrap_v == abi::TEXTURE_ADDRESS_BORDER &&
+                 (iy < 0 || static_cast<uint64_t>(iy) >= lh))) {
+                border8(out);
+                return true;
+            }
+            const uint32_t x = wrap_index(ux, lw, wrap_u);
+            const uint32_t y = wrap_index(vy, lh, wrap_v);
             return load_texel(level, x, y, lane, layer, out);
         }
         const float fx = u * static_cast<float>(lw) - 0.5f;
@@ -2014,14 +2281,9 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         const float tx = fx - x0f;
         const float ty = fy - y0f;
         uint8_t c00[4], c10[4], c01[4], c11[4];
-        if (!load_texel(level, clamp_index(x0f, lw), clamp_index(y0f, lh),
-                        lane, layer, c00) ||
-            !load_texel(level, clamp_index(x0f + 1.0f, lw),
-                        clamp_index(y0f, lh), lane, layer, c10) ||
-            !load_texel(level, clamp_index(x0f, lw),
-                        clamp_index(y0f + 1.0f, lh), lane, layer, c01) ||
-            !load_texel(level, clamp_index(x0f + 1.0f, lw),
-                        clamp_index(y0f + 1.0f, lh), lane, layer, c11))
+        if (!tap8(x0f, y0f, c00) || !tap8(x0f + 1.0f, y0f, c10) ||
+            !tap8(x0f, y0f + 1.0f, c01) ||
+            !tap8(x0f + 1.0f, y0f + 1.0f, c11))
             return false;
         for (int c = 0; c < 4; ++c) {
             const float top = static_cast<float>(c00[c]) *
@@ -2167,28 +2429,10 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 : op == aisa::tex::TXL    ? (i.ra + 3) & 31
                                           : (i.ra + 2) & 31;
             const uint32_t ref_bits = compare ? w.r[ref_reg][lane] : 0u;
-            if (!cube &&
-                ((wrap_u == abi::TEXTURE_ADDRESS_BORDER && outside01(raw_u)) ||
-                 (wrap_v == abi::TEXTURE_ADDRESS_BORDER &&
-                  outside01(raw_v)) ||
-                 (volume && wrap_w == abi::TEXTURE_ADDRESS_BORDER &&
-                  outside01(raw_w)))) {
-                if (compare) {
-                    const uint32_t white = border_mode == 2 ? 1u : 0u;
-                    uint32_t raw;
-                    if (format == abi::TEXTURE_FORMAT_D32_SFLOAT)
-                        raw = white ? as_bits(1.0f) : 0u;
-                    else
-                        raw = white ? cmp_max : 0u;
-                    const uint8_t b = cmp_bit(raw, ref_bits);
-                    const uint32_t e = as_bits(static_cast<float>(b) / 255.0f);
-                    for (int n = 0; n < 4; ++n) r[n] = e;
-                } else {
-                    for (int n = 0; n < 4; ++n) r[n] = border_word(n);
-                }
-                for (int n = 0; n < 4; ++n) w.r[(i.rd + n) & 31][lane] = r[n];
-                continue;
-            }
+            // CLAMP_TO_BORDER is resolved per filter tap below so linear/
+            // anisotropic footprints near the edge blend with the border
+            // color; nearest samples with a wholly outside coordinate take
+            // the border tap in the sampler path.
             if (astc_hdr_f16) {
                 const uint32_t qx = q16_coord(raw_u, wrap_u);
                 const uint32_t qy = q16_coord(raw_v, wrap_v);
@@ -2209,6 +2453,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 uint32_t f[4] = {0, 0, 0, 0};
                 if (!load_texel_f32(0, xh, yh, lane, layer, f, zh))
                     return false;
+                apply_swizzle_words(f, false);
                 for (int n = 0; n < 4; ++n)
                     w.r[(i.rd + n) & 31][lane] = f[n];
                 continue;
@@ -2224,13 +2469,24 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                    abi::TEXTURE_ADDRESS_MIRROR_CLAMP_TO_EDGE ||
                                wrap_w ==
                                    abi::TEXTURE_ADDRESS_MIRROR_CLAMP_TO_EDGE;
-            const uint32_t qu = cube ? cube_coord.s_q16
-                                     : q16_coord(raw_u, wrap_u);
-            const uint32_t qv = cube ? cube_coord.t_q16
-                                     : q16_coord(raw_v, wrap_v);
-            const uint32_t qw = volume ? q16_coord(raw_w, wrap_w) : 0u;
+            const uint32_t qu =
+                cube ? cube_coord.s_q16
+                     : (wrap_u == abi::TEXTURE_ADDRESS_BORDER
+                            ? border_q16_bits(raw_u)
+                            : q16_coord(raw_u, wrap_u));
+            const uint32_t qv =
+                cube ? cube_coord.t_q16
+                     : (wrap_v == abi::TEXTURE_ADDRESS_BORDER
+                            ? border_q16_bits(raw_v)
+                            : q16_coord(raw_v, wrap_v));
+            const uint32_t qw =
+                volume ? (wrap_w == abi::TEXTURE_ADDRESS_BORDER
+                              ? border_q16_bits(raw_w)
+                              : q16_coord(raw_w, wrap_w))
+                       : 0u;
             (void)cube_valid;
             int64_t lq = 0;
+            bool magnify = true;
             uint32_t eff_uv_taps = aniso;
             uint32_t eff_w_taps = 1;
             bool ellipse = false;
@@ -2248,6 +2504,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                     const uint64_t rho =
                         std::max(std::max(da, db), std::max(dc, dd));
                     lq = lod_from_rho(rho);
+                    magnify = rho <= (1ull << 16);
                     eff_uv_taps = 1;
                     eff_w_taps = 1;
                 } else {
@@ -2259,14 +2516,23 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                         w.r[(i.ra + 4) & 31][lane], width);
                     const int32_t dd = abi::texture_scaled_deriv_signed(
                         w.r[(i.ra + 5) & 31][lane], height);
+                    auto absv = [](int32_t v) -> uint64_t {
+                        return v < 0
+                                   ? static_cast<uint64_t>(
+                                         -static_cast<int64_t>(v))
+                                   : static_cast<uint64_t>(v);
+                    };
+                    uint64_t maxd = std::max(std::max(absv(da), absv(db)),
+                                             std::max(absv(dc), absv(dd)));
                     if (volume) {
                         const int32_t de = abi::texture_scaled_deriv_signed(
                             w.r[i.rc & 31][lane], depth);
                         const int32_t df = abi::texture_scaled_deriv_signed(
                             w.r[(i.rc + 1) & 31][lane], depth);
+                        maxd = std::max(maxd, std::max(absv(de), absv(df)));
                         const auto vol = abi::texture_aniso_volume(
                             da, db, dc, dd, de, df, aniso,
-                            abi::texture_aniso_budget(filter == 1 ? 1u : 0u));
+                            abi::texture_aniso_budget(min_linear ? 1u : 0u));
                         lq = lod_from_rho(vol.minor_len_q16);
                         eff_uv_taps = vol.uv_taps;
                         eff_w_taps = vol.w_taps;
@@ -2283,10 +2549,12 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                         ecos = ep.cos_q16;
                         esin = ep.sin_q16;
                     }
+                    magnify = maxd <= (1ull << 16);
                 }
             } else if (op == aisa::tex::TXL) {
                 float lodf = as_float(w.r[(i.ra + 2) & 31][lane]);
                 if (!std::isfinite(lodf)) lodf = 0.0f;
+                magnify = lodf <= 0.0f;
                 lodf = std::min(std::max(lodf, 0.0f), 32.0f);
                 lq = static_cast<int64_t>(std::floor(lodf * 65536.0f));
             }
@@ -2294,23 +2562,41 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 // G6.6p fixed-axis volume anisotropy: no W derivative, so
                 // the bounded contract caps UV taps by the raw-tap budget.
                 const auto vol = abi::texture_aniso_volume_fixed(
-                    aniso, abi::texture_aniso_budget(filter == 1 ? 1u : 0u));
+                    aniso, abi::texture_aniso_budget(min_linear ? 1u : 0u));
                 eff_uv_taps = vol.uv_taps;
                 eff_w_taps = vol.w_taps;
                 ellipse = false;
                 ecos = 65536;
                 esin = 0;
             }
+            if (magnify) {
+                // Anisotropic multi-tap reconstruction applies only during
+                // minification; magnification collapses to the mag filter.
+                eff_uv_taps = 1;
+                eff_w_taps = 1;
+                ellipse = false;
+                ecos = 65536;
+                esin = 0;
+            }
+            const bool eff_linear = magnify ? mag_linear : min_linear;
+            lane_linear = eff_linear;
+            if (has_shader_bias)
+                lq += shader_bias_q16(w.r[shader_bias_reg][lane]);
             lq += static_cast<int64_t>(bias_q44) * 4096;
-            if (grad_op) {
-                const int64_t lo =
-                    static_cast<int64_t>(std::min(min_lod, mips - 1)) << 16;
-                const int64_t hi =
-                    static_cast<int64_t>(std::min(max_lod, mips - 1)) << 16;
+            {
+                const uint64_t max_lod_q16 =
+                    static_cast<uint64_t>(mips - 1) << 16;
+                const uint64_t lo_u =
+                    std::min<uint64_t>(
+                        static_cast<uint64_t>(min_lod_q8) << 8,
+                        max_lod_q16);
+                const uint64_t hi_u =
+                    std::min<uint64_t>(
+                        static_cast<uint64_t>(max_lod_q8) << 8,
+                        max_lod_q16);
+                const int64_t lo = static_cast<int64_t>(lo_u);
+                const int64_t hi = static_cast<int64_t>(hi_u);
                 lq = std::min(std::max(lq, std::min(lo, hi)), hi);
-            } else {
-                lq = std::min<int64_t>(
-                    std::max<int64_t>(lq, 0), (mips - 1) << 16);
             }
             uint8_t c[4] = {0, 0, 0, 0};
             if (trilinear) {
@@ -2370,6 +2656,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             }
             for (int n = 0; n < 4; ++n) r[n] = encode(c[n]);
         }
+        apply_swizzle_words(r, integer_fmt);
         for (int n = 0; n < 4; ++n) w.r[(i.rd + n) & 31][lane] = r[n];
     }
     return true;

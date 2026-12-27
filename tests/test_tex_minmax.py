@@ -269,16 +269,16 @@ class EmulatorMinMaxTests(unittest.TestCase):
         prog, base_image, base_bank = rts.build_mip_data()
         tex = RefTex(base_image, rts.TEX_ADDR, 8, 8, 32, mips=4)
         cases = [
-            (dict(filt=0, mip_count=4, wu=0, wv=0, flags=1 << 16),
-             False, False),
-            (dict(filt=0, mip_count=4, wu=0, wv=0, flags=2 << 16),
-             False, True),
-            (dict(filt=1, mip_count=4, wu=0, wv=0,
-                  flags=2 | (1 << 16)), True, False),
-            (dict(filt=1, mip_count=4, wu=0, wv=0,
-                  flags=2 | (2 << 16)), True, True),
             (dict(filt=0, mip_count=4, wu=0, wv=0,
-                  flags=2 | (1 << 16)), False, False),
+                  flags=(1 << 16) | (15 << 23)), False, False),
+            (dict(filt=0, mip_count=4, wu=0, wv=0,
+                  flags=(2 << 16) | (15 << 23)), False, True),
+            (dict(filt=1, mip_count=4, wu=0, wv=0,
+                  flags=2 | (1 << 16) | (15 << 23)), True, False),
+            (dict(filt=1, mip_count=4, wu=0, wv=0,
+                  flags=2 | (2 << 16) | (15 << 23)), True, True),
+            (dict(filt=0, mip_count=4, wu=0, wv=0,
+                  flags=2 | (1 << 16) | (15 << 23)), False, False),
         ]
         for desc, linear, is_max in cases:
             image = bytearray(base_image)
@@ -325,6 +325,11 @@ class EmulatorMinMaxTests(unittest.TestCase):
                     a, b, c, d, 8)
                 lq = min(rts._ref_lod_from_rho(minor_len), 3 << 16)
                 mip = min((lq + 0x8000) >> 16, 3)
+                # Magnification (all derivatives <= 1 texel) uses a single
+                # mag-filtered lookup; anisotropic taps apply only to
+                # minification.
+                if max(abs(a), abs(b), abs(c), abs(d)) <= 65536:
+                    taps, cos_q, sin_q = 1, 65536, 0
                 vals = []
                 for s in range(taps):
                     off = ((2 * s + 1 - taps) * 32768

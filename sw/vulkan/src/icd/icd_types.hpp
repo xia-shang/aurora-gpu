@@ -555,6 +555,9 @@ struct VkImageView_T {
     // view creation (VK_KHR_maintenance2 extended usage).
     VkImageUsageFlags usage = 0;
     VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
+    // Component mapping selected at view creation (applied to sampled
+    // results; recorded in the TEX descriptor ADDRESS_U high bits).
+    VkComponentMapping components{};
     // Base mip selected by subresourceRange.baseMipLevel (non-zero support is
     // bounded to single-level views such as 2D-array-compatible 3D views and
     // block-texel views).
@@ -794,7 +797,9 @@ inline FramebufferViewSet framebuffer_view_set(const VkFramebuffer_T* fb) {
 struct VkSampler_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
-    VkFilter filter = VK_FILTER_NEAREST;
+    VkFilter filter = VK_FILTER_NEAREST;  // legacy alias of min_filter
+    VkFilter min_filter = VK_FILTER_NEAREST;
+    VkFilter mag_filter = VK_FILTER_NEAREST;
     VkSamplerAddressMode address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     VkSamplerAddressMode address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     VkSamplerAddressMode address_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;

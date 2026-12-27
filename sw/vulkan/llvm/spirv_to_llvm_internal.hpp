@@ -1080,6 +1080,8 @@ private:
     // exponent extraction + minimax/Taylor polynomial on the mantissa).
     // Used by GLSL.std.450 Log2 and OpImageQueryLod.
     std::string emit_float_log2(const std::string& x);
+    // Bounded 32-bit float exp2 (range-reduced IEEE exponent + polynomial).
+    std::string exp2_expr(const std::string& x);
     // Emit a helper-invocation state query at the current insertion point.
     // `helper_state_ptr_` is the per-invocation alloca in the entry function,
     // or the hidden pointer argument of an inlined helper function.

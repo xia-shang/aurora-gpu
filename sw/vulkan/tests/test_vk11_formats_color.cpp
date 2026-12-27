@@ -830,6 +830,7 @@ VkSampler make_sampler(Ctx& c, VkFilter filter, bool integer_border) {
     si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     si.addressModeU = si.addressModeV = si.addressModeW =
         VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    si.maxLod = VK_LOD_CLAMP_NONE;
     if (integer_border) si.borderColor = VK_BORDER_COLOR_INT_TRANSPARENT_BLACK;
     VkSampler s = VK_NULL_HANDLE;
     VK_CHECK(vkCreateSampler(c.device, &si, nullptr, &s));
@@ -1071,6 +1072,60 @@ void test_sampling(Ctx& c) {
         cp.destroy(c);
         c.destroy_image(im);
     }
+}
+
+void test_clear_mip_ranges(Ctx& c) {
+    Img im = c.make_image(VK_FORMAT_R8G8B8A8_UNORM, 4, 4,
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                          VK_IMAGE_LAYOUT_GENERAL, 0, 2, 1);
+    Buf out = c.make_buffer(80, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    VkClearColorValue mip0{};
+    mip0.float32[0] = 0.25f;
+    mip0.float32[1] = 0.5f;
+    mip0.float32[2] = 0.75f;
+    mip0.float32[3] = 1.0f;
+    VkClearColorValue mip1{};
+    mip1.float32[0] = 1.0f;
+    mip1.float32[1] = 0.0f;
+    mip1.float32[2] = 0.0f;
+    mip1.float32[3] = 1.0f;
+    VkImageSubresourceRange r0{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageSubresourceRange r1{VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, 1};
+    c.begin();
+    vkCmdClearColorImage(c.cb, im.im, VK_IMAGE_LAYOUT_GENERAL, &mip0, 1,
+                         &r0);
+    vkCmdClearColorImage(c.cb, im.im, VK_IMAGE_LAYOUT_GENERAL, &mip1, 1,
+                         &r1);
+    VkBufferImageCopy c0{};
+    c0.bufferOffset = 0;
+    c0.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    c0.imageExtent = {4, 4, 1};
+    vkCmdCopyImageToBuffer(c.cb, im.im, VK_IMAGE_LAYOUT_GENERAL, out.b, 1,
+                           &c0);
+    VkBufferImageCopy c1{};
+    c1.bufferOffset = 64;
+    c1.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1};
+    c1.imageExtent = {2, 2, 1};
+    vkCmdCopyImageToBuffer(c.cb, im.im, VK_IMAGE_LAYOUT_GENERAL, out.b, 1,
+                           &c1);
+    c.submit();
+    std::vector<uint8_t> got = c.read_buffer(out, 80);
+    const uint8_t want0[4] = {
+        static_cast<uint8_t>(std::lround(0.25f * 255.0f)),
+        static_cast<uint8_t>(std::lround(0.5f * 255.0f)),
+        static_cast<uint8_t>(std::lround(0.75f * 255.0f)), 255};
+    const uint8_t want1[4] = {255, 0, 0, 255};
+    bool exact = true;
+    for (int t = 0; t < 16; ++t)
+        for (int ch = 0; ch < 4; ++ch)
+            if (got[t * 4 + ch] != want0[ch]) exact = false;
+    for (int t = 0; t < 4; ++t)
+        for (int ch = 0; ch < 4; ++ch)
+            if (got[64 + t * 4 + ch] != want1[ch]) exact = false;
+    CHECK(exact, "vkCmdClearColorImage clears an arbitrary mip range");
+    c.destroy_buffer(out);
+    c.destroy_image(im);
 }
 
 void test_sampling_mips(Ctx& c) {
@@ -2638,6 +2693,7 @@ int main() {
         test_compressed_blit(c);
         test_sampling(c);
         test_sampling_mips(c);
+        test_clear_mip_ranges(c);
         test_storage_images(c);
         test_uniform_texel_buffers(c);
         test_storage_texel_buffers(c);

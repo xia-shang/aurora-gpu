@@ -647,6 +647,44 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         if (i >= args.size()) return fail("LLVM backend: missing call argument");
         return reg_of(args[i], scratch, out);
     };
+    // Optional implicit-LOD Bias argument appended to TEX.GRAD intrinsic
+    // calls.  A literal +0 bias leaves instruction imm18 zero (the legacy
+    // encoding); a dynamic bias register is carried in imm18 bits [5]=present
+    // and [4:0]=GPR index, consumed by RefBackend/RTL as an additive Q16 LOD
+    // offset.  The temp register (when materialized) is freed by the caller
+    // after the TEX instruction is emitted.
+    auto attach_bias = [&](size_t bi, aisa::Instr* tex, int* tmp) -> bool {
+        *tmp = -1;
+        if (bi >= args.size())
+            return fail("LLVM backend: missing texture bias argument");
+        if (args[bi].kind == Val::ImmFloat && args[bi].fimm == 0.0)
+            return true;
+        int r = -1;
+        if (args[bi].kind == Val::Reg || args[bi].kind == Val::Ptr) {
+            r = args[bi].reg;
+        } else {
+            r = alloc_regs(1);
+            if (r < 0)
+                return fail("LLVM backend: no register for texture bias");
+            int mr = -1;
+            if (!reg_of(args[bi], r, &mr)) {
+                free_regs(r, 1);
+                return false;
+            }
+            r = mr;
+            if (r != *tmp) {
+                // reg_of may have used the just-allocated register directly;
+                // it is owned by this call in either case.
+            }
+            *tmp = r;
+        }
+        if (r < 0 || r >= 32) {
+            if (*tmp >= 0) free_regs(*tmp, 1);
+            return fail("LLVM backend: texture bias register out of range");
+        }
+        tex->imm18 = 0x20u | static_cast<uint32_t>(r);
+        return true;
+    };
     // Convert a boolean/predicate or integer SSA operand to a 32-bit register.
     auto bits_arg = [&](size_t i, int scratch, int* out) -> bool {
         if (i >= args.size())
@@ -2769,7 +2807,14 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         aisa::Instr tex = aisa::make_tex(aisa::tex::TEX_CUBE, kArrRd,
                                          kArrBlock, desc_reg, aisa::TYP_F32);
         tex.rc = static_cast<uint8_t>(ref_reg);
+        int bias_tmp = -1;
+        if (!attach_bias(arr ? 10 : 9, &tex, &bias_tmp)) {
+            free_regs(ref_reg, 1);
+            free_regs(desc_reg, 1);
+            return false;
+        }
         b_.emit(tex);
+        if (bias_tmp >= 0) free_regs(bias_tmp, 1);
         free_regs(ref_reg, 1);
         free_regs(desc_reg, 1);
         const int out = alloc_regs(1);
@@ -2800,8 +2845,15 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             free_regs(desc_reg, 1);
             return false;
         }
-        b_.emit(aisa::make_tex(aisa::tex::TEX_GRAD, kArrRd, kArrBlock,
-                               desc_reg, aisa::TYP_F32));
+        aisa::Instr tex = aisa::make_tex(aisa::tex::TEX_GRAD, kArrRd,
+                                         kArrBlock, desc_reg, aisa::TYP_F32);
+        int bias_tmp = -1;
+        if (!attach_bias(arr ? 10 : 9, &tex, &bias_tmp)) {
+            free_regs(desc_reg, 1);
+            return false;
+        }
+        b_.emit(tex);
+        if (bias_tmp >= 0) free_regs(bias_tmp, 1);
         free_regs(desc_reg, 1);
         const int out = alloc_regs(1);
         if (out < 0) return false;
@@ -2889,8 +2941,15 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         } else {
             if (!put_desc(desc_reg, 0)) return false;
         }
-        b_.emit(aisa::make_tex(aisa::tex::TEX_GRAD, kArrRd, kArrBlock,
-                               desc_reg, aisa::TYP_F32));
+        aisa::Instr tex = aisa::make_tex(aisa::tex::TEX_GRAD, kArrRd,
+                                         kArrBlock, desc_reg, aisa::TYP_F32);
+        int bias_tmp = -1;
+        if (!attach_bias(9, &tex, &bias_tmp)) {
+            if (dref) free_regs(desc_reg, 1);
+            return false;
+        }
+        b_.emit(tex);
+        if (bias_tmp >= 0) free_regs(bias_tmp, 1);
         if (dref) free_regs(desc_reg, 1);
         const int out = alloc_regs(1);
         if (out < 0) return false;
@@ -2948,7 +3007,14 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         aisa::Instr tex = aisa::make_tex(aisa::tex::TEX_GRAD, kArrRd,
                                          kArrBlock, desc_reg, aisa::TYP_F32);
         tex.rc = static_cast<uint8_t>(wreg);
+        int bias_tmp = -1;
+        if (!attach_bias(11, &tex, &bias_tmp)) {
+            if (dref) free_regs(desc_reg, 1);
+            free_regs(wreg, 2);
+            return false;
+        }
         b_.emit(tex);
+        if (bias_tmp >= 0) free_regs(bias_tmp, 1);
         if (dref) free_regs(desc_reg, 1);
         free_regs(wreg, 2);
         const int out = alloc_regs(1);
@@ -3128,8 +3194,13 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                     return false;
             }
             if (!put_desc(kArrBlock + 6, 0)) return false;
-            b_.emit(aisa::make_tex(aisa::tex::TEX_GRAD, kArrRd, kArrBlock,
-                                   kArrBlock + 6, aisa::TYP_F32));
+            aisa::Instr tex = aisa::make_tex(aisa::tex::TEX_GRAD, kArrRd,
+                                             kArrBlock, kArrBlock + 6,
+                                             aisa::TYP_F32);
+            int bias_tmp = -1;
+            if (!attach_bias(8, &tex, &bias_tmp)) return false;
+            b_.emit(tex);
+            if (bias_tmp >= 0) free_regs(bias_tmp, 1);
             const int out = alloc_regs(1);
             if (out < 0) return false;
             b_.emit(aisa::make_mov(out, kArrRd + static_cast<int>(comp)));
@@ -3167,8 +3238,17 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             free_regs(uv, nreg);
             return false;
         }
-        b_.emit(aisa::make_tex(aisa::tex::TEX_GRAD, rd, uv, desc_reg,
-                               aisa::TYP_F32));
+        aisa::Instr tex = aisa::make_tex(aisa::tex::TEX_GRAD, rd, uv,
+                                         desc_reg, aisa::TYP_F32);
+        int bias_tmp = -1;
+        if (!attach_bias(8, &tex, &bias_tmp)) {
+            free_regs(rd, 4);
+            free_regs(desc_reg, 1);
+            free_regs(uv, nreg);
+            return false;
+        }
+        b_.emit(tex);
+        if (bias_tmp >= 0) free_regs(bias_tmp, 1);
         // The scalar compare result is rd; rd+1..rd+3 are dead.
         free_regs(rd + 1, 3);
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
