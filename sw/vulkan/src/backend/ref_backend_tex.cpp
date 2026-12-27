@@ -74,6 +74,121 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     const uint32_t layer_count_raw = mip_count_word >> 16;
     const uint32_t mip_stride = bank_u32(desc_off + abi::TEXTURE_MIP_STRIDE);
     const uint32_t flags = bank_u32(desc_off + abi::TEXTURE_FLAGS);
+    const uint32_t input_aspect =
+        (format >> abi::TEXTURE_FORMAT_INPUT_ASPECT_SHIFT) & 3u;
+    if ((format & abi::TEXTURE_FORMAT_VULKAN_MAGIC) != 0 &&
+        input_aspect != 0) {
+        // Bounded depth/stencil input-attachment read (host RefBackend):
+        // decodes the aspect selected in the descriptor FORMAT high bits from
+        // the linear depth/stencil image layout.  Only unfiltered 2D TLD
+        // reads at mip 0/layer 0 are accepted.
+        const VkFormat vkfmt = static_cast<VkFormat>(
+            format & abi::TEXTURE_FORMAT_VULKAN_MASK);
+        if (op != aisa::tex::TLD)
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "depth/stencil input attachment needs TLD texel "
+                         "fetch");
+        if (flags != 0 || mip_stride != 0 || mip_count_raw != 1u ||
+            layer_count_raw != 0u ||
+            width == 0 || height == 0 || width > 4096 || height > 4096)
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "depth/stencil input attachment descriptor is "
+                         "invalid");
+        uint32_t bpp = 0;
+        uint32_t depth_bits = 0;
+        uint32_t depth_off = 0;
+        uint32_t stencil_off = 0;
+        bool has_depth = false, has_stencil = false, depth_float = false;
+        switch (vkfmt) {
+            case VK_FORMAT_D16_UNORM:
+                bpp = 2; depth_bits = 16; depth_off = 0;
+                has_depth = true;
+                break;
+            case VK_FORMAT_D32_SFLOAT:
+                bpp = 4; depth_bits = 32; depth_off = 0;
+                has_depth = true; depth_float = true;
+                break;
+            case VK_FORMAT_X8_D24_UNORM_PACK32:
+                bpp = 4; depth_bits = 24; depth_off = 0;
+                has_depth = true;
+                break;
+            case VK_FORMAT_S8_UINT:
+                bpp = 1; stencil_off = 0;
+                has_stencil = true;
+                break;
+            case VK_FORMAT_D24_UNORM_S8_UINT:
+                bpp = 4; depth_bits = 24; depth_off = 0; stencil_off = 3;
+                has_depth = has_stencil = true;
+                break;
+            case VK_FORMAT_D32_SFLOAT_S8_UINT:
+                bpp = 8; depth_bits = 32; depth_off = 0; stencil_off = 4;
+                has_depth = has_stencil = true; depth_float = true;
+                break;
+            default:
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "TEX input format " +
+                                 std::to_string(static_cast<int>(vkfmt)) +
+                                 " is not a depth/stencil format");
+        }
+        const uint32_t want_depth =
+            (format & abi::TEXTURE_FORMAT_INPUT_DEPTH) != 0;
+        const uint32_t want_stencil =
+            (format & abi::TEXTURE_FORMAT_INPUT_STENCIL) != 0;
+        if ((want_depth && !has_depth) || (want_stencil && !has_stencil))
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "depth/stencil input aspect is not present in the "
+                         "image format");
+        if (row_pitch < width * bpp)
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "depth/stencil input row pitch is smaller than the "
+                         "row size");
+        for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+            if (!(mask & (1ull << lane))) continue;
+            const int32_t x = static_cast<int32_t>(w.r[i.ra][lane]);
+            const int32_t y =
+                static_cast<int32_t>(w.r[(i.ra + 1) & 31][lane]);
+            if (x < 0 || y < 0 || static_cast<uint32_t>(x) >= width ||
+                static_cast<uint32_t>(y) >= height)
+                return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                             "TLD depth/stencil texel outside image");
+            const uint64_t addr =
+                base + static_cast<uint64_t>(y) * row_pitch +
+                static_cast<uint64_t>(x) * bpp;
+            uint8_t bytes[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            std::string err;
+            if (!ctx.memory->check_protected_access(
+                    addr, bpp, false, ctx.protected_operation, &err))
+                return fault(ctx, w, pc, FaultCode::ProtectedMemory, lane,
+                             err);
+            if (!ctx.memory->read(addr, bytes, bpp, &err))
+                return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                             "TEX depth input read: " + err);
+            uint32_t out[4] = {0, 0, 0, 0};
+            if (want_depth) {
+                float d = 0.0f;
+                if (depth_bits == 16) {
+                    uint16_t raw = static_cast<uint16_t>(
+                        bytes[depth_off] |
+                        (static_cast<uint16_t>(bytes[depth_off + 1]) << 8));
+                    d = static_cast<float>(raw) / 65535.0f;
+                } else if (depth_float) {
+                    std::memcpy(&d, bytes + depth_off, 4);
+                } else {
+                    uint32_t raw = 0;
+                    std::memcpy(&raw, bytes + depth_off, 4);
+                    d = static_cast<float>(raw & 0xFFFFFFu) / 16777215.0f;
+                }
+                out[0] = as_bits(d);
+                out[3] = as_bits(1.0f);
+            } else {
+                out[0] = bytes[stencil_off];
+                out[3] = 1u;
+            }
+            for (int n = 0; n < 4; ++n)
+                w.r[(i.rd + n) & 31][lane] = out[n];
+        }
+        return true;
+    }
     if ((format & abi::TEXTURE_FORMAT_VULKAN_MAGIC) != 0) {
         // Generic sampled-format path for the mandatory Vulkan 1.1 colour
         // format table.  The descriptor FORMAT word carries the VkFormat;
@@ -81,12 +196,11 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         const VkFormat vkfmt = static_cast<VkFormat>(
             format & abi::TEXTURE_FORMAT_VULKAN_MASK);
         const aurora::fmt::FormatDesc* fd = aurora::fmt::find_format(vkfmt);
-        if (!fd || !fd->image_supported ||
-            !aurora::fmt::has_sampled_feature(vkfmt)) {
+        if (!fd || !fd->image_supported) {
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "TEX generic sampled format " +
                              std::to_string(static_cast<int>(vkfmt)) +
-                             " is not a sampled Vulkan colour format");
+                             " is not an implemented Vulkan colour format");
         }
         const bool g_arrayed = (flags & abi::TEXTURE_FLAG_ARRAYED) != 0;
         const bool g_cube = (flags & abi::TEXTURE_FLAG_CUBE) != 0;

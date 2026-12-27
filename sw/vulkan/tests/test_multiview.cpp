@@ -1671,12 +1671,20 @@ bool test_negative(Ctx& ctx, Ctx& no_mv, const Image& color,
                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                    VK_SAMPLE_COUNT_1_BIT, &irp),
                "input attachment COLOR_ATTACHMENT layout rejected");
-        EXPECT(!create_input_renderpass(
-                   ctx, VK_FORMAT_R8G8B8A8_UNORM,
-                   VK_FORMAT_A2B10G10R10_UNORM_PACK32, 0xF,
-                   VK_ATTACHMENT_LOAD_OP_LOAD, VK_IMAGE_LAYOUT_GENERAL,
-                   VK_SAMPLE_COUNT_1_BIT, &irp),
-               "input-only non-RGBA8 attachment rejected");
+        {
+            const bool non_rgba_ok = create_input_renderpass(
+                ctx, VK_FORMAT_R8G8B8A8_UNORM,
+                VK_FORMAT_A2B10G10R10_UNORM_PACK32, 0xF,
+                VK_ATTACHMENT_LOAD_OP_LOAD, VK_IMAGE_LAYOUT_GENERAL,
+                VK_SAMPLE_COUNT_1_BIT, &irp);
+            EXPECT(non_rgba_ok,
+                   "input-only non-RGBA8 attachment accepted at render pass "
+                   "creation");
+            if (irp) {
+                vkDestroyRenderPass(ctx.device, irp, nullptr);
+                irp = VK_NULL_HANDLE;
+            }
+        }
         EXPECT(create_input_renderpass(
                    ctx, VK_FORMAT_R8G8B8A8_UNORM,
                    VK_FORMAT_R8G8B8A8_UNORM, 0xF,

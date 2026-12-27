@@ -453,6 +453,17 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                 sc.kind == Cmd::Kind::EndConditionalRendering) {
                 continue;
             }
+            if (sc.kind == Cmd::Kind::ClearAttachments) {
+                if (!sc.dynamic_rendering || sc.render_pass != nullptr ||
+                    sc.framebuffer != nullptr || sc.subpass != 0) {
+                    ICD_ERROR("vkCmdExecuteCommands: dynamic-rendering "
+                              "secondary command buffer %u has a clear "
+                              "recorded outside its inherited dynamic "
+                              "rendering", i);
+                    return false;
+                }
+                continue;
+            }
             if (sc.kind != Cmd::Kind::Draw) {
                 ICD_ERROR("vkCmdExecuteCommands: dynamic-rendering secondary "
                           "command buffer %u contains a command outside the "
@@ -743,7 +754,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                     sc.kind == Cmd::Kind::EndConditionalRendering) {
                     continue;
                 }
-                if (sc.kind != Cmd::Kind::Draw) {
+                if (sc.kind != Cmd::Kind::Draw &&
+                    sc.kind != Cmd::Kind::ClearAttachments) {
                     ICD_ERROR("vkCmdExecuteCommands: secondary command buffer "
                               "%u contains a command outside the bounded "
                               "draw/query/conditional subset", i);

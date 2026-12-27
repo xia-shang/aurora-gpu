@@ -6442,8 +6442,9 @@ bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
         EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) == VK_SUCCESS,
                "D16_UNORM 1x depth image accepted");
         if (img) vkDestroyImage(ctx.device, img, nullptr);
-        // D16 depth is bounded to 1x: MSAA and mixed depth+sampled usage
-        // reject loudly rather than falling into an unsupported path.
+        // D16 depth is bounded to 1x; combined depth+sampled usage is legal
+        // because the format advertises SAMPLED_IMAGE_BIT, while combining
+        // depth attachment with STORAGE still rejects loudly.
         ii.samples = VK_SAMPLE_COUNT_4_BIT;
         img = VK_NULL_HANDLE;
         EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) != VK_SUCCESS,
@@ -6453,8 +6454,13 @@ bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
         ii.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
                    VK_IMAGE_USAGE_SAMPLED_BIT;
         img = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) == VK_SUCCESS,
+               "D16_UNORM combined depth+sampled usage accepted");
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        ii.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        img = VK_NULL_HANDLE;
         EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) != VK_SUCCESS,
-               "D16_UNORM combined depth+sampled usage rejected");
+               "D16_UNORM combined depth+storage usage rejected");
         if (img) vkDestroyImage(ctx.device, img, nullptr);
     }
     // A depth format with colour-attachment usage is rejected.
@@ -6501,15 +6507,18 @@ bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
                "depth test without a depth attachment accepted");
         if (p) vkDestroyPipeline(ctx.device, p, nullptr);
     }
-    // Stencil testing is rejected; depth bounds are supported (G6.3b), while
-    // an out-of-range bound must fail loudly.
+    // Stencil state on a depth-only attachment is accepted and ignored by
+    // the fragment operations; depth bounds are supported (G6.3b), while an
+    // out-of-range bound must fail loudly.
     {
         VkRenderPass depth_rp = VK_NULL_HANDLE;
         if (!create_depth_render_pass(ctx, &depth_rp)) return false;
         VkPipeline p = VK_NULL_HANDLE;
         create_depth_pipeline(ctx, depth_rp, &p, true, true,
                               VK_COMPARE_OP_LESS, true, false);
-        EXPECT(p == VK_NULL_HANDLE, "stencil testing rejected");
+        EXPECT(p != VK_NULL_HANDLE,
+               "stencil testing on depth-only attachment accepted");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
         p = VK_NULL_HANDLE;
         create_depth_pipeline(ctx, depth_rp, &p, true, true,
                               VK_COMPARE_OP_LESS, false, true,

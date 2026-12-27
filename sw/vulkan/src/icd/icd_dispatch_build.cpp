@@ -2010,15 +2010,49 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 VkImageView_T* in_view = img.view;
                 const VkFormat in_fmt =
                     in_view ? in_view->format : VK_FORMAT_UNDEFINED;
+                const bool depth_input = is_depth_image_format(in_fmt);
+                VkImageAspectFlags depth_aspect = 0;
+                bool view_match =
+                    img.view == expect_view && in_view != nullptr;
+                if (depth_input && in_view && in_view->image &&
+                    expect_view && expect_view->image == in_view->image &&
+                    expect_view->format == in_fmt) {
+                    // Combined depth/stencil input attachments may bind a
+                    // per-aspect view of the same attachment image (the
+                    // framebuffer attachment view carries all aspects).
+                    view_match = true;
+                }
+                const VkImageAspectFlags allowed_input_aspects =
+                    b.input_attachment_index < sub.input_aspects.size()
+                        ? sub.input_aspects[b.input_attachment_index]
+                        : 0;
+                if (depth_input && in_view) {
+                    const VkImageAspectFlags present =
+                        aurora::depthfmt::present_aspects(in_fmt);
+                    const VkImageAspectFlags view_aspect =
+                        in_view->aspect_mask &
+                        (VK_IMAGE_ASPECT_DEPTH_BIT |
+                         VK_IMAGE_ASPECT_STENCIL_BIT);
+                    if (view_aspect != 0 && (view_aspect & ~present) == 0 &&
+                        (view_aspect & ~allowed_input_aspects) == 0)
+                        depth_aspect = view_aspect;
+                }
+                const bool aspect_ok =
+                    !depth_input ||
+                    (depth_aspect != 0 &&
+                     (((depth_aspect & VK_IMAGE_ASPECT_DEPTH_BIT) == 0) ||
+                      format_has_depth_aspect(in_fmt)) &&
+                     (((depth_aspect & VK_IMAGE_ASPECT_STENCIL_BIT) == 0) ||
+                      format_has_stencil_aspect(in_fmt)));
                 const bool ok =
                     found && img.valid &&
                     img.type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT &&
-                    img.view == expect_view && img.view && img.view->image &&
+                    view_match && img.view && img.view->image &&
                     img.view->image->bound &&
                     input_attachment_tex_format(img.view->format, nullptr) &&
                     is_supported_input_layout(img.layout) &&
                     img.layout == iref.layout &&
-                    img.view->image->layout == iref.layout;
+                    img.view->image->layout == iref.layout && aspect_ok;
                 if (!ok) {
                     *error = "descriptor set " + std::to_string(b.set) +
                              " binding " + std::to_string(b.binding) +
@@ -2026,8 +2060,9 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                              " is not a matching input attachment for subpass " +
                              std::to_string(cmd.subpass) +
                              (img.view && is_depth_image_format(img.view->format)
-                                  ? " (depth/stencil input-attachment reads "
-                                    "are not implemented)"
+                                  ? " (depth/stencil input-attachment view "
+                                    "aspect/layout must match the attachment "
+                                    "and selected aspect)"
                                   : " (descriptor/subpass layout must match)");
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
@@ -2067,8 +2102,39 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     *error = "input attachment format " +
                              std::to_string(
                                  static_cast<int>(img.view->format)) +
-                             " has no bounded TEX read encoding";
+                             " has no bounded read encoding";
                     return VK_ERROR_FORMAT_NOT_SUPPORTED;
+                }
+                if (depth_input) {
+                    if (device->backend &&
+                        device->backend->rtl_graphics()) {
+                        *error = "depth/stencil input-attachment reads are "
+                                 "supported only on the RefBackend host path "
+                                 "(the RTL TMU has depth-compare formats "
+                                 "only, not depth/stencil aspect fetch)";
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    // Select the aspect returned to OpImageRead.  A view
+                    // that exposes both aspects falls back to the single
+                    // aspect selected by VkRenderPassInputAttachmentAspect*.
+                    VkImageAspectFlags sel = depth_aspect;
+                    if (sel ==
+                        (VK_IMAGE_ASPECT_DEPTH_BIT |
+                         VK_IMAGE_ASPECT_STENCIL_BIT)) {
+                        if (!(allowed_input_aspects &
+                              VK_IMAGE_ASPECT_STENCIL_BIT))
+                            sel = VK_IMAGE_ASPECT_DEPTH_BIT;
+                        else if (!(allowed_input_aspects &
+                                   VK_IMAGE_ASPECT_DEPTH_BIT))
+                            sel = VK_IMAGE_ASPECT_STENCIL_BIT;
+                        else
+                            sel = format_has_depth_aspect(in_fmt)
+                                      ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                      : VK_IMAGE_ASPECT_STENCIL_BIT;
+                    }
+                    format |= (sel & VK_IMAGE_ASPECT_STENCIL_BIT)
+                                  ? aurora::abi::TEXTURE_FORMAT_INPUT_STENCIL
+                                  : aurora::abi::TEXTURE_FORMAT_INPUT_DEPTH;
                 }
                 const uint32_t mip_word = 1u;  // one level, no layers
                 const uint32_t flags = 0;      // nearest, clamp, no compare

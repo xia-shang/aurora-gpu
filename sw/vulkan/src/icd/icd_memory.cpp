@@ -1265,6 +1265,7 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
+    bool narrow_storage_pad = false;
     if ((pCreateInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 &&
         !is_rgba32f_image_format(pCreateInfo->format)) {
         // Storage images are single-level, single-sample images over the
@@ -1315,24 +1316,9 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                       multisampled ? 1 : 0, one_d_image ? 1 : 0);
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
-        if (is_storage_r8r16_format(pCreateInfo->format) ||
-            is_storage_r8r16_format(storage_view_format)) {
-            // Narrow storage-image stores update the containing 32-bit word
-            // with bounded 32-bit atomics; require a whole image byte count
-            // divisible by four so the tail word never exceeds the allocation.
-            const uint64_t bytes =
-                static_cast<uint64_t>(pCreateInfo->extent.width) *
-                pCreateInfo->extent.height *
-                format_bytes_per_pixel(storage_view_format);
-            if (bytes == 0 || (bytes % 4u) != 0) {
-                ICD_ERROR("vkCreateImage: narrow 8/16-bit storage format %d "
-                          "requires a 4-byte-multiple image size (got %llu "
-                          "bytes)",
-                          static_cast<int>(storage_view_format),
-                          static_cast<unsigned long long>(bytes));
-                return VK_ERROR_FORMAT_NOT_SUPPORTED;
-            }
-        }
+        narrow_storage_pad =
+            is_storage_r8r16_format(pCreateInfo->format) ||
+            is_storage_r8r16_format(storage_view_format);
     }
     if (multisampled && is_rgba32f_image_format(pCreateInfo->format)) {
         if (pCreateInfo->samples != VK_SAMPLE_COUNT_4_BIT ||
@@ -1533,6 +1519,12 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         : static_cast<VkDeviceSize>(pCreateInfo->extent.width) *
               format_bytes_per_pixel(pCreateInfo->format) * samples;
     img->size = image_layer_size(img) * array_layers;
+    if (narrow_storage_pad && (img->size % 4u) != 0) {
+        // Narrow 8/16-bit storage stores use a masked 32-bit atomic RMW on the
+        // containing aligned word; pad the allocation tail so the last word
+        // stays in bounds for arbitrary image dimensions.
+        img->size = (img->size + 3u) & ~static_cast<VkDeviceSize>(3u);
+    }
     img->layout = pCreateInfo->initialLayout;
     *pImage = reinterpret_cast<VkImage>(img);
     trace_span.arg(aurora::trace::Args()

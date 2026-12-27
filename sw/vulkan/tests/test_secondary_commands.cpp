@@ -1017,7 +1017,7 @@ bool test_positive_and_dumps(GfxContext& ctx) {
                "execute under dynamic rendering rejected");
     }
 
-    // More than four subpasses and invalid input-attachment layouts stay
+    // More than sixty-four subpasses and invalid input-attachment layouts stay
     // loudly rejected (Vulkan allows one attachment index to be both an input
     // and colour attachment in the same subpass, but not an invalid input
     // layout).
@@ -1051,18 +1051,18 @@ bool test_positive_and_dumps(GfxContext& ctx) {
             s.pColorAttachments = &cref;
             s.pDepthStencilAttachment = &dref;
         }
-        VkSubpassDescription subs17[17]{};
-        for (auto& s : subs17) s = subs[0];
+        VkSubpassDescription subs65[65]{};
+        for (auto& s : subs65) s = subs[0];
         VkRenderPassCreateInfo rpi{};
         rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
         rpi.attachmentCount = 2;
         rpi.pAttachments = atts;
-        rpi.subpassCount = 17;
-        rpi.pSubpasses = subs17;
+        rpi.subpassCount = 65;
+        rpi.pSubpasses = subs65;
         VkRenderPass bad_rp_handle = VK_NULL_HANDLE;
         EXPECT(vkCreateRenderPass(ctx.device, &rpi, nullptr, &bad_rp_handle) !=
                    VK_SUCCESS,
-               "seventeen-subpass render pass rejected");
+               "sixty-five-subpass render pass rejected");
         EXPECT(bad_rp_handle == VK_NULL_HANDLE,
                "rejected multi-subpass render pass returns no handle");
         VkAttachmentReference inref{

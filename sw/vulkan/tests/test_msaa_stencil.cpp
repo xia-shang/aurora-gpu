@@ -1089,8 +1089,9 @@ bool test_validation(GfxContext& ctx) {
         VkPipeline bad = VK_NULL_HANDLE;
         const VkResult r = vkCreateGraphicsPipelines(
             ctx.device, VK_NULL_HANDLE, 1, &gp, nullptr, &bad);
-        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && bad == VK_NULL_HANDLE,
-               "MSAA stencil with D32_SFLOAT stays rejected");
+        EXPECT(r == VK_SUCCESS && bad != VK_NULL_HANDLE,
+               "MSAA stencil state with D32_SFLOAT is accepted (ignored at "
+               "draw)");
         if (bad) vkDestroyPipeline(ctx.device, bad, nullptr);
         vkDestroyPipelineLayout(ctx.device, layout, nullptr);
         vkDestroyShaderModule(ctx.device, vs, nullptr);

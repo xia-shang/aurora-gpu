@@ -781,11 +781,25 @@ bool test_query_create_layout(Ctx& ctx, std::vector<uint8_t>& dump) {
                          VK_IMAGE_USAGE_STORAGE_BIT |
                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                          0, 16, 4, 1, 1, 2);
-    ok = ok && query_bad("1D storage-only narrow non-multiple-of-4",
-                         VK_FORMAT_R8_UINT, VK_IMAGE_TYPE_1D,
-                         VK_IMAGE_USAGE_STORAGE_BIT |
-                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                         0, 5, 1, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT, false);
+    {
+        VkImageFormatProperties ifp{};
+        ok = ok &&
+             vkGetPhysicalDeviceImageFormatProperties(
+                 ctx.phys, VK_FORMAT_R8_UINT, VK_IMAGE_TYPE_1D,
+                 VK_IMAGE_TILING_LINEAR,
+                 VK_IMAGE_USAGE_STORAGE_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                 0, &ifp) == VK_SUCCESS &&
+             (ifp.sampleCounts & VK_SAMPLE_COUNT_1_BIT) != 0;
+        Image img{};
+        EXPECT(create_image_raw(ctx, VK_IMAGE_TYPE_1D, VK_FORMAT_R8_UINT, 5, 1,
+                                1, 1, 1, VK_SAMPLE_COUNT_1_BIT, 0,
+                                VK_IMAGE_USAGE_STORAGE_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                &img) == VK_SUCCESS,
+               "1D narrow storage non-multiple-of-4 accepted");
+        destroy_image(ctx, &img);
+    }
     return ok;
 }
 

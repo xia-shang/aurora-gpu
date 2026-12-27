@@ -396,6 +396,15 @@ constexpr uint32_t TEXTURE_FORMAT_BC7_SRGB = 95;
 // codec.  Legacy encodings keep their original IDs and byte-exact contracts.
 constexpr uint32_t TEXTURE_FORMAT_VULKAN_MAGIC = 0x40000000u;
 constexpr uint32_t TEXTURE_FORMAT_VULKAN_MASK = 0x0000ffffu;
+// High bits 16..17 of a magic FORMAT word select a bounded depth/stencil
+// input-attachment read aspect (0 = plain colour sampled format, 1 = depth,
+// 2 = stencil).  Used only by input-attachment descriptors; the RefBackend
+// TEX/TLD path decodes the corresponding Vulkan depth/stencil storage layout.
+constexpr uint32_t TEXTURE_FORMAT_INPUT_ASPECT_SHIFT = 16;
+constexpr uint32_t TEXTURE_FORMAT_INPUT_DEPTH = 1u << TEXTURE_FORMAT_INPUT_ASPECT_SHIFT;
+constexpr uint32_t TEXTURE_FORMAT_INPUT_STENCIL = 2u << TEXTURE_FORMAT_INPUT_ASPECT_SHIFT;
+constexpr uint32_t TEXTURE_FORMAT_INPUT_ASPECT_MASK =
+    TEXTURE_FORMAT_INPUT_DEPTH | TEXTURE_FORMAT_INPUT_STENCIL;
 constexpr uint32_t TEXTURE_FLAG_SRGB = 1u << 0;       // decode to linear F32
 constexpr uint32_t TEXTURE_FLAG_TRILINEAR = 1u << 1;  // blend two mips
 // Bits 2..3: CLAMP_TO_BORDER colour (0 transparent black, 1 opaque black,

@@ -1738,17 +1738,39 @@ bool apply_descriptor_write(
                     v->view_type == VK_IMAGE_VIEW_TYPE_2D ||
                     v->view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY;
                 const ViewGeometry vg_in = image_view_geometry(v);
+                bool aspect_ok = true;
+                if (depth_input_fmt) {
+                    const VkImageAspectFlags present =
+                        aurora::depthfmt::present_aspects(v->format);
+                    const VkImageAspectFlags view_aspect =
+                        v->aspect_mask &
+                        (VK_IMAGE_ASPECT_DEPTH_BIT |
+                         VK_IMAGE_ASPECT_STENCIL_BIT);
+                    aspect_ok = view_aspect != 0 &&
+                                (view_aspect & ~present) == 0;
+                } else if (color_input_fmt) {
+                    aspect_ok =
+                        (v->aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
+                }
                 if (!view_ok || !(color_input_fmt || depth_input_fmt) ||
-                    !vg_in.ok || v->layer_count < 1 ||
+                    !aspect_ok || !vg_in.ok || v->layer_count < 1 ||
                     v->mip_levels != 1 ||
                     v->image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
                     ok = false;
                     ICD_ERROR("descriptor write: INPUT_ATTACHMENT "
                               "binding %u element %u requires a 1x, "
-                              "single-mip 2D/2D_ARRAY view of a "
-                              "RGBA8_UNORM/BGRA8_UNORM or depth/stencil "
-                              "attachment image",
-                              w.dstBinding, e);
+                              "single-mip 2D/2D_ARRAY view of a supported "
+                              "colour or depth/stencil attachment image "
+                              "(format %d, viewType %d, mips %u, layers %u, "
+                              "samples %d, geometry ok %d%s%s, aspect 0x%x)",
+                              w.dstBinding, e, static_cast<int>(v->format),
+                              static_cast<int>(v->view_type),
+                              v->mip_levels, v->layer_count,
+                              static_cast<int>(v->image->info.samples),
+                              vg_in.ok ? 1 : 0,
+                              vg_in.ok ? "" : ": ",
+                              vg_in.ok ? "" : vg_in.error,
+                              static_cast<unsigned>(v->aspect_mask));
                     images.erase(key);
                     continue;
                 }

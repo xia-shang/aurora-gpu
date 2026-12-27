@@ -493,12 +493,13 @@ namespace spirv_detail {
                                         "subpass input attachment '" + label +
                                             "' must be a non-arrayed, non-MS "
                                             "1x SubpassData OpTypeImage");
-                        const Type* st = type_of(image->elem);
-                        if (!st || st->kind != Type::Float || st->width != 32)
-                            return fail(error,
-                                        "subpass input attachment '" + label +
-                                            "' must have a 32-bit float "
-                                            "sampled type");
+                        bool subpass_int = false, subpass_signed = false;
+                        if (!sampled_type_info(image, &subpass_int,
+                                               &subpass_signed,
+                                               "subpass input attachment '" +
+                                                   label + "'",
+                                               error))
+                            return false;
                         if (!dec || !dec->has_input_attachment_index)
                             return fail(error,
                                         "subpass input attachment '" + label +
@@ -1008,12 +1009,17 @@ namespace spirv_detail {
                                     "subpass input attachment '" + v.name +
                                         "' must be a non-arrayed, non-MS 1x "
                                         "SubpassData OpTypeImage");
-                    const Type* st = type_of(image->elem);
-                    if (!st || st->kind != Type::Float || st->width != 32)
-                        return fail(error,
-                                    "subpass input attachment '" + v.name +
-                                        "' must have a 32-bit float sampled "
-                                        "type");
+                    bool subpass_int = false, subpass_signed = false;
+                    if (!sampled_type_info(image, &subpass_int,
+                                           &subpass_signed,
+                                           "subpass input attachment '" +
+                                               v.name + "'",
+                                           error))
+                        return false;
+                    if (subpass_int)
+                        sampled = subpass_signed
+                                      ? aurora::BindingSlot::SampledType::Sint
+                                      : aurora::BindingSlot::SampledType::Uint;
                     auto dit_id = decorations_.find(kv.first);
                     if (dit_id == decorations_.end() ||
                         !dit_id->second.has_input_attachment_index)

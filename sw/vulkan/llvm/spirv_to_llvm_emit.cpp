@@ -1208,6 +1208,23 @@ namespace spirv_detail {
             if (!init_pointer_var(kv.first, kv.second)) return false;
         for (const auto& kv : variables_)
             if (!init_pointer_var(kv.first, kv.second)) return false;
+        // Module-scope output variables with an initializer are initialized at
+        // entry: lower the initial value through the ordinary Output store
+        // path (e.g. an initialized gl_FragDepth/gl_FragStencilRef output
+        // still observes OpKill/OpDemote/OpTerminate discard semantics).
+        if (entry && graphics_) {
+            for (const auto& kv : variables_) {
+                const Variable& v = kv.second;
+                if (v.storage != StorageOutput || v.initializer == 0)
+                    continue;
+                if (ptrs_.find(kv.first) == ptrs_.end()) continue;
+                Insn st;
+                st.op = OpStore;
+                st.args.push_back(kv.first);
+                st.args.push_back(v.initializer);
+                if (!store(st, error)) return false;
+            }
+        }
         return true;
     }
 

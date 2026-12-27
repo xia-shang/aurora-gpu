@@ -1096,20 +1096,25 @@ bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
     }
     if (format == VK_FORMAT_D16_UNORM) {
         // Preserve the bounded shadow sampled/transfer subset and add the
-        // host 1x depth-attachment role.  Mixing depth attachment usage with
-        // sampled/transfer usage stays rejected loudly (the storage/aspect
-        // model has no dual-role D16 image).
-        // D16 depth-attachment images may also use transfer for aspect-aware
-        // copies; mixing depth attachment with sampled/storage stays rejected.
+        // host 1x depth-attachment role.  The format advertises
+        // SAMPLED_IMAGE_BIT for its shadow role, so combined depth+sampled
+        // images are legal (the attachment aspect remains DEPTH); combined
+        // depth+storage still rejects loudly.
         const VkImageUsageFlags depth_allowed =
             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_SAMPLED_BIT;
         const VkImageUsageFlags shadow_allowed =
             VK_IMAGE_USAGE_SAMPLED_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if ((usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0 &&
+            (usage & (VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) == 0)
+            return false;
         if ((usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0)
             return (usage & ~depth_allowed) == 0;
         return (usage & ~shadow_allowed) == 0;
@@ -1171,13 +1176,22 @@ bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
     if (is_depth_image_format(format)) {
         // Depth/stencil images use the linear packed-depth layout for
         // attachments/clears and bounded aspect-aware buffer/image transfer
-        // copies (also for X8_D24/S8); blit, sampling and colour-attachment
-        // usage remain rejected loudly.
-        const VkImageUsageFlags allowed =
+        // copies (also for X8_D24/S8); blit and colour-attachment usage remain
+        // rejected loudly.  D16_UNORM and D32_SFLOAT advertise sampled-image
+        // features (shadow-sampled scalar formats), so combined attachment +
+        // sampled usage is accepted; D24S8/D32S8 remain attachment-only.
+        VkImageUsageFlags allowed =
             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+        if (format == VK_FORMAT_D32_SFLOAT)
+            allowed |= VK_IMAGE_USAGE_SAMPLED_BIT;
+        if ((usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0 &&
+            (usage & (VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) == 0)
+            return false;
         return usage != 0 && (usage & ~allowed) == 0;
     }
     if (is_astc_hdr_image_format(format)) {

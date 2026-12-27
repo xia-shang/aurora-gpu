@@ -1146,8 +1146,6 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
     const VkClearAttachment* pAttachments, uint32_t rectCount,
     const VkClearRect* pRects) {
     if (!check_recording(commandBuffer, "vkCmdClearAttachments")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdClearAttachments"))
-        return;
     if (!pAttachments || attachmentCount == 0) {
         ICD_ERROR("vkCmdClearAttachments: null pAttachments or zero "
                   "attachmentCount");
@@ -1173,11 +1171,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
                         ? commandBuffer->active_view_mask
                         : commandBuffer->inherited_view_mask;
     } else {
-        if (commandBuffer->active_subpass >= rp->subpasses.size()) {
+        const uint32_t active_subpass = recording_subpass(commandBuffer);
+        if (active_subpass >= rp->subpasses.size()) {
             ICD_ERROR("vkCmdClearAttachments: invalid active subpass");
             return;
         }
-        sub = &rp->subpasses[commandBuffer->active_subpass];
+        sub = &rp->subpasses[active_subpass];
         view_mask = sub->view_mask;
     }
     for (uint32_t i = 0; i < attachmentCount; ++i) {
@@ -1200,25 +1199,56 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
         }
         if (a.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
             if (dynamic) {
-                if (a.colorAttachment >=
-                    commandBuffer->active_color_views.size()) {
+                const bool inherited = commandBuffer->is_secondary;
+                const size_t count =
+                    inherited
+                        ? commandBuffer->inherited_color_formats.size()
+                        : commandBuffer->active_color_views.size();
+                if (a.colorAttachment >= count) {
                     ICD_ERROR("vkCmdClearAttachments: colour attachment index "
-                              "%u is outside the active rendering",
-                              a.colorAttachment);
+                              "%u is outside the %s rendering",
+                              a.colorAttachment,
+                              inherited ? "inherited" : "active");
                     return;
                 }
             } else if (a.colorAttachment >= sub->colors.size()) {
                 ICD_ERROR("vkCmdClearAttachments: colour attachment index %u "
                           "is outside subpass %u colour references",
-                          a.colorAttachment, commandBuffer->active_subpass);
+                          a.colorAttachment, recording_subpass(commandBuffer));
                 return;
             }
         } else if (dynamic) {
-            if (!(commandBuffer->active_has_depth ||
-                  commandBuffer->active_has_stencil)) {
+            const bool inherited = commandBuffer->is_secondary;
+            const bool has_ds =
+                inherited
+                    ? (commandBuffer->inherited_depth_format !=
+                           VK_FORMAT_UNDEFINED ||
+                       commandBuffer->inherited_stencil_format !=
+                           VK_FORMAT_UNDEFINED)
+                    : (commandBuffer->active_has_depth ||
+                       commandBuffer->active_has_stencil);
+            if (!has_ds) {
                 ICD_ERROR("vkCmdClearAttachments: depth/stencil clear requires "
                           "an active depth/stencil attachment");
                 return;
+            }
+            if (inherited) {
+                const VkFormat df =
+                    commandBuffer->inherited_depth_format !=
+                            VK_FORMAT_UNDEFINED
+                        ? commandBuffer->inherited_depth_format
+                        : commandBuffer->inherited_stencil_format;
+                if (((a.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 &&
+                     !format_has_depth_aspect(df)) ||
+                    ((a.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0 &&
+                     !format_has_stencil_aspect(df))) {
+                    ICD_ERROR("vkCmdClearAttachments: aspectMask 0x%x is not "
+                              "present in the inherited depth/stencil "
+                              "attachment format %d",
+                              static_cast<unsigned>(a.aspectMask),
+                              static_cast<int>(df));
+                    return;
+                }
             }
         } else if (sub && sub->has_depth) {
             const VkFormat df =
@@ -1273,7 +1303,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
     c.kind = Cmd::Kind::ClearAttachments;
     c.render_pass = rp;
     c.framebuffer = fb;
-    c.subpass = commandBuffer->active_subpass;
+    c.subpass = recording_subpass(commandBuffer);
     c.dynamic_rendering = dynamic;
     c.view_mask = view_mask;
     for (uint32_t i = 0; i < attachmentCount; ++i) {

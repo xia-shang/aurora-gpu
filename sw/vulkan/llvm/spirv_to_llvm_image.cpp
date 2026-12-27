@@ -1047,16 +1047,25 @@ namespace spirv_detail {
             !operand(ins.args[3], &coord, error))
             return false;
         if (image.sampled_image && image.sampled_subpass) {
-            if (!image_result_type(result_type, "OpImageRead", error))
+            if (!sampled_result_type(result_type, image.sampled_int,
+                                     image.sampled_signed, "OpImageRead",
+                                     error))
                 return false;
             // G6.9g.2: subpassLoad() reads the input attachment at the current
             // fragment's pixel coordinate.  glslang emits an ignored (0,0)
             // coordinate; use the fragment record header x/y through TLD so
-            // the read returns the exact stored texel (1x RGBA8_UNORM).
-            if (ins.args.size() > 4 && ins.args[4] != 0)
-                return fail(error,
-                            "OpImageRead image operands are not supported for "
-                            "subpass input attachments");
+            // the read returns the exact stored texel.
+            if (ins.args.size() > 4) {
+                const uint32_t mask = ins.args[4];
+                constexpr uint32_t kSignExtend = 0x1000u;
+                constexpr uint32_t kZeroExtend = 0x2000u;
+                const bool mask_ok =
+                    mask == 0 || mask == kSignExtend || mask == kZeroExtend;
+                if (!mask_ok || ins.args.size() > 5)
+                    return fail(error,
+                                "OpImageRead image operands are not supported "
+                                "for subpass input attachments");
+            }
             const std::string xptr =
                 tmp_expr("call ptr @aurora.stage_in(i32 0)");
             const std::string x =
@@ -1066,16 +1075,21 @@ namespace spirv_detail {
             const std::string y =
                 tmp_expr("load i32, ptr " + yptr + ", align 4");
             Emitted out;
-            out.ty = "float";
+            const bool int_result = image.sampled_int;
+            out.ty = int_result ? "i32" : "float";
             out.uniform = false;
             for (uint32_t c = 0; c < 4; ++c) {
                 Emitted ce;
-                ce.ty = "float";
+                ce.ty = out.ty;
                 ce.uniform = false;
                 ce.text = tmp_expr(
-                    "call float @aurora.texture_fetch(i32 " +
-                    image.tex_desc + ", i32 " + x + ", i32 " + y +
-                    ", i32 " + std::to_string(c) + ")");
+                    int_result
+                        ? "call i32 @aurora.texture_fetch_i32(i32 " +
+                              image.tex_desc + ", i32 " + x + ", i32 " + y +
+                              ", i32 " + std::to_string(c) + ")"
+                        : "call float @aurora.texture_fetch(i32 " +
+                              image.tex_desc + ", i32 " + x + ", i32 " + y +
+                              ", i32 " + std::to_string(c) + ")");
                 out.comps.push_back(ce);
             }
             values_[result_id] = out;

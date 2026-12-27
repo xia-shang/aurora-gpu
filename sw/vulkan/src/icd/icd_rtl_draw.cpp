@@ -175,6 +175,13 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      " is not a ROP v2 colour attachment";
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
+        if (i > 0 && color_fmt(i) == VK_FORMAT_R16G16B16A16_UNORM) {
+            *error = "vkCmdDraw: RGBA16_UNORM is only supported at colour "
+                     "attachment 0 on the RTL ROP (secondary target " +
+                     std::to_string(i) +
+                     " needs a second 64-bit fragment source pair)";
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
         const uint32_t slot = color_slot(i);
         if (color_bgra_swap(i) &&
             ((slot < p->graphics.blend_enables.size() &&

@@ -2170,26 +2170,16 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     continue;
                 }
             }
+            const bool pipeline_stencil_capable =
+                is_stencil_image_format(pipeline_depth_format) ||
+                is_stencil_image_format(pipeline_stencil_format);
             if (ds.stencilTestEnable != VK_FALSE &&
-                !dyn_stencil_test) {
-                const bool stencil_capable =
-                    is_stencil_image_format(pipeline_depth_format) ||
-                    is_stencil_image_format(pipeline_stencil_format);
-                // X8_D24_UNORM_PACK32 has no stencil aspect; dEQP's simple
-                // depth case derives stencilTestEnable from the attachment
-                // layout, so the depth-only pipeline ignores stencil state.
-                const bool x8_depth_only =
-                    pipeline_depth_format ==
-                    VK_FORMAT_X8_D24_UNORM_PACK32;
-                if (pipeline_has_depth &&
-                    (!stencil_capable && !x8_depth_only)) {
-                    ICD_ERROR("vkCreateGraphicsPipelines: stencil testing "
-                              "requires a D24_UNORM_S8_UINT or "
-                              "D32_SFLOAT_S8_UINT depth attachment");
-                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
-                    continue;
-                }
-                if (stencil_capable) {
+                !dyn_stencil_test && pipeline_stencil_capable) {
+                // Stencil state on attachments without a stencil aspect is
+                // ignored by the fragment operations; only stencil-capable
+                // attachments are constrained by the bounded one-state RTL
+                // ROP path.
+                {
                     // G6.5b: per-sample stencil is supported at 4x/8x on
                     // D24S8/D32S8 attachments with the same front=back state.
                     const VkStencilOpState& f = ds.front;
@@ -2221,7 +2211,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             // Static stencil fields that are not overridden dynamically are
             // still effective whenever stencil testing can be enabled (either
             // statically or through VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE).
-            if (ds.stencilTestEnable != VK_FALSE || dyn_stencil_test) {
+            if ((ds.stencilTestEnable != VK_FALSE || dyn_stencil_test) &&
+                pipeline_stencil_capable) {
                 const VkStencilOpState& f = ds.front;
                 const VkStencilOpState& b = ds.back;
                 if (!dyn_stencil_ops) {

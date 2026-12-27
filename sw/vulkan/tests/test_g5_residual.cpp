@@ -847,14 +847,14 @@ bool test_storage_formats(Ctx& ctx, std::vector<uint8_t>* dump) {
                (std::string(f.name) +
                 " combined color+storage usage accepted").c_str());
         destroy_image(ctx, &bad);
-        // Narrow formats require a 4-byte-multiple image byte size so the
-        // 32-bit word RMW tail stays inside the allocation.
+        // Narrow formats pad the allocation tail so arbitrary dimensions work
+        // with the 32-bit word RMW store path.
         if (f.vk == VK_FORMAT_R8_UINT) {
             Image odd{};
             EXPECT(make_image_raw(ctx, 3, 3, f.vk,
                                   VK_IMAGE_USAGE_STORAGE_BIT,
-                                  VK_IMAGE_LAYOUT_GENERAL, &odd) != VK_SUCCESS,
-                   "odd-byte narrow storage image rejected");
+                                  VK_IMAGE_LAYOUT_GENERAL, &odd) == VK_SUCCESS,
+                   "odd-byte narrow storage image accepted");
             destroy_image(ctx, &odd);
         }
         // Unsupported formats remain rejected with storage usage.

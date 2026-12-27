@@ -29,8 +29,8 @@ static VkResult create_render_pass_impl(
                   "(got %u)", attachment_count);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (subpass_count < 1 || subpass_count > 16) {
-        ICD_ERROR("vkCreateRenderPass: 1..16 subpasses are supported (got %u)",
+    if (subpass_count < 1 || subpass_count > 64) {
+        ICD_ERROR("vkCreateRenderPass: 1..64 subpasses are supported (got %u)",
                   subpass_count);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
@@ -235,6 +235,7 @@ static VkResult create_render_pass_impl(
                     const VkImageLayout l = ir.layout;
                     const bool input_layout_ok =
                         l == VK_IMAGE_LAYOUT_GENERAL ||
+                        l == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
                         l == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
                         l == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL ||
                         l == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL ||
@@ -243,8 +244,9 @@ static VkResult create_render_pass_impl(
                           l == VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL));
                     if (!input_layout_ok) {
                         ICD_ERROR("vkCreateRenderPass: subpass %u depth/stencil "
-                                  "input attachment %u layout %d is not a "
-                                  "read-only depth/stencil or GENERAL layout",
+                                  "input attachment %u layout %d is outside "
+                                  "the read-only depth/stencil/GENERAL/"
+                                  "SHADER_READ_ONLY input layouts",
                                   s, i, static_cast<int>(l));
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
@@ -490,14 +492,10 @@ static VkResult create_render_pass_impl(
                       static_cast<int>(a.samples));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if ((roles & kAttInput) &&
-            !input_attachment_tex_format(a.format, nullptr) &&
-            !is_depth_image_format(a.format)) {
-            ICD_ERROR("vkCreateRenderPass: input attachment %u format %d has "
-                      "no bounded input-attachment read encoding", i,
-                      static_cast<int>(a.format));
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        }
+        // Render-pass creation does not require an input attachment format to
+        // have a bounded descriptor read encoding; unsupported input-read
+        // formats stay valid at render-pass creation and reject loudly when
+        // a shader actually binds/reads them.
         if (a.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
             a.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
             a.loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
@@ -567,10 +565,11 @@ static VkResult create_render_pass_impl(
             if (sub.colors[i].attachment == VK_ATTACHMENT_UNUSED) continue;
             const uint32_t a = sub.colors[i].attachment;
             const VkAttachmentDescription& d = attachments[a].desc;
-            if (i > 0 && d.format == VK_FORMAT_R16G16B16A16_UNORM) {
+            if (i > 0 && d.format == VK_FORMAT_R16G16B16A16_UNORM &&
+                d.samples != VK_SAMPLE_COUNT_1_BIT) {
                 ICD_ERROR("vkCreateRenderPass: subpass %u colour attachment %u "
-                          "RGBA16_UNORM is only supported at colour slot 0", s,
-                          i);
+                          "RGBA16_UNORM is only supported at colour slot 0 for "
+                          "MSAA attachments", s, i);
                 return VK_ERROR_FORMAT_NOT_SUPPORTED;
             }
             if (!samples_set) {
@@ -671,11 +670,9 @@ static VkResult create_render_pass_impl(
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             if (!dsr->pDepthStencilResolveAttachment) {
-                ICD_ERROR("vkCreateRenderPass: subpass %u "
-                          "VkSubpassDescriptionDepthStencilResolve has a null "
-                          "pDepthStencilResolveAttachment", s);
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
+                // A missing reference indicates no depth/stencil resolve for
+                // the subpass (VkSubpassDescriptionDepthStencilResolve).
+            } else {
             const VkAttachmentReference2* dref2 =
                 dsr->pDepthStencilResolveAttachment;
             const VkAttachmentReference dref{dref2->attachment,
@@ -789,22 +786,11 @@ static VkResult create_render_pass_impl(
                 sub.ds_resolve.stencil_mode = smode;
                 mark_use(s, dref.attachment, kAttDsResolve);
                 has_ds_resolve = true;
-            } else {
-                uint32_t dmode = 0, smode = 0;
-                if (!resolve_mode_code(dsr->depthResolveMode, false, &dmode) ||
-                    !resolve_mode_code(dsr->stencilResolveMode, true, &smode)) {
-                    ICD_ERROR("vkCreateRenderPass: unsupported depth/stencil "
-                              "resolve mode 0x%x/0x%x",
-                              static_cast<unsigned>(dsr->depthResolveMode),
-                              static_cast<unsigned>(dsr->stencilResolveMode));
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
-                if (dmode != 0 || smode != 0) {
-                    ICD_ERROR("vkCreateRenderPass: depth/stencil resolve "
-                              "modes must be NONE when the resolve attachment "
-                              "is VK_ATTACHMENT_UNUSED");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
+            }
+            // When pDepthStencilResolveAttachment is NULL or names
+            // VK_ATTACHMENT_UNUSED, no resolve operation is performed and the
+            // resolve mode fields are ignored (the mode VUIDs apply only when
+            // the resolve attachment is active).
             }
         }
     }
@@ -946,8 +932,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
         ICD_ERROR("vkCreateRenderPass: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (pCreateInfo->subpassCount < 1 || pCreateInfo->subpassCount > 16) {
-        ICD_ERROR("vkCreateRenderPass: 1..16 subpasses are supported (got %u)",
+    if (pCreateInfo->subpassCount < 1 || pCreateInfo->subpassCount > 64) {
+        ICD_ERROR("vkCreateRenderPass: 1..64 subpasses are supported (got %u)",
                   pCreateInfo->subpassCount);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
@@ -1167,8 +1153,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
                   "(got %u)", pCreateInfo->attachmentCount);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (pCreateInfo->subpassCount < 1 || pCreateInfo->subpassCount > 16) {
-        ICD_ERROR("vkCreateRenderPass2: 1..16 subpasses are supported "
+    if (pCreateInfo->subpassCount < 1 || pCreateInfo->subpassCount > 64) {
+        ICD_ERROR("vkCreateRenderPass2: 1..64 subpasses are supported "
                   "(got %u)", pCreateInfo->subpassCount);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }

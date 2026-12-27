@@ -3,6 +3,7 @@
 #define AURORA_ICD_RENDERPASS_CORE_HPP
 
 #include <aurora/backend.hpp>
+#include <aurora/format_info.hpp>
 #include <vulkan/vulkan.h>
 
 namespace aurora_renderpass {
@@ -43,7 +44,27 @@ inline bool input_attachment_tex_format(VkFormat format, uint32_t* out) {
         case VK_FORMAT_R8_UNORM:
             v = aurora::abi::TEXTURE_FORMAT_R8_UNORM;
             break;
+        case VK_FORMAT_D16_UNORM:
+        case VK_FORMAT_D32_SFLOAT:
+        case VK_FORMAT_X8_D24_UNORM_PACK32:
+        case VK_FORMAT_S8_UINT:
+        case VK_FORMAT_D24_UNORM_S8_UINT:
+        case VK_FORMAT_D32_SFLOAT_S8_UINT:
+            // Depth/stencil input attachments carry a magic VkFormat code;
+            // the descriptor builder adds the depth/stencil aspect selector.
+            v = aurora::abi::TEXTURE_FORMAT_VULKAN_MAGIC |
+                static_cast<uint32_t>(format);
+            break;
         default:
+            // The generic sampled-format descriptor encoding carries a
+            // Vulkan format code and is decoded by the host/RTL texture path
+            // for every implemented sampled colour format (UNORM/SNORM/float/
+            // uint/sint, packed formats, sRGB and compressed formats).
+            if (aurora::fmt::is_implemented_color_format(format)) {
+                v = aurora::abi::TEXTURE_FORMAT_VULKAN_MAGIC |
+                    static_cast<uint32_t>(format);
+                break;
+            }
             return false;
     }
     if (out) *out = v;

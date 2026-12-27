@@ -1084,9 +1084,13 @@ bool run_negative() {
         ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
         dep.pImageMemoryBarriers = &ib;
-        EXPECT_REJECT(vkCmdPipelineBarrier2(ctx.cb, &dep),
-                      "image barrier2 host-source transition from non-UNDEFINED/"
-                      "GENERAL rejected");
+        {
+            std::string err = capture_stderr(
+                [&] { vkCmdPipelineBarrier2(ctx.cb, &dep); });
+            EXPECT(err.empty(),
+                   "image barrier2 host-stage transition from non-UNDEFINED/"
+                   "GENERAL accepted");
+        }
         ib = good_ib;
         ib.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
         ib.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;

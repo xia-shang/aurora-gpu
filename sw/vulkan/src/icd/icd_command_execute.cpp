@@ -304,14 +304,6 @@ bool validate_image_barrier_layout_and_range(
                   "newLayout", api, which);
         return false;
     }
-    if ((src_stage & VK_PIPELINE_STAGE_2_HOST_BIT) &&
-        old_layout != new_layout && old_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
-        old_layout != VK_IMAGE_LAYOUT_PREINITIALIZED &&
-        old_layout != VK_IMAGE_LAYOUT_GENERAL) {
-        ICD_ERROR("%s: %s host-source image layout transition must start "
-                  "from UNDEFINED or GENERAL", api, which);
-        return false;
-    }
     const VkImageAspectFlags allowed_aspect = image_allowed_aspect_mask(img);
     const uint32_t mips = img->info.mipLevels ? img->info.mipLevels : 1;
     const uint32_t layers = image_array_layers(img);
@@ -1836,6 +1828,166 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                       static_cast<int64_t>(wc.wait_events.size())));
         return VK_SUCCESS;
     };
+    auto run_clear_attachments_cmd =
+        [&](const Cmd& cc, VkRenderPass_T* rp_arg,
+            VkFramebuffer_T* fb_arg, uint32_t subpass_arg,
+            const FramebufferViewSet& fb_views_arg) -> VkResult {
+        if (cc.dynamic_rendering) {
+            if (!exec_dynamic_rendering) {
+                *error = "vkCmdClearAttachments: no active dynamic "
+                         "rendering at execution time";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        } else if (!rp_arg || !fb_arg ||
+                   cc.render_pass != rp_arg ||
+                   cc.framebuffer != fb_arg) {
+            *error = "vkCmdClearAttachments: no matching active "
+                     "render pass at execution time";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VkRenderPass_T* rp = cc.dynamic_rendering ? nullptr : rp_arg;
+        uint32_t view_mask = 0;
+        const VkRenderSubpassDesc* sub = nullptr;
+        if (cc.dynamic_rendering) {
+            view_mask = cc.view_mask;
+        } else {
+            if (subpass_arg >= rp->subpasses.size()) {
+                *error = "vkCmdClearAttachments: invalid subpass";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            sub = &rp->subpasses[subpass_arg];
+            view_mask = sub->view_mask;
+        }
+        const std::vector<VkImageView_T*>& fb_atts =
+            cc.dynamic_rendering ? cc.color_views
+                                 : fb_views_arg.attachments;
+        for (const ClearAttachmentRecord& rec : cc.clear_attachments) {
+            const VkClearAttachment& a = rec.attachment;
+            const bool color_aspect =
+                (a.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
+            VkImageView_T* target = nullptr;
+            if (color_aspect) {
+                if (cc.dynamic_rendering) {
+                    if (a.colorAttachment >= fb_atts.size()) {
+                        *error = "vkCmdClearAttachments: invalid "
+                                 "dynamic colour attachment";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    target = fb_atts[a.colorAttachment];
+                } else {
+                    if (!sub || a.colorAttachment >= sub->colors.size()) {
+                        *error = "vkCmdClearAttachments: invalid "
+                                 "subpass colour attachment";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    const VkAttachmentReference& ref =
+                        sub->colors[a.colorAttachment];
+                    if (ref.attachment == VK_ATTACHMENT_UNUSED) {
+                        continue;
+                    }
+                    if (ref.attachment >= fb_atts.size()) {
+                        *error = "vkCmdClearAttachments: colour "
+                                 "attachment is outside the framebuffer";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    target = fb_atts[ref.attachment];
+                }
+                if (!target || !target->image ||
+                    !is_color_attachment_format(target->format)) {
+                    *error = "vkCmdClearAttachments: invalid colour "
+                             "attachment target";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+            } else {
+                if (cc.dynamic_rendering) {
+                    target = cc.depth_view ? cc.depth_view
+                                           : cc.stencil_view;
+                } else {
+                    if (!sub) {
+                        *error = "vkCmdClearAttachments: missing active "
+                                 "subpass";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    if (!sub->has_depth) continue;
+                    const uint32_t da = sub->depth.attachment;
+                    if (da >= fb_atts.size()) {
+                        *error = "vkCmdClearAttachments: depth/stencil "
+                                 "attachment is outside the framebuffer";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    target = fb_atts[da];
+                }
+                if (!target || !target->image ||
+                    !is_depth_image_format(target->format)) {
+                    *error = "vkCmdClearAttachments: invalid depth/stencil "
+                             "attachment target";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+            }
+            VkImage_T* img = target->image;
+            if (!color_aspect) {
+                if (((a.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 &&
+                     !format_has_depth_aspect(target->format)) ||
+                    ((a.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0 &&
+                     !format_has_stencil_aspect(target->format))) {
+                    *error = "vkCmdClearAttachments: aspectMask includes an "
+                             "aspect absent from the depth/stencil attachment "
+                             "format";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+            }
+            for (const VkClearRect& cr : rec.rects) {
+                uint32_t bits = view_mask ? view_mask : 1u;
+                while (bits) {
+                    const uint32_t view_index =
+                        view_mask ? static_cast<uint32_t>(__builtin_ctz(bits))
+                                  : 0u;
+                    bits &= bits - 1;
+                    const uint32_t layer =
+                        target->base_array_layer + view_index +
+                        (view_mask ? 0u : cr.baseArrayLayer);
+                    const VkRect2D rrect = cr.rect;
+                    const bool full_area = rect_is_full_image(img, rrect);
+                    VkResult r;
+                    if (color_aspect) {
+                        if (device->backend->rtl_graphics() && full_area) {
+                            r = execute_rtl_clear_color(
+                                device, img, a.clearValue.color, error, layer,
+                                target->format, target);
+                        } else {
+                            r = execute_clear_color_rect(
+                                device, img, a.clearValue.color, rrect, error,
+                                layer, target->format, target);
+                        }
+                    } else {
+                        const bool clear_depth =
+                            (a.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 &&
+                            format_has_depth_aspect(target->format);
+                        const bool clear_stencil =
+                            (a.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0 &&
+                            format_has_stencil_aspect(target->format);
+                        if (device->backend->rtl_graphics() && full_area) {
+                            r = execute_rtl_clear_depth(
+                                device, img, a.clearValue.depthStencil.depth,
+                                static_cast<uint8_t>(
+                                    a.clearValue.depthStencil.stencil),
+                                clear_depth, clear_stencil, error, layer,
+                                target->format, target);
+                        } else {
+                            r = execute_clear_depth_rect(
+                                device, img, a.clearValue.depthStencil.depth,
+                                static_cast<uint8_t>(
+                                    a.clearValue.depthStencil.stencil),
+                                clear_depth, clear_stencil, rrect, error,
+                                layer, target->format, target);
+                        }
+                    }
+                    if (r != VK_SUCCESS) return r;
+                }
+            }
+        }
+        return VK_SUCCESS;
+    };
     for (size_t command_index = 0; command_index < cb->cmds.size();
          ++command_index) {
         const Cmd& c = cb->cmds[command_index];
@@ -1980,180 +2132,10 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
             }
             case Cmd::Kind::ClearAttachments: {
                 if (cond_skip) break;
-                if (c.dynamic_rendering) {
-                    if (!exec_dynamic_rendering) {
-                        *error = "vkCmdClearAttachments: no active dynamic "
-                                 "rendering at execution time";
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
-                } else if (!exec_render_pass || !exec_framebuffer ||
-                           c.render_pass != exec_render_pass ||
-                           c.framebuffer != exec_framebuffer) {
-                    *error = "vkCmdClearAttachments: no matching active "
-                             "render pass at execution time";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                VkRenderPass_T* rp = c.dynamic_rendering ? nullptr
-                                                         : exec_render_pass;
-                uint32_t view_mask = 0;
-                const VkRenderSubpassDesc* sub = nullptr;
-                if (c.dynamic_rendering) {
-                    view_mask = c.view_mask;
-                } else {
-                    if (exec_subpass >= rp->subpasses.size()) {
-                        *error = "vkCmdClearAttachments: invalid subpass";
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
-                    sub = &rp->subpasses[exec_subpass];
-                    view_mask = sub->view_mask;
-                }
-                const std::vector<VkImageView_T*>& fb_atts =
-                    c.dynamic_rendering ? c.color_views
-                                        : c.fb_views.attachments;
-                for (const ClearAttachmentRecord& rec : c.clear_attachments) {
-                    const VkClearAttachment& a = rec.attachment;
-                    const bool color_aspect =
-                        (a.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
-                    VkImageView_T* target = nullptr;
-                    if (color_aspect) {
-                        if (c.dynamic_rendering) {
-                            if (a.colorAttachment >= fb_atts.size()) {
-                                *error = "vkCmdClearAttachments: invalid "
-                                         "dynamic colour attachment";
-                                return VK_ERROR_INITIALIZATION_FAILED;
-                            }
-                            target = fb_atts[a.colorAttachment];
-                        } else {
-                            if (!sub ||
-                                a.colorAttachment >= sub->colors.size()) {
-                                *error = "vkCmdClearAttachments: invalid "
-                                         "subpass colour attachment";
-                                return VK_ERROR_INITIALIZATION_FAILED;
-                            }
-                            const VkAttachmentReference& ref =
-                                sub->colors[a.colorAttachment];
-                            if (ref.attachment == VK_ATTACHMENT_UNUSED) {
-                                // Valid no-op: the subpass slot maps to
-                                // VK_ATTACHMENT_UNUSED.
-                                continue;
-                            }
-                            if (ref.attachment >= fb_atts.size()) {
-                                *error = "vkCmdClearAttachments: colour "
-                                         "attachment is outside the "
-                                         "framebuffer";
-                                return VK_ERROR_INITIALIZATION_FAILED;
-                            }
-                            target = fb_atts[ref.attachment];
-                        }
-                        if (!target || !target->image ||
-                            !is_color_attachment_format(target->format)) {
-                            *error = "vkCmdClearAttachments: invalid colour "
-                                     "attachment target";
-                            return VK_ERROR_INITIALIZATION_FAILED;
-                        }
-                    } else {
-                        if (c.dynamic_rendering) {
-                            target = c.depth_view ? c.depth_view
-                                                  : c.stencil_view;
-                        } else {
-                            if (!sub) {
-                                *error = "vkCmdClearAttachments: missing "
-                                         "active subpass";
-                                return VK_ERROR_INITIALIZATION_FAILED;
-                            }
-                            if (!sub->has_depth)
-                                continue;  // valid no-op (UNUSED/no depth)
-                            const uint32_t da = sub->depth.attachment;
-                            if (da >= fb_atts.size()) {
-                                *error = "vkCmdClearAttachments: depth/"
-                                         "stencil attachment is outside the "
-                                         "framebuffer";
-                                return VK_ERROR_INITIALIZATION_FAILED;
-                            }
-                            target = fb_atts[da];
-                        }
-                        if (!target || !target->image ||
-                            !is_depth_image_format(target->format)) {
-                            *error = "vkCmdClearAttachments: invalid depth/"
-                                     "stencil attachment target";
-                            return VK_ERROR_INITIALIZATION_FAILED;
-                        }
-                    }
-                    VkImage_T* img = target->image;
-                    if (!color_aspect) {
-                        if (((a.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 &&
-                             !format_has_depth_aspect(target->format)) ||
-                            ((a.aspectMask &
-                              VK_IMAGE_ASPECT_STENCIL_BIT) != 0 &&
-                             !format_has_stencil_aspect(target->format))) {
-                            *error = "vkCmdClearAttachments: aspectMask "
-                                     "includes an aspect absent from the "
-                                     "depth/stencil attachment format";
-                            return VK_ERROR_INITIALIZATION_FAILED;
-                        }
-                    }
-                    for (const VkClearRect& cr : rec.rects) {
-                        uint32_t bits = view_mask ? view_mask : 1u;
-                        while (bits) {
-                            const uint32_t view_index =
-                                view_mask
-                                    ? static_cast<uint32_t>(
-                                          __builtin_ctz(bits))
-                                    : 0u;
-                            bits &= bits - 1;
-                            const uint32_t layer =
-                                target->base_array_layer + view_index +
-                                (view_mask ? 0u : cr.baseArrayLayer);
-                            const VkRect2D rrect = cr.rect;
-                            const bool full_area =
-                                rect_is_full_image(img, rrect);
-                            VkResult r;
-                            if (color_aspect) {
-                                if (device->backend->rtl_graphics() &&
-                                    full_area) {
-                                    r = execute_rtl_clear_color(
-                                        device, img, a.clearValue.color,
-                                        error, layer, target->format,
-                                        target);
-                                } else {
-                                    r = execute_clear_color_rect(
-                                        device, img, a.clearValue.color,
-                                        rrect, error, layer, target->format,
-                                        target);
-                                }
-                            } else {
-                                const bool clear_depth =
-                                    (a.aspectMask &
-                                     VK_IMAGE_ASPECT_DEPTH_BIT) != 0 &&
-                                    format_has_depth_aspect(target->format);
-                                const bool clear_stencil =
-                                    (a.aspectMask &
-                                     VK_IMAGE_ASPECT_STENCIL_BIT) != 0 &&
-                                    format_has_stencil_aspect(
-                                        target->format);
-                                if (device->backend->rtl_graphics() &&
-                                    full_area) {
-                                    r = execute_rtl_clear_depth(
-                                        device, img,
-                                        a.clearValue.depthStencil.depth,
-                                        static_cast<uint8_t>(
-                                            a.clearValue.depthStencil.stencil),
-                                        clear_depth, clear_stencil, error,
-                                        layer, target->format, target);
-                                } else {
-                                    r = execute_clear_depth_rect(
-                                        device, img,
-                                        a.clearValue.depthStencil.depth,
-                                        static_cast<uint8_t>(
-                                            a.clearValue.depthStencil.stencil),
-                                        clear_depth, clear_stencil, rrect,
-                                        error, layer, target->format, target);
-                                }
-                            }
-                            if (r != VK_SUCCESS) return r;
-                        }
-                    }
-                }
+                VkResult r = run_clear_attachments_cmd(
+                    c, exec_render_pass, exec_framebuffer, exec_subpass,
+                    exec_fb_views);
+                if (r != VK_SUCCESS) return r;
                 break;
             }
             case Cmd::Kind::BeginRenderPass: {
@@ -3063,6 +3045,19 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                     Cmd::Kind::BeginConditionalRendering ||
                                 sc.kind == Cmd::Kind::EndConditionalRendering)
                                 continue;
+                            if (sc.kind == Cmd::Kind::ClearAttachments) {
+                                if (!sc.dynamic_rendering ||
+                                    sc.render_pass != nullptr ||
+                                    sc.framebuffer != nullptr ||
+                                    sc.subpass != 0) {
+                                    *error = "vkCmdExecuteCommands: dynamic "
+                                             "rendering secondary clear is "
+                                             "not recorded for the inherited "
+                                             "rendering";
+                                    return VK_ERROR_INITIALIZATION_FAILED;
+                                }
+                                continue;
+                            }
                             if (sc.kind != Cmd::Kind::Draw ||
                                 !sc.dynamic_rendering ||
                                 sc.render_pass != nullptr ||
@@ -3120,6 +3115,29 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                             }
                             if (sc.kind == Cmd::Kind::EndConditionalRendering) {
                                 VkResult r = exec_end_conditional();
+                                if (r != VK_SUCCESS) return r;
+                                continue;
+                            }
+                            if (sc.kind == Cmd::Kind::ClearAttachments) {
+                                if (cond_skip) continue;
+                                Cmd eff = sc;
+                                eff.dynamic_rendering = true;
+                                eff.render_pass = nullptr;
+                                eff.framebuffer = nullptr;
+                                eff.subpass = 0;
+                                eff.color_views = c.color_views;
+                                eff.depth_view = c.depth_view;
+                                eff.stencil_view = c.stencil_view;
+                                eff.has_depth = c.has_depth;
+                                eff.has_stencil = c.has_stencil;
+                                eff.view_mask = c.view_mask;
+                                if (c.has_render_area) {
+                                    eff.has_render_area = true;
+                                    eff.render_area = c.render_area;
+                                }
+                                VkResult r = run_clear_attachments_cmd(
+                                    eff, nullptr, nullptr, 0,
+                                    FramebufferViewSet{});
                                 if (r != VK_SUCCESS) return r;
                                 continue;
                             }
@@ -3212,7 +3230,8 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                 Cmd::Kind::BeginConditionalRendering ||
                             sc.kind == Cmd::Kind::EndConditionalRendering)
                             continue;
-                        if (sc.kind != Cmd::Kind::Draw) {
+                        if (sc.kind != Cmd::Kind::Draw &&
+                            sc.kind != Cmd::Kind::ClearAttachments) {
                             *error = "vkCmdExecuteCommands: secondary command "
                                      "buffer contains an unsupported command";
                             return VK_ERROR_INITIALIZATION_FAILED;
@@ -3258,6 +3277,24 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                             continue;
                         }
                         if (cond_skip) continue;
+                        if (sc.kind == Cmd::Kind::ClearAttachments) {
+                            Cmd eff = sc;
+                            if (!eff.framebuffer)
+                                eff.framebuffer = exec_framebuffer;
+                            eff.render_pass = exec_render_pass;
+                            eff.subpass = exec_subpass;
+                            eff.fb_views = exec_fb_views;
+                            eff.has_fb_views = true;
+                            if (c.has_render_area) {
+                                eff.has_render_area = true;
+                                eff.render_area = c.render_area;
+                            }
+                            VkResult r = run_clear_attachments_cmd(
+                                eff, exec_render_pass, exec_framebuffer,
+                                exec_subpass, exec_fb_views);
+                            if (r != VK_SUCCESS) return r;
+                            continue;
+                        }
                         Cmd eff = sc;
                         if (!eff.framebuffer) eff.framebuffer = exec_framebuffer;
                         // The active render pass instance owns the resolved
