@@ -500,7 +500,8 @@ void test_default_api13() {
              "VK_EXT_inline_uniform_block", "VK_EXT_private_data",
              "VK_KHR_buffer_device_address",
              "VK_KHR_cooperative_matrix", "VK_KHR_driver_properties",
-             "VK_KHR_shader_atomic_int64", "VK_KHR_spirv_1_4"})
+             "VK_KHR_shader_atomic_int64", "VK_KHR_spirv_1_4",
+             "VK_EXT_pipeline_protected_access"})
         EXPECT(has_ext(dexts, name), name);
 
     // Proc-addr global table cases for a non-NULL instance.

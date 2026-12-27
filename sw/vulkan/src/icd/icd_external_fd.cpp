@@ -2,6 +2,11 @@
 // (split from sw/vulkan/src/icd/icd.cpp; see icd_internal.hpp for shared declarations.)
 #include "icd_internal.hpp"
 
+#include <dirent.h>
+#include <cstdlib>
+#include <fcntl.h>
+#include <unistd.h>
+
 namespace aurora_icd {
 
 // ---------------------------------------------------------------------------
@@ -39,9 +44,54 @@ bool ext_same_file(int a, int b) {
     return r == 0;
 }
 
+// True when any descriptor in this process other than `exclude_a`/`exclude_b`
+// refers to the same file description as `canary_fd`.  Used to keep cross-kind
+// metadata alive while an application-owned OPAQUE_FD export is still open even
+// after all Vulkan objects referencing the payload were destroyed.
+bool ext_other_fd_shares_canary_locked(int canary_fd, int exclude_a,
+                                       int exclude_b) {
+    if (canary_fd < 0) return false;
+    DIR* dir = opendir("/proc/self/fd");
+    if (!dir) return false;
+    bool found = false;
+    const int dir_fd = dirfd(dir);
+    for (;;) {
+        errno = 0;
+        struct dirent* ent = readdir(dir);
+        if (!ent) break;
+        char* end = nullptr;
+        long fd = std::strtol(ent->d_name, &end, 10);
+        if (!end || *end != '\0' || fd < 0 || fd > 0x7fffffffL) continue;
+        const int cand = static_cast<int>(fd);
+        if (cand == canary_fd || cand == exclude_a || cand == exclude_b ||
+            cand == dir_fd)
+            continue;
+        if (ext_same_file(cand, canary_fd)) {
+            found = true;
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
+void ext_prune_unreferenced_locked() {
+    for (size_t i = 0; i < g_ext_payloads.size();) {
+        ExtFdKindInfo& e = g_ext_payloads[i];
+        if (e.refs > 0 ||
+            ext_other_fd_shares_canary_locked(e.canary_fd, -1, -1)) {
+            ++i;
+            continue;
+        }
+        if (e.canary_fd >= 0) ::close(e.canary_fd);
+        g_ext_payloads.erase(g_ext_payloads.begin() + i);
+    }
+}
+
 bool ext_owned_try_add(int fd) {
     if (fd < 0) return false;
     std::lock_guard<std::mutex> lock(g_ext_fd_mutex);
+    ext_prune_unreferenced_locked();
     return g_ext_owned_fds.insert(fd).second;
 }
 
@@ -57,22 +107,31 @@ void ext_close_owned(int fd) {
     {
         std::lock_guard<std::mutex> lock(g_ext_fd_mutex);
         g_ext_owned_fds.erase(fd);
+        size_t found = g_ext_payloads.size();
         for (size_t i = 0; i < g_ext_payloads.size(); ++i) {
             if (!ext_same_file(fd, g_ext_payloads[i].canary_fd)) continue;
-            if (--g_ext_payloads[i].refs <= 0) {
-                close_canary = g_ext_payloads[i].canary_fd;
-                g_ext_payloads.erase(g_ext_payloads.begin() + i);
-            }
+            found = i;
             break;
         }
+        ::close(fd);
+        if (found < g_ext_payloads.size()) {
+            ExtFdKindInfo& e = g_ext_payloads[found];
+            if (e.refs > 0) --e.refs;
+            if (e.refs <= 0 &&
+                !ext_other_fd_shares_canary_locked(e.canary_fd, -1, -1)) {
+                close_canary = e.canary_fd;
+                g_ext_payloads.erase(g_ext_payloads.begin() + found);
+            }
+        }
+        ext_prune_unreferenced_locked();
     }
     if (close_canary >= 0) ::close(close_canary);
-    ::close(fd);
 }
 
 void ext_register_kind(int fd, ExtPayloadKind kind) {
     if (fd < 0) return;
     std::lock_guard<std::mutex> lock(g_ext_fd_mutex);
+    ext_prune_unreferenced_locked();
     for (ExtFdKindInfo& e : g_ext_payloads) {
         if (!ext_same_file(fd, e.canary_fd)) continue;
         if (e.kind == kind) ++e.refs;
@@ -88,7 +147,7 @@ void ext_register_kind(int fd, ExtPayloadKind kind) {
 void ext_note_exported_kind(int fd, ExtPayloadKind kind) {
     // The owning object already registered the payload kind before dup; an
     // exported app-owned fd inherits that metadata through kcmp while the
-    // object (or another imported reference) is alive.
+    // canary is retained for as long as any exported descriptor stays open.
     (void)fd;
     (void)kind;
 }
@@ -98,6 +157,7 @@ bool ext_check_kind(int fd, ExtPayloadKind expected, bool* known) {
     *known = false;
     if (fd < 0) return false;
     std::lock_guard<std::mutex> lock(g_ext_fd_mutex);
+    ext_prune_unreferenced_locked();
     for (const ExtFdKindInfo& e : g_ext_payloads) {
         if (!ext_same_file(fd, e.canary_fd)) continue;
         *known = true;

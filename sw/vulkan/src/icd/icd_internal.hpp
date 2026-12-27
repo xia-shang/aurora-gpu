@@ -782,11 +782,13 @@ constexpr uint64_t kEventfdMaxValue = 0xfffffffffffffffeull;
 struct ExtFdKindInfo {
     ExtPayloadKind kind = ExtPayloadKind::Fence;
     // A private duplicate keeps the underlying eventfd file description alive
-    // while any live Vulkan object references the payload.  kcmp(KCMP_FILE)
+    // while any live Vulkan object references the payload or an application-
+    // owned exported descriptor still refers to it.  kcmp(KCMP_FILE)
     // identifies duplicates of that same file description (anon_inode eventfds
     // all share one inode, so st_ino cannot be used).  The canary is released
-    // when the last Vulkan reference goes away; an application-owned exported
-    // fd that outlives all objects then simply has no kind metadata.
+    // when the last Vulkan reference and exported descriptor are gone; stale
+    // entries left by closing an exported fd without another Vulkan call are
+    // pruned lazily on the next external synchronization API call.
     int canary_fd = -1;
     int refs = 0;
 };

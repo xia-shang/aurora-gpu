@@ -140,6 +140,7 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_driver_properties",
     "VK_KHR_shader_atomic_int64",
     "VK_KHR_spirv_1_4",
+    "VK_EXT_pipeline_protected_access",
 };
 
 }  // namespace

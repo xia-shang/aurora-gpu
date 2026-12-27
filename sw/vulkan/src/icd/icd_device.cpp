@@ -344,6 +344,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool inline_block_uab_requested = false;
     bool multiview_requested = false;
     bool protected_memory_requested = false;
+    bool pipeline_protected_access_requested = false;
     bool device_group_info_seen = false;
     auto feature_gating_ok = [&](bool requested, const char* extension,
                                  uint32_t core_version, const char* name) {
@@ -962,12 +963,28 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROTECTED_ACCESS_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDevicePipelineProtectedAccessFeaturesEXT*>(s);
-                if (f->pipelineProtectedAccess) {
-                    ICD_ERROR("vkCreateDevice: VK_EXT_pipeline_protected_"
-                              "access is not advertised or implemented; all "
-                              "core 1.1 pipelines remain usable in both "
-                              "protected and unprotected command buffers");
+                if (f->pipelineProtectedAccess != VK_FALSE &&
+                    f->pipelineProtectedAccess != VK_TRUE) {
+                    ICD_ERROR("vkCreateDevice: pipelineProtectedAccess must "
+                              "be a boolean value");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->pipelineProtectedAccess == VK_TRUE) {
+                    // The CTS chains the feature struct whenever the
+                    // extension is advertised, without necessarily adding the
+                    // extension name to ppEnabledExtensionNames.  Gate on the
+                    // extension being advertised for this API profile rather
+                    // than requiring the name to be present; pipeline flag
+                    // validation still requires this feature to be enabled.
+                    if (!aurora_icd::find_device_extension(
+                            "VK_EXT_pipeline_protected_access",
+                            instance_api_version)) {
+                        ICD_ERROR("vkCreateDevice: pipelineProtectedAccess "
+                                  "requires VK_EXT_pipeline_protected_access "
+                                  "to be supported");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    pipeline_protected_access_requested = true;
                 }
                 break;
             }
@@ -1615,6 +1632,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 timeline_enabled = true;
     }
     dev->protected_memory = protected_memory_requested;
+    dev->pipeline_protected_access = pipeline_protected_access_requested;
     dev->timeline_semaphore = timeline_enabled;
     dev->synchronization2 = sync2_requested;
     dev->conditional_rendering = conditional_enabled;

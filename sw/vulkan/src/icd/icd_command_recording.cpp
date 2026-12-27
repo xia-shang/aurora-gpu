@@ -2908,6 +2908,21 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(
                   "device");
         return;
     }
+    if (commandBuffer->device &&
+        commandBuffer->device->pipeline_protected_access) {
+        if (commandBuffer->protected_cmdbuf && p->no_protected_access) {
+            ICD_ERROR("vkCmdBindPipeline: pipeline was created with "
+                      "VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT and "
+                      "cannot be bound to a protected command buffer");
+            return;
+        }
+        if (!commandBuffer->protected_cmdbuf && p->protected_access_only) {
+            ICD_ERROR("vkCmdBindPipeline: pipeline was created with "
+                      "VK_PIPELINE_CREATE_PROTECTED_ACCESS_ONLY_BIT_EXT and "
+                      "cannot be bound to an unprotected command buffer");
+            return;
+        }
+    }
     if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
         commandBuffer->graphics_pipeline = p;
     else

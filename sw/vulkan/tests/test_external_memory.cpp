@@ -446,6 +446,18 @@ bool test_api_gating() {
             count = 1;
             VkPhysicalDevice phys = VK_NULL_HANDLE;
             vkEnumeratePhysicalDevices(inst, &count, &phys);
+            EXPECT(vkGetInstanceProcAddr(
+                       inst,
+                       "vkGetPhysicalDeviceExternalBufferProperties") ==
+                       nullptr,
+                   "core 1.1 external buffer query null on 1.0 instance");
+            auto khr_query = reinterpret_cast<
+                PFN_vkGetPhysicalDeviceExternalBufferPropertiesKHR>(
+                vkGetInstanceProcAddr(
+                    inst,
+                    "vkGetPhysicalDeviceExternalBufferPropertiesKHR"));
+            EXPECT(khr_query != nullptr,
+                   "enabled 1.0 external memory capability KHR alias resolves");
             VkPhysicalDeviceExternalBufferInfo info{};
             info.sType =
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
@@ -454,8 +466,7 @@ bool test_api_gating() {
                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
             VkExternalBufferProperties props{};
             props.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
-            vkGetPhysicalDeviceExternalBufferPropertiesKHR(phys, &info,
-                                                           &props);
+            if (khr_query) khr_query(phys, &info, &props);
             EXPECT((props.externalMemoryProperties.externalMemoryFeatures &
                     (VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
                      VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)) ==
@@ -616,6 +627,9 @@ bool test_queries_and_host(VkInstance inst, VkPhysicalDevice phys,
                    std::memcmp(id.driverUUID, id2.driverUUID, VK_UUID_SIZE) ==
                        0,
                "UUIDs stable across queries/aliases");
+        EXPECT(id.deviceLUIDValid == VK_FALSE &&
+                   v11.deviceLUIDValid == VK_FALSE,
+               "LUID valid is false on both ID property forms");
     }
 
     // External buffer capability queries.
@@ -682,6 +696,32 @@ bool test_queries_and_host(VkInstance inst, VkPhysicalDevice phys,
         EXPECT(zero_usage.externalMemoryProperties.externalMemoryFeatures ==
                    0,
                "zero-usage external buffer query reports zero");
+        // Every valid VkBufferUsageFlagBits value is accepted by the
+        // capability query even when the consuming extension is not
+        // advertised; unsupported/unknown bits report zero.
+        info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                     VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                     VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                     VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
+                     VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT;
+        VkExternalBufferProperties valid_usage{};
+        valid_usage.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+        vkGetPhysicalDeviceExternalBufferProperties(phys, &info,
+                                                    &valid_usage);
+        EXPECT((valid_usage.externalMemoryProperties.externalMemoryFeatures &
+                (VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+                 VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)) ==
+                   (VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+                    VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT),
+               "valid extended buffer usage bits accepted by capability query");
+        info.usage = static_cast<VkBufferUsageFlags>(0x80000000u);
+        VkExternalBufferProperties unknown_usage{};
+        unknown_usage.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+        vkGetPhysicalDeviceExternalBufferProperties(phys, &info,
+                                                    &unknown_usage);
+        EXPECT(unknown_usage.externalMemoryProperties.externalMemoryFeatures ==
+                   0,
+               "unknown buffer usage bit reports zero external capability");
     }
 
     // External image format capability queries.
@@ -722,6 +762,18 @@ bool test_queries_and_host(VkInstance inst, VkPhysicalDevice phys,
                           phys, &info, &bad_props),
                       VK_ERROR_FORMAT_NOT_SUPPORTED,
                       "unsupported external image handle type rejected");
+        {
+            VkImage combined = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_external_image_raw(
+                    devA.device, VK_FORMAT_R8G8B8A8_UNORM, 8, 8,
+                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+                        VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                    nullptr, &combined),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "mixed OPAQUE_FD|DMA_BUF external image rejected");
+            if (combined) vkDestroyImage(devA.device, combined, nullptr);
+        }
         ext.handleType =
             static_cast<VkExternalMemoryHandleTypeFlagBits>(0);
         VkExternalImageFormatProperties zero_ext{};
@@ -784,6 +836,30 @@ bool test_queries_and_host(VkInstance inst, VkPhysicalDevice phys,
                           nullptr, &bad),
                       VK_ERROR_FEATURE_NOT_PRESENT,
                       "OPAQUE_WIN32 external buffer create rejected");
+        EXPECT_RESULT(create_external_buffer_raw(
+                          devA.device, 256, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                          VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+                              VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                          nullptr, &bad),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "mixed OPAQUE_FD|DMA_BUF external buffer rejected");
+        EXPECT_RESULT(create_external_buffer_raw(
+                          devA.device, 256,
+                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                              VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT,
+                          VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+                          nullptr, &bad),
+                      VK_SUCCESS,
+                      "extended usage bits accepted on external buffer create");
+        if (bad) vkDestroyBuffer(devA.device, bad, nullptr);
+        bad = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_external_buffer_raw(
+                          devA.device, 256,
+                          static_cast<VkBufferUsageFlags>(0x80000000u),
+                          VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+                          nullptr, &bad),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "unknown usage bit rejected on external buffer create");
         VkBaseInStructure unknown{};
         unknown.sType = static_cast<VkStructureType>(0x7fff0002);
         EXPECT_RESULT(create_external_buffer_raw(
@@ -1076,6 +1152,75 @@ bool test_queries_and_host(VkInstance inst, VkPhysicalDevice phys,
                 }
                 vkFreeMemory(devA.device, mem, nullptr);
             }
+        }
+    }
+
+    // Import + export in one allocation: re-export of the imported payload
+    // is allowed because externalMemoryProperties reports OPAQUE_FD in
+    // exportFromImportedHandleTypes.
+    {
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        EXPECT_RESULT(
+            allocate_exportable(devA.device, kSize,
+                                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+                                0, 0, &mem),
+            VK_SUCCESS, "import+export source allocation");
+        if (mem) {
+            int src_fd = -1;
+            EXPECT_RESULT(
+                export_fd(devA.device, mem,
+                          VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+                          &src_fd),
+                VK_SUCCESS, "import+export source fd");
+            VkDeviceMemory ie_mem = VK_NULL_HANDLE;
+            if (src_fd >= 0) {
+                VkImportMemoryFdInfoKHR imp{};
+                imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+                imp.handleType =
+                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+                imp.fd = src_fd;
+                VkExportMemoryAllocateInfo exp{};
+                exp.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+                exp.pNext = &imp;
+                exp.handleTypes =
+                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+                VkMemoryAllocateInfo ai{};
+                ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                ai.pNext = &exp;
+                ai.allocationSize = kSize;
+                ai.memoryTypeIndex = 0;
+                EXPECT_RESULT(
+                    vkAllocateMemory(devA.device, &ai, nullptr, &ie_mem),
+                    VK_SUCCESS, "import+export allocation succeeds");
+                if (ie_mem) {
+                    void* p = nullptr;
+                    EXPECT_RESULT(vkMapMemory(devA.device, ie_mem, 0,
+                                              VK_WHOLE_SIZE, 0, &p),
+                                  VK_SUCCESS, "import+export map");
+                    if (p) {
+                        fill_pattern(p, kSize, 0x44);
+                        vkUnmapMemory(devA.device, ie_mem);
+                    }
+                    void* srcp = nullptr;
+                    EXPECT_RESULT(vkMapMemory(devA.device, mem, 0, kSize, 0,
+                                              &srcp),
+                                  VK_SUCCESS, "import+export source map");
+                    if (srcp) {
+                        EXPECT(check_pattern(srcp, kSize, 0x44),
+                               "imported+exported write reaches source mapping");
+                        vkUnmapMemory(devA.device, mem);
+                    }
+                    int re_fd = -1;
+                    EXPECT_RESULT(
+                        export_fd(devA.device, ie_mem,
+                                  VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+                                  &re_fd),
+                        VK_SUCCESS, "re-export imported+exportable memory");
+                    if (re_fd >= 0) close(re_fd);
+                    vkFreeMemory(devA.device, ie_mem, nullptr);
+                }
+            }
+            vkFreeMemory(devA.device, mem, nullptr);
         }
     }
 

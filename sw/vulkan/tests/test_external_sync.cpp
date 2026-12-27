@@ -123,13 +123,16 @@ bool fd_cloexec(int fd) {
     return fl >= 0 && (fl & FD_CLOEXEC) != 0;
 }
 
-int write_eventfd(int fd) {
-    uint64_t one = 1;
+int write_eventfd_value(int fd, uint64_t value) {
     ssize_t n;
     do {
-        n = ::write(fd, &one, sizeof one);
+        n = ::write(fd, &value, sizeof value);
     } while (n < 0 && errno == EINTR);
-    return n == static_cast<ssize_t>(sizeof one) ? 0 : -1;
+    return n == static_cast<ssize_t>(sizeof value) ? 0 : -1;
+}
+
+int write_eventfd(int fd) {
+    return write_eventfd_value(fd, 1);
 }
 
 int count_open_fds() {
@@ -793,6 +796,22 @@ bool test_contract_and_gating() {
         VkPhysicalDevice p10 = VK_NULL_HANDLE;
         uint32_t n = 1;
         VK_CHECK(vkEnumeratePhysicalDevices(i10, &n, &p10));
+        EXPECT(vkGetInstanceProcAddr(
+                   i10, "vkGetPhysicalDeviceExternalFenceProperties") ==
+                   nullptr &&
+                   vkGetInstanceProcAddr(
+                       i10,
+                       "vkGetPhysicalDeviceExternalSemaphoreProperties") ==
+                       nullptr,
+               "core 1.1 external sync capability queries null on 1.0");
+        EXPECT(vkGetInstanceProcAddr(
+                   i10, "vkGetPhysicalDeviceExternalFencePropertiesKHR") !=
+                   nullptr &&
+                   vkGetInstanceProcAddr(
+                       i10,
+                       "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR") !=
+                       nullptr,
+               "enabled 1.0 external sync capability KHR aliases resolve");
         VkPhysicalDeviceExternalFenceInfo fi{};
         fi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO;
         fi.handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT;
@@ -1008,6 +1027,49 @@ bool test_fence_positive() {
                "reset restores permanent payload then unsignals it");
         if (pfd >= 0) ::close(pfd);
         vkDestroyFence(dev, perm, nullptr);
+
+        // A subsequent temporary import replaces only the temporary payload;
+        // reset must still restore the original permanent payload.
+        VkFence perm2 = make_fence(dev, true, true);
+        int pfd2 = get_fence_fd(dev, perm2);
+        EXPECT(pfd2 >= 0 && fd_readable(pfd2),
+               "permanent signaled fence export readable (double temp)");
+        int temp_a = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        int temp_b = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        int temp_b_keep = ::dup(temp_b);
+        EXPECT(import_fence_fd(dev, perm2, temp_a,
+                               VK_FENCE_IMPORT_TEMPORARY_BIT) == VK_SUCCESS &&
+                   import_fence_fd(dev, perm2, temp_b,
+                                   VK_FENCE_IMPORT_TEMPORARY_BIT) ==
+                       VK_SUCCESS,
+               "two consecutive temporary fence imports succeed");
+        write_eventfd(temp_b_keep);
+        EXPECT(vkGetFenceStatus(dev, perm2) == VK_SUCCESS,
+               "second temporary fence payload is active");
+        VK_CHECK(vkResetFences(dev, 1, &perm2));
+        EXPECT(vkGetFenceStatus(dev, perm2) == VK_NOT_READY &&
+                   !fd_readable(pfd2),
+               "reset after second temp import restores original permanent");
+        if (temp_b_keep >= 0) ::close(temp_b_keep);
+        if (pfd2 >= 0) ::close(pfd2);
+        vkDestroyFence(dev, perm2, nullptr);
+    }
+
+    // Importing an externally signaled eventfd fence preserves readability
+    // until reset drains the shared payload.
+    {
+        int ext_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        EXPECT(ext_fd >= 0 && write_eventfd(ext_fd) == 0,
+               "signaled external eventfd created");
+        VkFence f = make_fence(dev, false, false);
+        EXPECT(import_fence_fd(dev, f, ext_fd) == VK_SUCCESS,
+               "import already-signaled external fence fd");
+        EXPECT(vkGetFenceStatus(dev, f) == VK_SUCCESS,
+               "imported signaled fence reports ready");
+        VK_CHECK(vkResetFences(dev, 1, &f));
+        EXPECT(vkGetFenceStatus(dev, f) == VK_NOT_READY,
+               "reset drains imported signaled fence payload");
+        vkDestroyFence(dev, f, nullptr);
     }
 
     // Fork/process interop both directions.
@@ -1074,22 +1136,29 @@ bool test_fence_positive() {
     }
 
     // Exported fd survives destroying the originating fence; no fd leak.
+    // Run one warm-up iteration so stale cross-kind canaries left by earlier
+    // app-owned exports (pruned lazily on the next external API call) are
+    // already accounted for before the measured loop.
     {
-        int before = count_open_fds();
-        for (int i = 0; i < 32; ++i) {
-            VkFence f = make_fence(dev, true, true);
-            int fd = get_fence_fd(dev, f);
-            VkFence g = make_fence(dev, false, false);
-            int dupfd = ::dup(fd);
-            EXPECT(import_fence_fd(dev, g, dupfd) == VK_SUCCESS,
-                   "loop import fence fd");
-            vkDestroyFence(dev, f, nullptr);
-            EXPECT(fd_readable(fd),
-                   "exported fd stays valid after source fence destroy");
-            ::close(fd);
-            vkDestroyFence(dev, g, nullptr);
+        int before = -1;
+        int after = -1;
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1) before = count_open_fds();
+            for (int i = 0; i < 32; ++i) {
+                VkFence f = make_fence(dev, true, true);
+                int fd = get_fence_fd(dev, f);
+                VkFence g = make_fence(dev, false, false);
+                int dupfd = ::dup(fd);
+                EXPECT(import_fence_fd(dev, g, dupfd) == VK_SUCCESS,
+                       "loop import fence fd");
+                vkDestroyFence(dev, f, nullptr);
+                EXPECT(fd_readable(fd),
+                       "exported fd stays valid after source fence destroy");
+                ::close(fd);
+                vkDestroyFence(dev, g, nullptr);
+            }
+            if (pass == 1) after = count_open_fds();
         }
-        int after = count_open_fds();
         EXPECT(before >= 0 && after == before,
                "export/import/destroy loop does not leak file descriptors");
     }
@@ -1224,6 +1293,63 @@ bool test_semaphore_positive() {
         vkDestroyFence(dev, f1, nullptr);
         vkDestroyFence(dev, f2, nullptr);
         vkDestroySemaphore(dev, perm, nullptr);
+    }
+
+    // Two consecutive temporary binary imports keep the last permanent payload
+    // and restore it after the next queue wait.
+    {
+        VkSemaphore perm = make_sem(dev, true);
+        int pfd = get_sem_fd(dev, perm);
+        VK_CHECK(vkResetCommandBuffer(ctx.cb, 0));
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        VK_CHECK(vkEndCommandBuffer(ctx.cb));
+        EXPECT(ctx.submit_cb(VK_NULL_HANDLE, VK_NULL_HANDLE, perm) &&
+                   fd_readable(pfd),
+               "signal permanent binary semaphore before double temp import");
+        int temp_a = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        int temp_b = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        int temp_b_keep = ::dup(temp_b);
+        EXPECT(import_sem_fd(dev, perm, temp_a,
+                             VK_SEMAPHORE_IMPORT_TEMPORARY_BIT) == VK_SUCCESS,
+               "first temporary semaphore import");
+        EXPECT(import_sem_fd(dev, perm, temp_b,
+                             VK_SEMAPHORE_IMPORT_TEMPORARY_BIT) == VK_SUCCESS,
+               "second temporary semaphore import replaces first");
+        write_eventfd(temp_b_keep);
+        VkFence f = make_fence(dev, false, false);
+        EXPECT(ctx.submit_cb(f, perm, VK_NULL_HANDLE),
+               "wait consumes second temporary binary payload");
+        EXPECT(!fd_readable(temp_b_keep) && fd_readable(pfd),
+               "original permanent semaphore payload restored after wait");
+        ::close(temp_b_keep);
+        ::close(pfd);
+        vkDestroyFence(dev, f, nullptr);
+        vkDestroySemaphore(dev, perm, nullptr);
+    }
+
+    // Foreign eventfd with an initial timeline counter value imports into a
+    // timeline semaphore and preserves the value as the shared payload.
+    {
+        int ext = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        int keep = ::dup(ext);
+        EXPECT(write_eventfd_value(ext, 5) == 0,
+               "foreign eventfd initialized to timeline value 5");
+        VkSemaphore tl = make_sem(dev, false, VK_SEMAPHORE_TYPE_TIMELINE, 0);
+        EXPECT(import_sem_fd(dev, tl, ext) == VK_SUCCESS,
+               "import foreign timeline eventfd");
+        EXPECT(sem_counter(dev, tl) == 5,
+               "imported foreign timeline observes initial value 5");
+        VkSemaphoreSignalInfo ssi{};
+        ssi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
+        ssi.semaphore = tl;
+        ssi.value = 9;
+        VK_CHECK(vkSignalSemaphore(dev, &ssi));
+        EXPECT(sem_counter(dev, tl) == 9,
+               "host signal advances foreign timeline payload");
+        ::close(keep);
+        vkDestroySemaphore(dev, tl, nullptr);
     }
 
     // Timeline semaphore OPAQUE_FD value propagation across imported handles.
@@ -1718,6 +1844,50 @@ bool test_negative() {
         ::close(bfd);
         vkDestroySemaphore(dev, tl, nullptr);
         vkDestroySemaphore(dev, t2, nullptr);
+        vkDestroySemaphore(dev, bin, nullptr);
+    }
+
+    // Cross-kind metadata survives destruction of the exporting Vulkan object
+    // while the application-owned OPAQUE_FD remains open; rejected imports do
+    // not consume fd ownership.
+    {
+        VkFence f = make_fence(dev, true, true);
+        int fd = get_fence_fd(dev, f);
+        vkDestroyFence(dev, f, nullptr);
+        EXPECT(fd >= 0 && fd_readable(fd),
+               "exported fence fd valid after source destroy");
+        VkSemaphore s = make_sem(dev, false);
+        VkImportSemaphoreFdInfoKHR si{};
+        si.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
+        si.semaphore = s;
+        si.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+        si.fd = fd;
+        EXPECT_ERROR(vkImportSemaphoreFdKHR(dev, &si),
+                     "fence fd after source destroy rejected by semaphore");
+        EXPECT(fcntl(fd, F_GETFD) >= 0,
+               "rejected cross-kind import preserves fd ownership");
+        VkFence f2 = make_fence(dev, false, false);
+        EXPECT_RESULT(import_fence_fd(dev, f2, fd), VK_SUCCESS,
+                      "surviving fence fd imports into new fence");
+        fd = -1;
+        vkDestroyFence(dev, f2, nullptr);
+        vkDestroySemaphore(dev, s, nullptr);
+
+        VkSemaphore tl = make_sem(dev, true, VK_SEMAPHORE_TYPE_TIMELINE, 0);
+        int tfd = get_sem_fd(dev, tl);
+        vkDestroySemaphore(dev, tl, nullptr);
+        VkSemaphore bin = make_sem(dev, false);
+        si.semaphore = bin;
+        si.fd = tfd;
+        EXPECT_ERROR(vkImportSemaphoreFdKHR(dev, &si),
+                     "timeline fd after source destroy rejected by binary");
+        EXPECT(fcntl(tfd, F_GETFD) >= 0,
+               "rejected timeline-to-binary import preserves fd ownership");
+        VkSemaphore tl2 = make_sem(dev, false, VK_SEMAPHORE_TYPE_TIMELINE, 0);
+        EXPECT_RESULT(import_sem_fd(dev, tl2, tfd), VK_SUCCESS,
+                      "surviving timeline fd imports into new timeline");
+        tfd = -1;
+        vkDestroySemaphore(dev, tl2, nullptr);
         vkDestroySemaphore(dev, bin, nullptr);
     }
 

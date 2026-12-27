@@ -1025,6 +1025,11 @@ struct VkPipeline_T {
     uint32_t local_size[3] = {1, 1, 1};
     // Compiled with DISPATCH_BASE base-group offsets in the kernel.
     bool dispatch_base = false;
+    // VK_EXT_pipeline_protected_access binding restrictions captured at
+    // pipeline creation.  Default pipelines remain usable in both protected
+    // and unprotected command buffers.
+    bool no_protected_access = false;
+    bool protected_access_only = false;
 
     PipelineKind kind = PipelineKind::Compute;
     // Graphics pipelines (both stages are compiled to AISA kernels at
@@ -1905,6 +1910,8 @@ struct VkDevice_T {
     bool external_memory_fd = false;
     // Core Vulkan 1.1 protectedMemory feature enabled at device creation.
     bool protected_memory = false;
+    // VK_EXT_pipeline_protected_access feature enabled at device creation.
+    bool pipeline_protected_access = false;
     // Promoted Vulkan 1.1 device-group availability.
     bool device_group_available = false;
     // VK_KHR_descriptor_update_template is core Vulkan 1.1 (it has no

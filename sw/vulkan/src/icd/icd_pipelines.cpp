@@ -196,22 +196,33 @@ bool validate_vulkan12_shader_features(VkDevice_T* d,
 bool validate_pipeline_create_flags(
     VkDevice_T* d, VkPipelineCreateFlags flags, const char* api,
     VkResult* error, VkPipelineCreateFlags extra_allowed) {
-    const VkPipelineCreateFlags allowed =
+    const VkPipelineCreateFlags protected_access_flags =
+        VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT |
+        VK_PIPELINE_CREATE_PROTECTED_ACCESS_ONLY_BIT_EXT;
+    VkPipelineCreateFlags allowed =
         kPipelineDerivativeFlags | kPipelineCacheControlFlags |
         extra_allowed;
-    if ((flags & ~allowed) != 0) {
-        if ((flags & (VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT |
-                      VK_PIPELINE_CREATE_PROTECTED_ACCESS_ONLY_BIT_EXT)) != 0) {
+    if ((flags & protected_access_flags) != 0) {
+        if (!d->pipeline_protected_access) {
             ICD_ERROR("%s: VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT/"
-                      "PROTECTED_ACCESS_ONLY_BIT_EXT require "
-                      "VK_EXT_pipeline_protected_access, which is not "
-                      "advertised or implemented (core 1.1 pipelines remain "
-                      "usable in both protected and unprotected command "
-                      "buffers)", api);
-        } else {
-            ICD_ERROR("%s: pipeline create flags 0x%x are not supported", api,
-                      static_cast<unsigned>(flags));
+                      "PROTECTED_ACCESS_ONLY_BIT_EXT require the "
+                      "pipelineProtectedAccess feature from "
+                      "VK_EXT_pipeline_protected_access", api);
+            *error = VK_ERROR_FEATURE_NOT_PRESENT;
+            return false;
         }
+        if ((flags & protected_access_flags) == protected_access_flags) {
+            ICD_ERROR("%s: NO_PROTECTED_ACCESS_BIT_EXT and "
+                      "PROTECTED_ACCESS_ONLY_BIT_EXT are mutually exclusive",
+                      api);
+            *error = VK_ERROR_INITIALIZATION_FAILED;
+            return false;
+        }
+        allowed |= protected_access_flags;
+    }
+    if ((flags & ~allowed) != 0) {
+        ICD_ERROR("%s: pipeline create flags 0x%x are not supported", api,
+                  static_cast<unsigned>(flags));
         *error = VK_ERROR_FEATURE_NOT_PRESENT;
         return false;
     }
@@ -602,6 +613,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         p->local_size[2] = cr.local_size[2];
         p->dispatch_base =
             (ci.flags & VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0;
+        p->no_protected_access =
+            (ci.flags & VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT) != 0;
+        p->protected_access_only =
+            (ci.flags & VK_PIPELINE_CREATE_PROTECTED_ACCESS_ONLY_BIT_EXT) != 0;
         apply_pipeline_creation_feedback(feedback, 1);
         if (layout) ++layout->pipeline_refs;
         pPipelines[i] = reinterpret_cast<VkPipeline>(p);
@@ -2784,6 +2799,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->kind = PipelineKind::Graphics;
         p->device = d;
         p->layout = layout;
+        p->no_protected_access =
+            (ci.flags & VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT) != 0;
+        p->protected_access_only =
+            (ci.flags & VK_PIPELINE_CREATE_PROTECTED_ACCESS_ONLY_BIT_EXT) != 0;
         p->render_pass = dynamic_pipeline ? nullptr : rp;
         p->subpass = pipeline_subpass;
         p->dynamic_rendering = dynamic_pipeline;

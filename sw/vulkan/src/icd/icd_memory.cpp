@@ -603,23 +603,10 @@ vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo,
                   static_cast<unsigned>(pCreateInfo->usage));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (protected_buffer) {
-        const VkBufferUsageFlags protected_allowed =
-            VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-            VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
-            VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
-            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-        if ((pCreateInfo->usage & ~protected_allowed) != 0) {
-            ICD_ERROR("vkCreateBuffer: protected buffer usage 0x%x is "
-                      "outside the protected usage set (vertex/index/"
-                      "indirect/conditional buffers cannot be protected)",
-                      static_cast<unsigned>(pCreateInfo->usage));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-    }
+    // Protected-memory access restrictions are enforced at command/resource
+    // use time (protectedResources / protectedNoFault=VK_FALSE rules);
+    // vkCreateBuffer itself accepts every valid VkBufferUsageFlagBits
+    // combination for protected buffers, including vertex/index/indirect.
     if (pCreateInfo->size == 0) {
         ICD_ERROR("vkCreateBuffer: zero-sized buffer");
         return VK_ERROR_INITIALIZATION_FAILED;

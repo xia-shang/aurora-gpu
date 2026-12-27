@@ -4,8 +4,8 @@
 // Verilator RTL SimBackend.  Covers:
 //   * Vulkan 1.1 protectedMemory feature/property/queue-family/memory-type
 //     queries and feature gating (2 features struct forms, command pool,
-//     buffer, image, memory type, protected queue, EXT pipeline-protected-
-//     access rejection);
+//     buffer, image, memory type, protected queue, VK_EXT_pipeline_protected_
+//     access extension/feature advertisement and gating);
 //   * protected queue selection via vkGetDeviceQueue/vkGetDeviceQueue2 and
 //     queue create flags;
 //   * protected allocation lifecycle (memoryTypeBits, host map denial,
@@ -15,9 +15,10 @@
 //     command buffer mixing);
 //   * protected buffer/image usage and command access matrix (copy/fill/
 //     update/query/indirect/descriptor/attachment/copy-readback rules);
-//   * core 1.1 pipeline creation/binding in protected and unprotected command
-//     buffers and loud rejection of VK_EXT_pipeline_protected_access flags/
-//     feature/extension (there is no core VkPipelineProtectedAccessCreateInfo);
+//   * pipeline creation/binding in protected and unprotected command buffers,
+//     including VK_EXT_pipeline_protected_access flags and per-command-buffer
+//     binding restrictions when the feature is enabled (and loud rejection of
+//     those flags while it is disabled);
 //   * real protected compute (vecadd over protected storage buffers) and
 //     protected graphics draw (protected colour attachment + protected
 //     image-to-buffer transfer) with byte output dumped for the RefBackend-
@@ -296,7 +297,7 @@ bool test_feature_queries(VkPhysicalDevice phys) {
     pm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES;
     VkPhysicalDevicePipelineProtectedAccessFeaturesEXT ppa{};
     ppa.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROTECTED_ACCESS_FEATURES_EXT;
-    ppa.pipelineProtectedAccess = VK_TRUE;  // must be overwritten false
+    ppa.pipelineProtectedAccess = VK_FALSE;  // must be overwritten true
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     v11.pNext = &pm;
@@ -308,8 +309,8 @@ bool test_feature_queries(VkPhysicalDevice phys) {
     EXPECT(pm.protectedMemory == VK_TRUE,
            "VkPhysicalDeviceProtectedMemoryFeatures::protectedMemory "
            "advertised");
-    EXPECT(ppa.pipelineProtectedAccess == VK_FALSE,
-           "VK_EXT_pipeline_protected_access feature reported false");
+    EXPECT(ppa.pipelineProtectedAccess == VK_TRUE,
+           "VK_EXT_pipeline_protected_access feature reported true");
 
     VkPhysicalDeviceVulkan11Properties v11p{};
     v11p.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES;
@@ -373,23 +374,25 @@ bool test_feature_queries(VkPhysicalDevice phys) {
     EXPECT(mp.memoryHeaps[mp.memoryTypes[g_protected_type].heapIndex].size > 0,
            "protected memory type has a non-zero heap");
 
-    // Extension surface: no protected-access extension and no swapchain.
+    // Extension surface: protected-access extension advertised; no WSI.
     {
+        bool saw_ppa = false;
         uint32_t n = 0;
         vkEnumerateDeviceExtensionProperties(phys, nullptr, &n, nullptr);
         std::vector<VkExtensionProperties> exts(n);
         if (n) vkEnumerateDeviceExtensionProperties(phys, nullptr, &n,
                                                     exts.data());
         for (const auto& e : exts) {
-            EXPECT(std::strcmp(e.extensionName,
-                               "VK_EXT_pipeline_protected_access") != 0,
-                   "VK_EXT_pipeline_protected_access not advertised");
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_pipeline_protected_access") == 0)
+                saw_ppa = true;
             EXPECT(std::strcmp(e.extensionName, "VK_KHR_swapchain") != 0,
                    "VK_KHR_swapchain not advertised");
             EXPECT(std::strcmp(e.extensionName,
                                "VK_KHR_surface_protected_capabilities") != 0,
                    "VK_KHR_surface_protected_capabilities not advertised");
         }
+        EXPECT(saw_ppa, "VK_EXT_pipeline_protected_access advertised");
     }
     std::printf("protected feature/query: OK\n");
     return true;
@@ -524,19 +527,21 @@ bool test_feature_gating(VkPhysicalDevice phys) {
                                 &dev));
     vkDestroyDevice(dev, nullptr);
 
-    // Pipeline protected access EXT feature/extension unsupported.
-    EXPECT_RESULT(create_device_impl(phys, {0}, true, false, false, true,
-                                     nullptr, &dev),
-                  VK_ERROR_FEATURE_NOT_PRESENT,
-                  "pipelineProtectedAccess feature without extension "
-                  "rejected");
-    if (dev) vkDestroyDevice(dev, nullptr);
-    EXPECT_RESULT(create_device_impl(
-                      phys, {0}, true, false, false, false,
-                      "VK_EXT_pipeline_protected_access", &dev),
-                  VK_ERROR_EXTENSION_NOT_PRESENT,
-                  "VK_EXT_pipeline_protected_access extension rejected");
-    if (dev) vkDestroyDevice(dev, nullptr);
+    // Pipeline protected access EXT feature/extension surface.  The
+    // feature struct may be chained without repeating the extension name
+    // (CTS does this whenever the extension is advertised); flags remain
+    // gated on the feature itself.
+    VK_CHECK(create_device_impl(phys, {0}, true, false, false, false,
+                                nullptr, &dev));
+    vkDestroyDevice(dev, nullptr);
+    VK_CHECK(create_device_impl(
+        phys, {0}, true, false, false, false,
+        "VK_EXT_pipeline_protected_access", &dev));
+    vkDestroyDevice(dev, nullptr);
+    VK_CHECK(create_device_impl(
+        phys, {0}, true, false, false, true,
+        "VK_EXT_pipeline_protected_access", &dev));
+    vkDestroyDevice(dev, nullptr);
     std::printf("protected feature gating: OK\n");
     return true;
 }
@@ -818,25 +823,27 @@ bool test_alloc_and_bind(VkPhysicalDevice phys, VkDevice dev) {
         vkFreeMemory(dev, pmem, nullptr);
         vkFreeMemory(dev, umem, nullptr);
     }
-    // Protected buffer usage restrictions.
+    // Protected buffers accept valid vertex/index/indirect usage bits;
+    // protected command-buffer execution rules still reject indirect ops.
     {
-        VkBufferCreateInfo bad = bi;
-        bad.flags = VK_BUFFER_CREATE_PROTECTED_BIT;
-        bad.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+        VkBufferCreateInfo ok = bi;
+        ok.flags = VK_BUFFER_CREATE_PROTECTED_BIT;
+        for (VkBufferUsageFlags u :
+             {VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+              VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+              VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT}) {
+            ok.usage = u;
+            VkBuffer b = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateBuffer(dev, &ok, nullptr, &b),
+                          VK_SUCCESS,
+                          "protected vertex/index/indirect buffer created");
+            if (b) vkDestroyBuffer(dev, b, nullptr);
+        }
+        ok.usage = static_cast<VkBufferUsageFlags>(0x80000000u);
         VkBuffer b = VK_NULL_HANDLE;
-        EXPECT_RESULT(vkCreateBuffer(dev, &bad, nullptr, &b),
+        EXPECT_RESULT(vkCreateBuffer(dev, &ok, nullptr, &b),
                       VK_ERROR_FEATURE_NOT_PRESENT,
-                      "protected vertex buffer rejected");
-        if (b) vkDestroyBuffer(dev, b, nullptr);
-        bad.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
-        EXPECT_RESULT(vkCreateBuffer(dev, &bad, nullptr, &b),
-                      VK_ERROR_FEATURE_NOT_PRESENT,
-                      "protected index buffer rejected");
-        if (b) vkDestroyBuffer(dev, b, nullptr);
-        bad.usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
-        EXPECT_RESULT(vkCreateBuffer(dev, &bad, nullptr, &b),
-                      VK_ERROR_FEATURE_NOT_PRESENT,
-                      "protected indirect buffer rejected");
+                      "unknown buffer usage bit rejected");
         if (b) vkDestroyBuffer(dev, b, nullptr);
     }
     vkDestroyBuffer(dev, pb, nullptr);
@@ -1867,6 +1874,152 @@ bool test_descriptor_mutation_negative(VkPhysicalDevice phys) {
     return true;
 }
 
+bool test_pipeline_protected_access(VkPhysicalDevice phys) {
+    VkDevice dev = VK_NULL_HANDLE;
+    if (create_device_impl(
+            phys, {0, VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT}, true, false,
+            false, true, "VK_EXT_pipeline_protected_access", &dev) !=
+        VK_SUCCESS) {
+        std::fprintf(stderr, "FAIL: PPA device create\n");
+        ++g_failures;
+        return false;
+    }
+    VkQueue uq = VK_NULL_HANDLE, pq = VK_NULL_HANDLE;
+    VkDeviceQueueInfo2 qi{};
+    qi.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2;
+    qi.queueFamilyIndex = 0;
+    qi.queueIndex = 0;
+    vkGetDeviceQueue2(dev, &qi, &uq);
+    qi.flags = VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT;
+    vkGetDeviceQueue2(dev, &qi, &pq);
+    EXPECT(uq != VK_NULL_HANDLE && pq != VK_NULL_HANDLE,
+           "PPA queues resolved");
+
+    VkCommandPool upool = VK_NULL_HANDLE, ppool = VK_NULL_HANDLE;
+    VkCommandPoolCreateInfo cpci{};
+    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    cpci.queueFamilyIndex = 0;
+    EXPECT_RESULT(vkCreateCommandPool(dev, &cpci, nullptr, &upool),
+                  VK_SUCCESS, "PPA unprotected pool");
+    cpci.flags = VK_COMMAND_POOL_CREATE_PROTECTED_BIT;
+    EXPECT_RESULT(vkCreateCommandPool(dev, &cpci, nullptr, &ppool),
+                  VK_SUCCESS, "PPA protected pool");
+    VkCommandBuffer ucb = VK_NULL_HANDLE, pcb = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo cbai{};
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1;
+    cbai.commandPool = upool;
+    EXPECT_RESULT(vkAllocateCommandBuffers(dev, &cbai, &ucb), VK_SUCCESS,
+                  "PPA unprotected cb");
+    cbai.commandPool = ppool;
+    EXPECT_RESULT(vkAllocateCommandBuffers(dev, &cbai, &pcb), VK_SUCCESS,
+                  "PPA protected cb");
+
+    VkDescriptorSetLayoutBinding binds[3]{};
+    for (uint32_t i = 0; i < 3; ++i) {
+        binds[i].binding = i;
+        binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        binds[i].descriptorCount = 1;
+        binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo dli{};
+    dli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dli.bindingCount = 3;
+    dli.pBindings = binds;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorSetLayout(dev, &dli, nullptr, &dsl));
+    VkPushConstantRange pcr{};
+    pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    pcr.size = 8;
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &dsl;
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &pcr;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(dev, &pli, nullptr, &layout));
+    VkShaderModule cs = load_module(
+        dev, std::string(AURORA_SPV_DIR) + "/vecadd.spv");
+    if (!cs) return false;
+    VkComputePipelineCreateInfo cpi{};
+    cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = cs;
+    cpi.stage.pName = "main";
+    cpi.layout = layout;
+    VkPipeline base = VK_NULL_HANDLE;
+    VkPipeline no_prot = VK_NULL_HANDLE;
+    VkPipeline only_prot = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi,
+                                           nullptr, &base),
+                  VK_SUCCESS, "PPA default pipeline created");
+    cpi.flags = VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT;
+    EXPECT_RESULT(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi,
+                                           nullptr, &no_prot),
+                  VK_SUCCESS, "PPA no-protected pipeline created");
+    cpi.flags = VK_PIPELINE_CREATE_PROTECTED_ACCESS_ONLY_BIT_EXT;
+    EXPECT_RESULT(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi,
+                                           nullptr, &only_prot),
+                  VK_SUCCESS, "PPA protected-only pipeline created");
+    cpi.flags = VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT |
+                VK_PIPELINE_CREATE_PROTECTED_ACCESS_ONLY_BIT_EXT;
+    VkPipeline both = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi,
+                                           nullptr, &both),
+                  VK_ERROR_INITIALIZATION_FAILED,
+                  "PPA mutually exclusive flags rejected");
+
+    auto begin = [&](VkCommandBuffer cb) {
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        vkResetCommandBuffer(cb, 0);
+        return vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS;
+    };
+    EXPECT(begin(ucb), "PPA begin unprotected cb");
+    EXPECT(capture_stderr([&] {
+               vkCmdBindPipeline(ucb, VK_PIPELINE_BIND_POINT_COMPUTE, base);
+           }).empty(),
+           "default pipeline binds in unprotected cb");
+    EXPECT_REJECT(
+        vkCmdBindPipeline(ucb, VK_PIPELINE_BIND_POINT_COMPUTE, only_prot),
+        "protected-access-only pipeline rejected in unprotected cb");
+    EXPECT(capture_stderr([&] {
+               vkCmdBindPipeline(ucb, VK_PIPELINE_BIND_POINT_COMPUTE, no_prot);
+           }).empty(),
+           "no-protected-access pipeline binds in unprotected cb");
+    EXPECT(vkEndCommandBuffer(ucb) == VK_SUCCESS, "PPA end unprotected cb");
+
+    EXPECT(begin(pcb), "PPA begin protected cb");
+    EXPECT(capture_stderr([&] {
+               vkCmdBindPipeline(pcb, VK_PIPELINE_BIND_POINT_COMPUTE, base);
+           }).empty(),
+           "default pipeline binds in protected cb");
+    EXPECT_REJECT(
+        vkCmdBindPipeline(pcb, VK_PIPELINE_BIND_POINT_COMPUTE, no_prot),
+        "no-protected-access pipeline rejected in protected cb");
+    EXPECT(capture_stderr([&] {
+               vkCmdBindPipeline(pcb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                 only_prot);
+           }).empty(),
+           "protected-access-only pipeline binds in protected cb");
+    EXPECT(vkEndCommandBuffer(pcb) == VK_SUCCESS, "PPA end protected cb");
+
+    if (base) vkDestroyPipeline(dev, base, nullptr);
+    if (no_prot) vkDestroyPipeline(dev, no_prot, nullptr);
+    if (only_prot) vkDestroyPipeline(dev, only_prot, nullptr);
+    vkDestroyShaderModule(dev, cs, nullptr);
+    vkDestroyPipelineLayout(dev, layout, nullptr);
+    vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
+    vkDestroyCommandPool(dev, upool, nullptr);
+    vkDestroyCommandPool(dev, ppool, nullptr);
+    vkDestroyDevice(dev, nullptr);
+    std::printf("protected pipeline access: OK\n");
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1893,13 +2046,14 @@ int main() {
         return 1;
     }
 
+    bool ok = true;
     test_feature_queries(phys);
     test_feature_gating(phys);
+    ok = test_pipeline_protected_access(phys) && ok;
 
     MainCtx ctx;
     ctx.sim = sim;
     std::vector<uint8_t> dump;
-    bool ok = true;
     if (test_queue_selection(phys, ctx)) {
         test_alloc_and_bind(phys, ctx.dev);
         test_submission_matrix(ctx);

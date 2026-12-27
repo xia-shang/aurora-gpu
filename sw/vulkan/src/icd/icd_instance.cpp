@@ -1014,10 +1014,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 std::memset(f, 0, sizeof *f);
                 f->sType =
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROTECTED_ACCESS_FEATURES_EXT;
-                // VK_EXT_pipeline_protected_access is not advertised; all
-                // core 1.1 pipelines remain usable in both protected and
-                // unprotected command buffers.
-                f->pipelineProtectedAccess = VK_FALSE;
+                // VK_EXT_pipeline_protected_access is advertised for every
+                // profile; enabling the feature at device creation makes the
+                // per-pipeline protected-access create flags and binding
+                // restrictions active.
+                f->pipelineProtectedAccess =
+                    find_device_extension(
+                        "VK_EXT_pipeline_protected_access") != nullptr
+                        ? VK_TRUE
+                        : VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES: {
