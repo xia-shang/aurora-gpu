@@ -66,6 +66,40 @@ namespace spirv_detail {
             return true;
         }
         if (c.composite) {
+            if (t->kind == Type::Struct) {
+                if (c.words.size() != t->members.size())
+                    return fail(error, "struct constant member count "
+                                       "mismatch");
+                e.struct_value = true;
+                e.uniform = true;
+                std::function<bool(const Emitted&)> flatten =
+                    [&](const Emitted& part) -> bool {
+                    if (part.struct_value || part.array_value ||
+                        part.is_vector() || part.is_matrix()) {
+                        for (const Emitted& c2 : part.comps)
+                            if (!flatten(c2)) return false;
+                        return true;
+                    }
+                    if (part.ty.empty() || part.ty == "ptr" ||
+                        part.is_vector() || part.is_matrix())
+                        return fail(error, "struct constant element type is "
+                                           "not a supported scalar");
+                    e.comps.push_back(part);
+                    e.uniform = e.uniform && part.uniform;
+                    return true;
+                };
+                for (uint32_t word : c.words) {
+                    Emitted ce;
+                    if (!operand(word, &ce, error)) return false;
+                    if (!flatten(ce)) return false;
+                }
+                if (e.comps.empty())
+                    return fail(error, "empty struct constants are not "
+                                       "supported");
+                e.ty = e.comps[0].ty;
+                *out = e;
+                return true;
+            }
             if (t->kind == Type::Vector) {
                 e.ty = llvm_scalar(*type_of(t->elem));
                 for (uint32_t word : c.words) {
@@ -439,6 +473,10 @@ namespace spirv_detail {
                 }
             } else if (sc == StorageWorkgroup) {
                 alloc_slot("wg", "i32", 4);
+                // Workgroup offset 0 is a valid non-null pointer; represent
+                // the null pointer value with the all-ones sentinel.
+                const std::string slot = slots.back();
+                os_ << "  store i32 -1, ptr " << slot << ", align 4\n";
             } else if (sc == StoragePhysicalStorageBuffer) {
                 alloc_slot("addr", "i64", 8);
             } else {
@@ -512,6 +550,9 @@ namespace spirv_detail {
         if (sc == StorageWorkgroup) {
             p->pv_wg_slot = base + "_wg";
             alloc_slot(p->pv_wg_slot, "i32", 4);
+            // Workgroup offset 0 is a valid pointer; initialize the slot to
+            // the null-pointer sentinel rather than zero.
+            emit_line("store i32 -1, ptr " + p->pv_wg_slot + ", align 4");
             return true;
         }
         if (sc == StoragePhysicalStorageBuffer) {
@@ -617,7 +658,8 @@ namespace spirv_detail {
                     std::to_string(align));
         } else {
             for (size_t ci = 0; ci < need; ++ci) {
-                std::string acc = "0";
+                std::string acc =
+                    (p.ptr_storage_class == StorageWorkgroup) ? "-1" : "0";
                 bool any = false;
                 for (size_t k = 0; k < st.leaves.size(); ++k) {
                     if (st.storages[k] != p.ptr_storage_class) continue;
@@ -829,7 +871,9 @@ namespace spirv_detail {
                             std::to_string(sc));
         if (pointer_constant_null(id)) {
             if (sc == StorageWorkgroup) {
-                *wg = "0";
+                // Workgroup shared offset 0 is a valid pointer, so null uses
+                // the all-ones sentinel.
+                *wg = "-1";
             } else {
                 *addr = "0";
                 if (sc == StorageStorageBuffer &&
@@ -1042,7 +1086,8 @@ namespace spirv_detail {
                 else p.space = Ptr::Space::Physical;
                 *space_out = p;
             }
-            *out = "0";
+            if (ct->width == StorageWorkgroup) *out = "4294967295";
+            else *out = "0";
             return true;
         }
         auto pit = ptrs_.find(id);
@@ -1383,7 +1428,10 @@ namespace spirv_detail {
                 return fail(error,
                             "PtrAccessChain element has unknown size");
             uint32_t elem = 0;
-            if (constant_u32(ins.args[3], &elem)) {
+            int64_t signed_elem = 0;
+            if (constant_index_i64(ins.args[3], &signed_elem)) {
+                p.const_offset += signed_elem * static_cast<int64_t>(stride);
+            } else if (constant_u32(ins.args[3], &elem)) {
                 p.const_offset += static_cast<int64_t>(elem) * stride;
             } else {
                 if ((stride % 16) != 0) p.aligned16 = false;
@@ -1456,6 +1504,44 @@ namespace spirv_detail {
                 // immediate offset, so lower the selection to the
                 // @aurora.buffer_array intrinsic (LDC + SETP + predicated
                 // MOV over the bounded array).
+                if (p.descriptor_array_select) {
+                    const char* array_fn = "aurora.buffer_array";
+                    const std::string pa = tmp_expr(
+                        std::string("call ptr @") + array_fn + "(i32 " +
+                        std::to_string(p.descriptor_slot_a) + ", " + idx.ty +
+                        " " + idx.text + ", i32 " +
+                        std::to_string(p.descriptor_count) + ")");
+                    const std::string pb = tmp_expr(
+                        std::string("call ptr @") + array_fn + "(i32 " +
+                        std::to_string(p.descriptor_slot_b) + ", " + idx.ty +
+                        " " + idx.text + ", i32 " +
+                        std::to_string(p.descriptor_count) + ")");
+                    p.llvm = tmp_expr("select i1 " +
+                                      p.descriptor_select_cond + ", ptr " +
+                                      pa + ", ptr " + pb);
+                    if (opts_.robust_buffer_access) {
+                        const std::string ra = tmp_expr(
+                            "call i64 @aurora.buffer_array_range(i32 " +
+                            std::to_string(p.descriptor_slot_a) + ", " +
+                            idx.ty + " " + idx.text + ", i32 " +
+                            std::to_string(p.descriptor_count) + ")");
+                        const std::string rb = tmp_expr(
+                            "call i64 @aurora.buffer_array_range(i32 " +
+                            std::to_string(p.descriptor_slot_b) + ", " +
+                            idx.ty + " " + idx.text + ", i32 " +
+                            std::to_string(p.descriptor_count) + ")");
+                        p.base_llvm = p.llvm;
+                        p.range_llvm = tmp_expr(
+                            "select i1 " + p.descriptor_select_cond +
+                            ", i64 " + ra + ", i64 " + rb);
+                        p.offset_expr = "0";
+                    }
+                    p.descriptor_array = false;
+                    p.descriptor_array_select = false;
+                    p.descriptor_select_cond.clear();
+                    p.cur_type = cur->elem;
+                    continue;
+                }
                 auto sit = buffer_slots_.find(p.var_id);
                 if (sit == buffer_slots_.end())
                     return fail(error,

@@ -1,0 +1,23 @@
+; Positive: fragment-stage StorageBuffer pointer-valued variable and output.
+               OpCapability Shader
+               OpCapability VariablePointersStorageBuffer
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %outColor
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %outColor Location 0
+       %void = OpTypeVoid
+      %float = OpTypeFloat 32
+     %v4f32 = OpTypeVector %float 4
+    %f32_1 = OpConstant %float 1.0
+     %ones = OpConstantComposite %v4f32 %f32_1 %f32_1 %f32_1 %f32_1
+ %ptr_out_v4 = OpTypePointer Output %v4f32
+ %ptr_sb_f32 = OpTypePointer StorageBuffer %float
+ %ptr_fn_ptr = OpTypePointer Function %ptr_sb_f32
+    %void_fn = OpTypeFunction %void
+   %outColor = OpVariable %ptr_out_v4 Output
+       %main = OpFunction %void None %void_fn
+      %entry = OpLabel
+          %p = OpVariable %ptr_fn_ptr Function
+               OpStore %outColor %ones
+               OpReturn
+               OpFunctionEnd

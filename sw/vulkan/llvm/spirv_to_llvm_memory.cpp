@@ -7,6 +7,301 @@ namespace aurora {
 namespace llvm_backend {
 namespace spirv_detail {
 
+    bool Frontend::load_typed_value(const Ptr& p, uint32_t type_id,
+                                    Emitted* out, std::string* error) {
+        const Type* t = type_of(type_id);
+        if (!t) return fail(error, "load has an unknown type");
+        if (t->kind == Type::Struct) {
+            Emitted e;
+            e.struct_value = true;
+            e.uniform = p.space == Ptr::Space::Push ||
+                        p.space == Ptr::Space::InlineUniform;
+            for (uint32_t m = 0; m < t->members.size(); ++m) {
+                const uint32_t mtid = t->members[m];
+                Ptr q = p;
+                q.cur_type = mtid;
+                q.const_offset += static_cast<int64_t>(
+                    struct_member_offset(type_id, m));
+                Emitted ce;
+                if (!load_typed_value(q, mtid, &ce, error)) return false;
+                if (ce.struct_value || ce.array_value || ce.is_vector() ||
+                    ce.is_matrix()) {
+                    for (const Emitted& c2 : ce.comps) {
+                        e.comps.push_back(c2);
+                        e.uniform = e.uniform && c2.uniform;
+                    }
+                } else {
+                    e.comps.push_back(ce);
+                    e.uniform = e.uniform && ce.uniform;
+                }
+            }
+            if (e.comps.empty())
+                return fail(error, "empty struct loads are not supported");
+            e.ty = e.comps[0].ty;
+            *out = e;
+            return true;
+        }
+        if (t->kind == Type::Matrix)
+            return load_matrix(p, type_id, out, error);
+        if (t->kind == Type::Vector) {
+            Emitted v;
+            v.ty = llvm_scalar(*type_of(t->elem));
+            if (!p.scalars.empty()) {
+                for (uint32_t c = 0; c < t->count; ++c) {
+                    Emitted ce;
+                    if (!load_slot(p, p.scalar_element + c, t->elem, &ce,
+                                   error))
+                        return false;
+                    v.comps.push_back(ce);
+                }
+                *out = v;
+                return true;
+            }
+            const uint32_t comp_stride =
+                (p.matrix_row_major && p.matrix_stride != 0)
+                    ? p.matrix_stride
+                    : size_bytes(t->elem);
+            if (comp_stride == 0)
+                return fail(error, "struct vector member has unknown stride");
+            for (uint32_t c = 0; c < t->count; ++c) {
+                Ptr q = p;
+                q.cur_type = t->elem;
+                q.const_offset += static_cast<int64_t>(c) * comp_stride;
+                Emitted ce;
+                if (!load_typed_value(q, t->elem, &ce, error)) return false;
+                v.comps.push_back(ce);
+                v.uniform = v.uniform && ce.uniform;
+            }
+            *out = v;
+            return true;
+        }
+        if (t->kind == Type::Array) {
+            if (t->count == 0)
+                return fail(error, "zero-length array load is unsupported");
+            const uint32_t stride = array_stride(type_id);
+            if (stride == 0)
+                return fail(error, "array element has unknown stride");
+            Emitted a;
+            a.array_value = true;
+            a.array_count = t->count;
+            const Type* st = scalar_of(t);
+            a.ty = st ? promoted_ty(*st) : "";
+            if (a.ty.empty())
+                return fail(error, "array element type is unsupported");
+            for (uint32_t i = 0; i < t->count; ++i) {
+                Ptr q = p;
+                q.cur_type = t->elem;
+                q.const_offset += static_cast<int64_t>(i) * stride;
+                Emitted ce;
+                if (!load_typed_value(q, t->elem, &ce, error)) return false;
+                if (ce.struct_value || ce.array_value || ce.is_vector() ||
+                    ce.is_matrix()) {
+                    for (const Emitted& c2 : ce.comps)
+                        a.comps.push_back(c2);
+                } else {
+                    a.comps.push_back(ce);
+                }
+            }
+            *out = a;
+            return true;
+        }
+        if (t->kind == Type::Pointer)
+            return fail(error,
+                        "loading a pointer value from aggregate memory is not "
+                        "supported");
+        if (!p.scalars.empty()) {
+            Ptr q = p;
+            q.cur_type = type_id;
+            return load_slot(q, p.scalar_element, type_id, out, error);
+        }
+        Ptr q = p;
+        q.cur_type = type_id;
+        return load_scalar(q, type_id, out, error);
+    }
+
+    bool Frontend::store_typed_value(const Ptr& p, uint32_t type_id,
+                                     const Emitted& v, size_t* comp_index,
+                                     std::string* error) {
+        const Type* root = type_of(type_id);
+        if (!root) return fail(error, "store has an unknown type");
+        if (!v.struct_value)
+            return fail(error, "structured store value type mismatch");
+        if (!comp_index)
+            return fail(error, "structured store has no component index");
+        std::function<bool(const Ptr&, uint32_t, size_t*)> store_flat =
+            [&](const Ptr& q, uint32_t tid, size_t* idx) -> bool {
+            const Type* t = type_of(tid);
+            if (!t) return fail(error, "store member has an unknown type");
+            if (t->kind == Type::Struct) {
+                for (uint32_t m = 0; m < t->members.size(); ++m) {
+                    Ptr qm = q;
+                    qm.cur_type = t->members[m];
+                    qm.const_offset += static_cast<int64_t>(
+                        struct_member_offset(tid, m));
+                    if (!store_flat(qm, t->members[m], idx)) return false;
+                }
+                return true;
+            }
+            if (t->kind == Type::Vector) {
+                if (!q.scalars.empty()) {
+                    for (uint32_t c = 0; c < t->count; ++c) {
+                        if (*idx >= v.comps.size())
+                            return fail(error,
+                                        "structured store value is missing "
+                                        "components");
+                        Ptr qc = q;
+                        qc.cur_type = t->elem;
+                        if (!store_slot(qc, q.scalar_element + c, t->elem,
+                                        v.comps[*idx], error))
+                            return false;
+                        ++*idx;
+                    }
+                    return true;
+                }
+                const uint32_t comp_stride =
+                    (q.matrix_row_major && q.matrix_stride != 0)
+                        ? q.matrix_stride
+                        : size_bytes(t->elem);
+                if (comp_stride == 0)
+                    return fail(error,
+                                "structured vector member has unknown stride");
+                for (uint32_t c = 0; c < t->count; ++c) {
+                    if (*idx >= v.comps.size())
+                        return fail(error,
+                                    "structured store value is missing "
+                                    "components");
+                    Ptr qc = q;
+                    qc.cur_type = t->elem;
+                    qc.const_offset += static_cast<int64_t>(c) * comp_stride;
+                    if (!store_scalar(qc, t->elem, v.comps[*idx], error))
+                        return false;
+                    ++*idx;
+                }
+                return true;
+            }
+            if (t->kind == Type::Matrix) {
+                const Type* col = type_of(t->elem);
+                if (!col || col->kind != Type::Vector)
+                    return fail(error, "matrix member has a bad column type");
+                const uint32_t rows = col->count;
+                const uint32_t cols = t->count;
+                const uint32_t stride =
+                    q.matrix_stride ? q.matrix_stride : matrix_stride(tid);
+                const uint32_t elem_size = size_bytes(col->elem);
+                if (stride == 0 || elem_size == 0)
+                    return fail(error,
+                                "matrix member has unknown layout");
+                const bool row_major = q.matrix_row_major;
+                for (uint32_t c = 0; c < cols; ++c) {
+                    for (uint32_t r = 0; r < rows; ++r) {
+                        if (*idx >= v.comps.size())
+                            return fail(error,
+                                        "structured store value is missing "
+                                        "matrix components");
+                        const int64_t off =
+                            row_major
+                                ? static_cast<int64_t>(r) * stride +
+                                      static_cast<int64_t>(c) * elem_size
+                                : static_cast<int64_t>(c) * stride +
+                                      static_cast<int64_t>(r) * elem_size;
+                        Ptr qc = q;
+                        qc.cur_type = col->elem;
+                        qc.const_offset += off;
+                        if (!store_scalar(qc, col->elem, v.comps[*idx],
+                                          error))
+                            return false;
+                        ++*idx;
+                    }
+                }
+                return true;
+            }
+            if (t->kind == Type::Array) {
+                if (t->count == 0)
+                    return fail(error,
+                                "zero-length array store is unsupported");
+                const uint32_t stride = array_stride(tid);
+                if (stride == 0)
+                    return fail(error,
+                                "array member has unknown element stride");
+                for (uint32_t i = 0; i < t->count; ++i) {
+                    Ptr qe = q;
+                    qe.cur_type = t->elem;
+                    qe.const_offset += static_cast<int64_t>(i) * stride;
+                    if (!store_flat(qe, t->elem, idx)) return false;
+                }
+                return true;
+            }
+            if (t->kind == Type::Pointer)
+                return fail(error,
+                            "storing a pointer value into aggregate memory is "
+                            "not supported");
+            if (*idx >= v.comps.size())
+                return fail(error,
+                            "structured store value is missing components");
+            Ptr qs = q;
+            qs.cur_type = tid;
+            if (!q.scalars.empty()) {
+                if (!store_slot(qs, q.scalar_element, tid, v.comps[*idx],
+                                error))
+                    return false;
+            } else if (!store_scalar(qs, tid, v.comps[*idx], error)) {
+                return false;
+            }
+            ++*idx;
+            return true;
+        };
+        return store_flat(p, type_id, comp_index);
+    }
+
+    bool Frontend::copy_memory(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 2)
+            return fail(error, "malformed OpCopyMemory");
+        if (ins.args.size() > 2)
+            return fail(error,
+                        "OpCopyMemory with explicit memory access operands is "
+                        "not supported");
+        const uint32_t target_id = ins.args[0];
+        const uint32_t source_id = ins.args[1];
+        auto tit = ptrs_.find(target_id);
+        if (tit == ptrs_.end())
+            return fail(error, "OpCopyMemory target is not a pointer");
+        auto sit = ptrs_.find(source_id);
+        if (sit == ptrs_.end())
+            return fail(error, "OpCopyMemory source is not a pointer");
+        const Ptr& target = tit->second;
+        const Ptr& source = sit->second;
+        if (target.pointer_var || target.pointer_leaf ||
+            target.pointer_aggregate || source.pointer_var ||
+            source.pointer_leaf || source.pointer_aggregate)
+            return fail(error,
+                        "OpCopyMemory of pointer-valued storage is not "
+                        "supported");
+        const Type* tt = type_of(target.cur_type);
+        const Type* st = type_of(source.cur_type);
+        if (!tt || !st || !types_logically_match(tt, st))
+            return fail(error,
+                        "OpCopyMemory source and target pointee types do not "
+                        "match");
+        if (tt->kind == Type::Pointer)
+            return fail(error,
+                        "OpCopyMemory of pointer values is not supported");
+        uint32_t tmp = 0x7F000000u;
+        while (ptrs_.count(tmp) || values_.count(tmp) ||
+               constants_.count(tmp) || value_type_ids_.count(tmp))
+            ++tmp;
+        Insn li;
+        li.op = OpLoad;
+        li.args = {target.cur_type, tmp, source_id};
+        if (!load(li, error)) return false;
+        Insn si;
+        si.op = OpStore;
+        si.args = {target_id, tmp};
+        const bool ok = store(si, error);
+        values_.erase(tmp);
+        value_type_ids_.erase(tmp);
+        return ok;
+    }
+
     bool Frontend::load(const Insn& ins, std::string* error) {
         if (ins.args.size() < 3) return fail(error, "malformed OpLoad");
         const uint32_t result_type = ins.args[0];
@@ -706,6 +1001,12 @@ namespace spirv_detail {
             values_[result_id] = e;
             return true;
         }
+        if (rt->kind == Type::Struct) {
+            Emitted e;
+            if (!load_typed_value(p, result_type, &e, error)) return false;
+            values_[result_id] = e;
+            return true;
+        }
         if (rt->kind == Type::Vector) {
             Emitted v;
             v.ty = llvm_scalar(*type_of(rt->elem));
@@ -1299,6 +1600,21 @@ namespace spirv_detail {
             emit_line("call void @aurora.coop_copy(i32 " +
                       std::to_string(p.coop_tile) + ", i32 " +
                       std::to_string(v.coop_tile) + ")");
+            return true;
+        }
+        if (v.struct_value) {
+            const Type* vt = type_of(p.cur_type);
+            if (!vt || vt->kind != Type::Struct)
+                return fail(error, "struct value stored to a non-struct");
+            if (!p.scalars.empty())
+                return fail(error,
+                            "storing a whole struct to a Function/Private "
+                            "variable is not supported");
+            size_t idx = 0;
+            if (!store_typed_value(p, p.cur_type, v, &idx, error))
+                return false;
+            if (idx != v.comps.size())
+                return fail(error, "struct store value size mismatch");
             return true;
         }
         if (v.is_matrix()) {

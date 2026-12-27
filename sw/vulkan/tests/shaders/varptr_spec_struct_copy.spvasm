@@ -1,0 +1,75 @@
+; Positive: whole-struct OpLoad/OpStore/OpCopyMemory, struct
+; OpConstantComposite, and StorageBuffer/Workgroup pointer selection.
+               OpCapability Shader
+               OpCapability VariablePointers
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpMemberDecorate %inner 0 Offset 0
+               OpMemberDecorate %inner 1 Offset 4
+               OpMemberDecorate %outer 0 Offset 0
+               OpMemberDecorate %outer 1 Offset 8
+               OpDecorate %arr_outer ArrayStride 16
+               OpDecorate %arr_out ArrayStride 16
+               OpDecorate %In Block
+               OpMemberDecorate %In 0 Offset 0
+               OpDecorate %Out Block
+               OpMemberDecorate %Out 0 Offset 0
+               OpDecorate %in DescriptorSet 0
+               OpDecorate %in Binding 0
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 1
+       %void = OpTypeVoid
+        %int = OpTypeInt 32 1
+       %uint = OpTypeInt 32 0
+       %bool = OpTypeBool
+      %uint_0 = OpConstant %uint 0
+      %uint_2 = OpConstant %uint 2
+      %int_0 = OpConstant %int 0
+      %int_1 = OpConstant %int 1
+      %int_2 = OpConstant %int 2
+      %int_3 = OpConstant %int 3
+      %int_4 = OpConstant %int 4
+       %true = OpConstantTrue %bool
+      %false = OpConstantFalse %bool
+      %inner = OpTypeStruct %int %int
+      %outer = OpTypeStruct %inner %inner
+  %arr_outer = OpTypeArray %outer %int_2
+    %arr_out = OpTypeArray %outer %int_3
+         %In = OpTypeStruct %arr_outer
+        %Out = OpTypeStruct %arr_out
+    %ptr_sb_in = OpTypePointer StorageBuffer %In
+   %ptr_sb_out = OpTypePointer StorageBuffer %Out
+ %ptr_sb_outer = OpTypePointer StorageBuffer %outer
+ %ptr_wg_outer = OpTypePointer Workgroup %outer
+      %wg_arr = OpTypeArray %outer %int_2
+    %ptr_wg_arr = OpTypePointer Workgroup %wg_arr
+         %in = OpVariable %ptr_sb_in StorageBuffer
+        %out = OpVariable %ptr_sb_out StorageBuffer
+         %wg = OpVariable %ptr_wg_arr Workgroup
+     %inner0 = OpConstantComposite %inner %int_1 %int_2
+     %inner1 = OpConstantComposite %inner %int_3 %int_4
+     %outer0 = OpConstantComposite %outer %inner0 %inner0
+     %outer1 = OpConstantComposite %outer %inner1 %inner1
+    %void_fn = OpTypeFunction %void
+       %main = OpFunction %void None %void_fn
+      %entry = OpLabel
+         %in0 = OpAccessChain %ptr_sb_outer %in %int_0 %int_0
+         %in1 = OpAccessChain %ptr_sb_outer %in %int_0 %int_1
+       %sel_s = OpSelect %ptr_sb_outer %true %in0 %in1
+        %out0 = OpAccessChain %ptr_sb_outer %out %int_0 %int_0
+               OpCopyMemory %out0 %sel_s
+        %ld_s = OpLoad %outer %sel_s
+        %out1 = OpAccessChain %ptr_sb_outer %out %int_0 %int_1
+               OpStore %out1 %ld_s
+         %wg0 = OpAccessChain %ptr_wg_outer %wg %int_0
+         %wg1 = OpAccessChain %ptr_wg_outer %wg %int_1
+               OpStore %wg0 %outer0
+               OpStore %wg1 %outer1
+               OpControlBarrier %uint_2 %uint_2 %uint_0
+       %sel_w = OpSelect %ptr_wg_outer %false %wg0 %wg1
+        %ld_w = OpLoad %outer %sel_w
+        %out2 = OpAccessChain %ptr_sb_outer %out %int_0 %int_2
+               OpStore %out2 %ld_w
+               OpReturn
+               OpFunctionEnd

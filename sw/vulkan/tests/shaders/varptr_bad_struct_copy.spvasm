@@ -1,0 +1,34 @@
+; Negative: OpCopyMemory source and target pointee types must match.
+               OpCapability Shader
+               OpCapability VariablePointers
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpMemberDecorate %inner 0 Offset 0
+               OpMemberDecorate %inner 1 Offset 4
+               OpMemberDecorate %outer 0 Offset 0
+               OpMemberDecorate %outer 1 Offset 8
+               OpDecorate %InBlock Block
+               OpMemberDecorate %InBlock 0 Offset 0
+               OpDecorate %OutBlock Block
+               OpMemberDecorate %OutBlock 0 Offset 0
+               OpDecorate %in DescriptorSet 0
+               OpDecorate %in Binding 0
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 1
+       %void = OpTypeVoid
+        %int = OpTypeInt 32 1
+      %inner = OpTypeStruct %int %int
+      %outer = OpTypeStruct %inner %inner
+     %InBlock = OpTypeStruct %inner
+    %OutBlock = OpTypeStruct %outer
+ %ptr_sb_in = OpTypePointer StorageBuffer %InBlock
+%ptr_sb_out = OpTypePointer StorageBuffer %OutBlock
+         %in = OpVariable %ptr_sb_in StorageBuffer
+        %out = OpVariable %ptr_sb_out StorageBuffer
+    %void_fn = OpTypeFunction %void
+       %main = OpFunction %void None %void_fn
+      %entry = OpLabel
+               OpCopyMemory %out %in
+               OpReturn
+               OpFunctionEnd

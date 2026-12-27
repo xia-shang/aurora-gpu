@@ -50,8 +50,18 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
         return out;
     }
     out.opt_path = opt_path;
-    out.opt_passes = kOptPasses;
-    llvm_backend::OptResult opt = llvm_backend::run_opt(fe.ir, kOptPasses);
+    // Pointer-value shaders often have loops guarded by a conditional
+    // preheader or a selection merge that lands on a loop header.  Normalise
+    // natural loops (dedicated preheaders/exits) so the structured divergence
+    // lowering can open/close its mask-stack regions at unambiguous blocks.
+    // Non-variable-pointer shaders keep the exact historical pass pipeline so
+    // checked-in cycle contracts are unchanged.
+    std::string passes = kOptPasses;
+    if (fe.uses_variable_pointers_storage_buffer ||
+        fe.uses_variable_pointers)
+        passes += ",loop-simplify";
+    out.opt_passes = passes;
+    llvm_backend::OptResult opt = llvm_backend::run_opt(fe.ir, passes);
     if (!opt.ok) {
         out.result.error = "LLVM opt: " + opt.error;
         return out;

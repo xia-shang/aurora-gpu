@@ -2150,6 +2150,7 @@ namespace spirv_detail {
             }
             case OpLoad: return load(ins, error);
             case OpStore: return guarded_store(ins, error);
+            case OpCopyMemory: return copy_memory(ins, error);
             case OpAccessChain:
             case OpInBoundsAccessChain: return access_chain(ins, error, false);
             case OpArrayLength: return array_length(ins, error);
@@ -2211,7 +2212,7 @@ namespace spirv_detail {
                                 return false;
                         } else if (crt->width == StorageWorkgroup) {
                             if (!pointer_from_components(ins.args[0], "", "",
-                                                         "", "0", &np, error))
+                                                         "", "-1", &np, error))
                                 return false;
                         } else {
                             if (!pointer_from_components(ins.args[0], "0", "",
@@ -2487,6 +2488,8 @@ namespace spirv_detail {
                 return composite_construct(ins, error);
             case OpCompositeExtract:
                 return composite_extract(ins, error);
+            case OpCompositeInsert:
+                return composite_insert(ins, error);
             case OpVectorShuffle:
                 return vector_shuffle(ins, error);
             case OpVectorExtractDynamic:
@@ -2671,7 +2674,8 @@ namespace spirv_detail {
                         std::vector<std::string> vals(ncomp);
                         if (pointer_constant_null(operand_id)) {
                             for (size_t ci = 0; ci < ncomp; ++ci)
-                                vals[ci] = "0";
+                                vals[ci] =
+                                    (suffixes[ci] == "wg") ? "-1" : "0";
                         } else {
                             auto pit = ptrs_.find(operand_id);
                             if (pit != ptrs_.end()) {

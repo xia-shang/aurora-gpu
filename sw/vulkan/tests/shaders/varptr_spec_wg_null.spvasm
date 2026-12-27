@@ -1,0 +1,96 @@
+; Positive: Workgroup pointer null comparison/select and null-initialized
+; pointer variables (shared offset 0 is a valid non-null pointer).
+               OpCapability Shader
+               OpCapability VariablePointers
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %Out Block
+               OpMemberDecorate %Out 0 Offset 0
+               OpDecorate %arr10 ArrayStride 4
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 0
+       %void = OpTypeVoid
+       %bool = OpTypeBool
+        %int = OpTypeInt 32 0
+      %int_0 = OpConstant %int 0
+      %int_1 = OpConstant %int 1
+      %int_2 = OpConstant %int 2
+      %int_3 = OpConstant %int 3
+      %int_4 = OpConstant %int 4
+      %int_5 = OpConstant %int 5
+      %int_6 = OpConstant %int 6
+      %int_7 = OpConstant %int 7
+      %int_8 = OpConstant %int 8
+      %int_9 = OpConstant %int 9
+     %int_10 = OpConstant %int 10
+      %true = OpConstantTrue %bool
+     %false = OpConstantFalse %bool
+    %wg_struct = OpTypeStruct %int
+%ptr_wg_struct = OpTypePointer Workgroup %wg_struct
+ %ptr_wg_int = OpTypePointer Workgroup %int
+     %wg_var = OpVariable %ptr_wg_struct Workgroup
+%null_wg_struct = OpConstantNull %ptr_wg_struct
+%null_wg_struct2 = OpConstantNull %ptr_wg_struct
+ %null_wg_int = OpConstantNull %ptr_wg_int
+ %null_wg_int2 = OpConstantNull %ptr_wg_int
+%ptr_fn_wg_int = OpTypePointer Function %ptr_wg_int
+%ptr_fn_wg_int2 = OpTypePointer Function %ptr_wg_int
+      %arr10 = OpTypeArray %int %int_10
+        %Out = OpTypeStruct %arr10
+  %ptr_sb_out = OpTypePointer StorageBuffer %Out
+ %ptr_sb_int = OpTypePointer StorageBuffer %int
+        %out = OpVariable %ptr_sb_out StorageBuffer
+    %void_fn = OpTypeFunction %void
+       %main = OpFunction %void None %void_fn
+      %entry = OpLabel
+      %wg_gep = OpAccessChain %ptr_wg_int %wg_var %int_0
+     %eq_var = OpPtrEqual %bool %wg_var %null_wg_struct
+     %ne_var = OpPtrNotEqual %bool %wg_var %null_wg_struct
+     %eq_gep = OpPtrEqual %bool %wg_gep %null_wg_int
+     %ne_gep = OpPtrNotEqual %bool %wg_gep %null_wg_int
+    %eq_null = OpPtrEqual %bool %null_wg_struct %null_wg_struct2
+   %eq_null0 = OpPtrEqual %bool %null_wg_int %null_wg_int2
+         %pv = OpVariable %ptr_fn_wg_int Function %null_wg_int
+     %pv_ld = OpLoad %ptr_wg_int %pv
+ %eq_pv_null = OpPtrEqual %bool %pv_ld %null_wg_int
+        %pv2 = OpVariable %ptr_fn_wg_int2 Function
+               OpStore %pv2 %wg_gep
+    %pv2_ld = OpLoad %ptr_wg_int %pv2
+ %ne_pv2_null = OpPtrNotEqual %bool %pv2_ld %null_wg_int
+        %sel = OpSelect %ptr_wg_int %true %wg_gep %null_wg_int
+  %eq_sel_null = OpPtrNotEqual %bool %sel %null_wg_int
+    %selnull = OpSelect %ptr_wg_int %false %wg_gep %null_wg_int
+ %eq_selnull = OpPtrEqual %bool %selnull %null_wg_int
+     %b0 = OpSelect %int %eq_var %int_1 %int_0
+     %b1 = OpSelect %int %ne_var %int_1 %int_0
+     %b2 = OpSelect %int %eq_gep %int_1 %int_0
+     %b3 = OpSelect %int %ne_gep %int_1 %int_0
+     %b4 = OpSelect %int %eq_null %int_1 %int_0
+     %b5 = OpSelect %int %eq_null0 %int_1 %int_0
+     %b6 = OpSelect %int %eq_pv_null %int_1 %int_0
+     %b7 = OpSelect %int %ne_pv2_null %int_1 %int_0
+     %b8 = OpSelect %int %eq_sel_null %int_1 %int_0
+     %b9 = OpSelect %int %eq_selnull %int_1 %int_0
+        %o0 = OpAccessChain %ptr_sb_int %out %int_0 %int_0
+               OpStore %o0 %b0
+        %o1 = OpAccessChain %ptr_sb_int %out %int_0 %int_1
+               OpStore %o1 %b1
+        %o2 = OpAccessChain %ptr_sb_int %out %int_0 %int_2
+               OpStore %o2 %b2
+        %o3 = OpAccessChain %ptr_sb_int %out %int_0 %int_3
+               OpStore %o3 %b3
+        %o4 = OpAccessChain %ptr_sb_int %out %int_0 %int_4
+               OpStore %o4 %b4
+        %o5 = OpAccessChain %ptr_sb_int %out %int_0 %int_5
+               OpStore %o5 %b5
+        %o6 = OpAccessChain %ptr_sb_int %out %int_0 %int_6
+               OpStore %o6 %b6
+        %o7 = OpAccessChain %ptr_sb_int %out %int_0 %int_7
+               OpStore %o7 %b7
+        %o8 = OpAccessChain %ptr_sb_int %out %int_0 %int_8
+               OpStore %o8 %b8
+        %o9 = OpAccessChain %ptr_sb_int %out %int_0 %int_9
+               OpStore %o9 %b9
+               OpReturn
+               OpFunctionEnd

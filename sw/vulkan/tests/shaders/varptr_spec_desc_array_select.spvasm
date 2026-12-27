@@ -1,0 +1,62 @@
+; Positive: OpSelect between two StorageBuffer descriptor-array variables,
+; followed by a dynamic descriptor index in OpAccessChain.
+               OpCapability Shader
+               OpCapability VariablePointers
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 8 1 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %arr4 ArrayStride 4
+               OpDecorate %arr8 ArrayStride 4
+               OpDecorate %Data Block
+               OpMemberDecorate %Data 0 Offset 0
+               OpDecorate %Out Block
+               OpMemberDecorate %Out 0 Offset 0
+               OpDecorate %in0 DescriptorSet 0
+               OpDecorate %in0 Binding 0
+               OpDecorate %in1 DescriptorSet 0
+               OpDecorate %in1 Binding 1
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 2
+       %void = OpTypeVoid
+        %int = OpTypeInt 32 1
+       %uint = OpTypeInt 32 0
+       %bool = OpTypeBool
+     %v3uint = OpTypeVector %uint 3
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+     %uint_2 = OpConstant %uint 2
+     %uint_4 = OpConstant %uint 4
+     %uint_8 = OpConstant %uint 8
+      %int_0 = OpConstant %int 0
+       %arr4 = OpTypeArray %int %uint_4
+       %arr8 = OpTypeArray %int %uint_8
+       %Data = OpTypeStruct %arr4
+   %arr_Data_2 = OpTypeArray %Data %uint_2
+        %Out = OpTypeStruct %arr8
+  %ptr_in_v3 = OpTypePointer Input %v3uint
+    %ptr_sb_arr = OpTypePointer StorageBuffer %arr_Data_2
+   %ptr_sb_data = OpTypePointer StorageBuffer %Data
+    %ptr_sb_int = OpTypePointer StorageBuffer %int
+   %ptr_sb_out = OpTypePointer StorageBuffer %Out
+        %gid = OpVariable %ptr_in_v3 Input
+        %in0 = OpVariable %ptr_sb_arr StorageBuffer
+        %in1 = OpVariable %ptr_sb_arr StorageBuffer
+        %out = OpVariable %ptr_sb_out StorageBuffer
+    %void_fn = OpTypeFunction %void
+       %main = OpFunction %void None %void_fn
+      %entry = OpLabel
+       %gidv = OpLoad %v3uint %gid
+       %lane = OpCompositeExtract %uint %gidv 0
+       %bit0 = OpBitwiseAnd %uint %lane %uint_1
+       %sel0 = OpIEqual %bool %bit0 %uint_0
+    %sel_arr = OpSelect %ptr_sb_arr %sel0 %in0 %in1
+       %bit1 = OpBitwiseAnd %uint %lane %uint_2
+   %desc_idx = OpShiftRightLogical %uint %bit1 %uint_1
+   %desc_ptr = OpAccessChain %ptr_sb_data %sel_arr %desc_idx
+    %arr_ptr = OpAccessChain %ptr_sb_int %desc_ptr %int_0 %int_0
+        %val = OpLoad %int %arr_ptr
+    %out_gep = OpAccessChain %ptr_sb_int %out %int_0 %lane
+               OpStore %out_gep %val
+               OpReturn
+               OpFunctionEnd

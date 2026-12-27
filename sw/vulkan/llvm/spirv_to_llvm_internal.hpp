@@ -76,6 +76,7 @@ enum SpvOp : uint16_t {
     OpVariable = 59,
     OpLoad = 61,
     OpStore = 62,
+    OpCopyMemory = 63,
     OpAccessChain = 65,
     OpInBoundsAccessChain = 66,
     OpPtrAccessChain = 67,
@@ -103,6 +104,7 @@ enum SpvOp : uint16_t {
     OpVectorShuffle = 79,
     OpCompositeConstruct = 80,
     OpCompositeExtract = 81,
+    OpCompositeInsert = 82,
     OpCopyObject = 83,
     OpTranspose = 84,
     OpConvertFToU = 109,
@@ -646,6 +648,9 @@ struct Emitted {
     // OpTypeArray): `comps` holds the scalar components in element order.
     bool array_value = false;
     uint32_t array_count = 0;
+    // Flattened structure value (OpConstantComposite/OpLoad/OpCopyMemory of
+    // an OpTypeStruct): `comps` holds the scalar components in member order.
+    bool struct_value = false;
     // Two-field aggregate result of OpIAddCarry/OpISubBorrow/OpUMulExtended/
     // OpSMulExtended.  `comps` holds the two field values (each may be a
     // scalar or a scalarised vector); OpCompositeExtract selects a field.
@@ -672,17 +677,21 @@ struct Emitted {
     static constexpr const char* kZeroGrad = "0.000000e+00";
 
     bool is_vector() const {
-        return !comps.empty() && !matrix && !tuple && !array_value;
+        return !comps.empty() && !matrix && !tuple && !array_value &&
+               !struct_value;
     }
     bool is_array() const { return array_value; }
+    bool is_struct() const { return struct_value; }
     bool is_matrix() const { return matrix; }
     uint32_t count() const {
-        if (is_matrix() || array_value)
+        if (is_matrix() || array_value || struct_value)
             return static_cast<uint32_t>(comps.size());
         return is_vector() ? static_cast<uint32_t>(comps.size()) : 1;
     }
     const Emitted& comp(uint32_t i) const {
-        return (is_vector() || is_matrix() || array_value) ? comps[i] : *this;
+        return (is_vector() || is_matrix() || array_value || struct_value)
+                   ? comps[i]
+                   : *this;
     }
 };
 
@@ -800,6 +809,12 @@ struct Ptr {
     // pointers are carried as inttoptr/ptrtoint around a 64-bit address.
     bool descriptor_array = false;
     uint32_t descriptor_count = 1;
+    // OpSelect between two StorageBuffer descriptor-array variables: the
+    // selected descriptor array is resolved at the next descriptor index.
+    bool descriptor_array_select = false;
+    std::string descriptor_select_cond;
+    uint32_t descriptor_slot_a = 0;
+    uint32_t descriptor_slot_b = 0;
     // Dynamic index into a scalarised Function/Private array (`scalars`).
     // dyn_index is an LLVM i32 expression; element i starts at scalar slot
     // i * dyn_stride.
@@ -915,6 +930,13 @@ private:
                            const std::string& label,
                            std::string* error) const;
     uint32_t array_stride(uint32_t type_id) const;
+    // Byte offset of a structure member (member Offset decoration or the
+    // default std430-like layout used by the front-end).
+    uint32_t struct_member_offset(uint32_t struct_type_id,
+                                  uint32_t member) const;
+    // Signed integer constant value of an access-chain / ptr-access-chain
+    // index when the operand is a compile-time constant.
+    bool constant_index_i64(uint32_t id, int64_t* out) const;
     // Matrix shape helpers.  A matrix type's `elem` is its column vector type
     // and `count` is the number of columns.
     uint32_t matrix_rows(uint32_t type_id) const;
@@ -1290,6 +1312,14 @@ private:
 
     bool load_matrix(const Ptr& p, uint32_t type_id, Emitted* out,
                      std::string* error);
+    // Typed aggregate load/store used by whole-struct loads, OpCopyMemory and
+    // flattened struct constants.  Scalar/vector/matrix/array/struct values
+    // are decomposed into scalar components at their memory offsets.
+    bool load_typed_value(const Ptr& p, uint32_t type_id, Emitted* out,
+                          std::string* error);
+    bool store_typed_value(const Ptr& p, uint32_t type_id, const Emitted& v,
+                           size_t* comp_index, std::string* error);
+    bool copy_memory(const Insn& ins, std::string* error);
 
     // ----- PhysicalStorageBuffer (VK_KHR_buffer_device_address) ----------
     // OpConvertUToPtr turns a 64-bit device address into a shader pointer.
@@ -1480,6 +1510,7 @@ private:
     bool composite_construct(const Insn& ins, std::string* error);
 
     bool composite_extract(const Insn& ins, std::string* error);
+    bool composite_insert(const Insn& ins, std::string* error);
 
     // OpVectorShuffle with constant component selectors.  glslang emits this
     // for swizzles such as `.xyz` and for vector construction from mixed

@@ -291,6 +291,120 @@ VkResult create_compute_pipeline_raw(
     return r;
 }
 
+VkResult create_graphics_pipeline_raw(Ctx& ctx, VkRenderPass rp,
+                                      const std::vector<uint8_t>& vs,
+                                      const std::vector<uint8_t>& fs,
+                                      VkPipelineLayout* out_pl,
+                                      VkPipeline* out_pipe) {
+    if (vs.empty() || fs.empty()) return VK_ERROR_INITIALIZATION_FAILED;
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkResult r = vkCreatePipelineLayout(ctx.device, &pli, nullptr, out_pl);
+    if (r != VK_SUCCESS) return r;
+    auto make_module = [&](const std::vector<uint8_t>& spv,
+                           VkShaderModule* out) -> VkResult {
+        VkShaderModuleCreateInfo smi{};
+        smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        smi.codeSize = spv.size();
+        smi.pCode = reinterpret_cast<const uint32_t*>(spv.data());
+        return vkCreateShaderModule(ctx.device, &smi, nullptr, out);
+    };
+    VkShaderModule vmod = VK_NULL_HANDLE, fmod = VK_NULL_HANDLE;
+    r = make_module(vs, &vmod);
+    if (r == VK_SUCCESS) r = make_module(fs, &fmod);
+    if (r == VK_SUCCESS) {
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vmod;
+        stages[0].pName = "main";
+        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = fmod;
+        stages[1].pName = "main";
+        VkPipelineVertexInputStateCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        VkPipelineInputAssemblyStateCreateInfo ia{};
+        ia.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkViewport vp{};
+        vp.width = 1.0f;
+        vp.height = 1.0f;
+        vp.maxDepth = 1.0f;
+        VkRect2D sc{{0, 0}, {1, 1}};
+        VkPipelineViewportStateCreateInfo vps{};
+        vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vps.viewportCount = 1;
+        vps.pViewports = &vp;
+        vps.scissorCount = 1;
+        vps.pScissors = &sc;
+        VkPipelineRasterizationStateCreateInfo rs{};
+        rs.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{};
+        ms.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState att{};
+        att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT |
+                             VK_COLOR_COMPONENT_G_BIT |
+                             VK_COLOR_COMPONENT_B_BIT |
+                             VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendStateCreateInfo cb{};
+        cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cb.attachmentCount = 1;
+        cb.pAttachments = &att;
+        VkGraphicsPipelineCreateInfo gpi{};
+        gpi.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        gpi.stageCount = 2;
+        gpi.pStages = stages;
+        gpi.pVertexInputState = &vi;
+        gpi.pInputAssemblyState = &ia;
+        gpi.pViewportState = &vps;
+        gpi.pRasterizationState = &rs;
+        gpi.pMultisampleState = &ms;
+        gpi.pColorBlendState = &cb;
+        gpi.layout = *out_pl;
+        gpi.renderPass = rp;
+        gpi.subpass = 0;
+        r = vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &gpi,
+                                      nullptr, out_pipe);
+    }
+    if (vmod) vkDestroyShaderModule(ctx.device, vmod, nullptr);
+    if (fmod) vkDestroyShaderModule(ctx.device, fmod, nullptr);
+    return r;
+}
+
+VkRenderPass create_simple_render_pass(Ctx& ctx) {
+    VkAttachmentDescription att{};
+    att.format = VK_FORMAT_R8G8B8A8_UNORM;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &ref;
+    VkRenderPassCreateInfo rpci{};
+    rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpci.attachmentCount = 1;
+    rpci.pAttachments = &att;
+    rpci.subpassCount = 1;
+    rpci.pSubpasses = &sub;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    if (vkCreateRenderPass(ctx.device, &rpci, nullptr, &rp) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    return rp;
+}
+
 bool setup_pipeline(Ctx& ctx, const std::vector<uint8_t>& spv,
                     uint32_t binding_count, PipelineState* s,
                     const std::vector<uint32_t>* binding_counts = nullptr) {
@@ -522,6 +636,61 @@ bool test_features(Ctx& ctx) {
         }
     }
 
+    // Graphics-stage variable pointers are gated by the same feature bits.
+    {
+        const std::vector<uint8_t> vs =
+            read_file(std::string(AURORA_SPV_DIR) +
+                      "/varptr_bad_graphics.spv");
+        const std::vector<uint8_t> fs =
+            read_file(std::string(AURORA_SPV_DIR) +
+                      "/varptr_graphics_frag.spv");
+        EXPECT(!vs.empty() && !fs.empty(),
+               "graphics variable-pointer shaders present");
+        if (!vs.empty() && !fs.empty()) {
+            VkRenderPass rp = create_simple_render_pass(ctx);
+            EXPECT(rp != VK_NULL_HANDLE, "graphics render pass created");
+            if (rp) {
+                VkPipelineLayout pl = VK_NULL_HANDLE;
+                VkPipeline pipe = VK_NULL_HANDLE;
+                VkResult r = create_graphics_pipeline_raw(ctx, rp, vs, fs,
+                                                          &pl, &pipe);
+                EXPECT(r == VK_SUCCESS,
+                       "graphics variable-pointer pipeline accepted when "
+                       "feature enabled");
+                if (pipe) vkDestroyPipeline(ctx.device, pipe, nullptr);
+                if (pl) vkDestroyPipelineLayout(ctx.device, pl, nullptr);
+                vkDestroyRenderPass(ctx.device, rp, nullptr);
+            }
+            Ctx off;
+            off.instance = ctx.instance;
+            off.phys = ctx.phys;
+            off.sim = ctx.sim;
+            if (off.create_device_with(false, false, false, true, true,
+                                       &off.device)) {
+                off.instance = VK_NULL_HANDLE;
+                VkRenderPass off_rp = create_simple_render_pass(off);
+                if (off_rp) {
+                    VkPipelineLayout pl = VK_NULL_HANDLE;
+                    VkPipeline pipe = VK_NULL_HANDLE;
+                    VkResult r = create_graphics_pipeline_raw(
+                        off, off_rp, vs, fs, &pl, &pipe);
+                    EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT,
+                           "graphics variable-pointer pipeline gated by "
+                           "feature");
+                    if (pipe) vkDestroyPipeline(off.device, pipe, nullptr);
+                    if (pl) vkDestroyPipelineLayout(off.device, pl, nullptr);
+                    vkDestroyRenderPass(off.device, off_rp, nullptr);
+                } else {
+                    EXPECT(false, "off-device render pass created");
+                }
+                off.destroy();
+            } else {
+                EXPECT(false, "create device without variable pointers for "
+                              "graphics gating");
+            }
+        }
+    }
+
     // Malformed/unsupported variable-pointer SPIR-V shaders fail loudly at
     // pipeline creation.
     for (const char* name : {"varptr_bad_missing_cap.spv",
@@ -535,7 +704,8 @@ bool test_features(Ctx& ctx) {
                              "varptr_bad_arraylength_varptr.spv",
                              "varptr_bad_workgroup_compare_cap.spv",
                              "varptr_bad_ptr_var_storage.spv",
-                             "varptr_bad_matrix_ptrchain.spv"}) {
+                             "varptr_bad_matrix_ptrchain.spv",
+                             "varptr_bad_struct_copy.spv"}) {
         const std::vector<uint8_t> spv =
             read_file(std::string(AURORA_SPV_DIR) + "/" + name);
         EXPECT(!spv.empty(), (std::string("present: ") + name).c_str());
@@ -1085,6 +1255,207 @@ bool test_spec_agg_ptr(Ctx& ctx) {
     return ok;
 }
 
+bool test_spec_struct_copy(Ctx& ctx) {
+    const std::vector<uint8_t> spv = read_file(
+        std::string(AURORA_SPV_DIR) + "/varptr_spec_struct_copy.spv");
+    EXPECT(!spv.empty(), "varptr_spec_struct_copy.spv present");
+    if (spv.empty()) return false;
+    PipelineState s;
+    Buffer data{}, out{};
+    bool ok = setup_pipeline(ctx, spv, 2, &s) &&
+              make_buffer(ctx, 32, &data) && make_buffer(ctx, 48, &out);
+    if (ok) {
+        const uint32_t vals[8] = {10u, 11u, 12u, 13u, 20u, 21u, 22u, 23u};
+        for (uint32_t i = 0; i < 8; ++i)
+            put_u32(data.mapped, 4 * i, vals[i]);
+        VkDescriptorBufferInfo info[2] = {
+            {data.buffer, 0, VK_WHOLE_SIZE},
+            {out.buffer, 0, VK_WHOLE_SIZE},
+        };
+        bind_storage_buffers(ctx, s.set, {info[0], info[1]});
+        ok = dispatch(ctx, s);
+    }
+    if (ok) {
+        const uint32_t want[12] = {10u, 11u, 12u, 13u, 10u, 11u, 12u, 13u,
+                                   3u,  4u,  3u,  4u};
+        bool match = true;
+        for (uint32_t i = 0; i < 12; ++i)
+            if (get_u32(out.mapped, 4 * i) != want[i]) match = false;
+        EXPECT(match, "VariablePointers struct copy/constants exact");
+        if (match) {
+            const uint8_t* dp = static_cast<const uint8_t*>(data.mapped);
+            const uint8_t* op = static_cast<const uint8_t*>(out.mapped);
+            g_dump.insert(g_dump.end(), dp, dp + 32);
+            g_dump.insert(g_dump.end(), op, op + 48);
+            std::printf("VariablePointers spec struct copy: struct constant/"
+                        "load/store/OpCopyMemory exact%s\n",
+                        ctx.sim ? " (RTL backend)" : "");
+        } else {
+            ok = false;
+        }
+    }
+    destroy_buffer(ctx, &data);
+    destroy_buffer(ctx, &out);
+    destroy_state(ctx, &s);
+    return ok;
+}
+
+bool test_spec_desc_array_select(Ctx& ctx) {
+    const std::vector<uint8_t> spv = read_file(
+        std::string(AURORA_SPV_DIR) +
+        "/varptr_spec_desc_array_select.spv");
+    EXPECT(!spv.empty(), "varptr_spec_desc_array_select.spv present");
+    if (spv.empty()) return false;
+    PipelineState s;
+    Buffer in0[2]{}, in1[2]{}, out{};
+    const std::vector<uint32_t> counts = {2, 2, 1};
+    bool ok = setup_pipeline(ctx, spv, 3, &s, &counts);
+    for (uint32_t i = 0; ok && i < 2; ++i) {
+        ok = make_buffer(ctx, 16, &in0[i]) &&
+             make_buffer(ctx, 16, &in1[i]);
+    }
+    if (ok) ok = make_buffer(ctx, 32, &out);
+    if (ok) {
+        put_u32(in0[0].mapped, 0, 100u);
+        put_u32(in0[1].mapped, 0, 101u);
+        put_u32(in1[0].mapped, 0, 200u);
+        put_u32(in1[1].mapped, 0, 201u);
+        VkDescriptorBufferInfo d0[2] = {
+            {in0[0].buffer, 0, VK_WHOLE_SIZE},
+            {in0[1].buffer, 0, VK_WHOLE_SIZE},
+        };
+        VkDescriptorBufferInfo d1[2] = {
+            {in1[0].buffer, 0, VK_WHOLE_SIZE},
+            {in1[1].buffer, 0, VK_WHOLE_SIZE},
+        };
+        VkDescriptorBufferInfo d2{out.buffer, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet writes[3]{};
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = s.set;
+        writes[0].dstBinding = 0;
+        writes[0].descriptorCount = 2;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[0].pBufferInfo = d0;
+        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[1].dstSet = s.set;
+        writes[1].dstBinding = 1;
+        writes[1].descriptorCount = 2;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[1].pBufferInfo = d1;
+        writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[2].dstSet = s.set;
+        writes[2].dstBinding = 2;
+        writes[2].descriptorCount = 1;
+        writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[2].pBufferInfo = &d2;
+        vkUpdateDescriptorSets(ctx.device, 3, writes, 0, nullptr);
+        ok = dispatch(ctx, s);
+    }
+    if (ok) {
+        const uint32_t want[8] = {100u, 200u, 101u, 201u,
+                                  100u, 200u, 101u, 201u};
+        bool match = true;
+        for (uint32_t i = 0; i < 8; ++i)
+            if (get_u32(out.mapped, 4 * i) != want[i]) match = false;
+        EXPECT(match, "VariablePointers descriptor-array pointer select exact");
+        if (match) {
+            const uint8_t* op = static_cast<const uint8_t*>(out.mapped);
+            g_dump.insert(g_dump.end(), op, op + 32);
+            std::printf("VariablePointers spec descriptor array select: "
+                        "selected descriptor-array pointer exact%s\n",
+                        ctx.sim ? " (RTL backend)" : "");
+        } else {
+            ok = false;
+        }
+    }
+    for (uint32_t i = 0; i < 2; ++i) {
+        destroy_buffer(ctx, &in0[i]);
+        destroy_buffer(ctx, &in1[i]);
+    }
+    destroy_buffer(ctx, &out);
+    destroy_state(ctx, &s);
+    return ok;
+}
+
+bool test_spec_wg_null(Ctx& ctx) {
+    const std::vector<uint8_t> spv = read_file(
+        std::string(AURORA_SPV_DIR) + "/varptr_spec_wg_null.spv");
+    EXPECT(!spv.empty(), "varptr_spec_wg_null.spv present");
+    if (spv.empty()) return false;
+    PipelineState s;
+    Buffer out{};
+    bool ok = setup_pipeline(ctx, spv, 1, &s) && make_buffer(ctx, 40, &out);
+    if (ok) {
+        VkDescriptorBufferInfo info{out.buffer, 0, VK_WHOLE_SIZE};
+        bind_storage_buffers(ctx, s.set, {info});
+        ok = dispatch(ctx, s);
+    }
+    if (ok) {
+        const uint32_t want[10] = {0u, 1u, 0u, 1u, 1u,
+                                   1u, 1u, 1u, 1u, 1u};
+        bool match = true;
+        for (uint32_t i = 0; i < 10; ++i)
+            if (get_u32(out.mapped, 4 * i) != want[i]) match = false;
+        EXPECT(match, "VariablePointers workgroup null compare/select exact");
+        if (match) {
+            const uint8_t* op = static_cast<const uint8_t*>(out.mapped);
+            g_dump.insert(g_dump.end(), op, op + 40);
+            std::printf("VariablePointers spec workgroup null: null "
+                        "comparison/select exact%s\n",
+                        ctx.sim ? " (RTL backend)" : "");
+        } else {
+            ok = false;
+        }
+    }
+    destroy_buffer(ctx, &out);
+    destroy_state(ctx, &s);
+    return ok;
+}
+
+bool test_spec_loop_compare(Ctx& ctx) {
+    const std::vector<uint8_t> spv = read_file(
+        std::string(AURORA_SPV_DIR) + "/varptr_spec_loop_compare.spv");
+    EXPECT(!spv.empty(), "varptr_spec_loop_compare.spv present");
+    if (spv.empty()) return false;
+    PipelineState s;
+    Buffer data{}, out{};
+    bool ok = setup_pipeline(ctx, spv, 2, &s) &&
+              make_buffer(ctx, 64, &data) && make_buffer(ctx, 32, &out);
+    if (ok) {
+        put_u32(data.mapped, 0, 3u);  // loop count n
+        for (uint32_t i = 0; i < 8; ++i)
+            put_u32(data.mapped, 4 + 4 * i, 10u + i);
+        VkDescriptorBufferInfo info[2] = {
+            {data.buffer, 0, VK_WHOLE_SIZE},
+            {out.buffer, 0, VK_WHOLE_SIZE},
+        };
+        bind_storage_buffers(ctx, s.set, {info[0], info[1]});
+        ok = dispatch(ctx, s);
+    }
+    if (ok) {
+        const uint32_t want[6] = {10u, 11u, 12u, 1u, 0u, 1u};
+        bool match = true;
+        for (uint32_t i = 0; i < 6; ++i)
+            if (get_u32(out.mapped, 4 * i) != want[i]) match = false;
+        EXPECT(match, "VariablePointers loop compare/negative ptrchain exact");
+        if (match) {
+            const uint8_t* dp = static_cast<const uint8_t*>(data.mapped);
+            const uint8_t* op = static_cast<const uint8_t*>(out.mapped);
+            g_dump.insert(g_dump.end(), dp, dp + 36);
+            g_dump.insert(g_dump.end(), op, op + 32);
+            std::printf("VariablePointers spec loop compare: ptr phi/"
+                        "preheader/negative ptrchain exact%s\n",
+                        ctx.sim ? " (RTL backend)" : "");
+        } else {
+            ok = false;
+        }
+    }
+    destroy_buffer(ctx, &data);
+    destroy_buffer(ctx, &out);
+    destroy_state(ctx, &s);
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1106,6 +1477,10 @@ int main() {
     ok = test_spec_desc_array(ctx) && ok;
     ok = test_spec_compare(ctx) && ok;
     ok = test_spec_agg_ptr(ctx) && ok;
+    ok = test_spec_struct_copy(ctx) && ok;
+    ok = test_spec_desc_array_select(ctx) && ok;
+    ok = test_spec_wg_null(ctx) && ok;
+    ok = test_spec_loop_compare(ctx) && ok;
 
     if (ok && g_failures == 0) {
         std::printf("VariablePointers negatives: compiler/class/capability "

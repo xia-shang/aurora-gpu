@@ -2586,15 +2586,34 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
-        if (vcr.uses_variable_pointers ||
-            vcr.uses_variable_pointers_storage_buffer ||
-            (has_fragment &&
-             (fcr.uses_variable_pointers ||
-              fcr.uses_variable_pointers_storage_buffer))) {
-            ICD_ERROR("graphics pipeline rejected: variable pointers are "
-                      "implemented for compute pipelines only");
-            overall = VK_ERROR_FEATURE_NOT_PRESENT;
-            continue;
+        {
+            auto check_vp = [&](const aurora::CompileResult& cr,
+                                const char* stage) -> bool {
+                if (cr.uses_variable_pointers && !d->variable_pointers) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: %s stage uses "
+                              "VariablePointers (Workgroup pointer values) "
+                              "but the variablePointers feature is not "
+                              "enabled at device creation",
+                              stage);
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    return false;
+                }
+                if (cr.uses_variable_pointers_storage_buffer &&
+                    !d->variable_pointers_storage_buffer) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: %s stage uses "
+                              "VariablePointersStorageBuffer (StorageBuffer "
+                              "pointer values) but the "
+                              "variablePointersStorageBuffer feature is not "
+                              "enabled at device creation",
+                              stage);
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    return false;
+                }
+                return true;
+            };
+            if (!check_vp(vcr, "vertex") ||
+                (has_fragment && !check_vp(fcr, "fragment")))
+                continue;
         }
         {
             const aurora_icd::Storage16EnabledFeatures enabled =

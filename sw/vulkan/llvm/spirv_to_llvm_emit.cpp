@@ -20,6 +20,12 @@ namespace spirv_detail {
             if (t->count == 0) return 0;
             return t->count * value_scalars(type_of(t->elem));
         }
+        if (t->kind == Type::Struct) {
+            uint32_t total = 0;
+            for (uint32_t m : t->members)
+                total += value_scalars(type_of(m));
+            return total;
+        }
         return t->kind == Type::Void ? 0 : 1;
     }
 
@@ -1279,6 +1285,7 @@ namespace spirv_detail {
             case OpCopyLogical:
             case OpCompositeConstruct:
             case OpCompositeExtract:
+            case OpCompositeInsert:
             case OpVectorShuffle:
             case OpVectorExtractDynamic:
             case OpVectorInsertDynamic:
@@ -1414,7 +1421,10 @@ namespace spirv_detail {
         if (pit != ptrs_.end() && !pit->second.pointer_var &&
             pit->second.space != Ptr::Space::Physical) {
             Ptr& p = pit->second;
-            if (!p.pointer_value_ready) {
+            if (p.space == Ptr::Space::Storage ||
+                p.space == Ptr::Space::Shared) {
+                if (!materialize_pointer_value(id, &p, error)) return false;
+            } else if (!p.pointer_value_ready) {
                 if (!materialize_pointer_value(id, &p, error)) return false;
             }
             auto alias_field = [&](std::string& field, const char* suffix,

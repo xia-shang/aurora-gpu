@@ -1355,6 +1355,55 @@ namespace spirv_detail {
             return size_bytes(t->elem);
         return 0;
     }
+    uint32_t Frontend::struct_member_offset(uint32_t struct_type_id,
+                                            uint32_t member) const {
+        auto dit = decorations_.find(struct_type_id);
+        if (dit != decorations_.end() &&
+            dit->second.member_offsets.count(member))
+            return dit->second.member_offsets.at(member);
+        const Type* t = type_of(struct_type_id);
+        if (!t || t->kind != Type::Struct) return 0;
+        uint32_t off = 0;
+        for (uint32_t m = 0; m < member && m < t->members.size(); ++m) {
+            const uint32_t sz = size_bytes(t->members[m]);
+            const uint32_t align = sz >= 16 || sz == 0 ? 16 : sz;
+            off += sz;
+            off = (off + align - 1) & ~(align - 1);
+        }
+        return off;
+    }
+    bool Frontend::constant_index_i64(uint32_t id, int64_t* out) const {
+        if (!out) return false;
+        auto it = constants_.find(id);
+        if (it == constants_.end() || it->second.words.empty()) return false;
+        const Type* t = type_of(it->second.type);
+        if (!t || t->kind != Type::Int) return false;
+        if (t->width == 32) {
+            const uint32_t bits = it->second.words[0];
+            if (t->is_signed) {
+                int32_t v = 0;
+                std::memcpy(&v, &bits, 4);
+                *out = static_cast<int64_t>(v);
+            } else {
+                *out = static_cast<int64_t>(bits);
+            }
+            return true;
+        }
+        if (t->width == 64) {
+            uint64_t bits = it->second.words[0];
+            if (it->second.words.size() >= 2)
+                bits |= static_cast<uint64_t>(it->second.words[1]) << 32;
+            if (t->is_signed) {
+                int64_t v = 0;
+                std::memcpy(&v, &bits, 8);
+                *out = v;
+            } else {
+                *out = static_cast<int64_t>(bits);
+            }
+            return true;
+        }
+        return false;
+    }
     // Matrix shape helpers.  A matrix type's `elem` is its column vector type
     // and `count` is the number of columns.
     uint32_t Frontend::matrix_rows(uint32_t type_id) const {
@@ -1622,11 +1671,6 @@ namespace spirv_detail {
             return fail(error, std::string(what) +
                                    " pointer to a matrix is not supported");
         if (sc == StorageStorageBuffer || sc == StorageWorkgroup) {
-            if (exec_model_ != ExecutionModelGLCompute)
-                return fail(error,
-                            std::string(what) +
-                                " (variable pointers) is supported only in "
-                                "GLCompute shaders");
             if (type_contains_matrix(t->elem))
                 return fail(error,
                             std::string(what) +
@@ -1675,10 +1719,6 @@ namespace spirv_detail {
                                 " requires OpCapability "
                                 "VariablePointersStorageBuffer or "
                                 "VariablePointers");
-            if (exec_model_ != ExecutionModelGLCompute)
-                return fail(error, std::string(what) +
-                                       " is supported only in GLCompute "
-                                       "shaders");
             uses_vp_sb_ = true;
             uses_logical_pointer_values_ = true;
             return true;
@@ -1688,10 +1728,6 @@ namespace spirv_detail {
                 return fail(error,
                             std::string(what) +
                                 " requires OpCapability VariablePointers");
-            if (exec_model_ != ExecutionModelGLCompute)
-                return fail(error, std::string(what) +
-                                       " is supported only in GLCompute "
-                                       "shaders");
             uses_vp_sb_ = true;
             uses_vp_ = true;
             uses_logical_pointer_values_ = true;
@@ -2078,6 +2114,32 @@ namespace spirv_detail {
                         // pointer value is validated when lowered.
                         const Type* rt = type_of(ins.args[0]);
                         if (rt && rt->kind == Type::Pointer) {
+                            // OpSelect of two descriptor-array StorageBuffer
+                            // variables is lowered specially (the descriptor
+                            // index in the following OpAccessChain selects the
+                            // descriptor slot); it bypasses the generic
+                            // array-of-Block pointer value rejection.
+                            bool descriptor_array_select = false;
+                            if (ins.op == OpSelect && ins.args.size() >= 5 &&
+                                rt->width == StorageStorageBuffer &&
+                                type_is_array_of_block_structure(rt->elem)) {
+                                auto is_desc_var = [&](uint32_t id) {
+                                    auto vit = variables_.find(id);
+                                    if (vit == variables_.end()) return false;
+                                    if (vit->second.storage !=
+                                        StorageStorageBuffer)
+                                        return false;
+                                    const Type* vt =
+                                        type_of(vit->second.type);
+                                    return vt && vt->kind == Type::Pointer &&
+                                           type_is_array_of_block_structure(
+                                               vt->elem);
+                                };
+                                descriptor_array_select =
+                                    is_desc_var(ins.args[3]) &&
+                                    is_desc_var(ins.args[4]);
+                            }
+                            if (descriptor_array_select) continue;
                             const char* what = ins.op == OpPhi
                                                    ? "OpPhi pointer"
                                                    : (ins.op == OpSelect

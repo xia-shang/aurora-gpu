@@ -1,16 +1,31 @@
-; Negative: variable pointers are compute-only; a vertex shader declaring a
-; StorageBuffer pointer value must be rejected loudly.
+; Positive: vertex-stage StorageBuffer pointer-valued variable (Vulkan 1.1
+; variablePointers feature covers graphics stages as well as compute).
                OpCapability Shader
                OpCapability VariablePointersStorageBuffer
                OpMemoryModel Logical GLSL450
-               OpEntryPoint Vertex %main "main"
+               OpEntryPoint Vertex %main "main" %pos
+               OpDecorate %OutBlock Block
+               OpMemberDecorate %OutBlock 0 BuiltIn Position
+               OpMemberDecorate %OutBlock 0 Offset 0
        %void = OpTypeVoid
        %uint = OpTypeInt 32 0
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+    %f32_0 = OpConstant %float 0.0
+    %f32_1 = OpConstant %float 1.0
+      %posc = OpConstantComposite %v4float %f32_0 %f32_0 %f32_0 %f32_1
+     %int_0 = OpConstant %uint 0
+   %OutBlock = OpTypeStruct %v4float
+ %ptr_out_block = OpTypePointer Output %OutBlock
+  %ptr_out_pos = OpTypePointer Output %v4float
    %ptrSB_uint = OpTypePointer StorageBuffer %uint
    %ptrFN_ptrSB = OpTypePointer Function %ptrSB_uint
      %fnvoid = OpTypeFunction %void
+        %pos = OpVariable %ptr_out_block Output
        %main = OpFunction %void None %fnvoid
       %entry = OpLabel
           %p = OpVariable %ptrFN_ptrSB Function
+     %pos_mem = OpAccessChain %ptr_out_pos %pos %int_0
+               OpStore %pos_mem %posc
                OpReturn
                OpFunctionEnd

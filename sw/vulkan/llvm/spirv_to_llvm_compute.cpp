@@ -1688,12 +1688,65 @@ namespace spirv_detail {
         if (!operand(ins.args[2], &c, error)) return false;
         Emitted out;
         if (rt->kind == Type::Pointer) {
-            if (!validate_pointer_value_type(result_type,
-                                             "OpSelect pointer", error))
-                return false;
             if (c.ty != "i1" || c.is_vector())
                 return fail(error,
                             "pointer select condition must be a scalar bool");
+            // Selecting between two StorageBuffer descriptor-array variables
+            // keeps the descriptor-array identity until the descriptor index
+            // in the following OpAccessChain selects a descriptor slot.
+            if (rt->width == StorageStorageBuffer &&
+                type_is_array_of_block_structure(rt->elem)) {
+                auto ait = ptrs_.find(ins.args[3]);
+                auto bit = ptrs_.find(ins.args[4]);
+                if (ait != ptrs_.end() && bit != ptrs_.end() &&
+                    ait->second.descriptor_array &&
+                    bit->second.descriptor_array &&
+                    !ait->second.descriptor_array_select &&
+                    !bit->second.descriptor_array_select &&
+                    ait->second.storage == StorageStorageBuffer &&
+                    bit->second.storage == StorageStorageBuffer &&
+                    ait->second.descriptor_count ==
+                        bit->second.descriptor_count &&
+                    ait->second.var_id != 0 && bit->second.var_id != 0) {
+                    auto as = buffer_slots_.find(ait->second.var_id);
+                    auto bs = buffer_slots_.find(bit->second.var_id);
+                    if (as == buffer_slots_.end() ||
+                        bs == buffer_slots_.end())
+                        return fail(error,
+                                    "descriptor-array pointer select has no "
+                                    "descriptor slot");
+                    if (!has_vp_sb_cap_)
+                        return fail(error,
+                                    "OpSelect pointer uses a StorageBuffer "
+                                    "pointer value but OpCapability "
+                                    "VariablePointersStorageBuffer or "
+                                    "VariablePointers is not declared");
+                    if (as->second != bs->second && !has_vp_cap_)
+                        return fail(error,
+                                    "OpSelect of descriptor-array pointers "
+                                    "from different buffers requires "
+                                    "OpCapability VariablePointers");
+                    uses_vp_sb_ = true;
+                    uses_logical_pointer_values_ = true;
+                    if (as->second != bs->second) uses_vp_ = true;
+                    Ptr np;
+                    np.space = Ptr::Space::Storage;
+                    np.storage = StorageStorageBuffer;
+                    np.cur_type = rt->elem;
+                    np.variable_pointer = true;
+                    np.descriptor_array = true;
+                    np.descriptor_array_select = true;
+                    np.descriptor_count = ait->second.descriptor_count;
+                    np.descriptor_select_cond = c.text;
+                    np.descriptor_slot_a = as->second;
+                    np.descriptor_slot_b = bs->second;
+                    ptrs_[result_id] = np;
+                    return true;
+                }
+            }
+            if (!validate_pointer_value_type(result_type,
+                                             "OpSelect pointer", error))
+                return false;
             std::string a_addr, a_base, a_end, a_wg;
             std::string b_addr, b_base, b_end, b_wg;
             const uint32_t sc = rt->width;
@@ -2405,6 +2458,111 @@ namespace spirv_detail {
         out.uniform = true;
         for (const Emitted& c : out.comps)
             out.uniform = out.uniform && c.uniform;
+        values_[result_id] = out;
+        return true;
+    }
+
+    bool Frontend::composite_insert(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 5)
+            return fail(error, "malformed OpCompositeInsert");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const Type* rt = type_of(result_type);
+        if (!rt) return fail(error, "OpCompositeInsert has an unknown type");
+        Emitted obj, comp;
+        if (!operand(ins.args[2], &obj, error) ||
+            !operand(ins.args[3], &comp, error))
+            return false;
+        std::vector<Emitted> flat_obj;
+        if (obj.struct_value || obj.array_value || obj.is_vector() ||
+            obj.is_matrix()) {
+            flat_obj = obj.comps;
+        } else {
+            flat_obj.push_back(obj);
+        }
+        if (rt->kind == Type::Vector) {
+            if (ins.args.size() != 5)
+                return fail(error,
+                            "vector OpCompositeInsert requires one index");
+            if (!comp.is_vector() || comp.count() != rt->count)
+                return fail(error,
+                            "OpCompositeInsert vector composite width "
+                            "mismatch");
+            const uint32_t idx = ins.args[4];
+            if (idx >= rt->count)
+                return fail(error,
+                            "OpCompositeInsert vector index out of range");
+            if (flat_obj.size() != 1)
+                return fail(error,
+                            "OpCompositeInsert vector element must be scalar");
+            Emitted out = comp;
+            out.comps[idx] = flat_obj[0];
+            out.uniform = comp.uniform && flat_obj[0].uniform;
+            values_[result_id] = out;
+            return true;
+        }
+        if (rt->kind != Type::Matrix && rt->kind != Type::Array &&
+            rt->kind != Type::Struct)
+            return fail(error,
+                        "OpCompositeInsert supports vectors, matrices, "
+                        "arrays and structs");
+        uint32_t offset = 0;
+        uint32_t cur_type_id = result_type;
+        for (size_t k = 4; k < ins.args.size(); ++k) {
+            const Type* ct = type_of(cur_type_id);
+            if (!ct) return fail(error, "OpCompositeInsert has an unknown "
+                                        "composite path type");
+            const uint32_t idx = ins.args[k];
+            if (ct->kind == Type::Struct) {
+                if (idx >= ct->members.size())
+                    return fail(error,
+                                "OpCompositeInsert struct index out of "
+                                "range");
+                for (uint32_t m = 0; m < idx; ++m)
+                    offset += value_scalars(type_of(ct->members[m]));
+                cur_type_id = ct->members[idx];
+            } else if (ct->kind == Type::Array) {
+                if (ct->count != 0 && idx >= ct->count)
+                    return fail(error,
+                                "OpCompositeInsert array index out of range");
+                offset += idx * value_scalars(type_of(ct->elem));
+                cur_type_id = ct->elem;
+            } else if (ct->kind == Type::Matrix) {
+                const uint32_t rows = matrix_rows(cur_type_id);
+                if (idx >= ct->count)
+                    return fail(error,
+                                "OpCompositeInsert matrix index out of "
+                                "range");
+                offset += idx * rows;
+                cur_type_id = ct->elem;
+            } else if (ct->kind == Type::Vector) {
+                if (idx >= ct->count)
+                    return fail(error,
+                                "OpCompositeInsert vector index out of "
+                                "range");
+                offset += idx;
+                cur_type_id = ct->elem;
+            } else {
+                return fail(error,
+                            "OpCompositeInsert descends into a non-composite "
+                            "type");
+            }
+        }
+        if (ins.args.size() == 4)
+            return fail(error,
+                        "OpCompositeInsert requires at least one index");
+        const uint32_t need = value_scalars(type_of(cur_type_id));
+        if (flat_obj.size() != need)
+            return fail(error,
+                        "OpCompositeInsert object scalar count does not match "
+                        "the selected composite element");
+        if (offset + flat_obj.size() > comp.comps.size())
+            return fail(error,
+                        "OpCompositeInsert composite value is too small");
+        Emitted out = comp;
+        for (size_t k = 0; k < flat_obj.size(); ++k)
+            out.comps[offset + k] = flat_obj[k];
+        out.uniform = comp.uniform && obj.uniform;
         values_[result_id] = out;
         return true;
     }

@@ -1,0 +1,75 @@
+; Positive: pointer phi loop with a conditional guard preheader, forward
+; OpPtrAccessChain phi backedge and negative constant ptr-access-chain index
+; with OpPtrEqual/OpPtrNotEqual/OpPtrDiff.
+               OpCapability Shader
+               OpCapability VariablePointers
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %arr8 ArrayStride 4
+               OpDecorate %In Block
+               OpMemberDecorate %In 0 Offset 0
+               OpMemberDecorate %In 1 Offset 4
+               OpDecorate %Out Block
+               OpMemberDecorate %Out 0 Offset 0
+               OpDecorate %in DescriptorSet 0
+               OpDecorate %in Binding 0
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 1
+       %void = OpTypeVoid
+        %int = OpTypeInt 32 1
+       %bool = OpTypeBool
+      %int_n1 = OpConstant %int -1
+      %int_0 = OpConstant %int 0
+      %int_1 = OpConstant %int 1
+      %int_2 = OpConstant %int 2
+      %int_3 = OpConstant %int 3
+      %int_4 = OpConstant %int 4
+      %int_5 = OpConstant %int 5
+      %int_8 = OpConstant %int 8
+       %arr8 = OpTypeArray %int %int_8
+         %In = OpTypeStruct %int %arr8
+        %Out = OpTypeStruct %arr8
+   %ptr_sb_in = OpTypePointer StorageBuffer %In
+  %ptr_sb_out = OpTypePointer StorageBuffer %Out
+  %ptr_sb_int = OpTypePointer StorageBuffer %int
+         %in = OpVariable %ptr_sb_in StorageBuffer
+        %out = OpVariable %ptr_sb_out StorageBuffer
+    %void_fn = OpTypeFunction %void
+       %main = OpFunction %void None %void_fn
+      %entry = OpLabel
+         %n_p = OpAccessChain %ptr_sb_int %in %int_0
+           %n = OpLoad %int %n_p
+        %base = OpAccessChain %ptr_sb_int %in %int_1 %int_0
+     %n_le_0 = OpSLessThanEqual %bool %n %int_0
+               OpSelectionMerge %exit None
+               OpBranchConditional %n_le_0 %exit %loop
+       %loop = OpLabel
+          %i = OpPhi %int %int_0 %entry %inc_i %loop
+        %ptr = OpPhi %ptr_sb_int %base %entry %next_ptr %loop
+        %val = OpLoad %int %ptr
+     %out_gep = OpAccessChain %ptr_sb_int %out %int_0 %i
+               OpStore %out_gep %val
+   %next_ptr = OpPtrAccessChain %ptr_sb_int %ptr %int_1
+      %inc_i = OpIAdd %int %i %int_1
+        %cmp = OpSLessThan %bool %inc_i %n
+               OpLoopMerge %loop_exit %loop None
+               OpBranchConditional %cmp %loop %loop_exit
+  %loop_exit = OpLabel
+               OpBranch %exit
+       %exit = OpLabel
+         %p1 = OpAccessChain %ptr_sb_int %in %int_1 %int_1
+         %p0 = OpPtrAccessChain %ptr_sb_int %p1 %int_n1
+       %diff = OpPtrDiff %int %p1 %p0
+       %out3 = OpAccessChain %ptr_sb_int %out %int_0 %int_3
+               OpStore %out3 %diff
+         %eq = OpPtrEqual %bool %p0 %p1
+         %ne = OpPtrNotEqual %bool %p0 %p1
+     %eq_int = OpSelect %int %eq %int_1 %int_0
+     %ne_int = OpSelect %int %ne %int_1 %int_0
+       %out4 = OpAccessChain %ptr_sb_int %out %int_0 %int_4
+               OpStore %out4 %eq_int
+       %out5 = OpAccessChain %ptr_sb_int %out %int_0 %int_5
+               OpStore %out5 %ne_int
+               OpReturn
+               OpFunctionEnd

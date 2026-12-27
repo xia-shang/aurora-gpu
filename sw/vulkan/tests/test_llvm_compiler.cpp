@@ -9565,6 +9565,10 @@ void test_variable_pointers_llvm() {
         {"varptr_spec_desc_array.spv", true, true, false, true},
         {"varptr_spec_compare.spv", true, true, false, false},
         {"varptr_spec_agg_ptr.spv", true, false, false, true},
+        {"varptr_spec_struct_copy.spv", true, true, true, true},
+        {"varptr_spec_desc_array_select.spv", true, true, false, true},
+        {"varptr_spec_wg_null.spv", true, true, false, false},
+        {"varptr_spec_loop_compare.spv", true, true, false, true},
     };
     for (const Positive& pos : vp_pos) {
         const std::vector<uint8_t> blob = read_file(shader(pos.file));
@@ -9605,6 +9609,31 @@ void test_variable_pointers_llvm() {
         CHECK(wide.spirv_ir.find("inttoptr") == std::string::npos,
               "logical pointer spec kernels do not use BDA inttoptr");
     }
+    // Vulkan 1.1 variablePointers applies to graphics stages too: a vertex
+    // shader with a StorageBuffer pointer-valued variable compiles and records
+    // the StorageBuffer feature requirement (not the compute-only rejection
+    // that predated graphics-stage support).
+    {
+        const std::vector<uint8_t> gfx =
+            read_file(shader("varptr_bad_graphics.spv"));
+        CHECK(!gfx.empty(), "varptr_bad_graphics.spv present");
+        if (!gfx.empty()) {
+            aurora::LlvmCompileResult r =
+                aurora::compile_spirv_llvm(gfx.data(), gfx.size(), robust);
+            CHECK(r.result.ok,
+                  ("graphics-stage variable pointers: " + r.result.error)
+                      .c_str());
+            if (r.result.ok) {
+                CHECK(r.result.uses_variable_pointers_storage_buffer &&
+                          !r.result.uses_variable_pointers,
+                      "graphics variable pointers record StorageBuffer "
+                      "feature requirement");
+                CHECK(r.result.graphics.stage ==
+                          aurora::GraphicsInfo::Vertex,
+                      "graphics variable pointer shader keeps vertex stage");
+            }
+        }
+    }
     const std::vector<uint8_t> bda_ops =
         read_file(shader("bda_ptr_ops.spv"));
     if (!bda_ops.empty()) {
@@ -9630,7 +9659,6 @@ void test_variable_pointers_llvm() {
         {"varptr_bad_storage_class.spv", "unsupported pointer storage class"},
         {"varptr_bad_return.spv",
          "Function-storage pointer value is not supported"},
-        {"varptr_bad_graphics.spv", "supported only in GLCompute shaders"},
         {"varptr_bad_ptr_convert.spv",
          "logical pointer value is not supported"},
         {"varptr_bad_matrix.spv", "containing an OpTypeMatrix"},
@@ -9644,6 +9672,8 @@ void test_variable_pointers_llvm() {
         {"varptr_bad_ptr_var_storage.spv",
          "must use Function or Private storage class"},
         {"varptr_bad_matrix_ptrchain.spv", "pointer to a matrix"},
+        {"varptr_bad_struct_copy.spv",
+         "OpCopyMemory source and target pointee types do not match"},
     };
     for (const Neg& n : negs) {
         const std::vector<uint8_t> blob = read_file(shader(n.file));
