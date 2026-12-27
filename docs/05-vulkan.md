@@ -215,9 +215,9 @@ ray tracing, video, or display engine.
 | `maxComputeSharedMemorySize` | 32768 | `smemBytes` |
 | `maxImageDimension2D` | 4096 | linear images, no tiling |
 | `maxFramebufferWidth/Height` | 4096 | rasterizer target |
-| `maxDrawIndirectCount` | 64 | one bounded loop over the existing direct-draw path |
+| `maxDrawIndirectCount` | 65535 | Vulkan 1.2 minimum; loop over the existing direct-draw path |
 | `maxMultiDrawCount` (`VK_EXT_multi_draw`) | 64 | bounded host-array loop over the existing direct-draw path; `drawCount > 64` and malformed stride/pointer rejected loudly |
-| `maxVertexAttribDivisor` (`VK_EXT_vertex_attribute_divisor`) | 32 | per-instance step rate implemented by the input assembler |
+| `maxVertexAttribDivisor` (`VK_EXT_vertex_attribute_divisor`) | 65535 | Vulkan 1.2 minimum; per-instance step rate implemented by the input assembler |
 | Backend instance limit | 64 instances/draw | one contiguous vertex-output block per instance; reported in the rejection message |
 | Instanced vertex records | 1,048,576 (`instances × paddedVertices`) | contiguous staging bound |
 | `maxDrawIndexedIndexValue` | `0xFFFFFFFF` | UINT16/UINT32 index buffers |
@@ -236,7 +236,8 @@ Implemented `VkPhysicalDeviceFeatures` include
 `fillModeNonSolid`, `largePoints`, `independentBlend`, `dualSrcBlend`,
 `logicOp`, `multiViewport` and `shaderOutputViewportIndex` (each within the bounded host/RTL subset
 documented below; unsupported combinations reject loudly). Vulkan 1.2/1.3
-features include `hostQueryReset`, `privateData`,
+features include `shaderBufferInt64Atomics`/`shaderSharedInt64Atomics`
+(`VK_KHR_shader_atomic_int64`), `hostQueryReset`, `privateData`,
 `pipelineCreationCacheControl`, `separateDepthStencilLayouts`,
 `scalarBlockLayout`, `uniformBufferStandardLayout`,
 `shaderDemoteToHelperInvocation`, `shaderTerminateInvocation`,
@@ -1753,13 +1754,13 @@ argument block after recording and before submission is observed.
 | Draw indirect | `VkDrawIndirectCommand` (`vertexCount`, `instanceCount`, `firstVertex`, `firstInstance`) and the indexed `VkDrawIndexedIndirectCommand` (`indexCount`, `instanceCount`, `firstIndex`, `vertexOffset`, `firstInstance`); indexed draws reuse the same index fetch, primitive-restart and vertex-staging path, and instancing runs through the same direct-draw path (same images as `vkCmdDraw*`) | `instanceCount > 64`, `firstInstance + instanceCount` overflowing 32 bits, or instance staging above 1,048,576 records |
 | Dispatch shape | Bounded 2-D/3-D `vkCmdDispatch(gx,gy,gz)` and indirect dispatch: each grid axis 1..65535, total workgroups 1..2^32-1 (x-fastest order), each block axis 1..128 with product 1..128 threads; direct zero dimensions, over-limit axes, total-count overflow and over-size pipelines are rejected loudly; indirect zero dimensions are a legal no-op | a group count above the advertised `maxComputeWorkGroupCount`, total-count overflow, zero direct count, or a local size above the advertised limits |
 | Indirect count | `vkCmdDraw*IndirectCount` reads a `uint32` count from the count buffer, clamps it to `maxDrawCount`, and executes at most `maxDrawIndirectCount` structures | count-buffer/usage/range errors and `maxDrawCount > maxDrawIndirectCount` |
-| Buffer rules | `VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT`, 4-byte aligned offset, stride multiple of 4 and at least the argument-structure size when more than one structure is read, full range inside the bound buffer | missing usage, unbound buffer, misaligned offset, short stride, out-of-range block, `drawCount > 64` |
+| Buffer rules | `VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT`, 4-byte aligned offset, stride multiple of 4 and at least the argument-structure size when more than one structure is read, full range inside the bound buffer | missing usage, unbound buffer, misaligned offset, short stride, out-of-range block, `drawCount > 65535` |
 | Counts | `drawCount = 0`, `vertexCount/indexCount = 0`, `instanceCount = 0` and a zero dispatch dimension draw/dispatch nothing | — |
-| Instancing | `vkCmdDraw`/`vkCmdDrawIndexed` honour `instanceCount`/`firstInstance`; per-instance `VkVertexInputBindingDivisorDescription{EXT,KHR}` (divisor 1..32) fetches `floor((firstInstance + i) / divisor) * stride`; `gl_InstanceIndex` is exposed to the vertex stage; the RTL assembler iterates instances internally and stamps a global primitive id | divisor 0 on an INSTANCE-rate binding, vertex-rate binding with a non-zero divisor, divisor above 32, a divisor state naming a missing binding, or a per-instance attribute overrunning its stride |
+| Instancing | `vkCmdDraw`/`vkCmdDrawIndexed` honour `instanceCount`/`firstInstance`; per-instance `VkVertexInputBindingDivisorDescription{EXT,KHR}` (divisor 1..65535) fetches `floor((firstInstance + i) / divisor) * stride`; `gl_InstanceIndex` is exposed to the vertex stage; the RTL assembler iterates instances internally and stamps a global primitive id | divisor 0 on an INSTANCE-rate binding, vertex-rate binding with a non-zero divisor, divisor above 65535, a divisor state naming a missing binding, or a per-instance attribute overrunning its stride |
 
-`VkPhysicalDeviceLimits::maxDrawIndirectCount` reports **64** (non-zero, so
-core indirect draw with `drawCount = 1` is valid and multi-draw is covered) and
-`maxDrawIndexedIndexValue` reports `0xFFFFFFFF`.  The indirect paths are
+`VkPhysicalDeviceLimits::maxDrawIndirectCount` reports **65535** (the Vulkan
+1.2 minimum; core indirect draw with `drawCount = 1` and multi-draw remain
+covered) and `maxDrawIndexedIndexValue` reports `0xFFFFFFFF`.  The indirect paths are
 exercised by `indirect_host`, `indirect_compute_host`, the negative rows and
 the RefBackend-vs-RTL `indirect_rtl` row; see
 [`06-verification.md`](06-verification.md).
@@ -1916,6 +1917,29 @@ paths; descriptor indexing and variable pointers are bounded compute subsets;
 full RTL graphics-draw CTS throughput and validation-layer-clean conformance
 remain open. The detailed feature matrix, test commands and measured counts
 are in `docs/06-verification.md` §72-§74.
+
+## 8.101 Vulkan 1.2 core shader/metadata slice
+
+The first Vulkan 1.2 core slice advertises `VK_KHR_driver_properties`
+(Vulkan 1.2 properties are filled, while `conformanceVersion` stays `0.0.0.0`
+because no full conformance claim is made), `VK_KHR_spirv_1_4` (SPIR-V 1.4
+accepted on Vulkan 1.1 when the extension is enabled, with the full version
+table 1.0/1.3/1.5/1.6 selected from the active API profile), and
+`VK_KHR_shader_atomic_int64` (`shaderBufferInt64Atomics` /
+`shaderSharedInt64Atomics` exposed in both the standalone and Vulkan 1.2
+feature structures and gated at pipeline creation). The compiler reports
+64-bit buffer/shared atomic use and Vulkan memory-model declarations as
+pipeline metadata; the Vulkan memory model remains unadvertised and shaders
+requesting it are rejected loudly. `VkPhysicalDeviceVulkan12Properties`
+float-controls and integer-color sample-count fields are populated
+consistently, and `maxDrawIndirectCount`/`maxVertexAttribDivisor` report the
+Vulkan 1.2 minimum `65535` with host positive/negative coverage
+(`spirv13_icd`, `spirv13_frontend`, extension-metadata, `llvm_compiler`,
+`conformance_host`, `indirect_*`, `graphics_pipeline`, plus `atomic64` CTS
+probes). Remaining 1.2 gaps include the full Vulkan memory model, larger
+update-after-bind descriptor limits/remaining descriptor-indexing feature
+bits, layered framebuffer `maxFramebufferLayers=256`, and several optional
+features (`bufferDeviceAddressCaptureReplay`, `shaderOutputLayer`, and the remaining descriptor-indexing/Vulkan memory-model 1.2 feature bits).
 
 ## 9. Conformance roadmap
 0. ICD enumerates; `vkCreateDevice` succeeds; validation layers clean.

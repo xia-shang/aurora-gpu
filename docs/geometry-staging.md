@@ -188,7 +188,7 @@ none are silently clamped:
   relocated simulator image (2 MiB reserved for code/constant bank);
 - draws are bounded by the existing limits: 1..4 colour attachments, RTL
   framebuffer <= 128x128 (the test uses 32x32), <= 64 instances, 1,048,576
-  instanced vertex records, `maxDrawIndirectCount` = 64, and index values
+  instanced vertex records, `maxDrawIndirectCount` = 65535, and index values
   within the bound index buffer/vertex range;
 - geometry/tessellation features: `geometryShader` and `tessellationShader`
   are `VK_FALSE` in `vkGetPhysicalDeviceFeatures`/`Features2`; a graphics

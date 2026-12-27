@@ -82,7 +82,7 @@ semantics. Candidate families:
   `maxComputeWorkGroupCount`;
 - indirect draw cases in `dEQP-VK.draw.*` that use
   `vkCmdDrawIndirect`/`vkCmdDrawIndexedIndirect` and stay at or below
-  `maxDrawIndirectCount = 64` with `instanceCount = 1` (instancing is not
+  `maxDrawIndirectCount = 65535` with `instanceCount = 1` (instancing is not
   advertised);
 - `dEQP-VK.ssbo.*` — storage-buffer read/write cases;
 - `dEQP-VK.descriptor_indexing.*` — the implemented fixed/variable-count
@@ -106,7 +106,7 @@ work as the advertised path. Candidate families:
 
 - `dEQP-VK.draw.*` — primitive assembly, culling, viewport/scissor and
   top-left raster coverage, plus the bounded indirect draw/indexed-draw path
-  (`maxDrawIndirectCount = 64`, `instanceCount = 1`);
+  (`maxDrawIndirectCount = 65535`, `instanceCount = 1`);
 - `dEQP-VK.rasterization.*` — fill rules, interpolation, depth/stencil and
   multisample coverage;
 - `dEQP-VK.fragment_operations.*` — early-Z, depth bounds, stencil ops and
