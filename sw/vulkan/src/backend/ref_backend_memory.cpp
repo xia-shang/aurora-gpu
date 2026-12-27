@@ -21,6 +21,7 @@ Memory::~Memory() {
 }
 
 void Memory::use_image_address_space(uint64_t base, uint64_t limit) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     image_addresses_ = true;
     image_base_ = base;
     image_limit_ = limit;
@@ -29,6 +30,7 @@ void Memory::use_image_address_space(uint64_t base, uint64_t limit) {
 uint64_t Memory::choose_base_for_allocation(void* ptr, size_t bytes,
                                             size_t align,
                                             std::string* error) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (image_addresses_) {
         // First-fit allocation in the flat simulator image address range.
         // Keep device addresses deterministic and inside [base, limit); the
@@ -84,6 +86,7 @@ uint64_t Memory::choose_base_for_allocation(void* ptr, size_t bytes,
 
 uint64_t Memory::allocate(size_t bytes, size_t alignment, std::string* error,
                            bool protected_memory, bool internal) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (bytes == 0) {
         if (error) *error = "zero-sized device allocation";
         return 0;
@@ -113,11 +116,13 @@ uint64_t Memory::allocate(size_t bytes, size_t alignment, std::string* error,
 }
 
 void Memory::mark_protected(uint64_t base, bool protected_memory) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     auto it = regions_.find(base);
     if (it != regions_.end()) it->second.protected_memory = protected_memory;
 }
 
 void Memory::mark_internal(uint64_t base, bool internal) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     auto it = regions_.find(base);
     if (it != regions_.end()) it->second.internal = internal;
 }
@@ -125,6 +130,7 @@ void Memory::mark_internal(uint64_t base, bool internal) {
 bool Memory::check_protected_access(uint64_t addr, size_t bytes, bool write,
                                     bool protected_operation,
                                     std::string* error) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (bytes == 0) return true;
     const uint64_t end = addr + bytes;
     if (end < addr) {
@@ -158,6 +164,7 @@ bool Memory::check_protected_access(uint64_t addr, size_t bytes, bool write,
 
 uint64_t Memory::allocate_shared(size_t bytes, size_t alignment,
                                  std::string* error) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (bytes == 0) {
         if (error) *error = "zero-sized device allocation";
         return 0;
@@ -225,6 +232,7 @@ uint64_t Memory::allocate_shared(size_t bytes, size_t alignment,
 
 uint64_t Memory::allocate_imported(int fd, size_t bytes, size_t alignment,
                                    std::string* error) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (bytes == 0) {
         if (error) *error = "zero-sized device allocation";
         return 0;
@@ -309,6 +317,7 @@ uint64_t Memory::allocate_imported(int fd, size_t bytes, size_t alignment,
 }
 
 int Memory::export_fd(uint64_t base, std::string* error) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     auto it = blocks_.find(base);
     if (it == blocks_.end()) {
         if (error) *error = "export of unknown device address";
@@ -329,11 +338,13 @@ int Memory::export_fd(uint64_t base, std::string* error) {
 }
 
 bool Memory::is_shared(uint64_t base) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     auto it = blocks_.find(base);
     return it != blocks_.end() && it->second.fd >= 0 && it->second.mapped;
 }
 
 bool Memory::release(uint64_t base, std::string* error) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     auto it = blocks_.find(base);
     if (it == blocks_.end()) {
         if (error) *error = "release of unknown device address";
@@ -354,6 +365,7 @@ bool Memory::release(uint64_t base, std::string* error) {
 
 bool Memory::locate(uint64_t addr, size_t bytes, uint8_t** out,
                     std::string* error) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (bytes == 0 || addr + bytes < addr) {
         if (error) *error = "invalid device access range";
         return false;
@@ -378,12 +390,14 @@ bool Memory::locate(uint64_t addr, size_t bytes, uint8_t** out,
 }
 
 bool Memory::contains(uint64_t addr, size_t bytes) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     uint8_t* p = nullptr;
     std::string err;
     return locate(addr, bytes, &p, &err);
 }
 
 bool Memory::read(uint64_t addr, void* dst, size_t bytes, std::string* error) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     uint8_t* p = nullptr;
     if (!locate(addr, bytes, &p, error)) return false;
     std::memcpy(dst, p, bytes);
@@ -392,6 +406,7 @@ bool Memory::read(uint64_t addr, void* dst, size_t bytes, std::string* error) {
 
 bool Memory::write(uint64_t addr, const void* src, size_t bytes,
                    std::string* error) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     uint8_t* p = nullptr;
     if (!locate(addr, bytes, &p, error)) return false;
     std::memcpy(p, src, bytes);
@@ -399,17 +414,20 @@ bool Memory::write(uint64_t addr, const void* src, size_t bytes,
 }
 
 void* Memory::host_pointer(uint64_t addr, size_t bytes, std::string* error) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     uint8_t* p = nullptr;
     if (!locate(addr, bytes, &p, error)) return nullptr;
     return p;
 }
 
 size_t Memory::allocation_size(uint64_t base) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     auto it = regions_.find(base);
     return it == regions_.end() ? 0 : it->second.size;
 }
 
 std::vector<Memory::RegionInfo> Memory::regions() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     // regions_ is keyed by base address, so iteration is already sorted.
     std::vector<RegionInfo> out;
     out.reserve(regions_.size());

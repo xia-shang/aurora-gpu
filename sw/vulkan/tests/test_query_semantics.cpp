@@ -20,12 +20,14 @@
 //     already-available query.
 #include <vulkan/vulkan.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 extern "C" int aurora_icd_live_objects(void);
@@ -558,6 +560,143 @@ bool test_result_alignment_and_partial() {
 }
 
 // ---------------------------------------------------------------------------
+// Query range validation (firstQuery < pool queryCount) and host-side
+// multithreaded query-pool/memory stress.
+// ---------------------------------------------------------------------------
+bool test_query_range_and_thread_safety() {
+    DeviceCtx ctx;
+    if (!ctx.init(VK_API_VERSION_1_3, true, true, true, true, false,
+                      true, true, false))
+        return false;
+    VkQueryPool pool = VK_NULL_HANDLE;
+    if (!make_pool(ctx, VK_QUERY_TYPE_TIMESTAMP, 2, 0, &pool)) return false;
+
+    alignas(8) uint64_t sentinel = 0x1122334455667788ull;
+    VkResult r = vkGetQueryPoolResults(
+        ctx.device, pool, 2, 0, sizeof sentinel, &sentinel, sizeof sentinel,
+        VK_QUERY_RESULT_64_BIT);
+    EXPECT(r == VK_ERROR_INITIALIZATION_FAILED,
+           "get rejects firstQuery equal to pool queryCount even for zero "
+           "queries");
+    EXPECT(sentinel == 0x1122334455667788ull,
+           "rejected zero-query get leaves pData untouched");
+    r = vkGetQueryPoolResults(ctx.device, pool, 0, 0, sizeof sentinel,
+                              &sentinel, sizeof sentinel,
+                              VK_QUERY_RESULT_64_BIT);
+    EXPECT(r == VK_SUCCESS,
+           "zero-query get with valid firstQuery returns VK_SUCCESS");
+
+    if (!begin_cb(ctx)) return false;
+    vkCmdResetQueryPool(ctx.cb, pool, 0, 2);
+    vkCmdWriteTimestamp(ctx.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pool, 0);
+    if (!submit_cb(ctx)) return false;
+    uint64_t v0 = 0;
+    uint32_t a0 = 0;
+    read_result(ctx, pool, 0, &v0, &a0);
+    EXPECT(a0 != 0 && v0 != 0, "timestamp seed for range validation");
+
+    // Invalid host/command reset ranges must leave the available query
+    // untouched (firstQuery must be strictly less than the pool count).
+    vkResetQueryPool(ctx.device, pool, 2, 0);
+    read_result(ctx, pool, 0, &v0, &a0);
+    EXPECT(a0 != 0 && v0 != 0,
+           "host reset with firstQuery == pool queryCount is rejected");
+    if (!begin_cb(ctx)) return false;
+    vkCmdResetQueryPool(ctx.cb, pool, 2, 0);
+    if (!submit_cb(ctx)) return false;
+    read_result(ctx, pool, 0, &v0, &a0);
+    EXPECT(a0 != 0 && v0 != 0,
+           "command reset with firstQuery == pool queryCount is rejected");
+
+    // Invalid zero-count copy range is rejected without touching the buffer.
+    HostBuffer dst;
+    if (!make_buffer(ctx, 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &dst))
+        return false;
+    std::memset(dst.mapped, 0x5A, 16);
+    if (!begin_cb(ctx)) return false;
+    vkCmdCopyQueryPoolResults(ctx.cb, pool, 2, 0, dst.buffer, 0, 0,
+                              VK_QUERY_RESULT_64_BIT);
+    if (!submit_cb(ctx)) return false;
+    bool unchanged = true;
+    for (int i = 0; i < 16; ++i)
+        unchanged =
+            unchanged && static_cast<uint8_t*>(dst.mapped)[i] == 0x5A;
+    EXPECT(unchanged,
+           "copy with firstQuery == pool queryCount is rejected and leaves "
+           "the destination untouched");
+    destroy_buffer(ctx, &dst);
+
+    // Host-side concurrent query-pool creation/reset/result read/destruction
+    // and device-memory allocate/map/free stress the shared device-memory
+    // registry (Vulkan object creation and host memory APIs are thread-safe
+    // when operating on distinct objects).
+    constexpr int kThreads = 8;
+    constexpr int kIterations = 32;
+    std::atomic<int> errors{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&]() {
+            for (int i = 0; i < kIterations; ++i) {
+                VkQueryPoolCreateInfo qci{};
+                qci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+                qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                qci.queryCount = 4;
+                VkQueryPool q = VK_NULL_HANDLE;
+                if (vkCreateQueryPool(ctx.device, &qci, nullptr, &q) !=
+                        VK_SUCCESS ||
+                    q == VK_NULL_HANDLE) {
+                    ++errors;
+                    continue;
+                }
+                vkResetQueryPool(ctx.device, q, 0, 4);
+                struct Pair {
+                    uint64_t value;
+                    uint64_t available;
+                } pair{7, 99};
+                const VkResult pr = vkGetQueryPoolResults(
+                    ctx.device, q, 0, 1, sizeof pair, &pair, sizeof pair,
+                    VK_QUERY_RESULT_64_BIT |
+                        VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+                if (pr != VK_NOT_READY || pair.available != 0)
+                    ++errors;
+                vkDestroyQueryPool(ctx.device, q, nullptr);
+
+                VkMemoryAllocateInfo mai{};
+                mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                mai.allocationSize = 64;
+                mai.memoryTypeIndex = 0;
+                VkDeviceMemory mem = VK_NULL_HANDLE;
+                if (vkAllocateMemory(ctx.device, &mai, nullptr, &mem) !=
+                        VK_SUCCESS ||
+                    mem == VK_NULL_HANDLE) {
+                    ++errors;
+                    continue;
+                }
+                void* mapped = nullptr;
+                if (vkMapMemory(ctx.device, mem, 0, 64, 0, &mapped) !=
+                        VK_SUCCESS ||
+                    !mapped) {
+                    ++errors;
+                } else {
+                    std::memset(mapped, 0x3C, 64);
+                    vkUnmapMemory(ctx.device, mem);
+                }
+                vkFreeMemory(ctx.device, mem, nullptr);
+            }
+        });
+    }
+    for (std::thread& t : threads) t.join();
+    EXPECT(errors.load() == 0,
+           "concurrent host query-pool and device-memory operations report no "
+           "failures");
+
+    vkDestroyQueryPool(ctx.device, pool, nullptr);
+    ctx.destroy();
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Multiview render-pass query ranges (also the RTL differential smoke case)
 // ---------------------------------------------------------------------------
 struct ArrayImage {
@@ -835,6 +974,7 @@ int main(int argc, char** argv) {
     ok = ok && test_precise_and_begin_availability();
     ok = ok && test_timestamp_semantics();
     ok = ok && test_result_alignment_and_partial();
+    ok = ok && test_query_range_and_thread_safety();
     ok = ok && test_multiview_ranges();
     write_dump();
     EXPECT(aurora_icd_live_objects() == 0, "all ICD objects released");

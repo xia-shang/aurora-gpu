@@ -2445,8 +2445,19 @@ bool test_pipelines(Ctx& ctx) {
                           "non-finite depth bias slope factor rejected");
         rs2 = rs;
         rs2.lineWidth = 9.0f;
+        {
+            VkPipeline width_pipe = VK_NULL_HANDLE;
+            VkResult rr = vkCreateGraphicsPipelines(
+                ctx.device, VK_NULL_HANDLE, 1, &c, nullptr, &width_pipe);
+            EXPECT(rr == VK_SUCCESS && width_pipe != VK_NULL_HANDLE,
+                   "finite lineWidth above range clamps to 8.0");
+            if (width_pipe)
+                vkDestroyPipeline(ctx.device, width_pipe, nullptr);
+        }
+        rs2 = rs;
+        rs2.lineWidth = std::nanf("");
         expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
-                          "lineWidth above range rejected");
+                          "non-finite lineWidth rejected");
         c = gpi;
         VkPipelineInputAssemblyStateCreateInfo ias2 = ias;
         ias2.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;

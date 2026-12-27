@@ -1386,31 +1386,34 @@ bool test_primitives(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
                ctx, rp, &bad, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, true, true) &&
                bad == VK_NULL_HANDLE,
            "primitive restart on a line list fails loudly");
-    EXPECT(!create_graphics_pipeline(
-               ctx, rp, &bad, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false, true,
+    EXPECT(create_graphics_pipeline(
+               ctx, rp, &bad, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false, false,
                false, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED,
                VK_CULL_MODE_NONE, VK_SAMPLE_COUNT_1_BIT, 0.0f) &&
-               bad == VK_NULL_HANDLE,
-           "lineWidth 0 fails loudly");
-    EXPECT(!create_graphics_pipeline(
-               ctx, rp, &bad, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false, true,
+               bad != VK_NULL_HANDLE,
+           "lineWidth 0 clamps to the nearest supported width (1.0)");
+    if (bad) vkDestroyPipeline(ctx.device, bad, nullptr);
+    EXPECT(create_graphics_pipeline(
+               ctx, rp, &bad, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false, false,
                false, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED,
                VK_CULL_MODE_NONE, VK_SAMPLE_COUNT_1_BIT, -1.0f) &&
-               bad == VK_NULL_HANDLE,
-           "negative lineWidth fails loudly");
+               bad != VK_NULL_HANDLE,
+           "negative lineWidth clamps to the nearest supported width (1.0)");
+    if (bad) vkDestroyPipeline(ctx.device, bad, nullptr);
     EXPECT(!create_graphics_pipeline(
                ctx, rp, &bad, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false, true,
                false, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED,
                VK_CULL_MODE_NONE, VK_SAMPLE_COUNT_1_BIT,
                std::numeric_limits<float>::quiet_NaN()) &&
                bad == VK_NULL_HANDLE,
-           "NaN lineWidth fails loudly");
-    EXPECT(!create_graphics_pipeline(
-               ctx, rp, &bad, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false, true,
+           "non-finite lineWidth fails loudly");
+    EXPECT(create_graphics_pipeline(
+               ctx, rp, &bad, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false, false,
                false, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED,
                VK_CULL_MODE_NONE, VK_SAMPLE_COUNT_1_BIT, 8.5f) &&
-               bad == VK_NULL_HANDLE,
-           "lineWidth over the advertised maximum fails loudly");
+               bad != VK_NULL_HANDLE,
+           "lineWidth above the advertised maximum clamps to 8.0");
+    if (bad) vkDestroyPipeline(ctx.device, bad, nullptr);
 
     if (!run_commands(ctx)) return false;
     VkClearValue clear{};
@@ -1497,7 +1500,9 @@ bool test_wide_lines(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
                props.limits.pointSizeRange[1] == 1.0f,
            "pointSizeRange stays [1, 1] for the compiler subset");
 
-    // Loud negative matrix.
+    // Nearest-supported-width matrix: finite out-of-range values clamp to
+    // the advertised [1, 8] range; non-finite values reject; MSAA wide lines
+    // remain outside the bounded implementation subset.
     auto expect_reject = [&](const char* what, float width,
                              VkPrimitiveTopology topo,
                              VkSampleCountFlagBits samples) {
@@ -1509,19 +1514,26 @@ bool test_wide_lines(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
         EXPECT(!made && bad == VK_NULL_HANDLE, what);
         if (bad) vkDestroyPipeline(ctx.device, bad, nullptr);
     };
-    expect_reject("lineWidth 0 is rejected",
-                 0.0f, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
-                 VK_SAMPLE_COUNT_1_BIT);
-    expect_reject("negative lineWidth is rejected",
-                 -1.0f, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
-                 VK_SAMPLE_COUNT_1_BIT);
+    auto expect_clamped = [&](const char* what, float width) {
+        VkPipeline clamped = VK_NULL_HANDLE;
+        const bool made = create_graphics_pipeline(
+            ctx, rp, &clamped, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false, false,
+            false, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED,
+            VK_CULL_MODE_NONE, VK_SAMPLE_COUNT_1_BIT, width);
+        EXPECT(made && clamped != VK_NULL_HANDLE, what);
+        if (clamped) vkDestroyPipeline(ctx.device, clamped, nullptr);
+    };
+    expect_clamped("lineWidth 0 clamps to nearest supported width (1.0)",
+                   0.0f);
+    expect_clamped("negative lineWidth clamps to nearest supported width",
+                   -1.0f);
     expect_reject("NaN lineWidth is rejected",
-                 std::numeric_limits<float>::quiet_NaN(),
-                 VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
-                 VK_SAMPLE_COUNT_1_BIT);
-    expect_reject("lineWidth above 8 is rejected",
-                 8.5f, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
-                 VK_SAMPLE_COUNT_1_BIT);
+                  std::numeric_limits<float>::quiet_NaN(),
+                  VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+                  VK_SAMPLE_COUNT_1_BIT);
+    expect_clamped("lineWidth above 8 clamps to nearest supported width "
+                   "(8.0)",
+                   8.5f);
     expect_reject("4x MSAA wide lines are rejected",
                  2.0f, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
                  VK_SAMPLE_COUNT_4_BIT);
@@ -9216,7 +9228,7 @@ bool test_state_breadth(GfxContext& ctx) {
     vkCmdSetViewport(ctx.cb, 0, 1, &bad_vp);
     VkRect2D bad_sc{{0, 0}, {0, 0}};
     vkCmdSetScissor(ctx.cb, 0, 1, &bad_sc);
-    vkCmdSetLineWidth(ctx.cb, 9.0f);
+    vkCmdSetLineWidth(ctx.cb, std::numeric_limits<float>::quiet_NaN());
     vkCmdSetCullMode(ctx.cb, static_cast<VkCullModeFlags>(0x10));
     vkCmdSetFrontFace(ctx.cb, static_cast<VkFrontFace>(7));
     vkCmdSetDepthCompareOp(ctx.cb, static_cast<VkCompareOp>(99));

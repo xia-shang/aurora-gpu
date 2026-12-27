@@ -1386,8 +1386,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
         }
         const uint32_t first = qc.query_index;
         const uint32_t count = qc.query_count;
-        if (first > q->count || count > q->count - first) {
-            *error = "vkCmdResetQueryPool: range is outside the pool";
+        if (!aurora::query::range_in_pool(first, count, q->count)) {
+            *error = "vkCmdResetQueryPool: range is outside the pool "
+                     "(firstQuery must be less than the pool queryCount)";
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         std::string err;
@@ -1419,10 +1420,11 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                      "bound to device memory";
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if (qc.query_index > q->count ||
-            qc.query_count > q->count - qc.query_index) {
+        if (!aurora::query::range_in_pool(qc.query_index, qc.query_count,
+                                          q->count)) {
             *error = "vkCmdCopyQueryPoolResults: range is outside the query "
-                     "pool";
+                     "pool (firstQuery must be less than the pool "
+                     "queryCount)";
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         for (const QuerySlotState& slot : qstate.slots) {

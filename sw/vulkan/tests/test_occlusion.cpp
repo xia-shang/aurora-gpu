@@ -308,7 +308,7 @@ bool create_vertex_buffer(GfxContext& ctx, VkBuffer* vb,
 bool create_pipeline(GfxContext& ctx, VkRenderPass rp, uint32_t samples,
                      const std::string& frag_path, bool depth_test,
                      bool depth_write, VkCompareOp compare,
-                     VkPipeline* out) {
+                     VkPipeline* out, uint32_t color_attachments = 1) {
     VkShaderModule vs =
         make_module(ctx, std::string(AURORA_SPV_DIR) + "/depth_tri.vert.spv");
     VkShaderModule fs =
@@ -373,8 +373,8 @@ bool create_pipeline(GfxContext& ctx, VkRenderPass rp, uint32_t samples,
                          VK_COLOR_COMPONENT_A_BIT;
     VkPipelineColorBlendStateCreateInfo cbs{};
     cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    cbs.attachmentCount = 1;
-    cbs.pAttachments = &cba;
+    cbs.attachmentCount = color_attachments;
+    cbs.pAttachments = color_attachments ? &cba : nullptr;
     VkGraphicsPipelineCreateInfo gp{};
     gp.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     gp.stageCount = 2;
@@ -804,9 +804,91 @@ bool test_occlusion_msaa(GfxContext& ctx, uint32_t samples) {
     return true;
 }
 
+bool create_no_attachment_pass(GfxContext& ctx, VkRenderPass* rp,
+                               VkFramebuffer* fb) {
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.attachmentCount = 0;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &sub;
+    VK_CHECK(vkCreateRenderPass(ctx.device, &rpi, nullptr, rp));
+    VkFramebufferCreateInfo fbi{};
+    fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fbi.renderPass = *rp;
+    fbi.attachmentCount = 0;
+    fbi.pAttachments = nullptr;
+    fbi.width = kW;
+    fbi.height = kH;
+    fbi.layers = 1;
+    VK_CHECK(vkCreateFramebuffer(ctx.device, &fbi, nullptr, fb));
+    return true;
+}
+
+// Vulkan CTS no_attachments_multisample semantics: a render pass with zero
+// attachments still rasterizes at the bound pipeline's rasterizationSamples,
+// so an occlusion query counts per-sample coverage (not one fragment pixel).
+bool test_occlusion_no_attachments_msaa(GfxContext& ctx, uint32_t samples) {
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (!create_no_attachment_pass(ctx, &rp, &fb)) return false;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (!create_pipeline(ctx, rp, samples, "depth_tri.frag.spv", false, false,
+                         VK_COMPARE_OP_ALWAYS, &pipe, 0))
+        return false;
+    VkQueryPool pool = VK_NULL_HANDLE;
+    if (!make_occlusion_pool(ctx, 2, &pool)) return false;
+    VkBuffer vb = VK_NULL_HANDLE;
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+    if (!create_vertex_buffer(ctx, &vb, &vb_mem)) return false;
+
+    vkResetQueryPool(ctx.device, pool, 0, 2);
+    if (!begin_cb(ctx)) return false;
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    // A 4x4 render area exercises coverage/sample counting without making
+    // the RTL differential draw a full 16x16 no-attachment framebuffer.
+    constexpr uint32_t kArea = 4;
+    rbi.renderArea = {{0, 0}, {kArea, kArea}};
+    rbi.clearValueCount = 0;
+    vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    VkDeviceSize off = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &off);
+    vkCmdBeginQuery(ctx.cb, pool, 0, 0);
+    vkCmdDraw(ctx.cb, kQuadVerts, 1, 12, 0);  // leftNear covers x = 0..8
+    vkCmdEndQuery(ctx.cb, pool, 0);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdBeginQuery(ctx.cb, pool, 1, 0);
+    vkCmdDraw(ctx.cb, kQuadVerts, 1, 6, 0);   // fullNear covers the area
+    vkCmdEndQuery(ctx.cb, pool, 1);
+    vkCmdEndRenderPass(ctx.cb);
+    if (!submit_cb(ctx)) return false;
+    char label[80];
+    std::snprintf(label, sizeof label,
+                  "%ux MSAA no-attachment clip sample count", samples);
+    expect_query(ctx, pool, 0,
+                 static_cast<uint64_t>(kArea) * kArea * samples, label);
+    std::snprintf(label, sizeof label,
+                  "%ux MSAA no-attachment full sample count", samples);
+    expect_query(ctx, pool, 1,
+                 static_cast<uint64_t>(kArea) * kArea * samples, label);
+
+    vkDestroyBuffer(ctx.device, vb, nullptr);
+    vkFreeMemory(ctx.device, vb_mem, nullptr);
+    vkDestroyQueryPool(ctx.device, pool, nullptr);
+    vkDestroyPipeline(ctx.device, pipe, nullptr);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyRenderPass(ctx.device, rp, nullptr);
+    return true;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     GfxContext ctx;
     if (!ctx.init()) {
         std::fprintf(stderr, "test_occlusion: setup failed\n");
@@ -815,11 +897,20 @@ int main() {
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(ctx.phys, &props);
     std::printf("occlusion device: %s\n", props.deviceName);
+    const bool only_no_attachments =
+        argc > 1 && std::strcmp(argv[1], "--no-attachments") == 0;
     bool ok = true;
-    ok = ok && test_validation(ctx);
-    ok = ok && test_occlusion_1x(ctx);
-    ok = ok && test_occlusion_msaa(ctx, 4);
-    ok = ok && test_occlusion_msaa(ctx, 8);
+    if (only_no_attachments) {
+        ok = ok && test_occlusion_no_attachments_msaa(ctx, 4);
+        ok = ok && test_occlusion_no_attachments_msaa(ctx, 8);
+    } else {
+        ok = ok && test_validation(ctx);
+        ok = ok && test_occlusion_1x(ctx);
+        ok = ok && test_occlusion_msaa(ctx, 4);
+        ok = ok && test_occlusion_msaa(ctx, 8);
+        ok = ok && test_occlusion_no_attachments_msaa(ctx, 4);
+        ok = ok && test_occlusion_no_attachments_msaa(ctx, 8);
+    }
 
     vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
     vkDestroyDevice(ctx.device, nullptr);

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -64,7 +65,10 @@ public:
     // Used only by the RTL SimBackend when bufferDeviceAddress is enabled; the
     // default host-address allocation path is unchanged.
     void use_image_address_space(uint64_t base, uint64_t limit);
-    bool uses_image_address_space() const { return image_addresses_; }
+    bool uses_image_address_space() const {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        return image_addresses_;
+    }
 
     bool contains(uint64_t addr, size_t bytes) const;
     bool read(uint64_t addr, void* dst, size_t bytes, std::string* error);
@@ -72,8 +76,14 @@ public:
     void* host_pointer(uint64_t addr, size_t bytes, std::string* error);
 
     size_t allocation_size(uint64_t base) const;
-    size_t live_allocations() const { return regions_.size(); }
-    size_t live_bytes() const { return live_bytes_; }
+    size_t live_allocations() const {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        return regions_.size();
+    }
+    size_t live_bytes() const {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        return live_bytes_;
+    }
 
     // Snapshot of the live allocations, sorted by device address.  Used by
     // backends that must mirror device memory into another address space (the
@@ -125,6 +135,7 @@ private:
                                         size_t align,
                                         std::string* error) const;
 
+    mutable std::recursive_mutex mutex_;
     std::map<uint64_t, Region> regions_;
     std::map<uint64_t, Block> blocks_;
     size_t live_bytes_ = 0;

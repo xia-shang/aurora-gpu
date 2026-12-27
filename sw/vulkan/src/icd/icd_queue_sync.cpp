@@ -1367,6 +1367,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetFences(
     }
     for (uint32_t i = 0; i < fenceCount; ++i) {
         VkFence_T* f = reinterpret_cast<VkFence_T*>(pFences[i]);
+        {
+            std::lock_guard<std::mutex> lock(f->mutex);
+            if (f->pending_jobs > 0 || f->pending_queue_completion) {
+                ICD_ERROR("vkResetFences: fence %p is still associated with "
+                          "an uncompleted queue submission",
+                          static_cast<void*>(f));
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
         std::string error;
         std::lock_guard<std::mutex> lock(f->mutex);
         if (f->temporary) {

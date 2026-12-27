@@ -1505,6 +1505,20 @@ bool resolve_render_target(const Cmd& cmd, RenderTarget* t,
     }
     t->samples = t->color ? image_sample_count(t->color)
                           : (t->depth ? image_sample_count(t->depth) : 1u);
+    if (!t->color && !t->depth) {
+        // A render pass subpass may have no attachments (occlusion/stencil
+        // output is discarded). The rasterization sample count still comes
+        // from the bound graphics pipeline's VkPipelineMultisampleStateCreate
+        // Info::rasterizationSamples so multisample occlusion queries count
+        // per-sample coverage correctly.
+        const VkSampleCountFlagBits pipeline_samples =
+            cmd.has_graphics_snapshot
+                ? cmd.graphics.rasterization_samples
+                : (cmd.pipeline && cmd.pipeline->kind == PipelineKind::Graphics
+                       ? cmd.pipeline->graphics.rasterization_samples
+                       : VK_SAMPLE_COUNT_1_BIT);
+        t->samples = static_cast<uint32_t>(pipeline_samples);
+    }
     // A render-pass depth/stencil attachment binds both aspects of a combined
     // format; dynamic rendering binds the stencil aspect only when
     // pStencilAttachment is supplied.

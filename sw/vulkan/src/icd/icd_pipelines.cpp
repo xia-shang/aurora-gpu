@@ -1984,21 +1984,23 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
-        if (!dyn_line_width &&
-            (!std::isfinite(rs.lineWidth) || !(rs.lineWidth >= 1.0f) ||
-             !(rs.lineWidth <= 8.0f))) {
-            ICD_ERROR("vkCreateGraphicsPipelines: lineWidth must be a finite "
-                      "value in [1.0, 8.0] (got %f)",
+        if (!dyn_line_width && !std::isfinite(rs.lineWidth)) {
+            ICD_ERROR("vkCreateGraphicsPipelines: lineWidth must be finite "
+                      "(got %f)",
                       static_cast<double>(rs.lineWidth));
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
-        // The advertised lineWidthGranularity is 1/16 pixel; round to the
-        // nearest supported width (Vulkan's nearest-supported-width rule).
+        // The advertised lineWidthRange is [1.0, 8.0] and granularity is
+        // 1/16 pixel.  Vulkan's nearest-supported-width rule clamps finite
+        // values outside that range (including 0 or negative widths, which
+        // some CTS pipelines leave zero-initialized because lineWidth is
+        // only meaningful for line topologies) instead of rejecting them.
         uint32_t line_width_fixed = 65536u;
         if (!dyn_line_width) {
-            const double lw_scaled =
-                static_cast<double>(rs.lineWidth) * 65536.0;
+            const double clamped = std::clamp(
+                static_cast<double>(rs.lineWidth), 1.0, 8.0);
+            const double lw_scaled = clamped * 65536.0;
             line_width_fixed = static_cast<uint32_t>(
                 std::llround(lw_scaled / 4096.0) * 4096.0);
             if (line_width_fixed < 65536u) line_width_fixed = 65536u;

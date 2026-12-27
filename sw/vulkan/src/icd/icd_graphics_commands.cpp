@@ -2456,15 +2456,16 @@ extern "C" VKAPI_ATTR void VKAPI_CALL
 vkCmdSetLineWidth(VkCommandBuffer commandBuffer, float lineWidth) {
     if (!check_recording(commandBuffer, "vkCmdSetLineWidth")) return;
     VkCommandBuffer_T* cb = commandBuffer;
-    if (!std::isfinite(lineWidth) || !(lineWidth >= 1.0f) ||
-        !(lineWidth <= 8.0f)) {
-        ICD_ERROR("vkCmdSetLineWidth: lineWidth must be a finite value in "
-                  "[1.0, 8.0]");
+    if (!std::isfinite(lineWidth)) {
+        ICD_ERROR("vkCmdSetLineWidth: lineWidth must be finite");
         return;
     }
+    // Clamp finite widths to the advertised lineWidthRange [1.0, 8.0] and
+    // round to the nearest 1/16-pixel step (nearest-supported-width rule).
+    const double clamped =
+        std::clamp(static_cast<double>(lineWidth), 1.0, 8.0);
     uint32_t fixed = static_cast<uint32_t>(
-        std::llround(static_cast<double>(lineWidth) * 65536.0 / 4096.0) *
-        4096.0);
+        std::llround(clamped * 65536.0 / 4096.0) * 4096.0);
     if (fixed < 65536u) fixed = 65536u;
     if (fixed > (8u << 16)) fixed = 8u << 16;
     cb->dyn_line_width_fixed = fixed;

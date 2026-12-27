@@ -123,9 +123,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkResetQueryPool(
         ICD_ERROR("vkResetQueryPool: invalid query pool");
         return;
     }
-    if (firstQuery > q->count || queryCount > q->count - firstQuery) {
+    if (!aurora::query::range_in_pool(firstQuery, queryCount, q->count)) {
         ICD_ERROR("vkResetQueryPool: range [%u, %u) is outside the %u-query "
-                  "pool",
+                  "pool (firstQuery must be less than the pool queryCount)",
                   firstQuery, firstQuery + queryCount, q->count);
         return;
     }
@@ -164,9 +164,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(
         ICD_ERROR("vkGetQueryPoolResults: invalid query pool");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (firstQuery > q->count || queryCount > q->count - firstQuery) {
+    if (!aurora::query::range_in_pool(firstQuery, queryCount, q->count)) {
         ICD_ERROR("vkGetQueryPoolResults: range [%u, %u) is outside the "
-                  "%u-query pool",
+                  "%u-query pool (firstQuery must be less than the pool "
+                  "queryCount)",
                   firstQuery, firstQuery + queryCount, q->count);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -295,9 +296,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetQueryPool(
                   "render pass");
         return;
     }
-    if (firstQuery > q->count || queryCount > q->count - firstQuery) {
+    if (!aurora::query::range_in_pool(firstQuery, queryCount, q->count)) {
         ICD_ERROR("vkCmdResetQueryPool: range [%u, %u) is outside the %u-query "
-                  "pool",
+                  "pool (firstQuery must be less than the pool queryCount)",
                   firstQuery, firstQuery + queryCount, q->count);
         return;
     }
@@ -495,7 +496,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndQuery(
                   static_cast<int>(q->type));
         return;
     }
-    if (query >= q->count) {
+    if (!aurora::query::range_in_pool(query, 1u, q->count)) {
         ICD_ERROR("vkCmdEndQuery: query %u is outside the %u-query pool",
                   query, q->count);
         return;
@@ -671,9 +672,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyQueryPoolResults(
         ICD_ERROR("vkCmdCopyQueryPoolResults: invalid query pool");
         return;
     }
-    if (firstQuery > q->count || queryCount > q->count - firstQuery) {
+    if (!aurora::query::range_in_pool(firstQuery, queryCount, q->count)) {
         ICD_ERROR("vkCmdCopyQueryPoolResults: range [%u, %u) is outside the "
-                  "%u-query pool",
+                  "%u-query pool (firstQuery must be less than the pool "
+                  "queryCount)",
                   firstQuery, firstQuery + queryCount, q->count);
         return;
     }

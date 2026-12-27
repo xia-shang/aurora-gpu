@@ -265,6 +265,10 @@ bool test_event_host_wait(Ctx& ctx) {
         VK_CHECK(vkQueueSubmit(ctx.queues[0], 1, &si, fence));
         EXPECT(vkGetFenceStatus(ctx.device, fence) == VK_NOT_READY,
                "deferred event wait leaves fence unsignaled");
+        EXPECT(vkResetFences(ctx.device, 1, &fence) != VK_SUCCESS,
+               "vkResetFences rejects a fence with a pending submission");
+        EXPECT(vkGetFenceStatus(ctx.device, fence) == VK_NOT_READY,
+               "rejected reset leaves the pending fence unsignaled");
         uint32_t first = 0;
         std::memcpy(&first, buf.mapped, sizeof first);
         EXPECT(first == 0, "commands after unsignaled event wait did not "

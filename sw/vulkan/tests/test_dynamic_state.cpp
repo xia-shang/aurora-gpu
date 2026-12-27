@@ -658,8 +658,8 @@ bool test_dynamic_state(Ctx& ctx) {
     vkCmdSetScissor(ctx.cb, 0, 2, &sc);
     vkCmdSetScissor(ctx.cb, 0, 1, nullptr);
     vkCmdSetScissor(ctx.cb, 0, 1, &bad_sc);
-    vkCmdSetLineWidth(ctx.cb, 0.5f);
-    vkCmdSetLineWidth(ctx.cb, 9.0f);
+    // Non-finite lineWidth is rejected without disturbing the valid state;
+    // finite widths outside [1, 8] clamp to the nearest supported width.
     vkCmdSetLineWidth(ctx.cb, std::nanf(""));
     vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
     vkCmdDraw(ctx.cb, 6, 1, 0, 0);
