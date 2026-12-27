@@ -1931,7 +1931,9 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         name == "@aurora.storage_image_store" ||
         name == "@aurora.storage_image_dim" ||
         name == "@aurora.storage_image_format" ||
+        name == "@aurora.storage_image_format_array" ||
         name == "@aurora.storage_image_meta" ||
+        name == "@aurora.storage_image_meta_array" ||
         name == "@aurora.storage_image_load_array" ||
         name == "@aurora.storage_image_store_array" ||
         name == "@aurora.storage_image_dim_array" ||

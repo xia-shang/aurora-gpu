@@ -6,8 +6,8 @@
 //     the promoted extension has no feature bit in Vulkan 1.1);
 //   * VkDescriptorUpdateTemplateCreateInfo/Entry validation: sType, pNext,
 //     flags, empty templates, null/mismatched/invalid layouts, template type,
-//     binding/array bounds, consecutive-binding rejection, inline byte
-//     alignment, offset/stride arithmetic overflow, duplicate/overlapping
+//     binding/array bounds, consecutive-binding spanning/consistency, inline
+//     byte alignment, offset/stride arithmetic overflow, duplicate/overlapping
 //     entries and unsupported descriptor types;
 //   * positive create/update for every currently supported descriptor type
 //     (storage/uniform/dynamic buffers, sampled/storage/combined/input image
@@ -915,7 +915,8 @@ bool test_create_negative(Ctx& ctx) {
             vkDestroyDescriptorUpdateTemplateKHR(ctx.device, tmpl, nullptr);
     }
 
-    // Consecutive-binding range extension is not implemented and is loud.
+    // A template entry may span consecutive consistent bindings
+    // (VUID-VkDescriptorUpdateTemplateEntry-dstArrayElement-00355).
     {
         VkDescriptorSetLayout consecutive = VK_NULL_HANDLE;
         VK_CHECK(create_layout(
@@ -926,16 +927,41 @@ bool test_create_negative(Ctx& ctx) {
               VK_SHADER_STAGE_COMPUTE_BIT, 0}},
             0, &consecutive));
         VkDescriptorUpdateTemplateEntry e{
-            0, 0, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0, 0};
+            0, 0, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0,
+            sizeof(VkDescriptorBufferInfo)};
         VkDescriptorUpdateTemplateCreateInfo ci = base;
         ci.descriptorSetLayout = consecutive;
         ci.pDescriptorUpdateEntries = &e;
         tmpl = VK_NULL_HANDLE;
         EXPECT_RESULT(vkCreateDescriptorUpdateTemplate(ctx.device, &ci,
                                                        nullptr, &tmpl),
-                      VK_ERROR_INITIALIZATION_FAILED,
-                      "consecutive-binding range rejected");
+                      VK_SUCCESS,
+                      "consecutive consistent binding range accepted");
+        if (tmpl) vkDestroyDescriptorUpdateTemplate(ctx.device, tmpl, nullptr);
         vkDestroyDescriptorSetLayout(ctx.device, consecutive, nullptr);
+    }
+    // Crossing into a binding with different stageFlags is rejected loudly.
+    {
+        VkDescriptorSetLayout inconsistent = VK_NULL_HANDLE;
+        VK_CHECK(create_layout(
+            ctx.device,
+            {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+              VK_SHADER_STAGE_COMPUTE_BIT, 0},
+             {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+              VK_SHADER_STAGE_VERTEX_BIT, 0}},
+            0, &inconsistent));
+        VkDescriptorUpdateTemplateEntry e{
+            0, 0, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0,
+            sizeof(VkDescriptorBufferInfo)};
+        VkDescriptorUpdateTemplateCreateInfo ci = base;
+        ci.descriptorSetLayout = inconsistent;
+        ci.pDescriptorUpdateEntries = &e;
+        tmpl = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDescriptorUpdateTemplate(ctx.device, &ci,
+                                                       nullptr, &tmpl),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "consecutive-binding stage mismatch rejected");
+        vkDestroyDescriptorSetLayout(ctx.device, inconsistent, nullptr);
     }
 
     vkDestroyDescriptorSetLayout(ctx.device, layout, nullptr);

@@ -1065,6 +1065,7 @@ bool test_runtime_arrays(Ctx& ctx) {
         VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     Image sample[4]{};
     Image simg[2]{};
+    Image dead_images[2]{};
     const uint8_t sample_seeds[4] = {3, 41, 77, 101};
     const uint8_t storage_seeds[2] = {11, 29};
     for (int i = 0; i < 4 && ok; ++i) {
@@ -1076,6 +1077,8 @@ bool test_runtime_arrays(Ctx& ctx) {
         ok = create_image(ctx, 8, 8, VK_FORMAT_R8G8B8A8_UNORM, storage_usage,
                           &simg[i]) == VK_SUCCESS &&
              upload_image(ctx, &simg[i], pattern(storage_seeds[i]));
+        ok = ok && create_image(ctx, 8, 8, VK_FORMAT_R8G8B8A8_UNORM,
+                                storage_usage, &dead_images[i]) == VK_SUCCESS;
     }
     Buffer bufs[4]{}, vbufs[2]{}, outc{}, outv{}, outs{}, outb{};
     for (int i = 0; i < 4 && ok; ++i) {
@@ -1156,6 +1159,30 @@ bool test_runtime_arrays(Ctx& ctx) {
     w[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     w[7].pBufferInfo = bi_vbufs;
     vkUpdateDescriptorSets(ctx.device, 8, w, 0, nullptr);
+
+    // Descriptor lifetime: elements 2..3 of the partially-bound storage-image
+    // binding are written with a temporary image, then that image/view is
+    // destroyed before submission.  The shader indexes only elements 0..1, so
+    // destroying the dynamically unused descriptor's resource is valid and
+    // the implementation must not dereference the freed host objects.
+    {
+        VkDescriptorImageInfo dead_info[2]{};
+        for (int i = 0; i < 2; ++i) {
+            dead_info[i].imageView = dead_images[i].view;
+            dead_info[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        }
+        VkWriteDescriptorSet dw{};
+        dw.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        dw.dstSet = set;
+        dw.dstBinding = 2;
+        dw.dstArrayElement = 2;
+        dw.descriptorCount = 2;
+        dw.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        dw.pImageInfo = dead_info;
+        vkUpdateDescriptorSets(ctx.device, 1, &dw, 0, nullptr);
+        destroy_image(ctx, &dead_images[0]);
+        destroy_image(ctx, &dead_images[1]);
+    }
 
     struct Push {
         uint32_t si, bi, vbi, vi;
@@ -1280,6 +1307,7 @@ bool test_runtime_arrays(Ctx& ctx) {
     }
     for (int i = 0; i < 2; ++i) {
         destroy_image(ctx, &simg[i]);
+        destroy_image(ctx, &dead_images[i]);
         destroy_buffer(ctx, &vbufs[i]);
     }
     destroy_buffer(ctx, &outc);

@@ -760,6 +760,34 @@ bool test_compute_positive_and_negatives(Ctx& ctx) {
         g_dump.insert(g_dump.end(), got.begin(), got.end());
     }
 
+    // A single write spanning two consecutive consistent inline uniform
+    // block bindings updates the trailing bytes of binding 0 and the start of
+    // binding 1 (VUID-VkWriteDescriptorSet-dstArrayElement-00321).
+    {
+        int cross[2] = {0, 100};
+        VkWriteDescriptorSetInlineUniformBlock info{};
+        info.sType =
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK;
+        info.dataSize = 8;
+        info.pData = cross;
+        VkWriteDescriptorSet w{};
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w.pNext = &info;
+        w.dstSet = set;
+        w.dstBinding = 0;
+        w.dstArrayElement = 60;
+        w.descriptorCount = 8;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+        vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+        EXPECT(dispatch_once(ctx, pipe, layout, set),
+               "inline write spanning consecutive bindings executes");
+        got = read_buffer(out, 24);
+        std::memcpy(v, got.data(), 24);
+        EXPECT(v[2] == 40 + 100,
+               "inline write spanning binding 0 -> binding 1 exact");
+        g_dump.insert(g_dump.end(), got.begin(), got.end());
+    }
+
     // Invalid updates/copies must be rejected without changing the stored
     // bytes.  Record current output, perform each invalid operation, then
     // dispatch and require the output unchanged.
@@ -851,7 +879,7 @@ bool test_compute_positive_and_negatives(Ctx& ctx) {
         w.pNext = &info;
         w.dstSet = set;
         w.dstBinding = 0;
-        w.dstArrayElement = 60;
+        w.dstArrayElement = 64;
         w.descriptorCount = 8;
         w.descriptorType = VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
         vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
@@ -939,7 +967,7 @@ bool test_compute_positive_and_negatives(Ctx& ctx) {
         call_copy(0, 0, 1, 0, 2);
         expect_unchanged("inline copy non-multiple-of-4 count rejected");
         call_copy(0, 60, 1, 0, 8);
-        expect_unchanged("inline copy source range exceeds capacity rejected");
+        expect_unchanged("inline copy source/destination range crosses inconsistent binding");
         call_copy(0, 0, 2, 0, 4);
         expect_unchanged("inline copy type mismatch to storage buffer rejected");
         call_copy(2, 0, 2, 0, 1);

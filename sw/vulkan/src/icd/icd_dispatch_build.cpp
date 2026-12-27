@@ -415,6 +415,14 @@ bool resolve_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
 
 bool resolve_image_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
                               uint32_t element, AuroraImageDesc* out) {
+    auto sanitize = [](AuroraImageDesc* d) {
+        if (!d) return;
+        if (!image_descriptor_resources_alive(*d)) {
+            d->view = nullptr;
+            d->sampler = nullptr;
+            d->valid = false;
+        }
+    };
     for (const BoundDescriptorSet& bs : cmd.sets) {
         if (bs.set != set) continue;
         const uint64_t key =
@@ -423,6 +431,7 @@ bool resolve_image_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
             auto it = bs.pushed->images.find(key);
             if (it == bs.pushed->images.end()) return false;
             *out = it->second;
+            sanitize(out);
             return true;
         }
         VkDescriptorSet_T* ds = bs.descriptor_set;
@@ -430,6 +439,7 @@ bool resolve_image_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
         auto it = ds->images.find(key);
         if (it == ds->images.end()) return false;
         *out = it->second;
+        sanitize(out);
         return true;
     }
     return false;
@@ -437,6 +447,13 @@ bool resolve_image_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
 
 bool resolve_texel_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
                               uint32_t element, AuroraTexelDesc* out) {
+    auto sanitize = [](AuroraTexelDesc* d) {
+        if (!d) return;
+        if (!texel_descriptor_resources_alive(*d)) {
+            d->view = nullptr;
+            d->valid = false;
+        }
+    };
     for (const BoundDescriptorSet& bs : cmd.sets) {
         if (bs.set != set) continue;
         const uint64_t key =
@@ -445,6 +462,7 @@ bool resolve_texel_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
             auto it = bs.pushed->texel_buffers.find(key);
             if (it == bs.pushed->texel_buffers.end()) return false;
             *out = it->second;
+            sanitize(out);
             return true;
         }
         VkDescriptorSet_T* ds = bs.descriptor_set;
@@ -452,6 +470,7 @@ bool resolve_texel_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
         auto it = ds->texel_buffers.find(key);
         if (it == ds->texel_buffers.end()) return false;
         *out = it->second;
+        sanitize(out);
         return true;
     }
     return false;

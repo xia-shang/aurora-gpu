@@ -812,16 +812,16 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorUpdateTemplate(
                       raw.dstBinding);
             return fail(VK_ERROR_INITIALIZATION_FAILED);
         }
-        const uint64_t capacity = lb->count;
-        const uint64_t end =
-            static_cast<uint64_t>(raw.dstArrayElement) + raw.descriptorCount;
-        if (end > capacity) {
+        std::vector<ConsecutiveBindingSegment> segments;
+        std::string segment_error;
+        if (!resolve_consecutive_binding_segments(
+                tmpl->layout_bindings, {}, raw.dstBinding,
+                raw.dstArrayElement, raw.descriptorCount, &segments,
+                &segment_error)) {
             ICD_ERROR("vkCreateDescriptorUpdateTemplate: entry %u binding %u "
-                      "range [%u, +%u) exceeds the %u-element capacity (or "
-                      "crosses consecutive bindings, which this bounded "
-                      "implementation rejects)",
+                      "range [%u, +%u) is invalid: %s",
                       i, raw.dstBinding, raw.dstArrayElement,
-                      raw.descriptorCount, lb->count);
+                      raw.descriptorCount, segment_error.c_str());
             return fail(VK_ERROR_INITIALIZATION_FAILED);
         }
         if (inline_type) {
@@ -852,22 +852,25 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorUpdateTemplate(
                       element_size);
             return fail(VK_ERROR_INITIALIZATION_FAILED);
         }
-        auto& binding_ranges = ranges[raw.dstBinding];
-        for (const auto& r : binding_ranges) {
-            if (raw.dstArrayElement < r.second && r.first < end) {
-                ICD_ERROR("vkCreateDescriptorUpdateTemplate: entry %u binding "
-                          "%u overlaps a previous update template entry "
-                          "([%llu, %llu) vs [%llu, %llu))",
-                          i, raw.dstBinding,
-                          static_cast<unsigned long long>(r.first),
-                          static_cast<unsigned long long>(r.second),
-                          static_cast<unsigned long long>(
-                              raw.dstArrayElement),
-                          static_cast<unsigned long long>(end));
-                return fail(VK_ERROR_INITIALIZATION_FAILED);
+        for (const ConsecutiveBindingSegment& seg : segments) {
+            auto& binding_ranges = ranges[seg.binding->binding];
+            const uint64_t seg_start = seg.array_element;
+            const uint64_t seg_end = seg_start + seg.count;
+            for (const auto& r : binding_ranges) {
+                if (seg_start < r.second && r.first < seg_end) {
+                    ICD_ERROR("vkCreateDescriptorUpdateTemplate: entry %u "
+                              "binding %u overlaps a previous update template "
+                              "entry ([%llu, %llu) vs [%llu, %llu))",
+                              i, seg.binding->binding,
+                              static_cast<unsigned long long>(r.first),
+                              static_cast<unsigned long long>(r.second),
+                              static_cast<unsigned long long>(seg_start),
+                              static_cast<unsigned long long>(seg_end));
+                    return fail(VK_ERROR_INITIALIZATION_FAILED);
+                }
             }
+            binding_ranges.push_back({seg_start, seg_end});
         }
-        binding_ranges.push_back({raw.dstArrayElement, end});
         TemplateEntry e;
         e.dst_binding = raw.dstBinding;
         e.dst_array_element = raw.dstArrayElement;

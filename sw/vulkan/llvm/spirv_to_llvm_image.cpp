@@ -1087,10 +1087,18 @@ namespace spirv_detail {
                         "OpImageRead requires a storage texel buffer "
                         "(imageBuffer); uniform texel buffers use "
                         "OpImageFetch");
-        if (ins.args.size() > 4 && ins.args[4] != 0)
-            return fail(error,
-                        "OpImageRead image operands (Lod, sample, offsets) are "
-                        "not supported for storage images");
+        if (ins.args.size() > 4) {
+            const uint32_t mask = ins.args[4];
+            constexpr uint32_t kSignExtend = 0x1000u;
+            constexpr uint32_t kZeroExtend = 0x2000u;
+            const bool extension_only =
+                mask == 0 || mask == kSignExtend || mask == kZeroExtend;
+            if (!extension_only)
+                return fail(error,
+                            "OpImageRead image operands (Lod, sample, offsets) "
+                            "are not supported for storage images (only "
+                            "SignExtend/ZeroExtend are accepted)");
+        }
         {
             Emitted tc;
             if (!storage_image_coord(coord, image.texel_buffer,

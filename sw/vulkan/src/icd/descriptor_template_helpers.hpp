@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <string>
 #include <vector>
 
 inline bool layout_bindings_equivalent(const LayoutBinding& a,
@@ -85,6 +86,138 @@ inline bool template_layout_matches(const VkDescriptorUpdateTemplate_T* tmpl,
                                              layout->bindings);
 }
 
+// ---------------------------------------------------------------------------
+// Consecutive binding updates (Vulkan descriptor update rules, VUIDs
+// 00317/00318/00321/00346/00348/00349/00355).
+// ---------------------------------------------------------------------------
+
+struct ConsecutiveBindingSegment {
+    const LayoutBinding* binding = nullptr;
+    uint32_t array_element = 0;
+    uint32_t count = 0;
+};
+
+inline uint32_t effective_layout_binding_count(
+    const LayoutBinding& lb,
+    const std::map<uint32_t, uint32_t>& variable_counts) {
+    if (!lb.variable_count) return lb.count;
+    auto it = variable_counts.find(lb.binding);
+    return it != variable_counts.end() ? it->second : lb.count;
+}
+
+inline bool consecutive_bindings_consistent(const LayoutBinding& a,
+                                            const LayoutBinding& b) {
+    return a.type == b.type && a.stages == b.stages && a.flags == b.flags &&
+           a.immutable_samplers.empty() == b.immutable_samplers.empty();
+}
+
+inline std::vector<const LayoutBinding*> sorted_layout_bindings(
+    const std::vector<LayoutBinding>& bindings) {
+    std::vector<const LayoutBinding*> sorted;
+    sorted.reserve(bindings.size());
+    for (const LayoutBinding& lb : bindings) sorted.push_back(&lb);
+    std::sort(sorted.begin(), sorted.end(),
+              [](const LayoutBinding* a, const LayoutBinding* b) {
+                  return a->binding < b->binding;
+              });
+    return sorted;
+}
+
+// Resolve a descriptor range starting at (binding, array_element) with length
+// count into one or more single-binding segments, following ascending layout
+// bindings and skipping reserved zero-layout-count bindings.  Every non-zero
+// binding crossed must have identical descriptorType, stageFlags, binding
+// flags and immutable-sampler usage.  For inline uniform blocks, array_element
+// and count are byte counts; other descriptor types use element counts.
+inline bool resolve_consecutive_binding_segments(
+    const std::vector<LayoutBinding>& bindings,
+    const std::map<uint32_t, uint32_t>& variable_counts, uint32_t binding,
+    uint32_t array_element, uint32_t count,
+    std::vector<ConsecutiveBindingSegment>* out, std::string* error) {
+    if (out) out->clear();
+    auto fail = [&](const std::string& msg) {
+        if (error) *error = msg;
+        return false;
+    };
+    if (!out) return fail("null segment output");
+    if (count == 0)
+        return fail("descriptorCount must be greater than zero");
+    const std::vector<const LayoutBinding*> sorted =
+        sorted_layout_bindings(bindings);
+    size_t start = sorted.size();
+    for (size_t i = 0; i < sorted.size(); ++i)
+        if (sorted[i]->binding == binding) {
+            start = i;
+            break;
+        }
+    if (start == sorted.size())
+        return fail("binding " + std::to_string(binding) +
+                    " is not declared by the descriptor set layout");
+    const LayoutBinding& orig = *sorted[start];
+    if (orig.count == 0)
+        return fail("binding " + std::to_string(binding) +
+                    " has descriptorCount 0 and cannot be updated");
+    uint64_t offset = array_element;
+    uint64_t remaining = count;
+    size_t idx = start;
+    while (remaining > 0) {
+        if (idx >= sorted.size())
+            return fail("descriptor range starting at binding " +
+                        std::to_string(binding) + " element " +
+                        std::to_string(array_element) + " of length " +
+                        std::to_string(count) +
+                        " exceeds the layout's consecutive bindings");
+        const LayoutBinding* lb = sorted[idx];
+        if (lb->count == 0) {
+            ++idx;  // reserved zero-count binding is skipped
+            continue;
+        }
+        if (lb != &orig && !consecutive_bindings_consistent(orig, *lb)) {
+            return fail("descriptor range starting at binding " +
+                        std::to_string(binding) + " element " +
+                        std::to_string(array_element) + " of length " +
+                        std::to_string(count) + " crosses binding " +
+                        std::to_string(lb->binding) +
+                        " which is not consecutive-consistent "
+                        "(descriptorType/stageFlags/bindingFlags/"
+                        "immutable-sampler usage differ)");
+        }
+        const uint64_t cap = effective_layout_binding_count(*lb, variable_counts);
+        if (offset >= cap) {
+            offset -= cap;
+            ++idx;
+            continue;
+        }
+        const uint64_t take = std::min<uint64_t>(remaining, cap - offset);
+        out->push_back({lb, static_cast<uint32_t>(offset),
+                        static_cast<uint32_t>(take)});
+        remaining -= take;
+        offset = 0;
+        ++idx;
+    }
+    return true;
+}
+
+// Global linear descriptor index (in sorted-binding order) corresponding to
+// (binding, array_element).  Used for cross-binding copy overlap checks.
+inline bool linear_descriptor_offset(
+    const std::vector<LayoutBinding>& bindings,
+    const std::map<uint32_t, uint32_t>& variable_counts, uint32_t binding,
+    uint32_t array_element, uint64_t* out) {
+    uint64_t prefix = 0;
+    const std::vector<const LayoutBinding*> sorted =
+        sorted_layout_bindings(bindings);
+    for (const LayoutBinding* lb : sorted) {
+        if (lb->binding == binding) {
+            if (out)
+                *out = prefix + static_cast<uint64_t>(array_element);
+            return true;
+        }
+        prefix += effective_layout_binding_count(*lb, variable_counts);
+    }
+    return false;
+}
+
 // Decoded pData payloads + VkWriteDescriptorSet array for one template
 // application.  The writes point into payload, so a TemplateWriteBatch must
 // stay alive (and not be moved/copied) until the writes have been consumed.
@@ -105,30 +238,25 @@ inline bool build_template_writes(const VkDescriptorUpdateTemplate_T* tmpl,
                                   const char* api,
                                   TemplateWriteBatch* out) {
     if (!tmpl || !pData || !out) return false;
-    const size_t entry_count = tmpl->entries.size();
     out->writes.clear();
-    out->writes.resize(entry_count);
     out->payload.clear();
-    out->payload.resize(entry_count);
     const uintptr_t base = reinterpret_cast<uintptr_t>(pData);
-    for (size_t i = 0; i < entry_count; ++i) {
+    struct PlannedSegment {
+        size_t entry_index = 0;
+        const TemplateEntry* entry = nullptr;
+        const LayoutBinding* binding = nullptr;
+        uint32_t array_element = 0;
+        uint32_t count = 0;
+        uint32_t element_start = 0;
+    };
+    std::vector<PlannedSegment> plan;
+    for (size_t i = 0; i < tmpl->entries.size(); ++i) {
         const TemplateEntry& e = tmpl->entries[i];
         const LayoutBinding* lb =
             find_template_layout_binding(tmpl->layout_bindings, e.dst_binding);
         if (!lb || lb->type != e.descriptor_type) {
             ICD_ERROR("%s: entry %zu binding %u no longer matches the "
                       "template layout", api, i, e.dst_binding);
-            return false;
-        }
-        uint32_t capacity = lb->count;
-        auto vit = variable_counts.find(e.dst_binding);
-        if (vit != variable_counts.end()) capacity = vit->second;
-        const uint64_t end =
-            static_cast<uint64_t>(e.dst_array_element) + e.descriptor_count;
-        if (e.descriptor_count == 0 || end > capacity) {
-            ICD_ERROR("%s: entry %zu binding %u range [%u, +%u) exceeds "
-                      "destination capacity %u", api, i, e.dst_binding,
-                      e.dst_array_element, e.descriptor_count, capacity);
             return false;
         }
         const bool inline_type =
@@ -140,60 +268,99 @@ inline bool build_template_writes(const VkDescriptorUpdateTemplate_T* tmpl,
                       "overflows from pData", api, i, e.dst_binding);
             return false;
         }
-        VkWriteDescriptorSet& w = out->writes[i];
+        // A template entry may span consecutive consistent bindings
+        // (VUID-VkDescriptorUpdateTemplateEntry-dstArrayElement-00355).
+        std::vector<ConsecutiveBindingSegment> segments;
+        std::string err;
+        if (!resolve_consecutive_binding_segments(
+                tmpl->layout_bindings, variable_counts, e.dst_binding,
+                e.dst_array_element, e.descriptor_count, &segments, &err)) {
+            ICD_ERROR("%s: entry %zu binding %u range [%u, +%u) is invalid: "
+                      "%s", api, i, e.dst_binding, e.dst_array_element,
+                      e.descriptor_count, err.c_str());
+            return false;
+        }
+        uint32_t element_start = 0;
+        for (const ConsecutiveBindingSegment& seg : segments) {
+            PlannedSegment ps;
+            ps.entry_index = i;
+            ps.entry = &e;
+            ps.binding = seg.binding;
+            ps.array_element = seg.array_element;
+            ps.count = seg.count;
+            ps.element_start = element_start;
+            plan.push_back(ps);
+            element_start += seg.count;
+        }
+    }
+    out->writes.resize(plan.size());
+    out->payload.resize(plan.size());
+    for (size_t k = 0; k < plan.size(); ++k) {
+        const PlannedSegment& ps = plan[k];
+        const TemplateEntry& e = *ps.entry;
+        VkWriteDescriptorSet& w = out->writes[k];
         w = VkWriteDescriptorSet{};
         w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w.dstSet = dst_set;
-        w.dstBinding = e.dst_binding;
-        w.dstArrayElement = e.dst_array_element;
-        w.descriptorCount = e.descriptor_count;
+        w.dstBinding = ps.binding->binding;
+        w.dstArrayElement = ps.array_element;
+        w.descriptorCount = ps.count;
         w.descriptorType = e.descriptor_type;
-        const uintptr_t entry_base = base + e.offset;
+        const bool inline_type =
+            e.descriptor_type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
         if (inline_type) {
-            out->payload[i].inline_block.sType =
+            out->payload[k].inline_block.sType =
                 VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK;
-            out->payload[i].inline_block.dataSize = e.descriptor_count;
-            out->payload[i].inline_block.pData = reinterpret_cast<void*>(
-                static_cast<uintptr_t>(entry_base));
-            w.pNext = &out->payload[i].inline_block;
+            out->payload[k].inline_block.pNext = nullptr;
+            out->payload[k].inline_block.dataSize = ps.count;
+            out->payload[k].inline_block.pData = reinterpret_cast<void*>(
+                base + e.offset + ps.element_start);
+            w.pNext = &out->payload[k].inline_block;
             continue;
         }
+        const uintptr_t span_start =
+            base + e.offset +
+            static_cast<uintptr_t>(ps.element_start) *
+                static_cast<uintptr_t>(e.stride);
         if (aurora::descriptors::is_buffer(e.descriptor_type)) {
-            out->payload[i].buffers.resize(e.descriptor_count);
-            for (uint32_t j = 0; j < e.descriptor_count; ++j) {
-                const uintptr_t p = entry_base +
-                                    static_cast<uintptr_t>(j) *
-                                        static_cast<uintptr_t>(e.stride);
-                std::memcpy(&out->payload[i].buffers[j],
+            out->payload[k].buffers.resize(ps.count);
+            for (uint32_t j = 0; j < ps.count; ++j) {
+                const uintptr_t p =
+                    span_start +
+                    static_cast<uintptr_t>(j) *
+                        static_cast<uintptr_t>(e.stride);
+                std::memcpy(&out->payload[k].buffers[j],
                             reinterpret_cast<const void*>(p),
                             sizeof(VkDescriptorBufferInfo));
             }
-            w.pBufferInfo = out->payload[i].buffers.data();
+            w.pBufferInfo = out->payload[k].buffers.data();
         } else if (aurora::descriptors::is_image_info(e.descriptor_type)) {
-            out->payload[i].images.resize(e.descriptor_count);
-            for (uint32_t j = 0; j < e.descriptor_count; ++j) {
-                const uintptr_t p = entry_base +
-                                    static_cast<uintptr_t>(j) *
-                                        static_cast<uintptr_t>(e.stride);
-                std::memcpy(&out->payload[i].images[j],
+            out->payload[k].images.resize(ps.count);
+            for (uint32_t j = 0; j < ps.count; ++j) {
+                const uintptr_t p =
+                    span_start +
+                    static_cast<uintptr_t>(j) *
+                        static_cast<uintptr_t>(e.stride);
+                std::memcpy(&out->payload[k].images[j],
                             reinterpret_cast<const void*>(p),
                             sizeof(VkDescriptorImageInfo));
             }
-            w.pImageInfo = out->payload[i].images.data();
+            w.pImageInfo = out->payload[k].images.data();
         } else if (aurora::descriptors::is_texel_buffer(e.descriptor_type)) {
-            out->payload[i].texels.resize(e.descriptor_count);
-            for (uint32_t j = 0; j < e.descriptor_count; ++j) {
-                const uintptr_t p = entry_base +
-                                    static_cast<uintptr_t>(j) *
-                                        static_cast<uintptr_t>(e.stride);
-                std::memcpy(&out->payload[i].texels[j],
+            out->payload[k].texels.resize(ps.count);
+            for (uint32_t j = 0; j < ps.count; ++j) {
+                const uintptr_t p =
+                    span_start +
+                    static_cast<uintptr_t>(j) *
+                        static_cast<uintptr_t>(e.stride);
+                std::memcpy(&out->payload[k].texels[j],
                             reinterpret_cast<const void*>(p),
                             sizeof(VkBufferView));
             }
-            w.pTexelBufferView = out->payload[i].texels.data();
+            w.pTexelBufferView = out->payload[k].texels.data();
         } else {
             ICD_ERROR("%s: entry %zu binding %u unsupported descriptorType "
-                      "%d", api, i, e.dst_binding,
+                      "%d", api, ps.entry_index, e.dst_binding,
                       static_cast<int>(e.descriptor_type));
             return false;
         }

@@ -585,10 +585,10 @@ bool test_queries_and_features() {
                dip.maxPerStageDescriptorUpdateAfterBindSampledImages == 16 &&
                dip.maxPerStageDescriptorUpdateAfterBindStorageImages == 8 &&
                dip.maxPerStageDescriptorUpdateAfterBindInputAttachments == 4 &&
-               dip.maxDescriptorSetUpdateAfterBindSamplers == 32 &&
+               dip.maxDescriptorSetUpdateAfterBindSamplers == 64 &&
                dip.maxDescriptorSetUpdateAfterBindUniformBuffers == 64 &&
                dip.maxDescriptorSetUpdateAfterBindStorageBuffers == 64 &&
-               dip.maxDescriptorSetUpdateAfterBindSampledImages == 32 &&
+               dip.maxDescriptorSetUpdateAfterBindSampledImages == 64 &&
                dip.maxDescriptorSetUpdateAfterBindStorageImages == 32 &&
                dip.maxDescriptorSetUpdateAfterBindInputAttachments == 4 &&
                dip.robustBufferAccessUpdateAfterBind == VK_TRUE,
@@ -1736,6 +1736,132 @@ bool test_immutable_and_push_execution() {
         vkDestroyPipelineLayout(ctx.device, pl2, nullptr);
         vkDestroyDescriptorSetLayout(ctx.device, push_layout, nullptr);
         vkDestroyDescriptorSetLayout(ctx.device, push_layout2, nullptr);
+    }
+
+    // ---- Consecutive binding writes, copies and update templates ----
+    // A single write/copy/template entry may span outward from binding 0 into
+    // consecutive consistent binding 1 (VUID 00321 / 00346 / 00348 / 00355).
+    {
+        VkDescriptorSetLayout consecutive = VK_NULL_HANDLE;
+        VkResult r = VK_SUCCESS;
+        EXPECT(create_layout(
+                   ctx,
+                   {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                     VK_SHADER_STAGE_COMPUTE_BIT, 0, {}},
+                    {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                     VK_SHADER_STAGE_COMPUTE_BIT, 0, {}}},
+                   0, &consecutive, &r),
+               "consecutive layout created");
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        EXPECT(create_pool(ctx, 0, 4,
+                           {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8}}, 0, false,
+                           &pool) == VK_SUCCESS,
+               "consecutive pool created");
+        VkDescriptorSet set_write = VK_NULL_HANDLE;
+        VkDescriptorSet set_template = VK_NULL_HANDLE;
+        VkDescriptorSet set_copy = VK_NULL_HANDLE;
+        AllocOpts ao;
+        VK_CHECK(allocate_set(ctx, pool, consecutive, ao, &set_write));
+        VK_CHECK(allocate_set(ctx, pool, consecutive, ao, &set_template));
+        VK_CHECK(allocate_set(ctx, pool, consecutive, ao, &set_copy));
+        Buffer in{}, out_write{}, out_template{};
+        BOOL_CHECK(make_buffer(ctx, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                               &in));
+        BOOL_CHECK(make_buffer(ctx, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                               &out_write));
+        BOOL_CHECK(make_buffer(ctx, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                               &out_template));
+        *static_cast<uint32_t*>(in.mapped) = 41u;
+        VkDescriptorBufferInfo span[2] = {{in.buffer, 0, VK_WHOLE_SIZE},
+                                          {out_write.buffer, 0,
+                                           VK_WHOLE_SIZE}};
+        VkWriteDescriptorSet w{};
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w.dstSet = set_write;
+        w.dstBinding = 0;
+        w.descriptorCount = 2;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w.pBufferInfo = span;
+        vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+        // Spanning descriptor update template entry.
+        struct TemplatePayload {
+            VkDescriptorBufferInfo infos[2];
+        } tpayload;
+        tpayload.infos[0] = {in.buffer, 0, VK_WHOLE_SIZE};
+        tpayload.infos[1] = {out_template.buffer, 0, VK_WHOLE_SIZE};
+        VkDescriptorUpdateTemplateEntry entry{
+            0, 0, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            offsetof(TemplatePayload, infos),
+            sizeof(VkDescriptorBufferInfo)};
+        VkDescriptorUpdateTemplateCreateInfo tci{};
+        tci.sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO;
+        tci.descriptorUpdateEntryCount = 1;
+        tci.pDescriptorUpdateEntries = &entry;
+        tci.templateType =
+            VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
+        tci.descriptorSetLayout = consecutive;
+        VkDescriptorUpdateTemplate tmpl = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateDescriptorUpdateTemplate(ctx.device, &tci, nullptr,
+                                                  &tmpl));
+        vkUpdateDescriptorSetWithTemplate(ctx.device, set_template, tmpl,
+                                          &tpayload);
+        // Spanning copy from set_write binding 0..1 to set_copy binding 0..1.
+        VkCopyDescriptorSet copy{};
+        copy.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+        copy.srcSet = set_write;
+        copy.srcBinding = 0;
+        copy.srcArrayElement = 0;
+        copy.dstSet = set_copy;
+        copy.dstBinding = 0;
+        copy.dstArrayElement = 0;
+        copy.descriptorCount = 2;
+        vkUpdateDescriptorSets(ctx.device, 0, nullptr, 1, &copy);
+
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        pli.setLayoutCount = 1;
+        pli.pSetLayouts = &consecutive;
+        VkPipelineLayout pl = VK_NULL_HANDLE;
+        VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &pl));
+        VkPipeline pipe = VK_NULL_HANDLE;
+        BOOL_CHECK(make_compute_pipeline(ctx, pl, "conformance_update.spv",
+                                         &pipe));
+        auto run_set = [&](VkDescriptorSet set, Buffer* out,
+                           uint32_t expected, const char* label) {
+            VK_CHECK(vkResetCommandBuffer(ctx.cb, 0));
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+            vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+            vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                    pl, 0, 1, &set, 0, nullptr);
+            vkCmdDispatch(ctx.cb, 1, 1, 1);
+            VK_CHECK(vkEndCommandBuffer(ctx.cb));
+            BOOL_CHECK(submit(ctx));
+            const uint32_t got = *static_cast<const uint32_t*>(out->mapped);
+            EXPECT(got == expected, label);
+            dump_words(out->mapped, 4);
+            return true;
+        };
+        BOOL_CHECK(run_set(set_write, &out_write, 42u,
+                           "consecutive write span execution exact"));
+        BOOL_CHECK(run_set(set_template, &out_template, 42u,
+                           "consecutive template span execution exact"));
+        // The spanning copy copied set_write's binding 1 descriptor (which
+        // targets out_write) into set_copy; update the input and verify the
+        // copied descriptor pair executes.
+        *static_cast<uint32_t*>(in.mapped) = 100u;
+        BOOL_CHECK(run_set(set_copy, &out_write, 101u,
+                           "consecutive copy span execution exact"));
+        vkDestroyDescriptorUpdateTemplate(ctx.device, tmpl, nullptr);
+        destroy_buffer(ctx, &in);
+        destroy_buffer(ctx, &out_write);
+        destroy_buffer(ctx, &out_template);
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        vkDestroyPipelineLayout(ctx.device, pl, nullptr);
+        vkDestroyDescriptorPool(ctx.device, pool, nullptr);
+        vkDestroyDescriptorSetLayout(ctx.device, consecutive, nullptr);
     }
 
     vkDestroySampler(ctx.device, sampler, nullptr);

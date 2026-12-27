@@ -755,6 +755,19 @@ VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetLayoutSupportKHR(
 }  // extern "C"
 
 // Shared entry-module helper declarations (defined in the named modules).
+struct ExpandedDescriptorWrite {
+    VkWriteDescriptorSet write{};
+    VkWriteDescriptorSetInlineUniformBlock inline_block{};
+};
+
+// Expand one VkWriteDescriptorSet across consecutive consistent bindings into
+// single-binding write segments (with payload pointers shifted accordingly and
+// per-segment inline uniform block pNext storage owned by the returned vector).
+bool expand_descriptor_write(
+    const VkDescriptorSetLayout_T* layout,
+    const std::map<uint32_t, uint32_t>& variable_counts,
+    const VkWriteDescriptorSet& w, const char* api, uint32_t write_index,
+    std::vector<ExpandedDescriptorWrite>* out);
 bool apply_descriptor_write(
     VkDevice_T* dev, const VkDescriptorSetLayout_T* layout,
     const std::map<uint32_t, uint32_t>& variable_counts,

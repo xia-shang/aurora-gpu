@@ -286,12 +286,38 @@ struct ObjHeader {
 inline std::atomic<int> g_live_objects{0};
 inline std::atomic<uint64_t> g_next_object_id{1};
 
+// Set of live object identities.  Descriptor storage snapshots resource
+// object_ids when descriptors are written; at command execution time a
+// resource that was destroyed while only referenced by dynamically unused
+// descriptors (valid under descriptorBindingPartiallyBound / descriptor
+// lifetime rules) is detected via its id and treated as an unset descriptor
+// instead of dereferencing freed host memory.
+inline std::mutex g_live_object_ids_mutex;
+inline std::set<uint64_t> g_live_object_ids;
+
+inline void register_live_object_id(uint64_t id) {
+    std::lock_guard<std::mutex> lock(g_live_object_ids_mutex);
+    g_live_object_ids.insert(id);
+}
+
+inline void unregister_live_object_id(uint64_t id) {
+    std::lock_guard<std::mutex> lock(g_live_object_ids_mutex);
+    g_live_object_ids.erase(id);
+}
+
+inline bool object_id_is_live(uint64_t id) {
+    if (id == 0) return false;
+    std::lock_guard<std::mutex> lock(g_live_object_ids_mutex);
+    return g_live_object_ids.count(id) != 0;
+}
+
 template <typename T, typename... Args>
 T* new_obj(Args&&... args) {
     T* p = new T(std::forward<Args>(args)...);
     set_loader_magic_value(p);
     p->h.magic = kMagic;
     p->h.object_id = g_next_object_id.fetch_add(1, std::memory_order_relaxed);
+    register_live_object_id(p->h.object_id);
     ++g_live_objects;
     return p;
 }
@@ -304,6 +330,7 @@ void free_obj(T* p) {
         return;
     }
     p->h.magic = 0;
+    unregister_live_object_id(p->h.object_id);
     --g_live_objects;
     delete p;
 }
@@ -705,6 +732,12 @@ struct AuroraImageDesc {
     VkDescriptorType type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     bool valid = false;
+    // Identity snapshots used to detect resources destroyed after the
+    // descriptor write but before command execution (permitted when the
+    // descriptor is not dynamically used).
+    uint64_t view_id = 0;
+    uint64_t image_id = 0;
+    uint64_t sampler_id = 0;
 };
 
 struct VkBufferView_T {
@@ -725,7 +758,49 @@ struct AuroraTexelDesc {
     VkBufferView_T* view = nullptr;
     VkDescriptorType type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
     bool valid = false;
+    uint64_t view_id = 0;
+    uint64_t buffer_id = 0;
 };
+
+// Record identity snapshots for live resource pointers without re-dereferencing
+// an already snapshotted immutable sampler pointer.
+inline void stamp_image_descriptor(AuroraImageDesc* d) {
+    if (!d) return;
+    if (d->view) {
+        if (d->view_id == 0) d->view_id = d->view->h.object_id;
+        if (d->image_id == 0 && d->view->image)
+            d->image_id = d->view->image->h.object_id;
+    }
+    if (d->sampler && d->sampler_id == 0)
+        d->sampler_id = d->sampler->h.object_id;
+}
+
+inline void stamp_texel_descriptor(AuroraTexelDesc* d) {
+    if (!d) return;
+    if (d->view) {
+        if (d->view_id == 0) d->view_id = d->view->h.object_id;
+        if (d->buffer_id == 0 && d->view->buffer)
+            d->buffer_id = d->view->buffer->h.object_id;
+    }
+}
+
+inline bool image_descriptor_resources_alive(const AuroraImageDesc& d) {
+    if (d.view) {
+        if (d.view_id == 0 || !object_id_is_live(d.view_id)) return false;
+        if (d.image_id == 0 || !object_id_is_live(d.image_id)) return false;
+    }
+    if (d.sampler) {
+        if (d.sampler_id == 0 || !object_id_is_live(d.sampler_id)) return false;
+    }
+    return true;
+}
+
+inline bool texel_descriptor_resources_alive(const AuroraTexelDesc& d) {
+    if (!d.view) return true;
+    if (d.view_id == 0 || !object_id_is_live(d.view_id)) return false;
+    if (d.buffer_id == 0 || !object_id_is_live(d.buffer_id)) return false;
+    return true;
+}
 
 // Command-buffer-owned descriptor storage for a push descriptor set.  The
 // data is immutable once attached to a recorded command (copy-on-write on the
@@ -758,6 +833,9 @@ struct LayoutBinding {
     // Only VK_DESCRIPTOR_TYPE_SAMPLER and COMBINED_IMAGE_SAMPLER can carry
     // immutable samplers.
     std::vector<VkSampler_T*> immutable_samplers;
+    // Parallel identity snapshots for the immutable samplers so descriptor
+    // lifetime checks never dereference a destroyed sampler host object.
+    std::vector<uint64_t> immutable_sampler_ids;
 };
 
 struct VkDescriptorSetLayout_T {

@@ -3123,7 +3123,27 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(
     if (bank->active &&
         !pipeline_layouts_compatible(bank->pipeline_layout, l))
         *bank = PushDescriptorBank{};
-    commandBuffer->bound_sets = std::move(new_sets);
+    // vkCmdBindDescriptorSets updates only the [firstSet, firstSet +
+    // descriptorSetCount) range; previously bound sets outside that range
+    // remain bound with their recorded dynamic offsets.
+    const uint64_t bind_begin = firstSet;
+    const uint64_t bind_end =
+        static_cast<uint64_t>(firstSet) + descriptorSetCount;
+    std::vector<BoundDescriptorSet> merged;
+    merged.reserve(commandBuffer->bound_sets.size() + new_sets.size());
+    for (BoundDescriptorSet& existing : commandBuffer->bound_sets) {
+        if (static_cast<uint64_t>(existing.set) >= bind_begin &&
+            static_cast<uint64_t>(existing.set) < bind_end)
+            continue;
+        merged.push_back(std::move(existing));
+    }
+    for (BoundDescriptorSet& ns : new_sets)
+        merged.push_back(std::move(ns));
+    std::sort(merged.begin(), merged.end(),
+              [](const BoundDescriptorSet& a, const BoundDescriptorSet& b) {
+                  return a.set < b.set;
+              });
+    commandBuffer->bound_sets = std::move(merged);
 }
 
 namespace aurora_icd {
@@ -3149,13 +3169,22 @@ bool apply_push_writes(VkCommandBuffer_T* cb, VkPipelineBindPoint bind_point,
     next->layout = set_layout;
     static const std::map<uint32_t, uint32_t> empty_variable_counts;
     for (uint32_t i = 0; i < write_count; ++i) {
-        if (!apply_descriptor_write(dev, set_layout, empty_variable_counts,
-                                    next->buffers, next->images,
-                                    next->texel_buffers, nullptr, writes[i],
-                                    api, i, true)) {
+        std::vector<ExpandedDescriptorWrite> segments;
+        if (!expand_descriptor_write(set_layout, empty_variable_counts,
+                                     writes[i], api, i, &segments)) {
             ICD_ERROR("%s: write %u rejected; push descriptor set %u state is "
                       "unchanged", api, i, set);
             return false;
+        }
+        for (const ExpandedDescriptorWrite& ew : segments) {
+            if (!apply_descriptor_write(dev, set_layout, empty_variable_counts,
+                                        next->buffers, next->images,
+                                        next->texel_buffers, nullptr, ew.write,
+                                        api, i, true)) {
+                ICD_ERROR("%s: write %u rejected; push descriptor set %u "
+                          "state is unchanged", api, i, set);
+                return false;
+            }
         }
     }
     bank.active = true;

@@ -424,6 +424,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
                 }
                 if (ycbcr) saw_ycbcr = true;
                 lb.immutable_samplers.push_back(s);
+                lb.immutable_sampler_ids.push_back(s->h.object_id);
             }
         }
         if (flags_info) {
@@ -1074,7 +1075,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateDescriptorSets(
                     AuroraImageDesc d;
                     d.type = VK_DESCRIPTOR_TYPE_SAMPLER;
                     d.sampler = lb.immutable_samplers[e];
+                    d.sampler_id =
+                        e < lb.immutable_sampler_ids.size()
+                            ? lb.immutable_sampler_ids[e]
+                            : 0;
                     d.valid = true;
+                    stamp_image_descriptor(&d);
                     s->images[key] = d;
                 }
             }
@@ -1161,6 +1167,135 @@ bool valid_sampled_image_layout(VkImageLayout layout) {
         default:
             return false;
     }
+}
+
+bool expand_descriptor_write(
+    const VkDescriptorSetLayout_T* layout,
+    const std::map<uint32_t, uint32_t>& variable_counts,
+    const VkWriteDescriptorSet& w, const char* api, uint32_t write_index,
+    std::vector<ExpandedDescriptorWrite>* out) {
+    if (!out) return false;
+    out->clear();
+    const char* label = api ? api : "descriptor write";
+    auto bad = [&](const std::string& msg) {
+        ICD_ERROR("descriptor write: %s write %u %s", label, write_index,
+                  msg.c_str());
+        return false;
+    };
+    if (w.sType != VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
+        return bad("has bad sType");
+    if (w.dstBinding > 0xFFFFu) return bad("has invalid binding");
+    if (w.descriptorCount == 0)
+        return bad("descriptorCount must be greater than zero");
+    const bool buffer_type = aurora::descriptors::is_buffer(w.descriptorType);
+    const bool image_type = aurora::descriptors::is_image_info(w.descriptorType);
+    const bool texel_type =
+        aurora::descriptors::is_texel_buffer(w.descriptorType);
+    const bool inline_type =
+        w.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+    if (!buffer_type && !image_type && !texel_type && !inline_type)
+        return bad("unsupported descriptor type " +
+                   std::to_string(static_cast<int>(w.descriptorType)));
+    if (!layout) return bad("has no descriptor set layout");
+    const LayoutBinding* start = nullptr;
+    for (const LayoutBinding& lb : layout->bindings)
+        if (lb.binding == w.dstBinding) start = &lb;
+    if (!start)
+        return bad("binding " + std::to_string(w.dstBinding) +
+                   " is not declared by the descriptor set layout");
+    if (start->count == 0)
+        return bad("binding " + std::to_string(w.dstBinding) +
+                   " has descriptorCount 0 (reserved) and cannot be updated");
+    if (start->type != w.descriptorType)
+        return bad("binding " + std::to_string(w.dstBinding) +
+                   " has layout type " +
+                   std::to_string(static_cast<int>(start->type)) +
+                   " but is updated as type " +
+                   std::to_string(static_cast<int>(w.descriptorType)));
+    const VkWriteDescriptorSetInlineUniformBlock* inline_info = nullptr;
+    if (!inline_type) {
+        if (w.pNext != nullptr) return bad("has unsupported pNext");
+    } else {
+        for (const VkBaseInStructure* ps =
+                 reinterpret_cast<const VkBaseInStructure*>(w.pNext);
+             ps; ps = ps->pNext) {
+            if (ps->sType ==
+                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK) {
+                if (inline_info)
+                    return bad("has duplicate "
+                               "VkWriteDescriptorSetInlineUniformBlock");
+                inline_info =
+                    reinterpret_cast<const VkWriteDescriptorSetInlineUniformBlock*>(
+                        ps);
+            } else {
+                return bad("inline uniform block write " +
+                           std::to_string(write_index) +
+                           " has unsupported pNext sType " +
+                           std::to_string(static_cast<unsigned>(ps->sType)));
+            }
+        }
+        if ((w.dstArrayElement % 4) != 0 || (w.descriptorCount % 4) != 0)
+            return bad("inline uniform block binding " +
+                       std::to_string(w.dstBinding) + " byte offset " +
+                       std::to_string(w.dstArrayElement) + "/count " +
+                       std::to_string(w.descriptorCount) +
+                       " must be nonzero multiples of 4");
+        if (!inline_info || inline_info->dataSize != w.descriptorCount ||
+            inline_info->dataSize == 0 ||
+            (inline_info->dataSize % 4) != 0 || !inline_info->pData)
+            return bad("inline uniform block binding " +
+                       std::to_string(w.dstBinding) + " write requires "
+                       "VkWriteDescriptorSetInlineUniformBlock with "
+                       "dataSize == descriptorCount (" +
+                       std::to_string(w.descriptorCount) +
+                       ") and non-null pData");
+    }
+    std::vector<ConsecutiveBindingSegment> segments;
+    std::string err;
+    if (!resolve_consecutive_binding_segments(
+            layout->bindings, variable_counts, w.dstBinding,
+            w.dstArrayElement, w.descriptorCount, &segments, &err)) {
+        return bad("binding " + std::to_string(w.dstBinding) + " update range [" +
+                   std::to_string(w.dstArrayElement) + ", +" +
+                   std::to_string(w.descriptorCount) + ") is invalid: " + err);
+    }
+    out->reserve(segments.size());
+    uint64_t consumed = 0;
+    for (const ConsecutiveBindingSegment& seg : segments) {
+        out->emplace_back();
+        ExpandedDescriptorWrite& ew = out->back();
+        ew.write = w;
+        ew.write.dstBinding = seg.binding->binding;
+        ew.write.dstArrayElement = seg.array_element;
+        ew.write.descriptorCount = seg.count;
+        if (inline_type) {
+            ew.inline_block.sType =
+                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK;
+            ew.inline_block.pNext = nullptr;
+            ew.inline_block.dataSize = seg.count;
+            const uint8_t* base =
+                static_cast<const uint8_t*>(inline_info->pData);
+            ew.inline_block.pData = const_cast<uint8_t*>(base + consumed);
+            ew.write.pBufferInfo = nullptr;
+            ew.write.pImageInfo = nullptr;
+            ew.write.pTexelBufferView = nullptr;
+            ew.write.pNext = &ew.inline_block;
+        } else {
+            ew.write.pNext = nullptr;
+            if (buffer_type)
+                ew.write.pBufferInfo =
+                    w.pBufferInfo ? w.pBufferInfo + consumed : nullptr;
+            if (image_type)
+                ew.write.pImageInfo =
+                    w.pImageInfo ? w.pImageInfo + consumed : nullptr;
+            if (texel_type)
+                ew.write.pTexelBufferView =
+                    w.pTexelBufferView ? w.pTexelBufferView + consumed
+                                       : nullptr;
+        }
+        consumed += seg.count;
+    }
+    return true;
 }
 
 bool apply_descriptor_write(
@@ -1352,6 +1487,7 @@ bool apply_descriptor_write(
                     texel_buffers.erase(key);
                     continue;
                 }
+                stamp_texel_descriptor(&d);
                 texel_buffers[key] = d;
                 continue;
             }
@@ -1396,6 +1532,7 @@ bool apply_descriptor_write(
             }
             d.view = v;
             d.valid = true;
+            stamp_texel_descriptor(&d);
             texel_buffers[key] = d;
         }
         return ok;
@@ -1418,6 +1555,10 @@ bool apply_descriptor_write(
                 has_immutable && elem < lb->immutable_samplers.size();
             VkSampler_T* immutable_sampler =
                 immutable_slot_valid ? lb->immutable_samplers[elem] : nullptr;
+            const uint64_t immutable_sampler_id =
+                immutable_slot_valid && elem < lb->immutable_sampler_ids.size()
+                    ? lb->immutable_sampler_ids[elem]
+                    : 0;
             if (w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER) {
                 if (has_immutable) {
                     if (!push_descriptor) {
@@ -1441,7 +1582,9 @@ bool apply_descriptor_write(
                     // Push descriptor semantics: pImageInfo is ignored and
                     // the immutable sampler from the layout is pushed.
                     d.sampler = immutable_sampler;
+                    d.sampler_id = immutable_sampler_id;
                     d.valid = true;
+                    stamp_image_descriptor(&d);
                     images[key] = d;
                     continue;
                 }
@@ -1458,6 +1601,7 @@ bool apply_descriptor_write(
                 }
                 d.sampler = s;
                 d.valid = true;
+                stamp_image_descriptor(&d);
                 images[key] = d;
                 continue;
             }
@@ -1486,9 +1630,12 @@ bool apply_descriptor_write(
                     images.erase(key);
                     continue;
                 }
-                if (combined_immutable && immutable_slot_valid)
+                if (combined_immutable && immutable_slot_valid) {
                     d.sampler = immutable_sampler;
+                    d.sampler_id = immutable_sampler_id;
+                }
                 d.valid = false;
+                stamp_image_descriptor(&d);
                 images[key] = d;
                 continue;
             }
@@ -1573,6 +1720,7 @@ bool apply_descriptor_write(
                 }
                 d.view = v;
                 d.valid = true;
+                stamp_image_descriptor(&d);
                 images[key] = d;
                 continue;
             }
@@ -1650,6 +1798,7 @@ bool apply_descriptor_write(
                 }
                 d.view = v;
                 d.valid = true;
+                stamp_image_descriptor(&d);
                 images[key] = d;
                 continue;
             }
@@ -1709,6 +1858,7 @@ bool apply_descriptor_write(
                     }
                     // Immutable sampler: pImageInfo::sampler is ignored.
                     s = immutable_sampler;
+                    d.sampler_id = immutable_sampler_id;
                 } else {
                     s = const_cast<VkSampler_T*>(raw_sampler);
                     if (!is_obj(&s->h, ObjType::Sampler) ||
@@ -1737,6 +1887,7 @@ bool apply_descriptor_write(
             }
             d.view = v;
             d.valid = true;
+            stamp_image_descriptor(&d);
             images[key] = d;
         }
         return ok;
@@ -1891,16 +2042,28 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
                       "set from another device");
             continue;
         }
-        apply_descriptor_write(reinterpret_cast<VkDevice_T*>(device),
-                               set->layout, set->variable_counts, set->buffers,
-                               set->images, set->texel_buffers,
-                               &set->inline_data, w, "vkUpdateDescriptorSets",
-                               i, false);
+        std::vector<ExpandedDescriptorWrite> segments;
+        if (!expand_descriptor_write(set->layout, set->variable_counts, w,
+                                     "vkUpdateDescriptorSets", i,
+                                     &segments)) {
+            continue;
+        }
+        for (const ExpandedDescriptorWrite& ew : segments) {
+            apply_descriptor_write(reinterpret_cast<VkDevice_T*>(device),
+                                   set->layout, set->variable_counts,
+                                   set->buffers, set->images,
+                                   set->texel_buffers, &set->inline_data,
+                                   ew.write, "vkUpdateDescriptorSets", i,
+                                   false);
+        }
     }
     // Spec vkUpdateDescriptorSets ordering: all writes are performed first,
-    // then the copy operations in array order.  Inline uniform blocks copy
-    // bytes (srcArrayElement/dstArrayElement/descriptorCount are byte
-    // offsets and byte counts, multiples of 4).
+    // then the copy operations in array order.  A single copy/write whose
+    // range extends past its starting binding continues into consecutive
+    // consistent bindings (VUIDs 00317/00318/00321/00346/00348/00349/02223-
+    // 02225).  Inline uniform blocks copy bytes (srcArrayElement/
+    // dstArrayElement/descriptorCount are byte offsets and byte counts,
+    // multiples of 4).
     for (uint32_t i = 0; i < descriptorCopyCount; ++i) {
         const VkCopyDescriptorSet& c = pDescriptorCopies[i];
         if (c.sType != VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET ||
@@ -1921,6 +2084,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
                       "destination set", i);
             continue;
         }
+        if (c.descriptorCount == 0) {
+            ICD_ERROR("vkUpdateDescriptorSets: copy %u descriptorCount must "
+                      "be greater than zero", i);
+            continue;
+        }
         const LayoutBinding* slb = nullptr;
         const LayoutBinding* dlb = nullptr;
         if (src->layout)
@@ -1938,13 +2106,6 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
             ICD_ERROR("vkUpdateDescriptorSets: copy %u types differ (src %d, "
                       "dst %d)", i, static_cast<int>(slb->type),
                       static_cast<int>(dlb->type));
-            continue;
-        }
-        if (dlb->type == VK_DESCRIPTOR_TYPE_SAMPLER &&
-            !dlb->immutable_samplers.empty()) {
-            // VUID-VkCopyDescriptorSet-dstBinding-02753.
-            ICD_ERROR("vkUpdateDescriptorSets: copy %u targets SAMPLER "
-                      "binding %u with immutable samplers", i, c.dstBinding);
             continue;
         }
         // VUID-VkCopyDescriptorSet-srcSet-01918/01920 and 04885/04887 require
@@ -1971,158 +2132,202 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
                       "and non-update-after-bind sets/pools", i);
             continue;
         }
-        const uint32_t src_cap =
-            src->variable_counts.count(c.srcBinding)
-                ? src->variable_counts.at(c.srcBinding)
-                : slb->count;
-        const uint32_t dst_cap =
-            dst->variable_counts.count(c.dstBinding)
-                ? dst->variable_counts.at(c.dstBinding)
-                : dlb->count;
-        if (slb->type != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
-            if (c.descriptorCount == 0 ||
-                static_cast<uint64_t>(c.srcArrayElement) + c.descriptorCount >
-                    src_cap ||
-                static_cast<uint64_t>(c.dstArrayElement) + c.descriptorCount >
-                    dst_cap) {
-                ICD_ERROR("vkUpdateDescriptorSets: copy %u descriptor range "
-                          "exceeds binding capacity (src [%u,+%u) of %u, dst "
-                          "[%u,+%u) of %u)", i, c.srcArrayElement,
-                          c.descriptorCount, src_cap, c.dstArrayElement,
-                          c.descriptorCount, dst_cap);
-                continue;
-            }
-            if (src == dst && c.srcBinding == c.dstBinding &&
-                c.srcArrayElement < c.dstArrayElement + c.descriptorCount &&
-                c.dstArrayElement < c.srcArrayElement + c.descriptorCount) {
-                // VUID-VkCopyDescriptorSet-srcSet-00349.
-                ICD_ERROR("vkUpdateDescriptorSets: copy %u source and "
-                          "destination ranges overlap within the same set and "
-                          "binding", i);
-                continue;
-            }
-            if (slb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
-                slb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
-                slb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
-                slb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
-                std::vector<std::pair<uint64_t, AuroraBufferDesc>> tmp;
-                std::vector<uint64_t> absent;
-                for (uint32_t e = 0; e < c.descriptorCount; ++e) {
-                    const uint64_t sk =
-                        (static_cast<uint64_t>(c.srcBinding) << 32) |
-                        (c.srcArrayElement + e);
-                    const uint64_t dk =
-                        (static_cast<uint64_t>(c.dstBinding) << 32) |
-                        (c.dstArrayElement + e);
-                    auto it = src->buffers.find(sk);
-                    if (it != src->buffers.end()) tmp.push_back({dk, it->second});
-                    else absent.push_back(dk);
-                }
-                for (uint64_t dk : absent) dst->buffers.erase(dk);
-                for (auto& kv : tmp) dst->buffers[kv.first] = kv.second;
-                continue;
-            }
-            if (slb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
-                slb->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
-                slb->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
-                slb->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ||
-                slb->type == VK_DESCRIPTOR_TYPE_SAMPLER) {
-                std::vector<std::pair<uint64_t, AuroraImageDesc>> tmp;
-                std::vector<uint64_t> absent;
-                for (uint32_t e = 0; e < c.descriptorCount; ++e) {
-                    const uint64_t sk =
-                        (static_cast<uint64_t>(c.srcBinding) << 32) |
-                        (c.srcArrayElement + e);
-                    const uint64_t dk =
-                        (static_cast<uint64_t>(c.dstBinding) << 32) |
-                        (c.dstArrayElement + e);
-                    auto it = src->images.find(sk);
-                    if (it != src->images.end()) tmp.push_back({dk, it->second});
-                    else absent.push_back(dk);
-                }
-                for (uint64_t dk : absent) dst->images.erase(dk);
-                for (auto& kv : tmp) {
-                    if (slb->type ==
-                            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
-                        !dlb->immutable_samplers.empty()) {
-                        const uint32_t dst_elem =
-                            static_cast<uint32_t>(kv.first & 0xffffffffu);
-                        if (dst_elem < dlb->immutable_samplers.size())
-                            kv.second.sampler =
-                                dlb->immutable_samplers[dst_elem];
-                    }
-                    dst->images[kv.first] = kv.second;
-                }
-                continue;
-            }
-            if (slb->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
-                slb->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
-                std::vector<std::pair<uint64_t, AuroraTexelDesc>> tmp;
-                std::vector<uint64_t> absent;
-                for (uint32_t e = 0; e < c.descriptorCount; ++e) {
-                    const uint64_t sk =
-                        (static_cast<uint64_t>(c.srcBinding) << 32) |
-                        (c.srcArrayElement + e);
-                    const uint64_t dk =
-                        (static_cast<uint64_t>(c.dstBinding) << 32) |
-                        (c.dstArrayElement + e);
-                    auto it = src->texel_buffers.find(sk);
-                    if (it != src->texel_buffers.end())
-                        tmp.push_back({dk, it->second});
-                    else
-                        absent.push_back(dk);
-                }
-                for (uint64_t dk : absent) dst->texel_buffers.erase(dk);
-                for (auto& kv : tmp) dst->texel_buffers[kv.first] = kv.second;
-                continue;
-            }
-            ICD_ERROR("vkUpdateDescriptorSets: descriptor copies for type %d "
-                      "are not supported", static_cast<int>(slb->type));
-            continue;
-        }
-        if (c.descriptorCount == 0 || c.srcArrayElement % 4 != 0 ||
-            c.dstArrayElement % 4 != 0 || c.descriptorCount % 4 != 0) {
+        const bool inline_type =
+            slb->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+        if (inline_type &&
+            (c.srcArrayElement % 4 != 0 || c.dstArrayElement % 4 != 0 ||
+             c.descriptorCount % 4 != 0)) {
             ICD_ERROR("vkUpdateDescriptorSets: copy %u inline uniform block "
                       "offsets/count must be nonzero multiples of 4 (src "
                       "offset %u, dst offset %u, count %u)", i,
-                      c.srcArrayElement, c.dstArrayElement, c.descriptorCount);
+                      c.srcArrayElement, c.dstArrayElement,
+                      c.descriptorCount);
             continue;
         }
-        if (static_cast<uint64_t>(c.srcArrayElement) + c.descriptorCount >
-                src_cap ||
-            static_cast<uint64_t>(c.dstArrayElement) + c.descriptorCount >
-                dst_cap) {
-            ICD_ERROR("vkUpdateDescriptorSets: copy %u inline uniform block "
-                      "range exceeds capacity (src [%u,+%u) of %u, dst "
-                      "[%u,+%u) of %u)", i, c.srcArrayElement,
-                      c.descriptorCount, src_cap, c.dstArrayElement,
-                      c.descriptorCount, dst_cap);
+        std::vector<ConsecutiveBindingSegment> src_segs;
+        std::vector<ConsecutiveBindingSegment> dst_segs;
+        std::string cerr;
+        if (!resolve_consecutive_binding_segments(
+                src->layout->bindings, src->variable_counts, c.srcBinding,
+                c.srcArrayElement, c.descriptorCount, &src_segs, &cerr)) {
+            ICD_ERROR("vkUpdateDescriptorSets: copy %u source range invalid: "
+                      "%s", i, cerr.c_str());
             continue;
         }
-        if (src == dst && c.srcBinding == c.dstBinding &&
-            c.srcArrayElement < c.dstArrayElement + c.descriptorCount &&
-            c.dstArrayElement < c.srcArrayElement + c.descriptorCount) {
-            ICD_ERROR("vkUpdateDescriptorSets: copy %u source and destination "
-                      "byte ranges overlap within the same binding", i);
+        if (!resolve_consecutive_binding_segments(
+                dst->layout->bindings, dst->variable_counts, c.dstBinding,
+                c.dstArrayElement, c.descriptorCount, &dst_segs, &cerr)) {
+            ICD_ERROR("vkUpdateDescriptorSets: copy %u destination range "
+                      "invalid: %s", i, cerr.c_str());
             continue;
         }
-        auto sit = src->inline_data.find(c.srcBinding);
-        if (sit == src->inline_data.end() ||
-            sit->second.size() < src_cap) {
-            ICD_ERROR("vkUpdateDescriptorSets: copy %u source inline uniform "
-                      "block has no descriptor data", i);
+        bool dst_immutable_sampler = false;
+        for (const ConsecutiveBindingSegment& seg : dst_segs) {
+            if (seg.binding->type == VK_DESCRIPTOR_TYPE_SAMPLER &&
+                !seg.binding->immutable_samplers.empty()) {
+                dst_immutable_sampler = true;
+            }
+        }
+        if (dst_immutable_sampler) {
+            // VUID-VkCopyDescriptorSet-dstBinding-02753.
+            ICD_ERROR("vkUpdateDescriptorSets: copy %u targets SAMPLER "
+                      "binding with immutable samplers", i);
             continue;
         }
-        std::vector<uint8_t> tmp(sit->second.begin() + c.srcArrayElement,
-                                 sit->second.begin() + c.srcArrayElement +
-                                     c.descriptorCount);
-        auto dit = dst->inline_data.find(c.dstBinding);
-        if (dit == dst->inline_data.end())
-            dit = dst->inline_data
-                      .emplace(c.dstBinding, std::vector<uint8_t>(dst_cap, 0))
-                      .first;
-        if (dit->second.size() < dst_cap) dit->second.resize(dst_cap, 0);
-        std::memcpy(dit->second.data() + c.dstArrayElement, tmp.data(),
-                    c.descriptorCount);
+        if (src == dst) {
+            uint64_t src_lin = 0;
+            uint64_t dst_lin = 0;
+            if (!linear_descriptor_offset(src->layout->bindings,
+                                          src->variable_counts, c.srcBinding,
+                                          c.srcArrayElement, &src_lin) ||
+                !linear_descriptor_offset(dst->layout->bindings,
+                                          dst->variable_counts, c.dstBinding,
+                                          c.dstArrayElement, &dst_lin)) {
+                ICD_ERROR("vkUpdateDescriptorSets: copy %u could not resolve "
+                          "linear range", i);
+                continue;
+            }
+            // VUID-VkCopyDescriptorSet-srcSet-00349 (ranges may include
+            // array elements from consecutive bindings).
+            const uint64_t src_end = src_lin + c.descriptorCount;
+            const uint64_t dst_end = dst_lin + c.descriptorCount;
+            if (src_lin < dst_end && dst_lin < src_end) {
+                ICD_ERROR("vkUpdateDescriptorSets: copy %u source and "
+                          "destination ranges overlap within the same set", i);
+                continue;
+            }
+        }
+        const VkDescriptorType type = slb->type;
+        const bool buffer_type = aurora::descriptors::is_buffer(type);
+        const bool image_type = aurora::descriptors::is_image_info(type);
+        const bool texel_type = aurora::descriptors::is_texel_buffer(type);
+        size_t si = 0, di = 0;
+        uint32_t soff = 0, doff = 0;
+        uint32_t remaining = c.descriptorCount;
+        bool failed = false;
+        while (remaining > 0 && si < src_segs.size() &&
+               di < dst_segs.size()) {
+            const ConsecutiveBindingSegment& ss = src_segs[si];
+            const ConsecutiveBindingSegment& ds = dst_segs[di];
+            const uint32_t src_left = ss.count - soff;
+            const uint32_t dst_left = ds.count - doff;
+            const uint32_t chunk = std::min(remaining,
+                                            std::min(src_left, dst_left));
+            if (inline_type) {
+                const uint32_t src_cap = effective_layout_binding_count(
+                    *ss.binding, src->variable_counts);
+                const uint32_t dst_cap = effective_layout_binding_count(
+                    *ds.binding, dst->variable_counts);
+                auto sit = src->inline_data.find(ss.binding->binding);
+                const uint32_t src_off = ss.array_element + soff;
+                const uint32_t dst_off = ds.array_element + doff;
+                if (sit == src->inline_data.end() ||
+                    static_cast<uint64_t>(src_off) + chunk >
+                        sit->second.size() ||
+                    static_cast<uint64_t>(src_off) + chunk > src_cap) {
+                    ICD_ERROR("vkUpdateDescriptorSets: copy %u source inline "
+                              "uniform block binding %u has no descriptor "
+                              "data", i, ss.binding->binding);
+                    failed = true;
+                    break;
+                }
+                auto dit = dst->inline_data.find(ds.binding->binding);
+                if (dit == dst->inline_data.end())
+                    dit = dst->inline_data
+                              .emplace(ds.binding->binding,
+                                       std::vector<uint8_t>(dst_cap, 0))
+                              .first;
+                if (dit->second.size() < dst_cap)
+                    dit->second.resize(dst_cap, 0);
+                if (static_cast<uint64_t>(dst_off) + chunk > dst_cap) {
+                    ICD_ERROR("vkUpdateDescriptorSets: copy %u destination "
+                              "inline uniform block binding %u range "
+                              "overflows capacity", i, ds.binding->binding);
+                    failed = true;
+                    break;
+                }
+                std::memcpy(dit->second.data() + dst_off,
+                            sit->second.data() + src_off, chunk);
+            } else if (buffer_type) {
+                for (uint32_t j = 0; j < chunk; ++j) {
+                    const uint64_t sk =
+                        (static_cast<uint64_t>(ss.binding->binding) << 32) |
+                        (ss.array_element + soff + j);
+                    const uint64_t dk =
+                        (static_cast<uint64_t>(ds.binding->binding) << 32) |
+                        (ds.array_element + doff + j);
+                    auto it = src->buffers.find(sk);
+                    if (it != src->buffers.end())
+                        dst->buffers[dk] = it->second;
+                    else
+                        dst->buffers.erase(dk);
+                }
+            } else if (image_type) {
+                for (uint32_t j = 0; j < chunk; ++j) {
+                    const uint32_t dst_elem =
+                        ds.array_element + doff + j;
+                    const uint64_t sk =
+                        (static_cast<uint64_t>(ss.binding->binding) << 32) |
+                        (ss.array_element + soff + j);
+                    const uint64_t dk =
+                        (static_cast<uint64_t>(ds.binding->binding) << 32) |
+                        dst_elem;
+                    auto it = src->images.find(sk);
+                    if (it == src->images.end()) {
+                        dst->images.erase(dk);
+                        continue;
+                    }
+                    AuroraImageDesc value = it->second;
+                    if (type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+                        !ds.binding->immutable_samplers.empty() &&
+                        dst_elem < ds.binding->immutable_samplers.size()) {
+                        value.sampler =
+                            ds.binding->immutable_samplers[dst_elem];
+                        value.sampler_id =
+                            dst_elem < ds.binding->immutable_sampler_ids.size()
+                                ? ds.binding
+                                      ->immutable_sampler_ids[dst_elem]
+                                : 0;
+                        stamp_image_descriptor(&value);
+                    }
+                    dst->images[dk] = value;
+                }
+            } else if (texel_type) {
+                for (uint32_t j = 0; j < chunk; ++j) {
+                    const uint64_t sk =
+                        (static_cast<uint64_t>(ss.binding->binding) << 32) |
+                        (ss.array_element + soff + j);
+                    const uint64_t dk =
+                        (static_cast<uint64_t>(ds.binding->binding) << 32) |
+                        (ds.array_element + doff + j);
+                    auto it = src->texel_buffers.find(sk);
+                    if (it != src->texel_buffers.end())
+                        dst->texel_buffers[dk] = it->second;
+                    else
+                        dst->texel_buffers.erase(dk);
+                }
+            } else {
+                ICD_ERROR("vkUpdateDescriptorSets: descriptor copies for "
+                          "type %d are not supported", static_cast<int>(type));
+                failed = true;
+                break;
+            }
+            if (failed) break;
+            remaining -= chunk;
+            soff += chunk;
+            if (soff >= src_left) {
+                ++si;
+                soff = 0;
+            }
+            doff += chunk;
+            if (doff >= dst_left) {
+                ++di;
+                doff = 0;
+            }
+        }
+        if (!failed && remaining != 0) {
+            ICD_ERROR("vkUpdateDescriptorSets: copy %u range could not be "
+                      "resolved across consecutive bindings", i);
+        }
     }
 }
