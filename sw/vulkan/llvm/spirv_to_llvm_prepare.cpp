@@ -1749,6 +1749,11 @@ namespace spirv_detail {
 
     bool Frontend::prepare_input(uint32_t id, const Type* pt, const Decoration* dec,
                        const std::string& label, std::string* error) {
+        if (dec && dec->has_component)
+            return fail(error,
+                        "Component decoration on graphics input '" + label +
+                            "' is not supported by the bounded compiler "
+                            "(only fragment outputs support Component)");
         if (dec && dec->has_builtin) {
             const uint32_t builtin = dec->builtin;
             // Builtins keep their 32-bit interface types; a 16-bit builtin
@@ -2128,6 +2133,10 @@ namespace spirv_detail {
                         const std::string& label, std::string* error) {
         (void)v;
         if (dec && dec->has_builtin) {
+            if (dec->has_component)
+                return fail(error,
+                            "built-in output '" + label +
+                                "' must not carry a Component decoration");
             if (dec->builtin == BuiltInVertexIndex ||
                 dec->builtin == BuiltInInstanceIndex ||
                 dec->builtin == BuiltInBaseVertex ||
@@ -2209,6 +2218,12 @@ namespace spirv_detail {
                                    std::to_string(dec->builtin) +
                                    " on '" + label + "'");
         }
+        const bool frag_out = exec_model_ == ExecutionModelFragment;
+        const bool vert_out = exec_model_ == ExecutionModelVertex;
+        if (dec && dec->has_component && !frag_out)
+            return fail(error,
+                        "Component decoration on graphics output '" + label +
+                            "' is only supported on fragment outputs");
         if (pt->kind == Type::Struct) {
             if (exec_model_ != ExecutionModelVertex)
                 return fail(error, "fragment outputs must be "
@@ -2267,7 +2282,6 @@ namespace spirv_detail {
         if (!dec || !dec->has_location)
             return fail(error, "graphics output '" + label +
                                    "' is missing a Location decoration");
-        const bool vert_out = exec_model_ == ExecutionModelVertex;
         StageScalar out_scalar = StageScalar::Float32;
         uint32_t out_components = 1;
         if (!classify_stage_varying(
@@ -2277,30 +2291,17 @@ namespace spirv_detail {
                 "subset",
                 &out_scalar, &out_components, error))
             return false;
-        if (exec_model_ == ExecutionModelFragment && dec->location > 3)
+        if (frag_out && dec->location > 3)
             return fail(error, "fragment outputs support only locations 0..3 "
                                "(maxFragmentOutputAttachments=4)");
-        const bool dual_index = dec->has_index && dec->index != 0;
         if (dec->has_index) {
-            if (exec_model_ != ExecutionModelFragment || dec->index > 1)
+            if (!frag_out || dec->index > 1)
                 return fail(error,
                             "fragment output Index must be 0 or 1");
-            if (dec->index == 1) {
-                if (dec->location != 0)
-                    return fail(error,
-                                "dual-source output Index=1 requires "
-                                "Location 0");
-                if (fragment_dual_source_output_)
-                    return fail(error,
-                                "multiple dual-source Index=1 outputs");
-                fragment_dual_source_output_ = true;
-                output_locations_.insert(dec->location);
-                max_out_location_ =
-                    std::max(max_out_location_, dec->location);
-                return true;
-            }
+            if (dec->index == 1 && dec->location != 0)
+                return fail(error,
+                            "dual-source output Index=1 requires Location 0");
         }
-        (void)dual_index;
         if (dec->location >= 16)
             return fail(error, "graphics output location " +
                                    std::to_string(dec->location) +
@@ -2311,7 +2312,65 @@ namespace spirv_detail {
             sv.components = out_components;
             sv.scalar = out_scalar;
             vertex_outputs_[dec->location] = sv;
+            output_locations_.insert(dec->location);
+            max_out_location_ = std::max(max_out_location_, dec->location);
+            return true;
         }
+        if (!frag_out) {
+            // Only Vertex and Fragment graphics stages are accepted by the
+            // front-end; reaching here would be an internal inconsistency.
+            return fail(error, "unsupported graphics output stage on '" +
+                                   label + "'");
+        }
+        const uint32_t out_index = dec->has_index ? dec->index : 0u;
+        uint32_t out_component = 0;
+        if (dec->has_component) {
+            out_component = dec->component;
+            if (out_component > 3)
+                return fail(error,
+                            "Component decoration value " +
+                                std::to_string(out_component) +
+                                " on fragment output '" + label +
+                                "' must be 0..3");
+            if (out_component + out_components > 4)
+                return fail(error,
+                            "fragment output '" + label +
+                                "' Component " + std::to_string(out_component) +
+                                " plus " + std::to_string(out_components) +
+                                " component(s) exceeds the 4-component "
+                                "Location width");
+        }
+        auto scalar_it = fragment_output_location_scalar_.find(dec->location);
+        if (scalar_it != fragment_output_location_scalar_.end() &&
+            scalar_it->second != out_scalar) {
+            return fail(error,
+                        "fragment outputs at Location " +
+                            std::to_string(dec->location) +
+                            " must have the same numeric type (component "
+                            "type/signedness mismatch between '" + label +
+                            "' and another output at that Location)");
+        }
+        fragment_output_location_scalar_[dec->location] = out_scalar;
+        const uint32_t comp_mask =
+            ((1u << out_components) - 1u) << out_component;
+        const uint64_t slot_key =
+            (static_cast<uint64_t>(dec->location) << 32) | out_index;
+        uint32_t& used_mask = fragment_output_component_masks_[slot_key];
+        if ((used_mask & comp_mask) != 0)
+            return fail(error,
+                        "fragment output '" + label + "' at Location " +
+                            std::to_string(dec->location) + " Index " +
+                            std::to_string(out_index) + " overlaps another "
+                            "fragment output's Component slots");
+        used_mask |= comp_mask;
+        if (out_index == 1) fragment_dual_source_output_ = true;
+        StageVarying sv;
+        sv.location = dec->location;
+        sv.component = out_component;
+        sv.components = out_components;
+        sv.index = out_index;
+        sv.scalar = out_scalar;
+        fragment_outputs_.push_back(sv);
         output_locations_.insert(dec->location);
         max_out_location_ = std::max(max_out_location_, dec->location);
         return true;

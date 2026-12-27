@@ -7258,6 +7258,297 @@ void test_demote_and_terminate() {
     }
 }
 
+void test_fragment_outputs() {
+    aurora::CompileOptions opts;
+    opts.graphics_block = 1;
+    auto compile_path = [&](const char* name) {
+        const std::vector<uint8_t> blob = read_file(shader(name));
+        CHECK(!blob.empty(), (std::string(name) + " present").c_str());
+        if (blob.empty()) return aurora::LlvmCompileResult{};
+        return aurora::compile_spirv_llvm(blob.data(), blob.size(), opts);
+    };
+    auto run_one = [&](const aurora::CompileResult& cr,
+                       std::vector<uint8_t>* fout) {
+        std::vector<uint8_t> fin(
+            static_cast<size_t>(cr.graphics.input_stride ? cr.graphics.input_stride
+                                                          : 32u),
+            0);
+        std::vector<uint8_t> sout;
+        return run_fragment_stage(cr, 1, fin, {}, fout, &sout);
+    };
+    auto find_var = [](const aurora::GraphicsInfo& gi, uint32_t loc,
+                       uint32_t idx, uint32_t comp)
+        -> const aurora::StageVarying* {
+        for (const aurora::StageVarying& v : gi.fragment_outputs)
+            if (v.location == loc && v.index == idx &&
+                v.component == comp)
+                return &v;
+        return nullptr;
+    };
+    auto expect_float = [&](const std::vector<uint8_t>& out, size_t off,
+                            float want, const char* label) {
+        CHECK(read_f32(out, off) == want, label);
+    };
+
+    {
+        aurora::LlvmCompileResult lr =
+            compile_path("frag_out_scalar.frag.spv");
+        CHECK(lr.result.ok, ("frag_out_scalar: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            const aurora::GraphicsInfo& gi = lr.result.graphics;
+            CHECK(gi.fragment_outputs.size() == 1,
+                  "scalar output recorded");
+            const aurora::StageVarying* v = find_var(gi, 0, 0, 0);
+            CHECK(v && v->components == 1 &&
+                      v->scalar == aurora::StageScalar::Float32,
+                  "scalar output metadata location/component/type");
+            CHECK(gi.output_stride == 16, "scalar output stride 16");
+            std::vector<uint8_t> fout;
+            CHECK(run_one(lr.result, &fout), "scalar fragment dispatch");
+            if (fout.size() >= 16) {
+                expect_float(fout, 0, 0.5f, "scalar R written");
+                expect_float(fout, 4, 0.0f, "scalar G deterministic zero");
+                expect_float(fout, 8, 0.0f, "scalar B deterministic zero");
+                expect_float(fout, 12, 0.0f, "scalar A deterministic zero");
+            }
+        }
+    }
+    {
+        aurora::LlvmCompileResult lr =
+            compile_path("frag_out_vec2.frag.spv");
+        CHECK(lr.result.ok, ("frag_out_vec2: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            const aurora::GraphicsInfo& gi = lr.result.graphics;
+            const aurora::StageVarying* v = find_var(gi, 0, 0, 0);
+            CHECK(v && v->components == 2 &&
+                      v->scalar == aurora::StageScalar::Float32,
+                  "vec2 output metadata");
+            CHECK(gi.output_stride == 16, "vec2 output stride 16");
+            std::vector<uint8_t> fout;
+            CHECK(run_one(lr.result, &fout), "vec2 fragment dispatch");
+            if (fout.size() >= 16) {
+                expect_float(fout, 0, 0.25f, "vec2 R written");
+                expect_float(fout, 4, 0.5f, "vec2 G written");
+                expect_float(fout, 8, 0.0f, "vec2 B deterministic zero");
+                expect_float(fout, 12, 0.0f, "vec2 A deterministic zero");
+            }
+        }
+    }
+    {
+        aurora::LlvmCompileResult lr =
+            compile_path("frag_out_vec3.frag.spv");
+        CHECK(lr.result.ok, ("frag_out_vec3: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            const aurora::GraphicsInfo& gi = lr.result.graphics;
+            const aurora::StageVarying* v = find_var(gi, 0, 0, 0);
+            CHECK(v && v->components == 3 &&
+                      v->scalar == aurora::StageScalar::Float32,
+                  "vec3 output metadata");
+            std::vector<uint8_t> fout;
+            CHECK(run_one(lr.result, &fout), "vec3 fragment dispatch");
+            if (fout.size() >= 16) {
+                expect_float(fout, 0, 0.25f, "vec3 R written");
+                expect_float(fout, 4, 0.5f, "vec3 G written");
+                expect_float(fout, 8, 0.75f, "vec3 B written");
+                expect_float(fout, 12, 0.0f, "vec3 A deterministic zero");
+            }
+        }
+    }
+    {
+        aurora::LlvmCompileResult lr =
+            compile_path("frag_out_pack.frag.spv");
+        CHECK(lr.result.ok, ("frag_out_pack: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            const aurora::GraphicsInfo& gi = lr.result.graphics;
+            CHECK(gi.fragment_outputs.size() == 4,
+                  "Component-packed outputs recorded individually");
+            const aurora::StageVarying* r = find_var(gi, 0, 0, 0);
+            const aurora::StageVarying* gb = find_var(gi, 0, 0, 1);
+            const aurora::StageVarying* a = find_var(gi, 0, 0, 3);
+            const aurora::StageVarying* l1 = find_var(gi, 1, 0, 0);
+            CHECK(r && r->components == 1 && gb && gb->components == 2 &&
+                      a && a->components == 1 && l1 && l1->components == 2,
+                  "Component-packed metadata locations/components");
+            CHECK(r && gb && a && l1 &&
+                      r->scalar == aurora::StageScalar::Float32 &&
+                      gb->scalar == aurora::StageScalar::Float32 &&
+                      a->scalar == aurora::StageScalar::Float32 &&
+                      l1->scalar == aurora::StageScalar::Float32,
+                  "Component-packed scalar metadata");
+            CHECK(gi.output_stride == 32,
+                  "Component-packed two-location output stride");
+            std::vector<uint8_t> fout;
+            CHECK(run_one(lr.result, &fout), "Component-packed dispatch");
+            if (fout.size() >= 32) {
+                expect_float(fout, 0, 0.25f, "packed R from scalar");
+                expect_float(fout, 4, 0.5f, "packed G from vec2");
+                expect_float(fout, 8, 0.75f, "packed B from vec2");
+                expect_float(fout, 12, 1.0f, "packed A from scalar");
+                expect_float(fout, 16, 0.125f, "location 1 R from vec2");
+                expect_float(fout, 20, 0.375f, "location 1 G from vec2");
+                expect_float(fout, 24, 0.0f, "location 1 B zero");
+                expect_float(fout, 28, 0.0f, "location 1 A zero");
+            }
+        }
+    }
+    {
+        aurora::LlvmCompileResult lr =
+            compile_path("frag_out_pack_u.frag.spv");
+        CHECK(lr.result.ok, ("frag_out_pack_u: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            const aurora::GraphicsInfo& gi = lr.result.graphics;
+            const aurora::StageVarying* v = find_var(gi, 0, 0, 0);
+            CHECK(v && v->scalar == aurora::StageScalar::UInt32 &&
+                      v->components == 1 && gi.fragment_outputs.size() == 3,
+                  "unsigned Component-packed metadata");
+            std::vector<uint8_t> fout;
+            CHECK(run_one(lr.result, &fout),
+                  "unsigned Component-packed dispatch");
+            if (fout.size() >= 16) {
+                uint32_t vals[4] = {0, 0, 0, 0};
+                std::memcpy(vals, fout.data(), 16);
+                CHECK(vals[0] == 1u && vals[1] == 2u && vals[2] == 3u &&
+                          vals[3] == 4u,
+                      "unsigned Component-packed component words exact");
+            }
+        }
+    }
+    {
+        aurora::LlvmCompileResult lr =
+            compile_path("frag_out_dual_pack.frag.spv");
+        CHECK(lr.result.ok,
+              ("frag_out_dual_pack: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            const aurora::GraphicsInfo& gi = lr.result.graphics;
+            CHECK(gi.has_dual_source, "packed dual-source flag");
+            CHECK(gi.dual_source_offset == 16 &&
+                      gi.output_stride == 32,
+                  "packed dual-source slots");
+            int s0 = 0, s1 = 0;
+            for (const aurora::StageVarying& v : gi.fragment_outputs) {
+                if (v.location != 0) continue;
+                if (v.index == 0) ++s0;
+                if (v.index == 1) ++s1;
+            }
+            CHECK(s0 == 4 && s1 == 4,
+                  "packed dual-source outputs record Index 0/1");
+            const aurora::StageVarying* first2 =
+                find_var(gi, 0, 1, 2);
+            CHECK(first2 && first2->components == 1 &&
+                      first2->scalar == aurora::StageScalar::Float32,
+                  "dual-source component 2 metadata recorded");
+            std::vector<uint8_t> fout;
+            CHECK(run_one(lr.result, &fout), "packed dual-source dispatch");
+            if (fout.size() >= 32) {
+                expect_float(fout, 0, 0.1f, "dual source0 R");
+                expect_float(fout, 4, 0.2f, "dual source0 G");
+                expect_float(fout, 8, 0.3f, "dual source0 B");
+                expect_float(fout, 12, 0.4f, "dual source0 A");
+                expect_float(fout, 16, 0.5f, "dual source1 R");
+                expect_float(fout, 20, 0.6f, "dual source1 G");
+                expect_float(fout, 24, 0.7f, "dual source1 B");
+                expect_float(fout, 28, 0.8f, "dual source1 A");
+            }
+        }
+    }
+    {
+        aurora::LlvmCompileResult lr =
+            compile_path("frag_out_partial.frag.spv");
+        CHECK(lr.result.ok, ("frag_out_partial: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            const aurora::GraphicsInfo& gi = lr.result.graphics;
+            CHECK(gi.fragment_outputs.size() == 2,
+                  "partial Component packing metadata");
+            std::vector<uint8_t> fout;
+            CHECK(run_one(lr.result, &fout), "partial Component dispatch");
+            if (fout.size() >= 16) {
+                expect_float(fout, 0, 0.25f, "partial R written");
+                expect_float(fout, 4, 0.5f, "partial G written");
+                expect_float(fout, 8, 0.0f, "partial B zero");
+                expect_float(fout, 12, 0.0f, "partial A zero");
+            }
+        }
+    }
+    // Negative compiler matrix: invalid Component bounds/overlap, mixed
+    // numeric types at one Location, dual-source Index rules and Component
+    // decorations on non-fragment-output interfaces.
+    {
+        aurora::LlvmCompileResult lr =
+            compile_path("frag_out_in_component.frag.spv");
+        CHECK(!lr.result.ok,
+              "Component decoration on fragment input rejected");
+        CHECK(lr.result.error.find("Component decoration on graphics input") !=
+                  std::string::npos,
+              "fragment input Component diagnostic");
+    }
+    {
+        aurora::LlvmCompileResult lr =
+            compile_path("frag_out_vert_component.vert.spv");
+        CHECK(!lr.result.ok,
+              "Component decoration on vertex output rejected");
+        CHECK(lr.result.error.find("only supported on fragment outputs") !=
+                  std::string::npos,
+              "vertex output Component diagnostic");
+    }
+    auto check_reject = [&](const std::vector<uint8_t>& blob,
+                            const char* needle, const char* label) {
+        CHECK(!blob.empty(), (std::string(label) + " blob present").c_str());
+        if (blob.empty()) return;
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), opts);
+        CHECK(!lr.result.ok, label);
+        CHECK(lr.result.error.find(needle) != std::string::npos,
+              (std::string(label) + ": " + lr.result.error).c_str());
+    };
+    {
+        std::vector<uint8_t> blob = read_file(shader("frag_out_pack.frag.spv"));
+        CHECK(patch_spirv_decoration_literal(blob, 31, 3, 4),
+              "patch Component to 4");
+        check_reject(blob, "must be 0..3",
+                     "Component value > 3 rejected");
+    }
+    {
+        std::vector<uint8_t> blob = read_file(shader("frag_out_pack.frag.spv"));
+        CHECK(patch_spirv_decoration_literal(blob, 31, 1, 3),
+              "patch Component sum > 4");
+        check_reject(blob, "exceeds the 4-component Location width",
+                     "Component + vector width > 4 rejected");
+    }
+    {
+        std::vector<uint8_t> blob = read_file(shader("frag_out_pack.frag.spv"));
+        CHECK(patch_spirv_decoration_literal(blob, 31, 3, 1),
+              "patch Component overlap");
+        check_reject(blob, "overlaps another fragment output",
+                     "overlapping Component slots rejected");
+    }
+    {
+        std::vector<uint8_t> blob =
+            read_file(shader("frag_out_two_types.frag.spv"));
+        CHECK(patch_spirv_decoration_literal(blob, 30, 1, 0),
+              "patch Location to collide types");
+        check_reject(blob, "same numeric type",
+                     "mixed numeric types in one Location rejected");
+    }
+    {
+        std::vector<uint8_t> blob =
+            read_file(shader("frag_out_dual_pack.frag.spv"));
+        CHECK(patch_spirv_decoration_literal(blob, 30, 0, 1),
+              "patch dual Location to 1");
+        check_reject(blob, "Index=1 requires Location 0",
+                     "dual-source Index 1 outside Location 0 rejected");
+    }
+    {
+        std::vector<uint8_t> blob =
+            read_file(shader("frag_out_dual_pack.frag.spv"));
+        CHECK(patch_spirv_decoration_literal(blob, 32, 1, 0),
+              "patch dual Index to 0");
+        check_reject(blob, "overlaps another fragment output",
+                     "dual-source Index 0/1 collision rejected");
+    }
+    std::printf("  fragment_outputs/LLVM: scalar/vec2/vec3, Component packing, "
+                "dual-source Index and negative matrix ok\n");
+}
+
 }  // namespace
 
 // Bounded shared-atomic OpAtomicIAdd SPIR-V module.  LLVM opt annotates the
@@ -9194,6 +9485,7 @@ int main() {
     test_primitive_id();
     test_draw_parameters();
     test_image_queries_and_log2();
+    test_fragment_outputs();
     if (g_failures) {
         std::fprintf(stderr, "test_llvm_compiler: %d failure(s)\n", g_failures);
         return 1;

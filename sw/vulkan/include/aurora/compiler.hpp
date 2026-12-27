@@ -276,7 +276,12 @@ enum class StageScalar : uint32_t {
 
 struct StageVarying {
     uint32_t location = 0;
+    // SPIR-V Component decoration (0..3); 0 when absent.  Fragment outputs
+    // use this to pack multiple variables into one 16-byte location slot.
+    uint32_t component = 0;
     uint32_t components = 1;  // 1 scalar, 2..4 for vec2..vec4
+    // Fragment output Index decoration (0 or 1); 0 for non-fragment outputs.
+    uint32_t index = 0;
     StageScalar scalar = StageScalar::Float32;
 
     bool is_16bit() const {
@@ -319,6 +324,12 @@ struct GraphicsInfo {
     std::vector<StageVarying> vertex_outputs;
     std::vector<StageVarying> vertex_inputs;
     std::vector<StageVarying> fragment_inputs;
+    // Every Location-decorated fragment output variable, including
+    // Component/Index decorations and component-packed variables sharing a
+    // Location.  Variables with identical Location/Index values occupy
+    // disjoint Component slots; Component 0 is the R word of the 16-byte
+    // colour slot (and of the dedicated dual-source slot for Index 1).
+    std::vector<StageVarying> fragment_outputs;
     // Fragment input interpolation.  Flat locations forward the provoking
     // (first) vertex; noperspective locations interpolate without the 1/w
     // correction.  Integer varyings are always flat.

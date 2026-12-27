@@ -10,6 +10,32 @@
 #include <set>
 #include <vector>
 
+// Rewrite every OpDecorate literal operand whose decoration matches `dec`
+// and current literal equals `old_value`; returns true when at least one was
+// patched.  Used to construct malformed Component/Location/Index modules from
+// glslang output for the compiler's negative matrix.
+inline bool patch_spirv_decoration_literal(std::vector<uint8_t>& blob,
+                                           uint32_t dec, uint32_t old_value,
+                                           uint32_t new_value) {
+    if (blob.size() < 20 || (blob.size() % 4) != 0) return false;
+    std::vector<uint32_t> w(blob.size() / 4);
+    std::memcpy(w.data(), blob.data(), blob.size());
+    bool patched = false;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t wc = w[i] >> 16;
+        const uint16_t op = static_cast<uint16_t>(w[i] & 0xffffu);
+        if (wc == 0 || i + wc > w.size()) return false;
+        if (op == 71 && wc >= 4 && w[i + 2] == dec &&
+            w[i + 3] == old_value) {
+            w[i + 3] = new_value;
+            patched = true;
+        }
+        i += wc;
+    }
+    if (patched) std::memcpy(blob.data(), w.data(), blob.size());
+    return patched;
+}
+
 // G5.4.2: convert fixed-size descriptor array types (pointed to by a
 // StorageBuffer or UniformConstant variable) into bounded runtime-sized
 // descriptor arrays (OpTypeRuntimeArray) and declare the RuntimeDescriptorArray

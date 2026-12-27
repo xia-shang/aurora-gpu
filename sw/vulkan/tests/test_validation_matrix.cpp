@@ -2057,6 +2057,188 @@ bool test_pipelines(Ctx& ctx) {
         EXPECT(p == VK_NULL_HANDLE, "rejected graphics pipeline is null");
     };
     {
+        // Fragment output interface validation against dynamic-rendering and
+        // render-pass colour attachment formats: scalar numeric type and
+        // component coverage.  Extra shader output components are allowed;
+        // missing attachment component words are rejected loudly.
+        VkShaderModule fs_scalar =
+            load_shader(ctx, "frag_out_scalar.frag.spv");
+        VkShaderModule fs_vec2 = load_shader(ctx, "frag_out_vec2.frag.spv");
+        VkShaderModule fs_vec3 = load_shader(ctx, "frag_out_vec3.frag.spv");
+        VkShaderModule fs_pack = load_shader(ctx, "frag_out_pack.frag.spv");
+        VkShaderModule fs_pack_u =
+            load_shader(ctx, "frag_out_pack_u.frag.spv");
+        VkShaderModule fs_partial =
+            load_shader(ctx, "frag_out_partial.frag.spv");
+        EXPECT(fs_scalar && fs_vec2 && fs_vec3 && fs_pack && fs_pack_u &&
+                   fs_partial,
+               "fragment output validation shaders loaded");
+        auto check_dynamic = [&](VkShaderModule mod,
+                                 std::initializer_list<VkFormat> fmts,
+                                 VkResult want, const char* msg) {
+            std::vector<VkFormat> formats(fmts);
+            VkPipelineRenderingCreateInfo rci = pri;
+            rci.colorAttachmentCount =
+                static_cast<uint32_t>(formats.size());
+            rci.pColorAttachmentFormats = formats.data();
+            VkPipelineColorBlendAttachmentState bas[4]{};
+            for (auto& ba : bas) ba.colorWriteMask = 0xF;
+            VkPipelineColorBlendStateCreateInfo cbs2 = cbs;
+            cbs2.attachmentCount = static_cast<uint32_t>(formats.size());
+            cbs2.pAttachments = bas;
+            stages[1].module = mod;
+            VkGraphicsPipelineCreateInfo c = gpi;
+            c.pNext = &rci;
+            c.pStages = stages;
+            c.pColorBlendState = &cbs2;
+            VkPipeline p = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateGraphicsPipelines(ctx.device,
+                                                    VK_NULL_HANDLE, 1, &c,
+                                                    nullptr, &p),
+                          want, msg);
+            if (want != VK_SUCCESS)
+                EXPECT(p == VK_NULL_HANDLE,
+                       "rejected fragment output pipeline is null");
+            if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+            stages[1].module = fs;
+        };
+        check_dynamic(fs_scalar, {VK_FORMAT_R8_UNORM}, VK_SUCCESS,
+                      "scalar float output covers R8_UNORM attachment");
+        check_dynamic(fs_scalar, {VK_FORMAT_R32_SFLOAT}, VK_SUCCESS,
+                      "scalar float output covers R32_SFLOAT attachment");
+        check_dynamic(fs_vec2, {VK_FORMAT_R8G8_UNORM}, VK_SUCCESS,
+                      "vec2 float output covers R8G8_UNORM attachment");
+        check_dynamic(fs_vec2, {VK_FORMAT_R8_UNORM}, VK_SUCCESS,
+                      "extra shader output component is discarded");
+        check_dynamic(fs_vec3, {VK_FORMAT_R8G8_UNORM}, VK_SUCCESS,
+                      "vec3 output with two-component attachment accepted");
+        check_dynamic(fs_pack,
+                      {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8_UNORM},
+                      VK_SUCCESS,
+                      "Component-packed outputs match RGBA8 (two attachments)");
+        check_dynamic(fs_pack_u, {VK_FORMAT_R32G32B32A32_UINT}, VK_SUCCESS,
+                      "unsigned Component-packed output matches UINT format");
+        check_dynamic(fs_partial, {VK_FORMAT_R8G8_UNORM}, VK_SUCCESS,
+                      "partial Component packing covers R8G8_UNORM");
+        check_dynamic(fs_scalar, {VK_FORMAT_R8G8_UNORM}, VK_SUCCESS,
+                      "scalar float output leaves missing G deterministic on "
+                      "R8G8_UNORM");
+        check_dynamic(fs_scalar, {VK_FORMAT_R8G8B8A8_UNORM}, VK_SUCCESS,
+                      "scalar float output leaves missing GBA deterministic "
+                      "on RGBA8");
+        check_dynamic(fs_scalar, {VK_FORMAT_R32_UINT},
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "float output to UINT attachment rejected");
+        check_dynamic(fs_vec3, {VK_FORMAT_R8G8B8A8_UNORM}, VK_SUCCESS,
+                      "vec3 float output leaves missing A deterministic on "
+                      "RGBA8");
+        check_dynamic(fs_partial, {VK_FORMAT_R8G8B8A8_UNORM}, VK_SUCCESS,
+                      "partial Component packing leaves B/A deterministic on "
+                      "RGBA8");
+        check_dynamic(fs_pack,
+                      {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM},
+                      VK_SUCCESS,
+                      "packed location 1 vec2 leaves B/A deterministic on "
+                      "RGBA8");
+        check_dynamic(fs_partial, {VK_FORMAT_R8_UNORM},
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "Component 1 output on one-component R8 attachment "
+                      "rejected");
+        check_dynamic(fs_pack, {VK_FORMAT_R8_UNORM},
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "Component-packed output with Component 2/3 on R8 "
+                      "attachment rejected");
+        check_dynamic(fs_pack, {VK_FORMAT_R8G8_UNORM},
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "Component 3 output on R8G8 attachment rejected");
+        check_dynamic(
+            fs_pack,
+            {VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_UINT},
+            VK_ERROR_INITIALIZATION_FAILED,
+            "float Component-packed outputs to UINT attachments rejected");
+        check_dynamic(
+            fs_pack_u, {VK_FORMAT_R32G32B32A32_SINT},
+            VK_ERROR_INITIALIZATION_FAILED,
+            "uint output to SINT attachment rejected");
+        check_dynamic(
+            fs_pack_u, {VK_FORMAT_R8G8B8A8_UNORM},
+            VK_ERROR_INITIALIZATION_FAILED,
+            "uint output to normalized float attachment rejected");
+
+        auto make_simple_rp = [&](VkFormat fmt) {
+            VkAttachmentDescription att{};
+            att.format = fmt;
+            att.samples = VK_SAMPLE_COUNT_1_BIT;
+            att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            att.finalLayout =
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            VkAttachmentReference ref{
+                0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+            VkSubpassDescription sub{};
+            sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            sub.colorAttachmentCount = 1;
+            sub.pColorAttachments = &ref;
+            VkRenderPassCreateInfo rpi{};
+            rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+            rpi.attachmentCount = 1;
+            rpi.pAttachments = &att;
+            rpi.subpassCount = 1;
+            rpi.pSubpasses = &sub;
+            VkRenderPass rp = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateRenderPass(ctx.device, &rpi, nullptr, &rp),
+                          VK_SUCCESS, "fragment output validation render pass");
+            return rp;
+        };
+        auto check_renderpass = [&](VkShaderModule mod, VkFormat fmt,
+                                    VkResult want, const char* msg) {
+            VkRenderPass rp = make_simple_rp(fmt);
+            if (!rp) return;
+            stages[1].module = mod;
+            VkGraphicsPipelineCreateInfo c = gpi;
+            c.pNext = nullptr;
+            c.pStages = stages;
+            c.renderPass = rp;
+            c.subpass = 0;
+            VkPipeline p = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateGraphicsPipelines(ctx.device,
+                                                    VK_NULL_HANDLE, 1, &c,
+                                                    nullptr, &p),
+                          want, msg);
+            if (want != VK_SUCCESS)
+                EXPECT(p == VK_NULL_HANDLE,
+                       "rejected render-pass output pipeline is null");
+            if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+            stages[1].module = fs;
+            vkDestroyRenderPass(ctx.device, rp, nullptr);
+        };
+        check_renderpass(fs_scalar, VK_FORMAT_R8_UNORM, VK_SUCCESS,
+                         "render-pass R8_UNORM accepts scalar output");
+        check_renderpass(fs_scalar, VK_FORMAT_R8G8B8A8_UNORM, VK_SUCCESS,
+                         "render-pass RGBA8 accepts scalar output with "
+                         "deterministic missing components");
+        check_renderpass(fs_partial, VK_FORMAT_R8_UNORM,
+                         VK_ERROR_INITIALIZATION_FAILED,
+                         "render-pass R8 rejects Component 1 output");
+        check_renderpass(fs_pack, VK_FORMAT_R8G8B8A8_UNORM, VK_SUCCESS,
+                         "render-pass RGBA8 accepts Component-packed output");
+        check_renderpass(fs_pack_u, VK_FORMAT_R32G32B32A32_UINT, VK_SUCCESS,
+                         "render-pass UINT format accepts uint output");
+        check_renderpass(fs_pack_u, VK_FORMAT_R32G32B32A32_SINT,
+                         VK_ERROR_INITIALIZATION_FAILED,
+                         "render-pass SINT format rejects uint output");
+
+        if (fs_scalar) vkDestroyShaderModule(ctx.device, fs_scalar, nullptr);
+        if (fs_vec2) vkDestroyShaderModule(ctx.device, fs_vec2, nullptr);
+        if (fs_vec3) vkDestroyShaderModule(ctx.device, fs_vec3, nullptr);
+        if (fs_pack) vkDestroyShaderModule(ctx.device, fs_pack, nullptr);
+        if (fs_pack_u) vkDestroyShaderModule(ctx.device, fs_pack_u, nullptr);
+        if (fs_partial) vkDestroyShaderModule(ctx.device, fs_partial, nullptr);
+    }
+    {
         VkGraphicsPipelineCreateInfo c = gpi;
         c.flags = VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
         expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,

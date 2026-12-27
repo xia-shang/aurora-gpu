@@ -63,6 +63,9 @@ namespace spirv_detail {
             r.graphics.fragment_inputs.reserve(fragment_inputs_.size());
             for (const auto& kv : fragment_inputs_)
                 r.graphics.fragment_inputs.push_back(kv.second);
+            r.graphics.fragment_outputs.reserve(fragment_outputs_.size());
+            for (const StageVarying& sv : fragment_outputs_)
+                r.graphics.fragment_outputs.push_back(sv);
             r.graphics.flat_input_locations.assign(
                 flat_input_locations_.begin(), flat_input_locations_.end());
             r.graphics.noperspective_input_locations.assign(
@@ -1202,6 +1205,15 @@ namespace spirv_detail {
                 if (!need_operand("Index")) return false;
                 d.has_index = true;
                 d.index = a[2];
+                break;
+            case DecComponent:
+                if (!need_operand("Component")) return false;
+                if (d.has_component)
+                    return fail(error,
+                                "duplicate Component decoration on SPIR-V id " +
+                                    std::to_string(target));
+                d.has_component = true;
+                d.component = a[2];
                 break;
             case DecFlat:
                 d.has_flat = true;

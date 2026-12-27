@@ -1121,15 +1121,17 @@ namespace spirv_detail {
                         base = frag_depth_offset_;
                     } else if (pt->kind != Type::Struct) {
                         const Decoration& d = decorations_.at(kv.first);
+                        const uint32_t component_off =
+                            (d.has_component ? d.component : 0u) * 4u;
                         if (exec_model_ == ExecutionModelVertex) {
                             base = 16u +
                                    (vertex_point_size_output_ ? 16u : 0u) +
                                    (vertex_viewport_index_output_ ? 16u : 0u) +
                                    16 * d.location;
                         } else if (d.has_index && d.index == 1) {
-                            base = dual_source_offset_;
+                            base = dual_source_offset_ + component_off;
                         } else {
-                            base = 16 * d.location;
+                            base = 16 * d.location + component_off;
                         }
                     }
                     p.stage_base = base;

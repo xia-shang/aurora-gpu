@@ -74,6 +74,39 @@ bool is_color_attachment_format(VkFormat format) {
     }
 }
 
+uint32_t fragment_format_components(VkFormat format) {
+    const aurora::fmt::FormatDesc* d = aurora::fmt::find_format(format);
+    if (!d) return 0;
+    uint32_t n = 0;
+    for (int c = 0; c < 4; ++c)
+        if (d->component_bits[c] != 0) ++n;
+    return n;
+}
+
+bool fragment_format_scalar(VkFormat format, aurora::StageScalar* out) {
+    const aurora::fmt::FormatDesc* d = aurora::fmt::find_format(format);
+    if (!d || !out) return false;
+    switch (d->type) {
+        case aurora::fmt::NumericType::UINT:
+            *out = aurora::StageScalar::UInt32;
+            return true;
+        case aurora::fmt::NumericType::SINT:
+            *out = aurora::StageScalar::SInt32;
+            return true;
+        case aurora::fmt::NumericType::UNORM:
+        case aurora::fmt::NumericType::SNORM:
+        case aurora::fmt::NumericType::USCALED:
+        case aurora::fmt::NumericType::SSCALED:
+        case aurora::fmt::NumericType::SRGB:
+        case aurora::fmt::NumericType::SFLOAT:
+        case aurora::fmt::NumericType::UFLOAT:
+            *out = aurora::StageScalar::Float32;
+            return true;
+        default:
+            return false;
+    }
+}
+
 // Bounded 1x R8/R8G8 colour targets: linear 2D colour attachment role only
 // (replace/write-mask, no blend/logic/MSAA/resolve). R8_UNORM keeps its
 // existing sampled shadow/transfer role; mixing that role with attachment

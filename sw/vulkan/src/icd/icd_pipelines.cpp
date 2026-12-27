@@ -2709,6 +2709,79 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 continue;
             }
         }
+        // Fragment output interface vs output attachment formats: the scalar
+        // numeric type/signedness must match the attachment numeric format,
+        // and any explicit Component offset must land inside the attachment's
+        // component range (a write entirely outside the attachment format is
+        // rejected instead of being silently discarded).  Shader outputs with
+        // fewer components than the attachment leave those attachment
+        // component words without a shader output; Vulkan calls those poison,
+        // while this implementation keeps the staging record zero-initialized
+        // so they are deterministic zero on both host and RTL.  Extra shader
+        // output components are discarded as Vulkan specifies.
+        bool frag_outputs_ok = true;
+        if (has_fragment) {
+            for (const aurora::StageVarying& out :
+                 fcr.graphics.fragment_outputs) {
+                if (out.location >= pipeline_color_formats.size()) continue;
+                const VkFormat fmt = pipeline_color_formats[out.location];
+                if (fmt == VK_FORMAT_UNDEFINED) continue;
+                aurora::StageScalar want = aurora::StageScalar::Float32;
+                const uint32_t ncomp = fragment_format_components(fmt);
+                if (ncomp == 0 || !fragment_format_scalar(fmt, &want)) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: fragment output at "
+                              "Location %u references unsupported colour "
+                              "attachment format %d", out.location,
+                              static_cast<int>(fmt));
+                    frag_outputs_ok = false;
+                    break;
+                }
+                if (out.scalar != want) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: fragment output at "
+                              "Location %u Component %u has scalar type %s "
+                              "but colour attachment format %d requires %s "
+                              "(numeric type/signedness mismatch)",
+                              out.location, out.component,
+                              stage_scalar_name(out.scalar),
+                              static_cast<int>(fmt),
+                              stage_scalar_name(want));
+                    frag_outputs_ok = false;
+                    break;
+                }
+                if (out.component >= ncomp) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: fragment output at "
+                              "Location %u Component %u is outside the %u "
+                              "component(s) of colour attachment format %d",
+                              out.location, out.component, ncomp,
+                              static_cast<int>(fmt));
+                    frag_outputs_ok = false;
+                    break;
+                }
+            }
+            if (frag_outputs_ok) {
+                const uint32_t loc_count = static_cast<uint32_t>(
+                    std::min<size_t>(4, pipeline_color_formats.size()));
+                for (uint32_t loc = 0; loc < loc_count; ++loc) {
+                    bool seen[2] = {false, false};
+                    for (const aurora::StageVarying& out :
+                         fcr.graphics.fragment_outputs) {
+                        if (out.location == loc && out.index < 2)
+                            seen[out.index] = true;
+                    }
+                    if (seen[1] && !seen[0]) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: fragment output "
+                                  "Location %u Index 1 requires a matching "
+                                  "Index 0 output at that Location", loc);
+                        frag_outputs_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!frag_outputs_ok) {
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
         // Every shader vertex input location must be supplied by an attribute.
         bool inputs_ok = true;
         for (uint32_t loc : vcr.graphics.input_locations) {

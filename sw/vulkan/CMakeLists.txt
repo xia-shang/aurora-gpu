@@ -1586,6 +1586,24 @@ foreach(shader io16_bad_nonflat_int.frag io16_bad_builtin.frag
   endif()
 endforeach()
 
+# Fragment output interface: scalar/vec2/vec3 locations, Component packing,
+# dual-source packing and the numeric-type mismatch probe.
+foreach(shader frag_out_scalar.frag frag_out_vec2.frag frag_out_vec3.frag
+        frag_out_pack.frag frag_out_pack_u.frag frag_out_dual_pack.frag
+        frag_out_partial.frag frag_out_two_types.frag
+        frag_out_in_component.frag frag_out_vert_component.vert)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}"
+    COMMENT "glslangValidator ${shader} (fragment output interface)"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+
 # Vulkan 1.1 16-bit storage completeness: GLSL breadth kernel and hand-written
 # SPIR-V rounding / isolated-class / negative capability and layout shaders.
 add_custom_command(
@@ -1874,6 +1892,11 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_primitive_id_bad_dup_deco shader_primitive_id_bad_alias
   shader_primitive_id_bad_uint shader_primitive_id_bad_store
   shader_primitive_id_bad_geom
+  shader_frag_out_scalar.frag shader_frag_out_vec2.frag
+  shader_frag_out_vec3.frag shader_frag_out_pack.frag
+  shader_frag_out_pack_u.frag shader_frag_out_dual_pack.frag
+  shader_frag_out_partial.frag shader_frag_out_two_types.frag
+  shader_frag_out_in_component.frag shader_frag_out_vert_component.vert
   ${AURORA_DRAW_PARAMS_SHADER_TARGETS})
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
 set_tests_properties(llvm_compiler PROPERTIES SKIP_RETURN_CODE 77)
@@ -2408,7 +2431,8 @@ target_link_libraries(test_core_raster_rop PRIVATE vulkan_aurora)
 target_compile_definitions(test_core_raster_rop PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_core_raster_rop shader_core_rast_vert
-  shader_core_rast_frag shader_core_pointsize_vert shader_core_dual_frag)
+  shader_core_rast_frag shader_core_pointsize_vert shader_core_dual_frag
+  shader_frag_out_dual_pack.frag)
 add_test(NAME core_raster_rop_host COMMAND test_core_raster_rop)
 
 add_executable(test_narrow_color tests/test_narrow_color.cpp)
@@ -2555,7 +2579,10 @@ target_link_libraries(test_validation_matrix PRIVATE vulkan_aurora)
 target_compile_definitions(test_validation_matrix PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_validation_matrix shader_depth_tri_vert
-  shader_depth_tri_frag shader_vecadd)
+  shader_depth_tri_frag shader_vecadd
+  shader_frag_out_scalar.frag shader_frag_out_vec2.frag
+  shader_frag_out_vec3.frag shader_frag_out_pack.frag
+  shader_frag_out_pack_u.frag shader_frag_out_partial.frag)
 add_test(NAME validation_matrix_host COMMAND test_validation_matrix)
 add_executable(test_formats_layout tests/test_formats_layout.cpp)
 target_include_directories(test_formats_layout PRIVATE
@@ -3337,7 +3364,10 @@ add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_subgroup_float shader_subgroup_shuffle shader_subgroup_divergent
   shader_subgroup_workgroup48 shader_subgroup_workgroup128
   shader_scalar_layout shader_ubsl_std430 shader_zero_workgroup
-  shader_demote_helper shader_terminate_invocation)
+  shader_demote_helper shader_terminate_invocation
+  shader_frag_out_scalar.frag shader_frag_out_vec2.frag
+  shader_frag_out_vec3.frag shader_frag_out_pack.frag
+  shader_frag_out_partial.frag shader_frag_out_dual_pack.frag)
 add_test(NAME sim_backend_unit COMMAND test_sim_backend)
 set_tests_properties(sim_backend_unit PROPERTIES
   SKIP_RETURN_CODE 77

@@ -1208,6 +1208,13 @@ bool is_table_color_format(VkFormat format);
 
 bool is_color_attachment_format(VkFormat format);
 
+// Colour attachment component count (1..4) and the fragment shader scalar
+// type Vulkan requires for that numeric format class.  Returns false when
+// the format is not a supported colour/table format.
+uint32_t fragment_format_components(VkFormat format);
+
+bool fragment_format_scalar(VkFormat format, aurora::StageScalar* out);
+
 bool is_narrow_color_attachment_format(VkFormat format);
 
 bool is_numeric_color_format(VkFormat format);

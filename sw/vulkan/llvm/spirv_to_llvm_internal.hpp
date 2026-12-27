@@ -532,8 +532,10 @@ struct Decoration {
          has_sample = false;
     bool has_input_attachment_index = false;
     bool has_index = false;
+    bool has_component = false;
     uint32_t binding = 0, set = 0, builtin = 0, array_stride = 0;
     uint32_t location = 0;
+    uint32_t component = 0;
     uint32_t index = 0;
     uint32_t input_attachment_index = 0;
     std::map<uint32_t, uint32_t> member_offsets;
@@ -1843,6 +1845,9 @@ private:
     std::map<uint32_t, StageVarying> vertex_outputs_;
     std::map<uint32_t, StageVarying> vertex_inputs_;
     std::map<uint32_t, StageVarying> fragment_inputs_;
+    std::vector<StageVarying> fragment_outputs_;
+    std::map<uint32_t, StageScalar> fragment_output_location_scalar_;
+    std::map<uint64_t, uint32_t> fragment_output_component_masks_;
 
     uint32_t smem_bytes_ = 0;
     uint32_t next_coop_tile_ = 0;

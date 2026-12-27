@@ -780,10 +780,12 @@ void run_shader_feature_rtl(aurora::AuroraBackend* backend,
         put(&k.constants, aurora::abi::GRAPHICS_OUT_BASE, ob);
         put(&k.constants, aurora::abi::GRAPHICS_OUT_STRIDE, os);
         put(&k.constants, aurora::abi::GRAPHICS_INVOCATION_COUNT, threads);
-        if (cr.bindings.size() != 1) return false;
-        put(&k.constants, cr.bindings[0].const_bank_offset, sb);
-        put(&k.constants, cr.bindings[0].const_bank_offset + 8,
-            static_cast<uint64_t>(ssz));
+        if (cr.bindings.size() > 1) return false;
+        if (cr.bindings.size() == 1) {
+            put(&k.constants, cr.bindings[0].const_bank_offset, sb);
+            put(&k.constants, cr.bindings[0].const_bank_offset + 8,
+                static_cast<uint64_t>(ssz));
+        }
         const aurora::DispatchResult r = be->dispatch(k, mem);
         if (!r.ok) {
             std::fprintf(stderr, "test_sim_backend: fragment dispatch: %s\n",
@@ -1007,6 +1009,68 @@ void run_shader_feature_rtl(aurora::AuroraBackend* backend,
                     std::printf("demote_helper RTL: %llu cycles, helper state "
                                 "and side-effect suppression byte-identical "
                                 "to Ref\n",
+                                static_cast<unsigned long long>(cycles));
+            }
+        }
+    }
+    // ---- fragment output interface: scalar/vec/Component-packed/dual ----
+    {
+        struct FragCase {
+            const char* name;
+            uint32_t out_stride;
+            float want[8];
+        } cases[] = {
+            {"frag_out_scalar.frag.spv", 16u,
+             {0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}},
+            {"frag_out_vec2.frag.spv", 16u,
+             {0.25f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}},
+            {"frag_out_vec3.frag.spv", 16u,
+             {0.25f, 0.5f, 0.75f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}},
+            {"frag_out_pack.frag.spv", 32u,
+             {0.25f, 0.5f, 0.75f, 1.0f, 0.125f, 0.375f, 0.0f, 0.0f}},
+            {"frag_out_partial.frag.spv", 16u,
+             {0.25f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}},
+            {"frag_out_dual_pack.frag.spv", 32u,
+             {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f}},
+        };
+        for (const FragCase& fc : cases) {
+            std::vector<uint8_t> spv;
+            CHECK(read_spv(fc.name, &spv));
+            aurora::CompileOptions opts = base;
+            opts.graphics_block = 1;
+            aurora::CompileResult cr =
+                aurora::compile_spirv(spv.data(), spv.size(), opts);
+            CHECK(cr.ok);
+            if (!cr.ok) {
+                std::fprintf(stderr, "test_sim_backend: %s: %s\n", fc.name,
+                             cr.error.c_str());
+                continue;
+            }
+            CHECK(cr.graphics.output_stride == fc.out_stride);
+            CHECK(cr.bindings.empty());
+            const uint32_t is = cr.graphics.input_stride;
+            std::vector<uint8_t> fin(is, 0), fout, sout, fref, sref;
+            uint64_t cycles = 0, ref_cycles = 0;
+            bool ok = run_fragment(backend, cr, fin, {}, &fout, &sout,
+                                   &cycles);
+            CHECK(ok);
+            bool rok = run_fragment(ref.get(), cr, fin, {}, &fref, &sref,
+                                    &ref_cycles);
+            CHECK(rok);
+            if (ok && rok) {
+                CHECK(!diff(fout, fref));
+                uint32_t bad = 0;
+                const uint32_t comps = fc.out_stride >= 32u ? 8u : 4u;
+                for (uint32_t i = 0; i < comps; ++i) {
+                    const float got = rf(fout, 4u * i);
+                    const float want = fc.want[i];
+                    if (std::fabs(got - want) > 1e-6f) ++bad;
+                }
+                CHECK(bad == 0);
+                if (bad == 0)
+                    std::printf("fragment output %s RTL: %llu cycles, "
+                                "staging byte-identical to Ref\n",
+                                fc.name,
                                 static_cast<unsigned long long>(cycles));
             }
         }
@@ -1264,6 +1328,17 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::printf("test_sim_backend(glsl): PASS (%d checks)\n", checks);
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--shader-features") {
+        run_shader_feature_rtl(backend.get(), opts, &err);
+        if (failures) {
+            std::fprintf(stderr, "test_sim_backend: FAIL (%d/%d checks)\n",
+                         failures, checks);
+            return 1;
+        }
+        std::printf("test_sim_backend(shader-features): PASS (%d checks)\n",
+                    checks);
         return 0;
     }
     aurora::CompileResult cr =

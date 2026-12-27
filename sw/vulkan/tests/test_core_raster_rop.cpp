@@ -1019,6 +1019,23 @@ void test_independent_and_dual(Ctx& c) {
     vkDestroyPipeline(c.device, pd, nullptr);
     if (layout) vkDestroyPipelineLayout(c.device, layout, nullptr);
 
+    // Component-packed dual-source outputs (Index 0 and Index 1 both use
+    // four Component slots) pass the same interface validation.
+    {
+        PipeDesc dpack;
+        dpack.rp = rp1;
+        dpack.vs_spv = AURORA_SPV_DIR "/core_rast.vert.spv";
+        dpack.fs_spv = AURORA_SPV_DIR "/frag_out_dual_pack.frag.spv";
+        dpack.cbas = {dba};
+        VkPipelineLayout dplayout = VK_NULL_HANDLE;
+        VkResult dpack_result = VK_SUCCESS;
+        VkPipeline dpp = make_pipe(c, dpack, &dplayout, &dpack_result);
+        EXPECT(dpack_result == VK_SUCCESS && dpp != VK_NULL_HANDLE,
+               "Component-packed dual-source pipeline created");
+        if (dpp) vkDestroyPipeline(c.device, dpp, nullptr);
+        if (dplayout) vkDestroyPipelineLayout(c.device, dplayout, nullptr);
+    }
+
     // Second attachment using SRC1 factors is invalid (max dual-src 1).
     PipeDesc dbad = dd;
     dbad.rp = rp;
