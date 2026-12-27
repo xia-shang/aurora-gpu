@@ -311,6 +311,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         f.shaderStorageImageExtendedFormats = VK_FALSE;
         f.alphaToOne = VK_FALSE;
         f.wideLines = VK_FALSE;
+        f.textureCompressionASTC_LDR = VK_FALSE;
         f.fragmentStoresAndAtomics = VK_FALSE;
         f.vertexPipelineStoresAndAtomics = VK_FALSE;
         const unsigned char* p = reinterpret_cast<const unsigned char*>(&f);
@@ -395,6 +396,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed_features.shaderStorageImageExtendedFormats = VK_FALSE;
                 allowed_features.alphaToOne = VK_FALSE;
                 allowed_features.wideLines = VK_FALSE;
+                allowed_features.textureCompressionASTC_LDR = VK_FALSE;
                 allowed_features.fragmentStoresAndAtomics = VK_FALSE;
                 allowed_features.vertexPipelineStoresAndAtomics = VK_FALSE;
                 if (nonzero(&allowed_features,

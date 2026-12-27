@@ -1396,6 +1396,8 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0 ||
                    (pCreateInfo->usage & ~msaa_depth_allowed) != 0)
                 : (pCreateInfo->usage == 0 ||
+                   (pCreateInfo->usage &
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0 ||
                    (pCreateInfo->usage & ~msaa_color_allowed) != 0);
         if (msaa_bad) {
             ICD_ERROR("vkCreateImage: 4x/8x colour images support only "
@@ -1407,6 +1409,15 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         }
     }
     if (array_layers > 1) {
+        if (!one_d_image &&
+            is_rgba32f_image_format(pCreateInfo->format) &&
+            (pCreateInfo->usage &
+             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0) {
+            ICD_ERROR("vkCreateImage: RGBA32F array/cube images require "
+                      "VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT (got usage 0x%x)",
+                      static_cast<unsigned>(pCreateInfo->usage));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
         VkImageUsageFlags array_usage =
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT |

@@ -317,6 +317,7 @@ static VkResult query_image_format_properties_impl(
     }
     if (query_block_texel &&
         (!is_compressed_image_format(format) ||
+         is_astc_hdr_image_format(format) ||
          (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) == 0 ||
          type != VK_IMAGE_TYPE_2D)) {
         ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: "
@@ -375,6 +376,8 @@ static VkResult query_image_format_properties_impl(
         out.maxExtent = {4096, 1, 1};
         const bool one_d_mips_bounded =
             is_integer_sampled_format(format) ||
+            is_numeric_color_format(format) ||
+            is_rgba32f_image_format(format) ||
             (usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 ||
             (is_depth_image_format(format) &&
              format != VK_FORMAT_D16_UNORM);
@@ -436,6 +439,8 @@ static VkResult query_image_format_properties_impl(
         // D32 (and other depth formats) stay single-mip; only the legacy
         // D16_UNORM shadow-sampled scalar volume keeps its packed mip ladder.
         const bool bounded = is_integer_sampled_format(format) ||
+                             is_numeric_color_format(format) ||
+                             is_rgba32f_image_format(format) ||
                              (depth_format && !d16_shadow_role);
         return bounded
                    ? 1u
@@ -543,8 +548,11 @@ static VkResult query_image_format_properties_impl(
                                   VK_SAMPLE_COUNT_8_BIT)
                                : VK_SAMPLE_COUNT_1_BIT;
     } else if (is_rgba32f_image_format(format)) {
+        const bool rgba32f_msaa_usage =
+            (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
+            (usage & ~msaa_color_allowed) == 0;
         out.sampleCounts =
-            (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0
+            rgba32f_msaa_usage
                 ? (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)
                 : VK_SAMPLE_COUNT_1_BIT;
     } else {

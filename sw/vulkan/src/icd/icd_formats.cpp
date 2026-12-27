@@ -1341,7 +1341,11 @@ void compute_format_properties(VkFormat format, VkFormatProperties* out) {
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
     } else if (is_compressed_image_format(format)) {
+        // Bounded BC/ASTC LDR decode: sampled, linear-filtered and a blit
+        // source (decode to an uncompressed destination). There is no
+        // compressed encoder, so BLIT_DST stays clear.
         out->linearTilingFeatures =
+            VK_FORMAT_FEATURE_BLIT_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |

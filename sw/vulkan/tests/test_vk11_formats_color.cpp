@@ -16,6 +16,8 @@
 #include <vector>
 
 #include "aurora/format_info.hpp"
+#include "../src/backend/astc_decode.h"
+#include "../../../tests/astc_test_blocks.h"
 
 namespace {
 
@@ -604,6 +606,50 @@ void test_format_features(Ctx& c) {
         CHECK(fp.linearTilingFeatures == 0 && fp.optimalTilingFeatures == 0 &&
                   fp.bufferFeatures == 0,
               "optional format reports zero features");
+    }
+    // Bounded compressed decode: ASTC LDR (all 28 UNORM/SRGB tokens) and
+    // BC1_RGBA/BC2/BC3/BC4/BC5 UNORM formats advertise BLIT_SRC for decode
+    // to an uncompressed destination but no encoder (BLIT_DST is clear).
+    // ASTC HDR SFLOAT remains sampled/transfer only.
+    for (int i = 157; i <= 184; ++i) {
+        VkFormat f = static_cast<VkFormat>(i);
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(c.phys, f, &fp);
+        const VkFormatFeatureFlags want =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+            VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+        CHECK(fp.optimalTilingFeatures == want &&
+                  fp.linearTilingFeatures == want &&
+                  fp.bufferFeatures == 0 &&
+                  (fp.optimalTilingFeatures &
+                   VK_FORMAT_FEATURE_BLIT_DST_BIT) == 0,
+              "ASTC LDR feature flags include decode BLIT_SRC only");
+    }
+    for (VkFormat f : {VK_FORMAT_BC1_RGBA_UNORM_BLOCK,
+                       VK_FORMAT_BC1_RGBA_SRGB_BLOCK,
+                       VK_FORMAT_BC2_UNORM_BLOCK,
+                       VK_FORMAT_BC2_SRGB_BLOCK,
+                       VK_FORMAT_BC3_UNORM_BLOCK,
+                       VK_FORMAT_BC3_SRGB_BLOCK,
+                       VK_FORMAT_BC4_UNORM_BLOCK,
+                       VK_FORMAT_BC5_UNORM_BLOCK}) {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(c.phys, f, &fp);
+        CHECK((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+                  (fp.optimalTilingFeatures &
+                   VK_FORMAT_FEATURE_BLIT_DST_BIT) == 0,
+              "BC compressed decode advertises BLIT_SRC only");
+    }
+    for (VkFormat f : {VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK,
+                       VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK}) {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(c.phys, f, &fp);
+        CHECK((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) == 0,
+              "ASTC HDR stays sampled/transfer only (no BLIT_SRC)");
     }
 }
 
@@ -2459,6 +2505,115 @@ std::vector<float> sample_float_center(Ctx& c, Img& im, VkFormat view_fmt) {
     return sample_float_all(c, im, view_fmt, VK_FILTER_LINEAR, true);
 }
 
+void test_compressed_blit(Ctx& c) {
+    const AstcTestBlock* tb = nullptr;
+    for (const AstcTestBlock& b : kAstcTestBlocks) {
+        if (std::strcmp(b.name, "cem8_mixed_4x4") == 0) {
+            tb = &b;
+            break;
+        }
+    }
+    CHECK(tb != nullptr, "ASTC mixed test block is present");
+    if (!tb) return;
+    std::vector<uint8_t> block(16, 0);
+    for (size_t i = 0; i < 16; ++i) {
+        char hi = tb->hex[i * 2], lo = tb->hex[i * 2 + 1];
+        auto nib = [](char ch) -> uint8_t {
+            return ch >= '0' && ch <= '9' ? static_cast<uint8_t>(ch - '0')
+                 : ch >= 'a' && ch <= 'f' ? static_cast<uint8_t>(ch - 'a' + 10)
+                                          : 0;
+        };
+        block[i] = static_cast<uint8_t>((nib(hi) << 4) | nib(lo));
+    }
+    std::vector<uint8_t> expected(4 * 4 * 4, 0);
+    std::vector<uint8_t> expected_srgb(4 * 4 * 4, 0);
+    bool decode_ok = true;
+    for (uint32_t y = 0; y < 4; ++y) {
+        for (uint32_t x = 0; x < 4; ++x) {
+            for (uint32_t dfmt : {16u, 17u}) {
+                aurora::tex::Rgba8 rgba{};
+                if (!aurora::tex::decode_astc(dfmt, block.data(), x, y,
+                                              &rgba, false, false)) {
+                    decode_ok = false;
+                    continue;
+                }
+                uint8_t* p =
+                    (dfmt == 16u ? expected : expected_srgb).data() +
+                    (y * 4 + x) * 4;
+                p[0] = rgba.r;
+                p[1] = rgba.g;
+                p[2] = rgba.b;
+                p[3] = rgba.a;
+            }
+        }
+    }
+    CHECK(decode_ok, "ASTC test block decodes through the shared decoder");
+
+    auto run_blit = [&](VkFormat src_fmt, VkFormat dst_fmt,
+                        const std::vector<uint8_t>& src_bytes,
+                        const std::vector<uint8_t>& want, VkFilter filter,
+                        const char* label) {
+        Img src = c.make_image(
+            src_fmt, 4, 4,
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_LAYOUT_GENERAL);
+        Img dst = c.make_image(
+            dst_fmt, 4, 4,
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_LAYOUT_GENERAL);
+        if (!src.im || !dst.im) {
+            if (src.im) c.destroy_image(src);
+            if (dst.im) c.destroy_image(dst);
+            return;
+        }
+        c.upload(src, src_bytes);
+        c.begin();
+        VkImageBlit br{};
+        br.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        br.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        br.srcOffsets[0] = {0, 0, 0};
+        br.srcOffsets[1] = {4, 4, 1};
+        br.dstOffsets[0] = {0, 0, 0};
+        br.dstOffsets[1] = {4, 4, 1};
+        vkCmdBlitImage(c.cb, src.im, VK_IMAGE_LAYOUT_GENERAL, dst.im,
+                       VK_IMAGE_LAYOUT_GENERAL, 1, &br, filter);
+        c.submit();
+        std::vector<uint8_t> got = c.readback(dst, want.size());
+        if (got != want) {
+            std::fprintf(stderr, "FAIL: compressed blit %s\n", label);
+            ++g_failures;
+        }
+        c.destroy_image(dst);
+        c.destroy_image(src);
+    };
+
+    run_blit(VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_R8G8B8A8_UNORM,
+             block, expected, VK_FILTER_NEAREST,
+             "ASTC 4x4 UNORM -> RGBA8_UNORM nearest");
+    run_blit(VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_R8G8B8A8_UNORM,
+             block, expected, VK_FILTER_LINEAR,
+             "ASTC 4x4 UNORM -> RGBA8_UNORM linear same size");
+    run_blit(VK_FORMAT_ASTC_4x4_SRGB_BLOCK, VK_FORMAT_R8G8B8A8_SRGB,
+             block, expected_srgb, VK_FILTER_NEAREST,
+             "ASTC 4x4 sRGB -> RGBA8_SRGB nearest");
+
+    // BC1_RGBA constant red block (color0 == color1 == 0xF800, indices 0).
+    std::vector<uint8_t> bc1 = {0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0};
+    std::vector<uint8_t> red(4 * 4 * 4, 0);
+    for (uint32_t i = 0; i < 16; ++i) {
+        red[i * 4 + 0] = 255;
+        red[i * 4 + 3] = 255;
+    }
+    run_blit(VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_R8G8B8A8_UNORM,
+             bc1, red, VK_FILTER_NEAREST,
+             "BC1_RGBA UNORM red -> RGBA8_UNORM nearest");
+    run_blit(VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_R8G8B8A8_UNORM,
+             bc1, red, VK_FILTER_LINEAR,
+             "BC1_RGBA UNORM red -> RGBA8_UNORM linear same size");
+}
+
 }  // namespace
 
 int main() {
@@ -2469,14 +2624,18 @@ int main() {
     }
     const char* only = std::getenv("AURORA_VK11_ONLY");
     const bool only_texel = only && std::strcmp(only, "texel") == 0;
+    const bool only_compressed = only && std::strcmp(only, "compressed") == 0;
     if (only_texel) {
         // RTL-verifiable subset: uniform/storage texel buffer descriptors are
         // loaded through the AISA LDG/STG path on both backends.
         test_uniform_texel_buffers(c);
         test_storage_texel_buffers(c);
+    } else if (only_compressed) {
+        test_compressed_blit(c);
     } else {
         test_format_features(c);
         test_queries_and_transfer(c);
+        test_compressed_blit(c);
         test_sampling(c);
         test_sampling_mips(c);
         test_storage_images(c);

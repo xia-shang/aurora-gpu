@@ -266,6 +266,20 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     f2.pNext = &v11;
     vkGetPhysicalDeviceFeatures2(phys, &f2);
 
+    VkPhysicalDeviceFeatures core_f{};
+    vkGetPhysicalDeviceFeatures(phys, &core_f);
+    EXPECT(core_f.textureCompressionASTC_LDR == VK_TRUE &&
+               core_f.textureCompressionBC == VK_FALSE &&
+               core_f.textureCompressionETC2 == VK_FALSE &&
+               f2.features.textureCompressionASTC_LDR ==
+                   core_f.textureCompressionASTC_LDR &&
+               f2.features.textureCompressionBC ==
+                   core_f.textureCompressionBC &&
+               f2.features.textureCompressionETC2 ==
+                   core_f.textureCompressionETC2,
+           "core features2 compressed-texture bits match standalone query "
+           "(ASTC LDR only)");
+
     EXPECT(v11.storageBuffer16BitAccess == s16.storageBuffer16BitAccess &&
                v11.uniformAndStorageBuffer16BitAccess ==
                    s16.uniformAndStorageBuffer16BitAccess &&
@@ -464,6 +478,45 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
                                                     nullptr);
     EXPECT(core_sparse == 0 && ext_sparse == 0,
            "sparse image format properties core and 2 counts agree at zero");
+    // Sparse binding is not advertised, so every format/type/sample/usage
+    // (including mandatory colour, depth/stencil, compressed and planar
+    // YCbCr metadata formats) must report zero properties from both queries.
+    const VkFormat sparse_formats[] = {
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_FORMAT_R8G8B8A8_SRGB,
+        VK_FORMAT_R32G32B32A32_SFLOAT,
+        VK_FORMAT_R16G16B16A16_UNORM,
+        VK_FORMAT_D16_UNORM,
+        VK_FORMAT_D32_SFLOAT,
+        VK_FORMAT_D24_UNORM_S8_UINT,
+        VK_FORMAT_BC1_RGBA_UNORM_BLOCK,
+        VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+        VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+    };
+    bool sparse_zero = true;
+    for (VkFormat f : sparse_formats) {
+        for (VkImageType t : {VK_IMAGE_TYPE_1D, VK_IMAGE_TYPE_2D,
+                              VK_IMAGE_TYPE_3D}) {
+            for (VkSampleCountFlagBits s : {VK_SAMPLE_COUNT_1_BIT,
+                                            VK_SAMPLE_COUNT_4_BIT}) {
+                VkPhysicalDeviceSparseImageFormatInfo2 info = sfi;
+                info.format = f;
+                info.type = t;
+                info.samples = s;
+                info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                             VK_IMAGE_USAGE_SAMPLED_BIT;
+                uint32_t a = 99, b = 99;
+                vkGetPhysicalDeviceSparseImageFormatProperties(
+                    phys, info.format, info.type, info.samples, info.usage,
+                    VK_IMAGE_TILING_OPTIMAL, &a, nullptr);
+                vkGetPhysicalDeviceSparseImageFormatProperties2(phys, &info,
+                                                                &b, nullptr);
+                if (a != 0 || b != 0) sparse_zero = false;
+            }
+        }
+    }
+    EXPECT(sparse_zero,
+           "sparse format properties report zero for all probed formats");
 }
 
 void test_default_api13() {

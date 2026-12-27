@@ -524,6 +524,17 @@ bool test_device_validation(Ctx& ctx) {
                    VK_ERROR_FEATURE_NOT_PRESENT,
                "shaderFloat64 feature refused");
         if (d) vkDestroyDevice(d, nullptr);
+        // The bounded ASTC LDR feature is advertised and accepted by core
+        // device feature creation (BC/ETC2 stay false and unsupported).
+        VkPhysicalDeviceFeatures astc_core{};
+        astc_core.textureCompressionASTC_LDR = VK_TRUE;
+        dci.pNext = nullptr;
+        dci.pEnabledFeatures = &astc_core;
+        d = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(ctx.phys, &dci, nullptr, &d) == VK_SUCCESS &&
+                   d != VK_NULL_HANDLE,
+               "textureCompressionASTC_LDR feature enabled at device create");
+        if (d) vkDestroyDevice(d, nullptr);
         std::printf("conformance negative device validation: unsupported "
                     "core feature refused, unsupported extension refused, "
                     "shaderFloat64 feature refused\n");
@@ -886,8 +897,11 @@ bool test_limits_and_features(Ctx& ctx) {
                f.shaderSampledImageArrayDynamicIndexing == VK_TRUE &&
                f.shaderStorageImageArrayDynamicIndexing == VK_TRUE &&
                f.fragmentStoresAndAtomics == VK_TRUE &&
-               f.vertexPipelineStoresAndAtomics == VK_TRUE,
-           "implemented core features advertised");
+               f.vertexPipelineStoresAndAtomics == VK_TRUE &&
+               f.textureCompressionASTC_LDR == VK_TRUE &&
+               f.textureCompressionBC == VK_FALSE &&
+               f.textureCompressionETC2 == VK_FALSE,
+           "implemented core features advertised (ASTC LDR only)");
     VkPhysicalDeviceTextureCompressionASTCHDRFeatures hf{};
     hf.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES;
@@ -1519,10 +1533,10 @@ bool test_format_matrix(Ctx& ctx) {
                kSampled | kLinear | kStorage,
            "RG16F feature matrix", kVertexBuffer | kUniformTexel);
     for (VkFormat f : kCompressed)
-        expect(f, kTransfer | kSampled | kLinear | kMinmax,
+        expect(f, kBlitSrc | kTransfer | kSampled | kLinear | kMinmax,
                "BC compressed feature matrix");
     for (VkFormat f : kAstcLdr)
-        expect(f, kTransfer | kSampled | kLinear | kMinmax,
+        expect(f, kBlitSrc | kTransfer | kSampled | kLinear | kMinmax,
                "ASTC LDR feature matrix");
     for (VkFormat f : kAstcHdr)
         expect(f, kTransfer | kSampled | kMinmax, "ASTC HDR feature matrix");
@@ -1776,6 +1790,48 @@ bool test_image_query_matrix(Ctx& ctx) {
                  VK_IMAGE_TILING_LINEAR, sampled,
                  VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, &ifp) != VK_SUCCESS,
            "2D_ARRAY_COMPATIBLE query rejected");
+    // Mandatory numeric/RGBA32F formats are single-mip in the 1D and 3D
+    // image paths; queries must not over-report the 2D full mip pyramid.
+    for (VkFormat f : {VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                       VK_FORMAT_R16G16B16A16_UNORM,
+                       VK_FORMAT_R32G32B32A32_SFLOAT}) {
+        EXPECT(query(f, VK_IMAGE_TYPE_1D, VK_IMAGE_TILING_LINEAR,
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0, &ifp) ==
+                       VK_SUCCESS &&
+                   ifp.maxMipLevels == 1,
+               "1D numeric/RGBA32F query reports single mip");
+        EXPECT(query(f, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_LINEAR,
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                     0, &ifp) == VK_SUCCESS &&
+                   ifp.maxMipLevels == 1,
+               "3D numeric/RGBA32F query reports single mip");
+    }
+    // RGBA32F MSAA (4x only) requires the optimal-tiling attachment usage
+    // subset: colour+sampled or transfer-only queries stay 1x.
+    EXPECT(query(VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_TYPE_2D,
+                 VK_IMAGE_TILING_OPTIMAL,
+                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_SAMPLED_BIT,
+                 0, &ifp) == VK_SUCCESS &&
+               (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0 &&
+               ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
+           "RGBA32F colour+sampled query advertises 1x only");
+    EXPECT(query(VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_TYPE_2D,
+                 VK_IMAGE_TILING_OPTIMAL,
+                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &ifp) ==
+                   VK_SUCCESS &&
+               (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0 &&
+               (ifp.sampleCounts & VK_SAMPLE_COUNT_8_BIT) == 0,
+           "RGBA32F colour-only optimal query advertises 4x");
+    // ASTC HDR SFLOAT has no block-texel view path and must reject the flag
+    // in the query exactly as vkCreateImage does.
+    EXPECT(query(VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK, VK_IMAGE_TYPE_2D,
+                 VK_IMAGE_TILING_LINEAR, sampled,
+                 VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+                     VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+                 &ifp) != VK_SUCCESS,
+           "ASTC HDR block-texel query rejected");
     return true;
 }
 
@@ -1929,8 +1985,9 @@ bool test_create_negative_matrix(Ctx& ctx) {
          8, 8, 1, 1, 1, static_cast<VkSampleCountFlagBits>(2), 0,
          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     {
-        // Multisampled colour images now legally carry SAMPLED usage for
-        // sampler2DMS texelFetch sampling (and must still reject STORAGE).
+        // Multisampled colour images now legally carry SAMPLED usage with
+        // COLOR_ATTACHMENT for sampler2DMS texelFetch sampling (and must
+        // still reject STORAGE / non-colour-only MSAA combinations).
         VkImageCreateInfo ii{};
         ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         ii.imageType = VK_IMAGE_TYPE_2D;
@@ -1940,13 +1997,14 @@ bool test_create_negative_matrix(Ctx& ctx) {
         ii.arrayLayers = 1;
         ii.samples = VK_SAMPLE_COUNT_4_BIT;
         ii.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ii.usage = sampled;
+        ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_SAMPLED_BIT;
         ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkImage img = VK_NULL_HANDLE;
         VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &img);
         if (img) vkDestroyImage(ctx.device, img, nullptr);
-        EXPECT(r == VK_SUCCESS, "4x sampled usage accepted");
+        EXPECT(r == VK_SUCCESS, "4x sampled colour usage accepted");
         ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                    VK_IMAGE_USAGE_STORAGE_BIT;
         img = VK_NULL_HANDLE;
@@ -1954,6 +2012,16 @@ bool test_create_negative_matrix(Ctx& ctx) {
         if (img) vkDestroyImage(ctx.device, img, nullptr);
         EXPECT(r != VK_SUCCESS, "4x storage usage rejected");
     }
+    fail("4x transfer-only colour image rejected", VK_IMAGE_TYPE_2D,
+         VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 1, 1, VK_SAMPLE_COUNT_4_BIT, 0,
+         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    fail("RGBA32F 2D array without colour usage rejected", VK_IMAGE_TYPE_2D,
+         VK_FORMAT_R32G32B32A32_SFLOAT, 8, 8, 1, 1, 2, one, 0,
+         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    fail("RGBA32F cube without colour usage rejected", VK_IMAGE_TYPE_2D,
+         VK_FORMAT_R32G32B32A32_SFLOAT, 8, 8, 1, 1, 6, one,
+         VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     fail("depth with sampled usage rejected", VK_IMAGE_TYPE_2D,
          VK_FORMAT_D24_UNORM_S8_UINT, 8, 8, 1, 1, 1, one, 0, sampled);
     fail("D16 depth+sampled usage rejected", VK_IMAGE_TYPE_2D,

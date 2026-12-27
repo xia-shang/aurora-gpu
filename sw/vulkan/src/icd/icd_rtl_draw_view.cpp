@@ -2,6 +2,8 @@
 // (split from sw/vulkan/src/icd/icd.cpp; see icd_internal.hpp for shared declarations.)
 #include "icd_internal.hpp"
 
+#include "../backend/astc_decode.h"
+
 namespace aurora_icd {
 
 
@@ -264,6 +266,37 @@ VkResult execute_copy_image_region2(VkDevice_T* device, VkImage_T* src,
     return VK_SUCCESS;
 }
 
+// Map the bounded BC1_RGBA/BC2/BC3/BC4/BC5 and ASTC LDR Vulkan formats to
+// their shared TEX decoder format IDs (backend/astc_decode.h, bc_decode.h).
+static bool compressed_blit_decode_format(VkFormat f, uint32_t* texfmt,
+                                          bool* srgb) {
+    *srgb = false;
+    switch (f) {
+        case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: *texfmt = 4; return true;
+        case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: *texfmt = 5; *srgb = true; return true;
+        case VK_FORMAT_BC2_UNORM_BLOCK: *texfmt = 6; return true;
+        case VK_FORMAT_BC2_SRGB_BLOCK: *texfmt = 7; *srgb = true; return true;
+        case VK_FORMAT_BC3_UNORM_BLOCK: *texfmt = 8; return true;
+        case VK_FORMAT_BC3_SRGB_BLOCK: *texfmt = 9; *srgb = true; return true;
+        case VK_FORMAT_BC4_UNORM_BLOCK: *texfmt = 10; return true;
+        case VK_FORMAT_BC5_UNORM_BLOCK: *texfmt = 11; return true;
+        default: break;
+    }
+    if (f >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK &&
+        f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK) {
+        static const uint32_t kAstcIds[28] = {
+            16, 17, 22, 23, 24, 25, 26, 27, 18, 19, 28, 29, 30, 31,
+            20, 21, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43};
+        const uint32_t idx =
+            static_cast<uint32_t>(f) -
+            static_cast<uint32_t>(VK_FORMAT_ASTC_4x4_UNORM_BLOCK);
+        *texfmt = kAstcIds[idx];
+        *srgb = (idx & 1u) != 0;  // SRGB token follows each UNORM token.
+        return true;
+    }
+    return false;
+}
+
 VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
                                    VkImage_T* dst, const ImageBlitRegion& r,
                                    VkFilter filter, std::string* error) {
@@ -278,26 +311,26 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
         *error = "blit destination: " + err;
         return VK_ERROR_DEVICE_LOST;
     }
-    const VkFormat sfmt = src->info.format;
+    VkFormat sfmt = src->info.format;
     const VkFormat dfmt = dst->info.format;
-    const uint32_t src_bpp = format_bytes_per_pixel(sfmt);
+    uint32_t src_bpp = format_bytes_per_pixel(sfmt);
     const uint32_t dst_bpp = format_bytes_per_pixel(dfmt);
     const uint32_t src_mip = r.src_subresource.mipLevel;
     const uint32_t dst_mip = r.dst_subresource.mipLevel;
-    const uint64_t src_pitch = image_mip_pitch(src, src_mip);
+    uint64_t src_pitch = image_mip_pitch(src, src_mip);
     const uint64_t dst_pitch = image_mip_pitch(dst, dst_mip);
-    const int64_t s0x = r.src_offsets[0].x;
-    const int64_t s0y = r.src_offsets[0].y;
-    const int64_t s1x = r.src_offsets[1].x;
-    const int64_t s1y = r.src_offsets[1].y;
+    int64_t s0x = r.src_offsets[0].x;
+    int64_t s0y = r.src_offsets[0].y;
+    int64_t s1x = r.src_offsets[1].x;
+    int64_t s1y = r.src_offsets[1].y;
     const int64_t d0x = r.dst_offsets[0].x;
     const int64_t d0y = r.dst_offsets[0].y;
     const int64_t d1x = r.dst_offsets[1].x;
     const int64_t d1y = r.dst_offsets[1].y;
-    const int64_t s_min_x = std::min(s0x, s1x);
-    const int64_t s_min_y = std::min(s0y, s1y);
-    const int64_t s_max_x = std::max(s0x, s1x);
-    const int64_t s_max_y = std::max(s0y, s1y);
+    int64_t s_min_x = std::min(s0x, s1x);
+    int64_t s_min_y = std::min(s0y, s1y);
+    int64_t s_max_x = std::max(s0x, s1x);
+    int64_t s_max_y = std::max(s0y, s1y);
     const int64_t d_min_x = std::min(d0x, d1x);
     const int64_t d_min_y = std::min(d0y, d1y);
     const int64_t d_max_x = std::max(d0x, d1x);
@@ -306,6 +339,96 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
     const int64_t d_span_y = d1y - d0y;
     const int64_t s_span_x = s1x - s0x;
     const int64_t s_span_y = s1y - s0y;
+    const uint32_t layers = r.src_subresource.layerCount;
+    std::vector<uint8_t> decoded_src;
+    uint64_t decoded_layer_size = 0;
+    if (is_compressed_image_format(sfmt)) {
+        if (is_compressed_image_format(dfmt) ||
+            is_astc_hdr_image_format(sfmt)) {
+            *error = "compressed blit supports ASTC LDR/BC1_RGBA/BC2/BC3/"
+                     "BC4/BC5 sources decoding to an uncompressed destination";
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        uint32_t texfmt = 0;
+        bool src_srgb = false;
+        if (!compressed_blit_decode_format(sfmt, &texfmt, &src_srgb)) {
+            *error = "compressed blit source format is outside the bounded "
+                     "BC1_RGBA/BC2/BC3/BC4/BC5 and ASTC LDR decode set";
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        uint32_t bw = 4, bh = 4;
+        compressed_block_dims(sfmt, &bw, &bh);
+        const uint32_t block_bytes = compressed_block_bytes(sfmt);
+        const int64_t box_x = s_min_x;
+        const int64_t box_y = s_min_y;
+        const int64_t box_w = s_max_x - s_min_x;
+        const int64_t box_h = s_max_y - s_min_y;
+        if (box_w <= 0 || box_h <= 0 || block_bytes == 0 ||
+            bw == 0 || bh == 0) {
+            *error = "compressed blit has an invalid source region or block "
+                     "geometry";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        decoded_layer_size = static_cast<uint64_t>(box_w) * box_h * 4u;
+        decoded_src.resize(static_cast<size_t>(decoded_layer_size) * layers);
+        const bool src_astc = is_astc_image_format(sfmt);
+        for (uint32_t layer = 0; layer < layers; ++layer) {
+            const uint64_t layer_base = image_subresource_offset(
+                src, r.src_subresource.baseArrayLayer + layer, src_mip);
+            uint8_t* dbase =
+                decoded_src.data() + static_cast<size_t>(layer) * decoded_layer_size;
+            for (int64_t y = 0; y < box_h; ++y) {
+                const int64_t sy = box_y + y;
+                for (int64_t x = 0; x < box_w; ++x) {
+                    const int64_t sx = box_x + x;
+                    const uint64_t block_base =
+                        layer_base +
+                        static_cast<uint64_t>(sy / bh) * src_pitch +
+                        static_cast<uint64_t>(sx / bw) * block_bytes;
+                    uint8_t block[16] = {0};
+                    std::memcpy(block, sp + block_base, block_bytes);
+                    aurora::tex::Rgba8 c{};
+                    if (src_astc) {
+                        if (!aurora::tex::decode_astc(
+                                texfmt, block,
+                                static_cast<uint32_t>(sx % bw),
+                                static_cast<uint32_t>(sy % bh), &c, false,
+                                false)) {
+                            *error = "compressed blit ASTC block at (" +
+                                     std::to_string(sx / bw) + "," +
+                                     std::to_string(sy / bh) +
+                                     ") uses an unsupported or illegal mode";
+                            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+                        }
+                    } else {
+                        c = aurora::tex::decode_bc(
+                            texfmt, block,
+                            static_cast<uint32_t>(
+                                ((sy & 3) * 4) + (sx & 3)));
+                    }
+                    uint8_t* px =
+                        dbase + (static_cast<uint64_t>(y) * box_w + x) * 4u;
+                    px[0] = c.r;
+                    px[1] = c.g;
+                    px[2] = c.b;
+                    px[3] = c.a;
+                }
+            }
+        }
+        sp = decoded_src.data();
+        sfmt = src_srgb ? VK_FORMAT_R8G8B8A8_SRGB
+                        : VK_FORMAT_R8G8B8A8_UNORM;
+        src_bpp = 4;
+        src_pitch = static_cast<uint64_t>(box_w) * 4u;
+        s0x -= box_x;
+        s1x -= box_x;
+        s0y -= box_y;
+        s1y -= box_y;
+        s_min_x = 0;
+        s_max_x = box_w;
+        s_min_y = 0;
+        s_max_y = box_h;
+    }
     if (is_depth_image_format(src->info.format)) {
         const auto* di = aurora::depthfmt::info(src->info.format);
         if (!di || dst->info.format != src->info.format ||
@@ -368,10 +491,12 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
          sfmt == VK_FORMAT_B8G8R8A8_UNORM) &&
         (dfmt == VK_FORMAT_R8G8B8A8_UNORM ||
          dfmt == VK_FORMAT_B8G8R8A8_UNORM);
-    const uint32_t layers = r.src_subresource.layerCount;
     for (uint32_t layer = 0; layer < layers; ++layer) {
-        const uint64_t src_base = image_subresource_offset(
-            src, r.src_subresource.baseArrayLayer + layer, src_mip);
+        const uint64_t src_base =
+            decoded_src.empty()
+                ? image_subresource_offset(
+                      src, r.src_subresource.baseArrayLayer + layer, src_mip)
+                : static_cast<uint64_t>(layer) * decoded_layer_size;
         const uint64_t dst_base = image_subresource_offset(
             dst, r.dst_subresource.baseArrayLayer + layer, dst_mip);
         for (int64_t y = 0; y < dh; ++y) {

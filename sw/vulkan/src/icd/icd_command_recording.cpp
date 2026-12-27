@@ -2402,9 +2402,15 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
 }
 
 bool blit_format_supported(VkFormat format, VkFilter filter) {
+    if (is_astc_hdr_image_format(format)) {
+        // ASTC HDR SFLOAT is 2D sampled/transfer only (no BLIT_SRC feature).
+        return false;
+    }
+    if (is_compressed_image_format(format))
+        return filter == VK_FILTER_NEAREST || filter == VK_FILTER_LINEAR;
     if (!aurora::fmt::is_implemented_color_format(format)) {
-        // Keep the legacy accepted 8-bit set through the table (all of these
-        // are table formats now), reject depth/compressed/YCbCr.
+        // Legacy accepted 8-bit set through the table (all of these are
+        // table formats now), reject depth/YCbCr.
         return false;
     }
     if (filter == VK_FILTER_NEAREST) return true;
@@ -2476,9 +2482,14 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
         src->info.format);
     const bool dst_table = aurora::fmt::is_implemented_color_format(
         dst->info.format);
-    if (!src_table || !dst_table) {
-        ICD_ERROR("%s: blits require uncompressed colour-table formats "
-                  "(got source %d / destination %d)", what,
+    const bool src_compressed_ok =
+        is_compressed_image_format(src->info.format) &&
+        !is_astc_hdr_image_format(src->info.format);
+    if ((!src_table && !src_compressed_ok) || !dst_table) {
+        ICD_ERROR("%s: blits require an uncompressed colour-table destination "
+                  "and either an uncompressed colour-table source or the "
+                  "bounded ASTC LDR/BC1_RGBA/BC2/BC3/BC4/BC5 compressed "
+                  "decode set (got source %d / destination %d)", what,
                   static_cast<int>(src->info.format),
                   static_cast<int>(dst->info.format));
         return false;
@@ -2495,12 +2506,18 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
                   static_cast<int>(dst->info.format));
         return false;
     }
+    VkFormatProperties src_fp{}, dst_fp{};
+    compute_format_properties(src->info.format, &src_fp);
+    compute_format_properties(dst->info.format, &dst_fp);
     if (!blit_format_supported(src->info.format, filter) ||
         !blit_format_supported(dst->info.format, filter) ||
-        !aurora::fmt::has_blit_src_feature(src->info.format) ||
-        !aurora::fmt::has_blit_dst_feature(dst->info.format) ||
+        !(src_fp.optimalTilingFeatures &
+          VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
+        !(dst_fp.optimalTilingFeatures &
+          VK_FORMAT_FEATURE_BLIT_DST_BIT) ||
         (filter == VK_FILTER_LINEAR &&
-         !aurora::fmt::has_linear_filter_feature(src->info.format))) {
+         !(src_fp.optimalTilingFeatures &
+           VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))) {
         ICD_ERROR("%s: format %d -> %d with filter %d is not supported "
                   "(source needs BLIT_SRC and linear-filter feature for "
                   "VK_FILTER_LINEAR, destination needs BLIT_DST)",

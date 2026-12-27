@@ -180,6 +180,13 @@ VkPhysicalDevice_T* physical_device() {
         // may record query commands; see VkCommandBufferInheritanceInfo and
         // vkCmdExecuteCommands validation below.
         f.inheritedQueries = VK_TRUE;
+        // Multi-format compressed texture decode is bounded to the ASTC LDR
+        // 4x4..12x12 UNORM/sRGB family (all 14 standard 2D footprints; the
+        // BC subset is not a complete textureCompressionBC format set).
+        // Every ASTC LDR * UNORM/SRGB format is sampled and transferred on
+        // both RefBackend and the RTL TMU, so the core ASTC LDR feature is
+        // advertised honestly while textureCompressionBC/ETC2 stay false.
+        f.textureCompressionASTC_LDR = VK_TRUE;
         // G6.5: sample-rate shading is supported for 4x/8x MSAA with
         // minSampleShading in (0, 1] (lowest N covered samples, replicated).
         f.sampleRateShading = VK_TRUE;
