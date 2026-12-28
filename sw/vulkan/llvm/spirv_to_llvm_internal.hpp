@@ -828,6 +828,9 @@ struct Ptr {
     // dynamic offset can break that guarantee.  Whole-vector 128-bit lowering
     // is only used while this holds (device allocations are >=16-byte aligned).
     bool aligned16 = true;
+    // Byte alignment tracks whether dynamic indexing preserves 4-byte
+    // alignment for paired 16-bit stores.
+    bool aligned4 = true;
     // Matrix stride when this pointer addresses a matrix (set from the struct
     // member's MatrixStride).  Zero means "packed columns" (local storage).
     // For RowMajor members this is the row stride; after selecting a column
@@ -1566,6 +1569,8 @@ private:
 
     bool store_scalar(const Ptr& p, uint32_t type_id, const Emitted& v,
                       std::string* error);
+    bool store_packed_half_pair(const Ptr& p, const Emitted& lo,
+                                const Emitted& hi, std::string* error);
 
     bool store_aggregate_flat(const Ptr& p, uint32_t type_id,
                               const std::vector<Emitted>& flat, size_t* pos,

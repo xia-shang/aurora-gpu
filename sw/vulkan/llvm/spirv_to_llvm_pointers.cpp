@@ -369,6 +369,7 @@ namespace spirv_detail {
         if (!operand(index_id, &idx, error)) return false;
         if (idx.is_vector() || (idx.ty != "i32" && idx.ty != "i64"))
             return fail(error, "dynamic index must be a 32/64-bit integer");
+        if ((stride % 4) != 0) p->aligned4 = false;
         const std::string scaled =
             stride == 1
                 ? idx.text
@@ -2013,6 +2014,7 @@ namespace spirv_detail {
                               off);
             p.const_offset = 0;
             p.aligned16 = p.aligned16 && (stride % 16 == 0);
+            p.aligned4 = p.aligned4 && (stride % 4 == 0);
         }
         Ptr out = p;
         if (ins.args.size() > 4) {

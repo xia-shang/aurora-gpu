@@ -4413,6 +4413,7 @@ struct SchedInsn {
     bool pack_result = false;  // zext/shl/or result (output packing chain)
     bool out_conv = false;     // f32_to_f16 / f32_to_f16_rtz call
     bool store = false;        // fixed store instruction
+    bool wide_load = false;    // fixed 128-bit vector load
     int orig = 0;
     int regs = 1;
 };
@@ -4577,6 +4578,8 @@ std::string schedule_straight_line_function(
                             instr.find("@aurora.f32_to_f16_rtz(") !=
                                 std::string::npos));
             si.store = (op == "store");
+            si.wide_load = (op == "load" &&
+                            instr.rfind("load <4 x", 0) == 0);
             if (si.out_conv) ++half_conv_calls;
             for (const std::string& opname : ssa_operands(instr)) {
                 if (function_defs.count(opname)) si.operands.push_back(opname);
@@ -4663,6 +4666,28 @@ std::string schedule_straight_line_function(
                 weight[all[i].lhs] = w;
             }
         }
+        // For each instruction, record the latest original position of any
+        // wide (128-bit) load ancestor.  Keeping a pure chain from hoisting
+        // across later wide loads lets it consume one four-register window
+        // before the next vector load needs another aligned window.
+        std::vector<int> fixed_anchor(static_cast<size_t>(n), -1);
+        for (int i = 0; i < n; ++i) {
+            if (!all[i].movable) {
+                fixed_anchor[static_cast<size_t>(i)] =
+                    all[i].wide_load ? i : -1;
+                continue;
+            }
+            int anchor = -1;
+            for (const std::string& opname : all[i].operands) {
+                auto dit = defs.find(opname);
+                if (dit == defs.end()) continue;
+                const int d = dit->second;
+                if (d < i)
+                    anchor = std::max(
+                        anchor, fixed_anchor[static_cast<size_t>(d)]);
+            }
+            fixed_anchor[static_cast<size_t>(i)] = anchor;
+        }
 
         // Backward pressure schedule.  A definition is eligible only after
         // every in-block consumer has been placed (so it stays earlier in the
@@ -4711,6 +4736,11 @@ std::string schedule_straight_line_function(
                 if (!si.movable) {
                     if (unplaced_fixed.empty() ||
                         *unplaced_fixed.rbegin() != i)
+                        continue;
+                } else {
+                    const int anchor = fixed_anchor[static_cast<size_t>(i)];
+                    if (anchor >= 0 && !unplaced_fixed.empty() &&
+                        *unplaced_fixed.rbegin() > anchor)
                         continue;
                 }
 

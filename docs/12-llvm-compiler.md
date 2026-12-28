@@ -531,11 +531,17 @@ helper shader blocks use a short-window pure-expression cache, half
 conversions run as exact backend integer-ALU sequences in R24–R29 scratch (no
 post-opt SSA expansion and no F2F word), a conservative straight-line block
 scheduler reorders only pure non-trapping half-heavy ops while preserving all
-fixed memory/side-effect order, and half matrix operations use lazy per-use
-conversion, interleaved dot products, shape-aware loop order and packed
-subword extraction folding.  The 1,279-case compute probe has zero supported-
-case failures after these reductions; the 113 NotSupported cases are Float64
-or unadvertised optional extension/format gates.  The 23-GPR limit remains a
+fixed memory/side-effect order and keeps conversion/packing chains adjacent to
+their wide-load producer so one aligned four-register window dies before the
+next load, and half matrix operations use lazy per-use conversion, interleaved
+dot products, shape-aware loop order and packed subword extraction folding.
+Adjacent 16-bit storage vector/matrix elements that are 4-byte aligned are
+emitted as packed 32-bit stores when robust buffer guards are not active (the
+guarded path keeps per-element scalar stores).  The 1,279-case compute probe
+and 2,431-case graphics 16-bit-storage probe now have zero supported-case
+failures after these reductions (1,166 Pass / 113 NotSupported and 706 Pass /
+1,725 NotSupported respectively); the NotSupported cases are Float64 or
+unadvertised optional extension/format gates.  The 23-GPR limit remains a
 hard compile-time bound for larger scalar live sets with no silent spill.
 
 Helper-function calls disappear before the AISA backend.  The front end emits

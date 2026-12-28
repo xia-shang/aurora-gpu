@@ -1,6 +1,7 @@
 // Load/store, robust guards and barrier lowering.
 // (split from the single-file SPIR-V front-end; shared declarations live in
 // spirv_to_llvm_internal.hpp.)
+#include <algorithm>
 #include "spirv_to_llvm_internal.hpp"
 
 namespace aurora {
@@ -229,6 +230,7 @@ namespace spirv_detail {
             q.const_offset += static_cast<int64_t>(index) *
                               static_cast<int64_t>(stride);
             if (stride != 0 && (stride % 16) != 0) q.aligned16 = false;
+            if (stride != 0 && (stride % 4) != 0) q.aligned4 = false;
         }
         q.cur_type = at->elem;
         if (et && et->kind == Type::Matrix) {
@@ -2492,6 +2494,70 @@ namespace spirv_detail {
                 return fail(error, "matrix column stride is unknown");
             const uint32_t elem_size = size_bytes(ct->elem);
             const bool row_major = stage_io ? false : p.matrix_row_major;
+            const Type* elem_type = type_of(ct->elem);
+            const bool elem_half =
+                elem_type &&
+                ((elem_type->kind == Type::Float &&
+                  elem_type->width == 16) ||
+                 (elem_type->kind == Type::Int && elem_type->width == 16));
+            const bool pack_half =
+                p.scalars.empty() && p.space == Ptr::Space::Storage &&
+                elem_size == 2 && elem_half && p.aligned4 &&
+                !opts_.robust_buffer_access && !opts_.robust_buffer_access2;
+            if (pack_half) {
+                bool values_ok = true;
+                for (uint32_t c = 0; c < cols && values_ok; ++c)
+                    for (uint32_t r = 0; r < rows; ++r) {
+                        const Emitted& e = v.comp(c * rows + r);
+                        if (e.ty != "i16" && e.ty != "i32") {
+                            values_ok = false;
+                            break;
+                        }
+                    }
+                if (values_ok) {
+                    struct HalfStore {
+                        int64_t off;
+                        const Emitted* val;
+                    };
+                    std::vector<HalfStore> order;
+                    order.reserve(static_cast<size_t>(rows) * cols);
+                    for (uint32_t c = 0; c < cols; ++c)
+                        for (uint32_t r = 0; r < rows; ++r) {
+                            const int64_t off =
+                                row_major
+                                    ? static_cast<int64_t>(r) * stride +
+                                          static_cast<int64_t>(c) * elem_size
+                                    : static_cast<int64_t>(c) * stride +
+                                          static_cast<int64_t>(r) * elem_size;
+                            order.push_back(
+                                {off, &v.comp(c * rows + r)});
+                        }
+                    std::sort(order.begin(), order.end(),
+                              [](const HalfStore& a, const HalfStore& b) {
+                                  return a.off < b.off;
+                              });
+                    for (size_t i = 0; i < order.size();) {
+                        const HalfStore& a = order[i];
+                        if (i + 1 < order.size() &&
+                            order[i + 1].off == a.off + 2 &&
+                            ((p.const_offset + a.off) % 4) == 0) {
+                            Ptr q = p;
+                            q.const_offset = p.const_offset + a.off;
+                            if (!store_packed_half_pair(
+                                    q, *a.val, *order[i + 1].val, error))
+                                return false;
+                            i += 2;
+                        } else {
+                            Ptr q = p;
+                            q.const_offset = p.const_offset + a.off;
+                            if (!store_scalar(q, ct->elem, *a.val, error))
+                                return false;
+                            ++i;
+                        }
+                    }
+                    return true;
+                }
+            }
             for (uint32_t c = 0; c < cols; ++c) {
                 for (uint32_t r = 0; r < rows; ++r) {
                     const int64_t off =
@@ -2586,6 +2652,47 @@ namespace spirv_detail {
                      (et->kind == Type::Float && et->width == 16)))
                     comp_stride = 4;
             }
+            const Type* elem_t = type_of(vt->elem);
+            const bool elem_half =
+                elem_t &&
+                ((elem_t->kind == Type::Float && elem_t->width == 16) ||
+                 (elem_t->kind == Type::Int && elem_t->width == 16));
+            if (p.scalars.empty() && p.space == Ptr::Space::Storage &&
+                comp_stride == 2 && elem_half && p.aligned4 &&
+                !opts_.robust_buffer_access && !opts_.robust_buffer_access2 &&
+                (v.count() % 2) == 0) {
+                bool values_ok = true;
+                for (uint32_t c = 0; c < v.count(); ++c)
+                    if (v.comp(c).ty != "i16" && v.comp(c).ty != "i32") {
+                        values_ok = false;
+                        break;
+                    }
+                if (values_ok) {
+                    for (uint32_t c = 0; c < v.count(); c += 2) {
+                        const int64_t off0 =
+                            static_cast<int64_t>(c) * comp_stride;
+                        if (((p.const_offset + off0) % 4) == 0) {
+                            Ptr q = p;
+                            q.const_offset = p.const_offset + off0;
+                            if (!store_packed_half_pair(
+                                    q, v.comp(c), v.comp(c + 1), error))
+                                return false;
+                        } else {
+                            Ptr q0 = p;
+                            q0.const_offset = p.const_offset + off0;
+                            if (!store_scalar(q0, vt->elem, v.comp(c), error))
+                                return false;
+                            Ptr q1 = p;
+                            q1.const_offset =
+                                p.const_offset + off0 + comp_stride;
+                            if (!store_scalar(q1, vt->elem, v.comp(c + 1),
+                                              error))
+                                return false;
+                        }
+                    }
+                    return true;
+                }
+            }
             for (uint32_t c = 0; c < v.count(); ++c) {
                 Ptr q = p;
                 q.const_offset += static_cast<int64_t>(c) * comp_stride;
@@ -2622,6 +2729,32 @@ namespace spirv_detail {
             return store_slot(p, p.scalar_element, p.cur_type, v, error);
         }
         return store_scalar(p, p.cur_type, v, error);
+    }
+
+    bool Frontend::store_packed_half_pair(const Ptr& p, const Emitted& lo,
+                                          const Emitted& hi,
+                                          std::string* error) {
+        Ptr q = p;
+        ensure_base(&q);
+        flush_ptr(&q);
+        if (q.llvm.empty())
+            return fail(error, "packed half store to a pointer with no base");
+        std::string store_ptr;
+        std::string guard_ok;
+        if (!robust_guard_ptr(q, 4, true, &store_ptr, &guard_ok))
+            return false;
+        auto narrow = [&](const Emitted& e) -> std::string {
+            if (e.ty == "i16") return e.text;
+            return tmp_expr("trunc i32 " + e.text + " to i16");
+        };
+        const std::string lo16 = narrow(lo);
+        const std::string hi16 = narrow(hi);
+        const std::string lo32 = tmp_expr("zext i16 " + lo16 + " to i32");
+        const std::string hi32 = tmp_expr("zext i16 " + hi16 + " to i32");
+        const std::string hi_sh = tmp_expr("shl i32 " + hi32 + ", 16");
+        const std::string pair = tmp_expr("or i32 " + lo32 + ", " + hi_sh);
+        emit_line("store i32 " + pair + ", ptr " + store_ptr + ", align 4");
+        return true;
     }
 
     bool Frontend::store_scalar(const Ptr& p, uint32_t type_id, const Emitted& v,

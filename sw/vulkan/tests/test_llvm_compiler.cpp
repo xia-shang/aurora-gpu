@@ -2390,6 +2390,82 @@ void test_coopmat() {
     }
 }
 
+void test_half_matrix_pack_pressure() {
+    // Four 128-bit input loads feeding sixteen f32->f16 conversions and
+    // eight packed i32 half-pair stores, with four cross-block-like pinned
+    // values: exercises the wide-load pressure scheduler and half packing
+    // path that keeps 16-bit matrix stage code inside the 23-GPR budget.
+    std::string ir = "define void @main() {\nentry:\n";
+    ir += "  %pin_base = call ptr @aurora.buffer(i32 3)\n";
+    for (int k = 0; k < 4; ++k) {
+        if (k == 0) {
+            ir += "  %pin" + std::to_string(k) +
+                  " = load i32, ptr %pin_base, align 4\n";
+        } else {
+            ir += "  %pinp" + std::to_string(k) +
+                  " = getelementptr i8, ptr %pin_base, i64 " +
+                  std::to_string(4 * k) + "\n";
+            ir += "  %pin" + std::to_string(k) + " = load i32, ptr %pinp" +
+                  std::to_string(k) + ", align 4\n";
+        }
+    }
+    ir += "  %in_base = call ptr @aurora.buffer(i32 0)\n";
+    for (int v = 0; v < 4; ++v) {
+        if (v != 0) {
+            ir += "  %vp" + std::to_string(v) +
+                  " = getelementptr i8, ptr %in_base, i64 " +
+                  std::to_string(16 * v) + "\n";
+        }
+        ir += "  %vec" + std::to_string(v) + " = load <4 x float>, ptr %" +
+              (v == 0 ? std::string("in_base") : "vp" + std::to_string(v)) +
+              ", align 16\n";
+    }
+    for (int v = 0; v < 4; ++v)
+        for (int c = 0; c < 4; ++c) {
+            const int e = v * 4 + c;
+            ir += "  %e" + std::to_string(e) +
+                  " = extractelement <4 x float> %vec" + std::to_string(v) +
+                  ", i64 " + std::to_string(c) + "\n";
+        }
+    for (int e = 0; e < 16; ++e)
+        ir += "  %h" + std::to_string(e) +
+              " = call i16 @aurora.f32_to_f16(float %e" + std::to_string(e) +
+              ")\n";
+    ir += "  %out_base = call ptr @aurora.buffer(i32 1)\n";
+    for (int p = 0; p < 8; ++p) {
+        const int a = 2 * p, b = 2 * p + 1;
+        ir += "  %lo" + std::to_string(p) + " = zext i16 %h" +
+              std::to_string(a) + " to i32\n";
+        ir += "  %hi" + std::to_string(p) + " = zext i16 %h" +
+              std::to_string(b) + " to i32\n";
+        ir += "  %sh" + std::to_string(p) + " = shl i32 %hi" +
+              std::to_string(p) + ", 16\n";
+        ir += "  %pk" + std::to_string(p) + " = or i32 %lo" +
+              std::to_string(p) + ", %sh" + std::to_string(p) + "\n";
+        if (p != 0)
+            ir += "  %op" + std::to_string(p) +
+                  " = getelementptr i8, ptr %out_base, i64 " +
+                  std::to_string(4 * p) + "\n";
+        ir += "  store i32 %pk" + std::to_string(p) + ", ptr %" +
+              (p == 0 ? std::string("out_base") : "op" + std::to_string(p)) +
+              ", align 4\n";
+    }
+    for (int k = 0; k < 4; ++k) {
+        if (k != 0)
+            ir += "  %pinw" + std::to_string(k) +
+                  " = getelementptr i8, ptr %pin_base, i64 " +
+                  std::to_string(32 + 4 * k) + "\n";
+        ir += "  store i32 %pin" + std::to_string(k) + ", ptr %" +
+              (k == 0 ? std::string("pin_base")
+                      : "pinw" + std::to_string(k)) +
+              ", align 4\n";
+    }
+    ir += "  ret void\n}\n";
+    aurora::llvm_backend::BackendResult be =
+        aurora::llvm_backend::llvm_ir_to_aisa(ir, {}, {}, 0);
+    CHECK(be.ok, ("half matrix pack pressure: " + be.error).c_str());
+}
+
 void test_diagnostics() {
     std::vector<uint8_t> garbage(64, 0xAB);
     aurora::LlvmCompileResult bad =
@@ -10633,6 +10709,7 @@ int main() {
     test_draw_parameters();
     test_image_queries_and_log2();
     test_fragment_outputs();
+    test_half_matrix_pack_pressure();
     if (g_failures) {
         std::fprintf(stderr, "test_llvm_compiler: %d failure(s)\n", g_failures);
         return 1;
