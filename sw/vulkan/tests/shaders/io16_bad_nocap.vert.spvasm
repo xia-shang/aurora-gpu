@@ -1,6 +1,7 @@
 ; Negative SPIR-V: 16-bit vertex output without StorageInputOutput16.
                OpCapability Shader
-               OpCapability Float16
+               OpCapability StorageBuffer16BitAccess
+               OpExtension "SPV_KHR_16bit_storage"
                OpMemoryModel Logical GLSL450
                OpEntryPoint Vertex %main "main" %_ %outv
                OpMemberDecorate %gl_PerVertex 0 BuiltIn Position

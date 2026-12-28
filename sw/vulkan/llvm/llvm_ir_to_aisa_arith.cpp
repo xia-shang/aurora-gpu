@@ -52,7 +52,11 @@ bool Backend::lower_binary(const std::string& lhs, const std::string& op,
         int free_gprs = 0;
         for (int r = 1; r < value_limit_; ++r)
             if (reg_refs_[r] == 0) ++free_gprs;
-        if (free_gprs <= 12) {
+        int pred_live = 0;
+        for (int p = 0; p < kValuePredEnd; ++p)
+            if (used_preds_[p]) ++pred_live;
+        if (free_gprs <= 12 &&
+            (pred_live < kValuePredEnd - 3 || free_gprs == 0)) {
             const int pred = alloc_pred();
             if (pred < 0) return false;
             b_.emit(aisa::make_alu(aop, kScratchA, kScratchA, kScratchB,
@@ -1225,22 +1229,71 @@ bool Backend::lower_gep(const std::string& lhs, const std::string& rest) {
     if (!resolve(bv, bty, &base)) return false;
     if (base.kind != Val::Ptr)
         return fail("LLVM backend: getelementptr base is not a pointer");
+    struct Index {
+        std::string ty;
+        Val v;
+    };
+    std::vector<Index> indices;
+    int64_t const_delta = 0;
+    bool any_dynamic = false;
+    for (size_t i = 2; i < parts.size(); ++i) {
+        std::string ty, v;
+        if (!parse_typed(parts[i], &ty, &v))
+            return fail("LLVM backend: malformed getelementptr index");
+        Val idx;
+        if (!resolve(v, ty, &idx)) return false;
+        if (idx.kind == Val::ImmInt) {
+            const_delta += idx.imm * static_cast<int64_t>(stride_unit);
+            if (base.const_offset + const_delta > (1 << 17) - 1 ||
+                base.const_offset + const_delta < -(1 << 17))
+                return fail("LLVM backend: constant address offset too large");
+            continue;
+        }
+        if (idx.kind != Val::Reg)
+            return fail("LLVM backend: unsupported getelementptr index");
+        if (ty == "i64" && idx.nregs != 1 && idx.nregs != 2)
+            return fail("LLVM backend: i64 GEP index must be a 32-bit value "
+                        "widened to i64 (or its low word)");
+        any_dynamic = true;
+        indices.push_back({ty, idx});
+    }
+    if (!any_dynamic && base.reg > 0) {
+        // Constant-only GEP: alias the base address pair and carry the byte
+        // offset in Val::const_offset.  Every SSA pointer owns its address
+        // registers through reg_refs_, so a constant GEP no longer needs a
+        // fresh MOV pair (which could exhaust the 23-GPR budget in straight
+        // line matrix/buffer code).
+        Val out = base;
+        out.const_offset = static_cast<int>(base.const_offset + const_delta);
+        for (int i = 0; i < out.nregs; ++i) {
+            if (out.reg + i < 32) {
+                used_regs_[out.reg + i] = true;
+                reg_refs_[out.reg + i]++;
+            }
+        }
+        vals_[lhs] = out;
+        return true;
+    }
     int reg = base.reg;
     int nregs = base.nregs;
-    int64_t const_off = base.const_offset;
+    int64_t const_off = base.const_offset + const_delta;
     Val::Space space = base.space;
-    // Every SSA pointer owns its address registers.  Constant-only GEPs would
-    // otherwise alias the base pointer's pair; the liveness allocator would
-    // then free that pair at the base's last use while the alias is still
-    // live.  Copy the base (R0-based shared pointers need no copy), unless the
-    // base's only remaining use is this GEP and it is not loop-pinned: then
-    // this instruction can overwrite the base pair in place, avoiding an
-    // extra live address pair under register pressure.
+    // Dynamic GEPs need their own address pair (the index arithmetic updates
+    // it in place).  Copy the base (R0-based shared pointers need no copy),
+    // unless the base's only remaining use is this GEP and it is not
+    // loop-pinned: then this instruction can overwrite the base pair in
+    // place, avoiding an extra live address pair under register pressure.
     bool steal_base = false;
     if (!bv.empty() && bv[0] == '%' && base.reg > 0 &&
         !pinned_.count(bv)) {
         auto uit = uses_left_.find(bv);
-        if (uit != uses_left_.end() && uit->second == 1) steal_base = true;
+        if (uit != uses_left_.end() && uit->second == 1) {
+            bool exclusive = true;
+            for (int i = 0; i < base.nregs; ++i)
+                if (base.reg + i >= 32 || reg_refs_[base.reg + i] != 1)
+                    exclusive = false;
+            steal_base = exclusive;
+        }
     }
     if (!steal_base) {
         if (space == Val::Space::Shared) {
@@ -1258,23 +1311,8 @@ bool Backend::lower_gep(const std::string& lhs, const std::string& rest) {
             nregs = 2;
         }
     }
-    for (size_t i = 2; i < parts.size(); ++i) {
-        std::string ty, v;
-        if (!parse_typed(parts[i], &ty, &v))
-            return fail("LLVM backend: malformed getelementptr index");
-        Val idx;
-        if (!resolve(v, ty, &idx)) return false;
-        if (idx.kind == Val::ImmInt) {
-            const_off += idx.imm * static_cast<int64_t>(stride_unit);
-            if (const_off > (1 << 17) - 1 || const_off < -(1 << 17))
-                return fail("LLVM backend: constant address offset too large");
-            continue;
-        }
-        if (idx.kind != Val::Reg)
-            return fail("LLVM backend: unsupported getelementptr index");
-        if (ty == "i64" && idx.nregs != 1 && idx.nregs != 2)
-            return fail("LLVM backend: i64 GEP index must be a 32-bit value "
-                        "widened to i64 (or its low word)");
+    for (const Index& index : indices) {
+        const Val& idx = index.v;
         if (space == Val::Space::Shared) {
             if (stride_unit == 1) {
                 b_.emit(aisa::make_alu(aisa::alu::IADD, reg, idx.reg, reg));

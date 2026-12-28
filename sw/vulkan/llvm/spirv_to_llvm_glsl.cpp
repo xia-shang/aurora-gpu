@@ -158,18 +158,31 @@ namespace spirv_detail {
             }
             return true;
         };
-        auto wrap_result = [&](Emitted* o) {
-            if (!half_result) return;
-            o->ty = "i16";
-            for (Emitted& c : o->comps) {
-                c.ty = "i16";
-                c.text = f32_to_f16_value(c.text);
-            }
-        };
         if (half_result) {
             if (!to_f32_value(a) || !to_f32_value(b))
                 return fail(error, "matrix op half operand type mismatch");
         }
+        auto mul_f32 = [&](const Emitted& x, const Emitted& y) -> std::string {
+            return fmul(x, y);
+        };
+        auto store_comp = [&](const std::string& f32_expr, Emitted* ce) {
+            if (half_result) {
+                ce->ty = "i16";
+                ce->text = f32_to_f16_value(f32_expr);
+            } else {
+                ce->ty = "float";
+                ce->text = f32_expr;
+            }
+        };
+        auto dot_f32 = [&](const Emitted& x0, const Emitted& y0,
+                           auto&& more) -> std::string {
+            std::vector<std::string> terms;
+            terms.push_back(mul_f32(x0, y0));
+            more([&](const Emitted& x, const Emitted& y) {
+                terms.push_back(mul_f32(x, y));
+            });
+            return sum_terms(std::move(terms));
+        };
 
         if (ins.op == OpOuterProduct) {
             if (rt->kind != Type::Matrix || !a.is_vector() ||
@@ -182,24 +195,22 @@ namespace spirv_detail {
             if (matrix_rows(result_type) != rows ||
                 matrix_cols(result_type) != cols)
                 return fail(error, "OpOuterProduct shape mismatch");
-            if (a.ty != "float" || b.ty != "float")
+            if (!half_result && (a.ty != "float" || b.ty != "float"))
                 return fail(error, "OpOuterProduct needs 32-bit float "
                                    "vectors");
             Emitted out;
             out.matrix = true;
             out.rows = rows;
-            out.ty = "float";
+            out.ty = half_result ? "i16" : "float";
             out.uniform = a.uniform && b.uniform;
             for (uint32_t c = 0; c < cols; ++c) {
                 for (uint32_t r = 0; r < rows; ++r) {
                     Emitted ce;
-                    ce.ty = "float";
                     ce.uniform = out.uniform;
-                    ce.text = fmul(a.comp(r), b.comp(c));
+                    store_comp(mul_f32(a.comp(r), b.comp(c)), &ce);
                     out.comps.push_back(ce);
                 }
             }
-            wrap_result(&out);
             values_[result_id] = out;
             return true;
         }
@@ -214,16 +225,14 @@ namespace spirv_detail {
             Emitted out;
             out.matrix = true;
             out.rows = a.rows;
-            out.ty = a.ty;
+            out.ty = half_result ? "i16" : "float";
             out.uniform = a.uniform;
             for (const Emitted& c : a.comps) {
                 Emitted ce;
-                ce.ty = "float";
                 ce.uniform = a.uniform;
-                ce.text = fmul(c, b);
+                store_comp(mul_f32(c, b), &ce);
                 out.comps.push_back(ce);
             }
-            wrap_result(&out);
             values_[result_id] = out;
             return true;
         }
@@ -241,38 +250,39 @@ namespace spirv_detail {
             const uint32_t mrows = m.rows;
             const uint32_t mcols = m.comps.size() / (mrows ? mrows : 1);
             Emitted out;
-            out.ty = "float";
+            out.ty = half_result ? "i16" : "float";
             out.uniform = a.uniform && b.uniform;
             if (!vec_left) {
                 if (v.count() != mcols || rt->count != mrows)
                     return fail(error, "matrix*vector shape mismatch");
                 for (uint32_t r = 0; r < mrows; ++r) {
-                    std::vector<std::string> terms;
-                    for (uint32_t c = 0; c < mcols; ++c)
-                        terms.push_back(
-                            fmul(m.comps[c * mrows + r], v.comps[c]));
+                    const std::string acc = dot_f32(
+                        m.comps[r], v.comps[0], [&](auto&& add_term) {
+                            for (uint32_t c = 1; c < mcols; ++c)
+                                add_term(m.comps[c * mrows + r],
+                                         v.comps[c]);
+                        });
                     Emitted ce;
-                    ce.ty = "float";
                     ce.uniform = out.uniform;
-                    ce.text = sum_terms(std::move(terms));
+                    store_comp(acc, &ce);
                     out.comps.push_back(ce);
                 }
             } else {
                 if (v.count() != mrows || rt->count != mcols)
                     return fail(error, "vector*matrix shape mismatch");
                 for (uint32_t c = 0; c < mcols; ++c) {
-                    std::vector<std::string> terms;
-                    for (uint32_t r = 0; r < mrows; ++r)
-                        terms.push_back(
-                            fmul(v.comps[r], m.comps[c * mrows + r]));
+                    const std::string acc = dot_f32(
+                        v.comps[0], m.comps[c * mrows], [&](auto&& add_term) {
+                            for (uint32_t r = 1; r < mrows; ++r)
+                                add_term(v.comps[r],
+                                         m.comps[c * mrows + r]);
+                        });
                     Emitted ce;
-                    ce.ty = "float";
                     ce.uniform = out.uniform;
-                    ce.text = sum_terms(std::move(terms));
+                    store_comp(acc, &ce);
                     out.comps.push_back(ce);
                 }
             }
-            wrap_result(&out);
             values_[result_id] = out;
             return true;
         }
@@ -295,22 +305,31 @@ namespace spirv_detail {
             Emitted out;
             out.matrix = true;
             out.rows = arows;
-            out.ty = a.ty;
+            out.ty = half_result ? "i16" : "float";
             out.uniform = a.uniform && b.uniform;
             for (uint32_t c = 0; c < bcols; ++c) {
                 for (uint32_t r = 0; r < arows; ++r) {
-                    std::vector<std::string> terms;
-                    for (uint32_t k = 0; k < acols; ++k)
-                        terms.push_back(fmul(a.comps[k * arows + r],
-                                             b.comps[c * brows + k]));
+                    const std::string acc = dot_f32(
+                        a.comps[r], b.comps[c * brows], [&](auto&& add_term) {
+                            for (uint32_t k = 1; k < acols; ++k)
+                                add_term(a.comps[k * arows + r],
+                                         b.comps[c * brows + k]);
+                        });
                     Emitted ce;
                     ce.ty = "float";
                     ce.uniform = out.uniform;
-                    ce.text = sum_terms(std::move(terms));
+                    ce.text = acc;
                     out.comps.push_back(ce);
                 }
             }
-            wrap_result(&out);
+            // Convert matrix results after all arithmetic so the widened
+            // operands are dead before the half conversion expansions run.
+            if (half_result) {
+                for (Emitted& c : out.comps) {
+                    c.ty = "i16";
+                    c.text = f32_to_f16_value(c.text);
+                }
+            }
             values_[result_id] = out;
             return true;
         }
@@ -444,7 +463,9 @@ namespace spirv_detail {
         std::string ret_sig;
         PointerReturnAbi ret_abi;
         const bool ret_is_pointer = ret && ret->kind == Type::Pointer;
-        if (ret_is_pointer) {
+        if (ret_aggregate && is_empty_aggregate_type(callee->return_type)) {
+            ret_sig.clear();  // empty aggregate has no component loads
+        } else if (ret_is_pointer) {
             if (!pointer_return_abi_for(callee->return_type, &ret_abi, error))
                 return false;
             ret_sig = ret_abi.llvm_type;
@@ -460,6 +481,14 @@ namespace spirv_detail {
                                    "hoisted return buffer");
             ret_slot = rit->second;
         }
+        struct AggregateCopyBack {
+            uint32_t ptr_id = 0;
+            uint32_t pointee = 0;
+            std::string slot;
+            bool is_matrix = false;
+            uint32_t matrix_stride = 0;
+        };
+        std::vector<AggregateCopyBack> copy_backs;
         std::string call =
             std::string("call ") + (ret_aggregate ? "void" : ret_sig) +
             " @fn" + std::to_string(callee->id) + "(";
@@ -508,6 +537,25 @@ namespace spirv_detail {
                 if (!pointer_argument(ins.args[3 + i], pt, ins.args[1],
                                       static_cast<uint32_t>(i), &text, error))
                     return false;
+                if (pt->width == StorageFunction) {
+                    auto apit = ptrs_.find(ins.args[3 + i]);
+                    if (apit != ptrs_.end() &&
+                        !apit->second.scalars.empty()) {
+                        AggregateCopyBack cb;
+                        cb.ptr_id = ins.args[3 + i];
+                        cb.pointee = pt->elem;
+                        cb.slot = text;
+                        const Type* it = type_of(pt->elem);
+                        if (it && it->kind == Type::Matrix) {
+                            cb.is_matrix = true;
+                            cb.matrix_stride =
+                                matrix_stride(pt->elem)
+                                    ? matrix_stride(pt->elem)
+                                    : 4u * matrix_rows(pt->elem);
+                        }
+                        copy_backs.push_back(cb);
+                    }
+                }
             } else {
                 if (!operand(ins.args[3 + i], &arg, error)) return false;
                 if (!pack_value(pt, arg, &text, error)) return false;
@@ -527,14 +575,43 @@ namespace spirv_detail {
             append_arg("ptr " + pit->second.llvm);
         }
         call += ")";
+        auto apply_copy_backs = [&]() -> bool {
+            for (const AggregateCopyBack& cb : copy_backs) {
+                Ptr temp;
+                temp.space = Ptr::Space::Function;
+                temp.llvm = cb.slot;
+                temp.cur_type = cb.pointee;
+                if (cb.is_matrix) temp.matrix_stride = cb.matrix_stride;
+                Emitted v;
+                if (!load_ptr_value(temp, cb.pointee, &v, error))
+                    return false;
+                auto apit = ptrs_.find(cb.ptr_id);
+                if (apit == ptrs_.end())
+                    return fail(error,
+                                "helper argument copy-back lost its pointer");
+                if (!store_ptr_value(apit->second, cb.pointee, v, error))
+                    return false;
+            }
+            return true;
+        };
         if (ret_aggregate) {
             emit_line(call);
+            if (!apply_copy_backs()) return false;
             std::vector<uint32_t> leaf_ids;
             if (!leaf_scalar_types(callee->return_type, &leaf_ids, error))
                 return false;
-            if (leaf_ids.empty())
-                return fail(error,
-                            "aggregate helper return has no scalar elements");
+            if (leaf_ids.empty()) {
+                if (!is_empty_aggregate_type(callee->return_type))
+                    return fail(error,
+                                "aggregate helper return has no scalar "
+                                "elements");
+                Emitted out;
+                if (!build_aggregate_view(callee->return_type, {}, 0, false,
+                                          &out, error))
+                    return false;
+                values_[result_id] = out;
+                return true;
+            }
             std::vector<Emitted> flat;
             flat.reserve(leaf_ids.size());
             for (size_t k = 0; k < leaf_ids.size(); ++k) {
@@ -570,9 +647,11 @@ namespace spirv_detail {
         }
         if (ret->kind == Type::Void) {
             emit_line(call);
+            if (!apply_copy_backs()) return false;
             return true;
         }
         const std::string res = tmp_expr(call);
+        if (!apply_copy_backs()) return false;
         if (ret_is_pointer)
             return bind_pointer_return_value(result_type, result_id, res,
                                              error);
@@ -610,7 +689,8 @@ namespace spirv_detail {
         }
         const uint32_t pointee = ptr_type->elem;
         const Type* t = type_of(pointee);
-        if (!t || (t->kind != Type::Vector && t->kind != Type::Matrix))
+        if (!t || (t->kind != Type::Vector && t->kind != Type::Matrix &&
+                   t->kind != Type::Array && t->kind != Type::Struct))
             return fail(error, "unsupported aggregate helper argument");
         // Load the aggregate through the normal load path (it emits loads
         // from the per-element allocas).
@@ -626,6 +706,28 @@ namespace spirv_detail {
         v = vit->second;
         values_.erase(saved);
 
+        if (t->kind == Type::Array || t->kind == Type::Struct) {
+            const uint32_t bytes = size_bytes(pointee);
+            if (bytes == 0)
+                return fail(error,
+                            "aggregate helper argument has zero size");
+            std::string slot;
+            auto sit = call_arg_slots_.find({call_id, arg_index});
+            if (sit != call_arg_slots_.end()) {
+                slot = sit->second;
+            } else {
+                slot = new_tmp();
+                os_ << "  " << slot << " = alloca [" << bytes
+                    << " x i8], align 16\n";
+            }
+            Ptr temp;
+            temp.space = Ptr::Space::Function;
+            temp.llvm = slot;
+            temp.cur_type = pointee;
+            if (!store_ptr_value(temp, pointee, v, error)) return false;
+            *out = slot;
+            return true;
+        }
         const bool mat = t->kind == Type::Matrix;
         const uint32_t rows = mat ? matrix_rows(pointee) : 0;
         const uint32_t cols = mat ? matrix_cols(pointee) : 0;
@@ -1467,6 +1569,456 @@ namespace spirv_detail {
         return res;
     }
 
+    std::string Frontend::emit_float_exp2_safe(const std::string& x) {
+        auto flit = [](float v) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return float_literal_bits(b);
+        };
+        const std::string bits = tmp_expr("bitcast float " + x + " to i32");
+        const std::string absb =
+            tmp_expr("and i32 " + bits + ", 2147483647");
+        const std::string is_nan = tmp_expr(
+            "icmp ugt i32 " + absb + ", 2139095040");
+        const std::string is_pos_inf =
+            tmp_expr("icmp eq i32 " + bits + ", 2139095040");
+        const std::string is_neg_inf =
+            tmp_expr("icmp eq i32 " + bits + ", 4286578688");
+        const std::string hi = tmp_expr(
+            "fcmp oge float " + x + ", " + flit(128.0f));
+        const std::string lo = tmp_expr(
+            "fcmp olt float " + x + ", " + flit(-150.0f));
+        const std::string n = tmp_expr(
+            "call float @aurora.ffloor(float " + x + ")");
+        const std::string t = tmp_expr("fsub float " + x + ", " + n);
+        // 2^t for t in [0,1): degree-8 Taylor polynomial of exp(t*ln2).
+        std::string poly = flit(1.32154868e-6f);
+        for (float c : {1.52527338e-5f, 1.54035304e-4f, 1.33335581e-3f,
+                        9.61812911e-3f, 5.55041087e-2f, 2.40226507e-1f,
+                        6.93147181e-1f}) {
+            const std::string prod = tmp_expr("fmul float " + t + ", " + poly);
+            poly = tmp_expr("fadd float " + flit(c) + ", " + prod);
+        }
+        {
+            const std::string prod = tmp_expr("fmul float " + t + ", " + poly);
+            poly = tmp_expr("fadd float " + flit(1.0f) + ", " + prod);
+        }
+        const std::string ni =
+            tmp_expr("fptosi float " + n + " to i32");
+        const std::string e_dir = tmp_expr("add i32 " + ni + ", 127");
+        const std::string pow_dir = tmp_expr(
+            "bitcast i32 " + tmp_expr("shl i32 " + e_dir + ", 23") +
+            " to float");
+        const std::string is_low = tmp_expr("icmp slt i32 " + ni + ", -126");
+        const std::string e_low = tmp_expr("add i32 " + ni + ", 159");
+        const std::string pow_k = tmp_expr(
+            "bitcast i32 " + tmp_expr("shl i32 " + e_low + ", 23") +
+            " to float");
+        const std::string scaled = tmp_expr(
+            "fmul float " + poly + ", " + pow_k);
+        const std::string res_low = tmp_expr(
+            "fmul float " + scaled + ", " + flit(2.3283064365386963e-10f));
+        const std::string res_hi =
+            tmp_expr("fmul float " + poly + ", " + pow_dir);
+        std::string res = tmp_expr(
+            "select i1 " + is_low + ", float " + res_low + ", float " +
+            res_hi);
+        const std::string infv =
+            tmp_expr("bitcast i32 2139095040 to float");
+        res = tmp_expr("select i1 " + hi + ", float " + infv + ", float " +
+                       res);
+        res = tmp_expr("select i1 " + lo + ", float " + flit(0.0f) +
+                       ", float " + res);
+        res = tmp_expr("select i1 " + is_neg_inf + ", float " +
+                       flit(0.0f) + ", float " + res);
+        res = tmp_expr("select i1 " + is_pos_inf + ", float " + infv +
+                       ", float " + res);
+        res = tmp_expr("select i1 " + is_nan + ", float " + x + ", float " +
+                       res);
+        return res;
+    }
+
+    std::string Frontend::emit_float_exp(const std::string& x) {
+        auto flit = [](float v) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return float_literal_bits(b);
+        };
+        const std::string y = tmp_expr(
+            "fmul float " + x + ", " + flit(1.4426950408889634f));
+        return emit_float_exp2_safe(y);
+    }
+
+    std::string Frontend::emit_float_log(const std::string& x) {
+        auto flit = [](float v) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return float_literal_bits(b);
+        };
+        return tmp_expr("fmul float " + emit_float_log2(x) + ", " +
+                        flit(0.6931471805599453f));
+    }
+
+    std::string Frontend::emit_float_sincos(const std::string& x,
+                                            bool cosine) {
+        auto flit = [](float v) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return float_literal_bits(b);
+        };
+        const std::string bits = tmp_expr("bitcast float " + x + " to i32");
+        const std::string absb =
+            tmp_expr("and i32 " + bits + ", 2147483647");
+        const std::string is_special = tmp_expr(
+            "icmp uge i32 " + absb + ", 2139095040");
+        const std::string nanv =
+            tmp_expr("bitcast i32 2143289344 to float");
+        const std::string y = tmp_expr(
+            "fmul float " + x + ", " + flit(0.6366197723675814f));
+        const std::string nf = tmp_expr(
+            "call float @aurora.ffloor(float " + tmp_expr(
+                "fadd float " + y + ", " + flit(0.5f)) + ")");
+        const std::string r1 = tmp_expr(
+            "fsub float " + x + ", " + tmp_expr(
+                "fmul float " + nf + ", " + flit(1.5707962512969971f)));
+        const std::string r = tmp_expr(
+            "fsub float " + r1 + ", " + tmp_expr(
+                "fmul float " + nf + ", " + flit(7.549789415861596e-08f)));
+        const std::string r2 = tmp_expr("fmul float " + r + ", " + r);
+        // sin(r) = r + r^3*(s1 + r^2*(s2 + ...))
+        std::string sp = flit(-2.50521084e-08f);
+        for (float c : {2.75573192e-06f, -1.98412698e-04f, 8.33333333e-03f,
+                        -1.66666667e-01f}) {
+            const std::string prod = tmp_expr("fmul float " + r2 + ", " + sp);
+            sp = tmp_expr("fadd float " + flit(c) + ", " + prod);
+        }
+        {
+            const std::string prod = tmp_expr("fmul float " + r2 + ", " + sp);
+            sp = tmp_expr("fadd float " + flit(1.0f) + ", " + prod);
+        }
+        const std::string sv = tmp_expr("fmul float " + r + ", " + sp);
+        // cos(r) = 1 + r^2*(c1 + r^2*(c2 + ...))
+        std::string cp = flit(-2.75573192e-07f);
+        for (float c : {2.48015873e-05f, -1.38888889e-03f, 4.16666667e-02f,
+                        -0.5f}) {
+            const std::string prod = tmp_expr("fmul float " + r2 + ", " + cp);
+            cp = tmp_expr("fadd float " + flit(c) + ", " + prod);
+        }
+        {
+            const std::string prod = tmp_expr("fmul float " + r2 + ", " + cp);
+            cp = tmp_expr("fadd float " + flit(1.0f) + ", " + prod);
+        }
+        const std::string cv = cp;
+        const std::string qi = tmp_expr("fptosi float " + nf + " to i32");
+        const std::string q = tmp_expr("and i32 " + qi + ", 3");
+        const std::string neg_sv = tmp_expr("fneg float " + sv);
+        const std::string neg_cv = tmp_expr("fneg float " + cv);
+        std::string res;
+        if (!cosine) {
+            const std::string q1 = tmp_expr("icmp eq i32 " + q + ", 1");
+            const std::string q2 = tmp_expr("icmp eq i32 " + q + ", 2");
+            const std::string q3 = tmp_expr("icmp eq i32 " + q + ", 3");
+            res = tmp_expr("select i1 " + q1 + ", float " + cv + ", float " +
+                           sv);
+            res = tmp_expr("select i1 " + q2 + ", float " + neg_sv +
+                           ", float " + res);
+            res = tmp_expr("select i1 " + q3 + ", float " + neg_cv +
+                           ", float " + res);
+        } else {
+            const std::string q1 = tmp_expr("icmp eq i32 " + q + ", 1");
+            const std::string q2 = tmp_expr("icmp eq i32 " + q + ", 2");
+            const std::string q3 = tmp_expr("icmp eq i32 " + q + ", 3");
+            res = tmp_expr("select i1 " + q1 + ", float " + neg_sv +
+                           ", float " + cv);
+            res = tmp_expr("select i1 " + q2 + ", float " + neg_cv +
+                           ", float " + res);
+            res = tmp_expr("select i1 " + q3 + ", float " + sv + ", float " +
+                           res);
+        }
+        res = tmp_expr("select i1 " + is_special + ", float " + nanv +
+                       ", float " + res);
+        return res;
+    }
+
+    std::string Frontend::emit_float_atan(const std::string& x) {
+        auto flit = [](float v) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return float_literal_bits(b);
+        };
+        const std::string bits = tmp_expr("bitcast float " + x + " to i32");
+        const std::string absb =
+            tmp_expr("and i32 " + bits + ", 2147483647");
+        const std::string is_nan = tmp_expr(
+            "icmp ugt i32 " + absb + ", 2139095040");
+        const std::string is_inf = tmp_expr(
+            "icmp eq i32 " + absb + ", 2139095040");
+        const std::string neg = tmp_expr("icmp slt i32 " + bits + ", 0");
+        const std::string ax = tmp_expr(
+            "bitcast i32 " + absb + " to float");
+        const std::string gt1 = tmp_expr(
+            "fcmp ogt float " + ax + ", " + flit(1.0f));
+        const std::string one = flit(1.0f);
+        const std::string inv = tmp_expr("fdiv float " + one + ", " + ax);
+        const std::string z = tmp_expr(
+            "select i1 " + gt1 + ", float " + inv + ", float " + ax);
+        const std::string big = tmp_expr(
+            "fcmp ogt float " + z + ", " + flit(0.4142135623730950f));
+        const std::string num =
+            tmp_expr("fsub float " + z + ", " + flit(1.0f));
+        const std::string den =
+            tmp_expr("fadd float " + z + ", " + flit(1.0f));
+        const std::string frac = tmp_expr("fdiv float " + num + ", " + den);
+        const std::string u = tmp_expr(
+            "select i1 " + big + ", float " + frac + ", float " + z);
+        const std::string u2 = tmp_expr("fmul float " + u + ", " + u);
+        std::string poly = flit(0.06666666667f);  // +1/15
+        // Horner: 1/15 is wrong sign; atan series coefficients:
+        // -1/3, +1/5, -1/7, +1/9, -1/11, +1/13, -1/15.
+        poly = flit(-1.0f / 15.0f);
+        for (float c : {1.0f / 13.0f, -1.0f / 11.0f, 1.0f / 9.0f,
+                        -1.0f / 7.0f, 1.0f / 5.0f, -1.0f / 3.0f}) {
+            const std::string prod = tmp_expr("fmul float " + u2 + ", " + poly);
+            poly = tmp_expr("fadd float " + flit(c) + ", " + prod);
+        }
+        {
+            const std::string prod = tmp_expr("fmul float " + u2 + ", " + poly);
+            poly = tmp_expr("fadd float " + flit(1.0f) + ", " + prod);
+        }
+        const std::string at = tmp_expr("fmul float " + u + ", " + poly);
+        const std::string base = tmp_expr(
+            "select i1 " + big + ", float " + flit(0.7853981633974483f) +
+            ", float " + flit(0.0f));
+        const std::string r0 = tmp_expr("fadd float " + base + ", " + at);
+        const std::string r1 = tmp_expr(
+            "fsub float " + flit(1.5707963267948966f) + ", " + r0);
+        const std::string r = tmp_expr(
+            "select i1 " + gt1 + ", float " + r1 + ", float " + r0);
+        const std::string nr = tmp_expr("fneg float " + r);
+        std::string res = tmp_expr(
+            "select i1 " + neg + ", float " + nr + ", float " + r);
+        const std::string inf_neg =
+            tmp_expr("fneg float " + flit(1.5707963267948966f));
+        const std::string inf_res = tmp_expr(
+            "select i1 " + neg + ", float " + inf_neg + ", float " +
+            flit(1.5707963267948966f));
+        res = tmp_expr("select i1 " + is_inf + ", float " + inf_res +
+                       ", float " + res);
+        res = tmp_expr("select i1 " + is_nan + ", float " + x + ", float " +
+                       res);
+        return res;
+    }
+
+    std::string Frontend::emit_float_atan2(const std::string& y,
+                                           const std::string& x) {
+        auto flit = [](float v) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return float_literal_bits(b);
+        };
+        const std::string ybits = tmp_expr("bitcast float " + y + " to i32");
+        const std::string xbits = tmp_expr("bitcast float " + x + " to i32");
+        const std::string yabs = tmp_expr("and i32 " + ybits + ", 2147483647");
+        const std::string xabs = tmp_expr("and i32 " + xbits + ", 2147483647");
+        const std::string ynan = tmp_expr("icmp ugt i32 " + yabs + ", 2139095040");
+        const std::string xnan = tmp_expr("icmp ugt i32 " + xabs + ", 2139095040");
+        const std::string anynan = tmp_expr("or i1 " + ynan + ", " + xnan);
+        const std::string yneg = tmp_expr("icmp slt i32 " + ybits + ", 0");
+        const std::string xneg = tmp_expr("icmp slt i32 " + xbits + ", 0");
+        const std::string xzero = tmp_expr("icmp eq i32 " + xabs + ", 0");
+        const std::string yzero = tmp_expr("icmp eq i32 " + yabs + ", 0");
+        const std::string ay = tmp_expr("bitcast i32 " + yabs + " to float");
+        const std::string ax = tmp_expr("bitcast i32 " + xabs + " to float");
+        const std::string both_inf = tmp_expr(
+            "and i1 " + tmp_expr("icmp eq i32 " + yabs + ", 2139095040") +
+            ", " + tmp_expr("icmp eq i32 " + xabs + ", 2139095040"));
+        const std::string ax_ge_ay = tmp_expr(
+            "fcmp oge float " + ax + ", " + ay);
+        const std::string q_big = tmp_expr(
+            "fdiv float " + ay + ", " + ax);
+        const std::string q_small = tmp_expr(
+            "fdiv float " + ax + ", " + ay);
+        const std::string ratio = tmp_expr(
+            "select i1 " + ax_ge_ay + ", float " + q_big + ", float " +
+            q_small);
+        const std::string ratio_safe = tmp_expr(
+            "select i1 " + both_inf + ", float " + flit(1.0f) + ", float " +
+            ratio);
+        const std::string at = emit_float_atan(ratio_safe);
+        const std::string comp = tmp_expr(
+            "fsub float " + flit(1.5707963267948966f) + ", " + at);
+        const std::string mag0 = tmp_expr(
+            "select i1 " + ax_ge_ay + ", float " + at + ", float " + comp);
+        const std::string pi_minus = tmp_expr(
+            "fsub float " + flit(3.1415926535897932f) + ", " + mag0);
+        const std::string mag = tmp_expr(
+            "select i1 " + xneg + ", float " + pi_minus + ", float " + mag0);
+        const std::string nmag = tmp_expr("fneg float " + mag);
+        const std::string signed_mag = tmp_expr(
+            "select i1 " + yneg + ", float " + nmag + ", float " + mag);
+        const std::string pi2_neg =
+            tmp_expr("fneg float " + flit(1.5707963267948966f));
+        const std::string xaxis = tmp_expr(
+            "select i1 " + yneg + ", float " + pi2_neg + ", float " +
+            flit(1.5707963267948966f));
+        const std::string zero_res = tmp_expr(
+            "select i1 " + yneg + ", float " + flit(-0.0f) + ", float " +
+            flit(0.0f));
+        const std::string pi_neg =
+            tmp_expr("fneg float " + flit(3.1415926535897932f));
+        const std::string xaxis_neg = tmp_expr(
+            "select i1 " + yneg + ", float " + pi_neg + ", float " +
+            flit(3.1415926535897932f));
+        const std::string both_zero = tmp_expr(
+            "select i1 " + xneg + ", float " + xaxis_neg + ", float " +
+            zero_res);
+        const std::string x_axis_res = tmp_expr(
+            "select i1 " + yzero + ", float " + both_zero + ", float " +
+            xaxis);
+        std::string ax_res = tmp_expr(
+            "select i1 " + xzero + ", float " + x_axis_res + ", float " +
+            signed_mag);
+        const std::string nanv =
+            tmp_expr("bitcast i32 2143289344 to float");
+        ax_res = tmp_expr("select i1 " + anynan + ", float " + nanv +
+                          ", float " + ax_res);
+        return ax_res;
+    }
+
+    void Frontend::emit_modf_f32(const std::string& x, std::string* frac,
+                                 std::string* intpart) {
+        auto flit = [](float v) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return float_literal_bits(b);
+        };
+        const std::string bits = tmp_expr("bitcast float " + x + " to i32");
+        const std::string sign =
+            tmp_expr("and i32 " + bits + ", 2147483648");
+        const std::string absb =
+            tmp_expr("and i32 " + bits + ", 2147483647");
+        const std::string exp = tmp_expr(
+            "and i32 " + tmp_expr("lshr i32 " + absb + ", 23") + ", 255");
+        const std::string lt_one = tmp_expr("icmp slt i32 " + exp + ", 127");
+        const std::string ge_23 = tmp_expr("icmp sge i32 " + exp + ", 150");
+        const std::string shift = tmp_expr("sub i32 150, " + exp);
+        const std::string one = tmp_expr("shl i32 1, " + shift);
+        const std::string mask = tmp_expr("sub i32 " + one + ", 1");
+        const std::string frac_bits = tmp_expr("and i32 " + absb + ", " + mask);
+        const std::string trunc_abs = tmp_expr("sub i32 " + absb + ", " +
+                                               frac_bits);
+        const std::string trunc_bits = tmp_expr(
+            "or i32 " + trunc_abs + ", " + sign);
+        const std::string trunc_mid = tmp_expr(
+            "bitcast i32 " + trunc_bits + " to float");
+        const std::string frac_mid = tmp_expr(
+            "fsub float " + x + ", " + trunc_mid);
+        const std::string signed_zero = tmp_expr(
+            "bitcast i32 " + sign + " to float");
+        std::string ip = tmp_expr(
+            "select i1 " + lt_one + ", float " + signed_zero + ", float " +
+            trunc_mid);
+        ip = tmp_expr("select i1 " + ge_23 + ", float " + x + ", float " + ip);
+        std::string fp = tmp_expr(
+            "select i1 " + lt_one + ", float " + x + ", float " + frac_mid);
+        fp = tmp_expr(
+            "select i1 " + ge_23 + ", float " + signed_zero + ", float " + fp);
+        (void)flit;
+        *frac = fp;
+        *intpart = ip;
+    }
+
+    void Frontend::emit_frexp_f32(const std::string& x, std::string* sig,
+                                  std::string* exp_i32) {
+        const std::string bits = tmp_expr("bitcast float " + x + " to i32");
+        const std::string sign =
+            tmp_expr("and i32 " + bits + ", 2147483648");
+        const std::string absb =
+            tmp_expr("and i32 " + bits + ", 2147483647");
+        const std::string exp = tmp_expr(
+            "and i32 " + tmp_expr("lshr i32 " + absb + ", 23") + ", 255");
+        const std::string mant =
+            tmp_expr("and i32 " + absb + ", 8388607");
+        const std::string mant_nz = tmp_expr("icmp ne i32 " + mant + ", 0");
+        const std::string exp_zero = tmp_expr("icmp eq i32 " + exp + ", 0");
+        const std::string exp_spec = tmp_expr("icmp eq i32 " + exp + ", 255");
+        const std::string is_sub = tmp_expr(
+            "and i1 " + exp_zero + ", " + mant_nz);
+        const std::string is_norm = tmp_expr(
+            "and i1 " + tmp_expr("xor i1 " + exp_zero + ", true") + ", " +
+            tmp_expr("xor i1 " + exp_spec + ", true"));
+        const std::string norm_bits = tmp_expr(
+            "or i32 " + tmp_expr("or i32 " + sign + ", 1056964608") + ", " +
+            mant);
+        const std::string norm_exp = tmp_expr("sub i32 " + exp + ", 126");
+        const std::string lz =
+            tmp_expr("call i32 @aurora.clz(i32 " + mant + ")");
+        const std::string p = tmp_expr("sub i32 31, " + lz);
+        const std::string shift = tmp_expr("sub i32 23, " + p);
+        const std::string norm_mant = tmp_expr(
+            "and i32 " + tmp_expr("shl i32 " + mant + ", " + shift) +
+            ", 8388607");
+        const std::string sub_bits = tmp_expr(
+            "or i32 " + tmp_expr("or i32 " + sign + ", 1056964608") + ", " +
+            norm_mant);
+        const std::string sub_exp = tmp_expr("sub i32 " + p + ", 148");
+        const std::string sig_bits = tmp_expr(
+            "select i1 " + is_sub + ", i32 " + sub_bits + ", i32 " +
+            tmp_expr("select i1 " + is_norm + ", i32 " + norm_bits +
+                     ", i32 " + bits));
+        const std::string exp_val = tmp_expr(
+            "select i1 " + is_sub + ", i32 " + sub_exp + ", i32 " +
+            tmp_expr("select i1 " + is_norm + ", i32 " + norm_exp +
+                     ", i32 0"));
+        *sig = tmp_expr("bitcast i32 " + sig_bits + " to float");
+        *exp_i32 = exp_val;
+    }
+
+    std::string Frontend::emit_ldexp_f32(const std::string& x,
+                                         const std::string& exp_i32) {
+        auto flit = [](float v) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return float_literal_bits(b);
+        };
+        (void)flit;
+        auto clamp_exp = [&](const std::string& v, const char* lo_pred,
+                             const char* hi_pred, int lo, int hi) {
+            const std::string is_lo =
+                tmp_expr(std::string("icmp ") + lo_pred + " i32 " + v + ", " +
+                         std::to_string(lo));
+            const std::string is_hi =
+                tmp_expr(std::string("icmp ") + hi_pred + " i32 " + v + ", " +
+                         std::to_string(hi));
+            const std::string low = tmp_expr(
+                "select i1 " + is_lo + ", i32 " + std::to_string(lo) +
+                ", i32 " + v);
+            return tmp_expr("select i1 " + is_hi + ", i32 " +
+                            std::to_string(hi) + ", i32 " + low);
+        };
+        const std::string exp0 =
+            clamp_exp(exp_i32, "slt", "sgt", -500, 500);
+        const std::string e1 = clamp_exp(exp0, "slt", "sgt", -126, 127);
+        const std::string r1 = tmp_expr("sub i32 " + exp0 + ", " + e1);
+        const std::string e2 = clamp_exp(r1, "slt", "sgt", -126, 127);
+        const std::string r2 = tmp_expr("sub i32 " + r1 + ", " + e2);
+        const std::string e3 = clamp_exp(r2, "slt", "sgt", -126, 127);
+        const std::string r3 = tmp_expr("sub i32 " + r2 + ", " + e3);
+        const std::string e4 = clamp_exp(r3, "slt", "sgt", -126, 127);
+        auto pow2 = [&](const std::string& e) {
+            const std::string eb = tmp_expr("add i32 " + e + ", 127");
+            return tmp_expr("bitcast i32 " +
+                            tmp_expr("shl i32 " + eb + ", 23") + " to float");
+        };
+        const std::string v1 = tmp_expr(
+            "fmul float " + x + ", " + pow2(e1));
+        const std::string v2 = tmp_expr(
+            "fmul float " + v1 + ", " + pow2(e2));
+        const std::string v3 = tmp_expr(
+            "fmul float " + v2 + ", " + pow2(e3));
+        return tmp_expr("fmul float " + v3 + ", " + pow2(e4));
+    }
+
     bool Frontend::glsl_scalar(uint32_t op, uint32_t type_id,
                      const std::vector<Emitted>& a, Emitted* out,
                      std::string* error, const Type* type_override) {
@@ -2139,6 +2691,425 @@ namespace spirv_detail {
                     a[2].text + ")");
                 return true;
             }
+            case GlslSin:
+            case GlslCos: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Sin/Cos needs a 32-bit "
+                                       "float operand");
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text = emit_float_sincos(a[0].text, op == GlslCos);
+                return true;
+            }
+            case GlslTan: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Tan needs a 32-bit "
+                                       "float operand");
+                const std::string s =
+                    emit_float_sincos(a[0].text, false);
+                const std::string c =
+                    emit_float_sincos(a[0].text, true);
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text = tmp_expr("fdiv float " + s + ", " + c);
+                return true;
+            }
+            case GlslAsin: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Asin needs a 32-bit "
+                                       "float operand");
+                const std::string x = a[0].text;
+                const std::string ax =
+                    tmp_expr("call float @aurora.fabs(float " + x + ")");
+                const std::string one = flit(1.0f);
+                const std::string a1 = tmp_expr("fsub float " + one + ", " + x);
+                const std::string a2 = tmp_expr("fadd float " + one + ", " + x);
+                const std::string prod = tmp_expr("fmul float " + a1 + ", " + a2);
+                const std::string clamped = tmp_expr(
+                    "call float @aurora.fmax(float " + prod + ", float " +
+                    flit(0.0f) + ")");
+                const std::string sq = tmp_expr(
+                    "call float @aurora.fsqrt(float " + clamped + ")");
+                const std::string ratio = tmp_expr("fdiv float " + x + ", " + sq);
+                const std::string at = emit_float_atan(ratio);
+                const std::string gt = tmp_expr(
+                    "fcmp ogt float " + ax + ", " + flit(1.0f));
+                const std::string is_one = tmp_expr(
+                    "fcmp oge float " + ax + ", " + flit(1.0f));
+                const std::string negx = tmp_expr(
+                    "fcmp olt float " + x + ", " + flit(0.0f));
+                const std::string neg_pi2 = tmp_expr(
+                    "fneg float " + flit(1.5707963267948966f));
+                const std::string one_res = tmp_expr(
+                    "select i1 " + negx + ", float " + neg_pi2 + ", float " +
+                    flit(1.5707963267948966f));
+                const std::string nanv =
+                    tmp_expr("bitcast i32 2143289344 to float");
+                std::string res = tmp_expr(
+                    "select i1 " + is_one + ", float " + one_res +
+                    ", float " + at);
+                res = tmp_expr("select i1 " + gt + ", float " + nanv +
+                               ", float " + res);
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text = res;
+                return true;
+            }
+            case GlslAcos: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Acos needs a 32-bit "
+                                       "float operand");
+                const std::string x = a[0].text;
+                const std::string ax =
+                    tmp_expr("call float @aurora.fabs(float " + x + ")");
+                const std::string one = flit(1.0f);
+                const std::string a1 = tmp_expr("fsub float " + one + ", " + x);
+                const std::string a2 = tmp_expr("fadd float " + one + ", " + x);
+                const std::string ratio = tmp_expr("fdiv float " + a1 + ", " + a2);
+                const std::string clamped = tmp_expr(
+                    "call float @aurora.fmax(float " + ratio + ", float " +
+                    flit(0.0f) + ")");
+                const std::string sq = tmp_expr(
+                    "call float @aurora.fsqrt(float " + clamped + ")");
+                const std::string at = emit_float_atan(sq);
+                std::string res = tmp_expr("fmul float " + flit(2.0f) + ", " +
+                                           at);
+                const std::string eq_m1 = tmp_expr(
+                    "fcmp oeq float " + x + ", " + flit(-1.0f));
+                res = tmp_expr("select i1 " + eq_m1 + ", float " +
+                               flit(3.1415926535897932f) + ", float " + res);
+                const std::string gt = tmp_expr(
+                    "fcmp ogt float " + ax + ", " + flit(1.0f));
+                const std::string nanv =
+                    tmp_expr("bitcast i32 2143289344 to float");
+                res = tmp_expr("select i1 " + gt + ", float " + nanv +
+                               ", float " + res);
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text = res;
+                return true;
+            }
+            case GlslAtan: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Atan needs a 32-bit "
+                                       "float operand");
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text = emit_float_atan(a[0].text);
+                return true;
+            }
+            case GlslAtan2: {
+                if (!need(2)) return false;
+                if (a[0].ty != "float" || a[1].ty != "float")
+                    return fail(error, "GLSL.std.450 Atan2 needs 32-bit float "
+                                       "operands");
+                out->ty = "float";
+                out->uniform = a[0].uniform && a[1].uniform;
+                out->text = emit_float_atan2(a[0].text, a[1].text);
+                return true;
+            }
+            case GlslExp: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Exp needs a 32-bit "
+                                       "float operand");
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text = emit_float_exp(a[0].text);
+                return true;
+            }
+            case GlslLog: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Log needs a 32-bit "
+                                       "float operand");
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text = emit_float_log(a[0].text);
+                return true;
+            }
+            case GlslSinh:
+            case GlslCosh: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Sinh/Cosh needs a 32-bit "
+                                       "float operand");
+                const std::string x = a[0].text;
+                const std::string ex = emit_float_exp(x);
+                const std::string nx = tmp_expr("fneg float " + x);
+                const std::string enx = emit_float_exp(nx);
+                if (op == GlslCosh) {
+                    const std::string sum = tmp_expr("fadd float " + ex +
+                                                     ", " + enx);
+                    out->text = tmp_expr("fmul float " + flit(0.5f) + ", " +
+                                         sum);
+                } else {
+                    const std::string diff = tmp_expr("fsub float " + ex +
+                                                      ", " + enx);
+                    const std::string big = tmp_expr(
+                        "fmul float " + flit(0.5f) + ", " + diff);
+                    const std::string ax = tmp_expr(
+                        "call float @aurora.fabs(float " + x + ")");
+                    const std::string small = tmp_expr(
+                        "fcmp olt float " + ax + ", " + flit(0.5f));
+                    const std::string x2 = tmp_expr("fmul float " + x + ", " + x);
+                    std::string poly = flit(1.0f / 39916800.0f);
+                    for (float c : {1.0f / 362880.0f, 1.0f / 5040.0f,
+                                    1.0f / 120.0f, 1.0f / 6.0f}) {
+                        const std::string prod =
+                            tmp_expr("fmul float " + x2 + ", " + poly);
+                        poly = tmp_expr("fadd float " + flit(c) + ", " + prod);
+                    }
+                    {
+                        const std::string prod =
+                            tmp_expr("fmul float " + x2 + ", " + poly);
+                        poly = tmp_expr("fadd float " + flit(1.0f) + ", " +
+                                        prod);
+                    }
+                    const std::string psmall = tmp_expr(
+                        "fmul float " + x + ", " + poly);
+                    out->text = tmp_expr(
+                        "select i1 " + small + ", float " + psmall +
+                        ", float " + big);
+                }
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                return true;
+            }
+            case GlslTanh: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Tanh needs a 32-bit "
+                                       "float operand");
+                const std::string x = a[0].text;
+                const std::string ax = tmp_expr(
+                    "call float @aurora.fabs(float " + x + ")");
+                const std::string small = tmp_expr(
+                    "fcmp olt float " + ax + ", " + flit(0.25f));
+                const std::string x2 = tmp_expr("fmul float " + x + ", " + x);
+                std::string poly = flit(-1382.0f / 155925.0f);
+                for (float c : {62.0f / 2835.0f, -17.0f / 315.0f,
+                                2.0f / 15.0f, -1.0f / 3.0f}) {
+                    const std::string prod =
+                        tmp_expr("fmul float " + x2 + ", " + poly);
+                    poly = tmp_expr("fadd float " + flit(c) + ", " + prod);
+                }
+                {
+                    const std::string prod =
+                        tmp_expr("fmul float " + x2 + ", " + poly);
+                    poly = tmp_expr("fadd float " + flit(1.0f) + ", " + prod);
+                }
+                const std::string psmall = tmp_expr("fmul float " + x +
+                                                    ", " + poly);
+                const std::string two_x = tmp_expr("fmul float " + flit(2.0f) +
+                                                   ", " + x);
+                const std::string e = emit_float_exp(two_x);
+                const std::string num = tmp_expr("fsub float " + e + ", " +
+                                                 flit(1.0f));
+                const std::string den = tmp_expr("fadd float " + e + ", " +
+                                                 flit(1.0f));
+                const std::string mid = tmp_expr("fdiv float " + num + ", " +
+                                                 den);
+                std::string res = tmp_expr(
+                    "select i1 " + small + ", float " + psmall + ", float " +
+                    mid);
+                const std::string big = tmp_expr(
+                    "fcmp ogt float " + x + ", " + flit(10.0f));
+                const std::string negbig = tmp_expr(
+                    "fcmp olt float " + x + ", " + flit(-10.0f));
+                res = tmp_expr("select i1 " + big + ", float " + flit(1.0f) +
+                               ", float " + res);
+                res = tmp_expr("select i1 " + negbig + ", float " +
+                               flit(-1.0f) + ", float " + res);
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text = res;
+                return true;
+            }
+            case GlslAsinh: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Asinh needs a 32-bit "
+                                       "float operand");
+                const std::string x = a[0].text;
+                const std::string ax = tmp_expr(
+                    "call float @aurora.fabs(float " + x + ")");
+                const std::string x2 = tmp_expr("fmul float " + ax + ", " + ax);
+                const std::string x2p1 = tmp_expr(
+                    "fadd float " + x2 + ", " + flit(1.0f));
+                const std::string sq = tmp_expr(
+                    "call float @aurora.fsqrt(float " + x2p1 + ")");
+                const std::string sum = tmp_expr("fadd float " + ax + ", " + sq);
+                const std::string l = emit_float_log(sum);
+                const std::string bits =
+                    tmp_expr("bitcast float " + x + " to i32");
+                const std::string neg = tmp_expr("icmp slt i32 " + bits + ", 0");
+                const std::string nl = tmp_expr("fneg float " + l);
+                out->text = tmp_expr(
+                    "select i1 " + neg + ", float " + nl + ", float " + l);
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                return true;
+            }
+            case GlslAcosh: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Acosh needs a 32-bit "
+                                       "float operand");
+                const std::string x = a[0].text;
+                const std::string a1 = tmp_expr("fsub float " + x + ", " +
+                                                flit(1.0f));
+                const std::string a2 = tmp_expr("fadd float " + x + ", " +
+                                                flit(1.0f));
+                const std::string prod = tmp_expr("fmul float " + a1 + ", " + a2);
+                const std::string clamped = tmp_expr(
+                    "call float @aurora.fmax(float " + prod + ", float " +
+                    flit(0.0f) + ")");
+                const std::string sq = tmp_expr(
+                    "call float @aurora.fsqrt(float " + clamped + ")");
+                const std::string sum = tmp_expr("fadd float " + x + ", " + sq);
+                const std::string l = emit_float_log(sum);
+                const std::string lt1 = tmp_expr(
+                    "fcmp olt float " + x + ", " + flit(1.0f));
+                const std::string nanv =
+                    tmp_expr("bitcast i32 2143289344 to float");
+                out->text = tmp_expr(
+                    "select i1 " + lt1 + ", float " + nanv + ", float " + l);
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                return true;
+            }
+            case GlslAtanh: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Atanh needs a 32-bit "
+                                       "float operand");
+                const std::string x = a[0].text;
+                const std::string ax = tmp_expr(
+                    "call float @aurora.fabs(float " + x + ")");
+                const std::string small = tmp_expr(
+                    "fcmp olt float " + ax + ", " + flit(0.5f));
+                const std::string x2 = tmp_expr("fmul float " + x + ", " + x);
+                std::string poly = flit(1.0f / 15.0f);
+                for (float c : {1.0f / 13.0f, 1.0f / 11.0f, 1.0f / 9.0f,
+                                1.0f / 7.0f, 1.0f / 5.0f, 1.0f / 3.0f}) {
+                    const std::string prod =
+                        tmp_expr("fmul float " + x2 + ", " + poly);
+                    poly = tmp_expr("fadd float " + flit(c) + ", " + prod);
+                }
+                {
+                    const std::string prod =
+                        tmp_expr("fmul float " + x2 + ", " + poly);
+                    poly = tmp_expr("fadd float " + flit(1.0f) + ", " + prod);
+                }
+                const std::string psmall = tmp_expr(
+                    "fmul float " + x + ", " + poly);
+                const std::string num = tmp_expr("fadd float " + flit(1.0f) +
+                                                 ", " + x);
+                const std::string den = tmp_expr("fsub float " + flit(1.0f) +
+                                                 ", " + x);
+                const std::string ratio = tmp_expr("fdiv float " + num +
+                                                   ", " + den);
+                const std::string l = emit_float_log(ratio);
+                const std::string half = tmp_expr("fmul float " + flit(0.5f) +
+                                                  ", " + l);
+                std::string res = tmp_expr(
+                    "select i1 " + small + ", float " + psmall + ", float " +
+                    half);
+                const std::string xbits =
+                    tmp_expr("bitcast float " + x + " to i32");
+                const std::string negx = tmp_expr("icmp slt i32 " + xbits +
+                                                  ", 0");
+                const std::string infv =
+                    tmp_expr("bitcast i32 2139095040 to float");
+                const std::string ninfv =
+                    tmp_expr("fneg float " + infv);
+                const std::string eq1 = tmp_expr(
+                    "fcmp oeq float " + ax + ", " + flit(1.0f));
+                const std::string at1 = tmp_expr(
+                    "select i1 " + negx + ", float " + ninfv + ", float " +
+                    infv);
+                res = tmp_expr("select i1 " + eq1 + ", float " + at1 +
+                               ", float " + res);
+                const std::string gt1 = tmp_expr(
+                    "fcmp ogt float " + ax + ", " + flit(1.0f));
+                const std::string nanv =
+                    tmp_expr("bitcast i32 2143289344 to float");
+                res = tmp_expr("select i1 " + gt1 + ", float " + nanv +
+                               ", float " + res);
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text = res;
+                return true;
+            }
+            case GlslPow: {
+                if (!need(2)) return false;
+                if (a[0].ty != "float" || a[1].ty != "float")
+                    return fail(error, "GLSL.std.450 Pow needs 32-bit float "
+                                       "operands");
+                const std::string x = a[0].text;
+                const std::string y = a[1].text;
+                const std::string xbits =
+                    tmp_expr("bitcast float " + x + " to i32");
+                const std::string xabs =
+                    tmp_expr("and i32 " + xbits + ", 2147483647");
+                const std::string ybits =
+                    tmp_expr("bitcast float " + y + " to i32");
+                const std::string yabs =
+                    tmp_expr("and i32 " + ybits + ", 2147483647");
+                const std::string xnan = tmp_expr(
+                    "icmp ugt i32 " + xabs + ", 2139095040");
+                const std::string ynan = tmp_expr(
+                    "icmp ugt i32 " + yabs + ", 2139095040");
+                const std::string anynan = tmp_expr("or i1 " + xnan + ", " +
+                                                    ynan);
+                const std::string xneg = tmp_expr(
+                    "fcmp olt float " + x + ", " + flit(0.0f));
+                const std::string xone = tmp_expr(
+                    "fcmp oeq float " + x + ", " + flit(1.0f));
+                const std::string yzero = tmp_expr(
+                    "fcmp oeq float " + y + ", " + flit(0.0f));
+                const std::string one_case = tmp_expr("or i1 " + xone + ", " +
+                                                      yzero);
+                const std::string l2 = emit_float_log2(x);
+                const std::string prod = tmp_expr("fmul float " + y + ", " +
+                                                  l2);
+                std::string res = emit_float_exp2_safe(prod);
+                res = tmp_expr("select i1 " + one_case + ", float " +
+                               flit(1.0f) + ", float " + res);
+                const std::string nanv =
+                    tmp_expr("bitcast i32 2143289344 to float");
+                res = tmp_expr("select i1 " + xneg + ", float " + nanv +
+                               ", float " + res);
+                res = tmp_expr("select i1 " + anynan + ", float " + nanv +
+                               ", float " + res);
+                out->ty = "float";
+                out->uniform = a[0].uniform && a[1].uniform;
+                out->text = res;
+                return true;
+            }
+            case GlslLdexp: {
+                if (!need(2)) return false;
+                if (a[1].ty != "i32")
+                    return fail(error, "GLSL.std.450 Ldexp exponent must be a "
+                                       "32-bit integer");
+                const bool x16 = a[0].ty == "i16" && half_result;
+                if (a[0].ty != "float" && !x16)
+                    return fail(error, "GLSL.std.450 Ldexp needs a 16/32-bit "
+                                       "float significand");
+                const std::string xf =
+                    x16 ? f16_to_f32_value(a[0].text) : a[0].text;
+                const std::string r = emit_ldexp_f32(xf, a[1].text);
+                out->ty = x16 ? "i16" : "float";
+                out->uniform = a[0].uniform && a[1].uniform;
+                out->text = x16 ? f32_to_f16_value(r) : r;
+                return true;
+            }
             default:
                 return fail(error, "GLSL.std.450 instruction " +
                                        std::to_string(op) +
@@ -2326,6 +3297,140 @@ namespace spirv_detail {
                                           error);
         const Type* rt = type_of(result_type);
         if (!rt) return fail(error, "OpExtInst has an unknown result type");
+        // Modf/Frexp write one of their results through an output pointer;
+        // their Struct variants return both parts as an aggregate.
+        if (op == GlslModf || op == GlslFrexp) {
+            if (ins.args.size() != 6)
+                return fail(error, "GLSL.std.450 Modf/Frexp expects two "
+                                   "operands");
+            Emitted x;
+            if (!operand(ins.args[4], &x, error)) return false;
+            auto pit = ptrs_.find(ins.args[5]);
+            if (pit == ptrs_.end())
+                return fail(error,
+                            "GLSL.std.450 Modf/Frexp output operand is not a "
+                            "pointer");
+            const Ptr out_ptr = pit->second;
+            const Type* pointee = type_of(out_ptr.cur_type);
+            if (!pointee)
+                return fail(error,
+                            "GLSL.std.450 Modf/Frexp output has an unknown "
+                            "pointee type");
+            const bool vec = x.is_vector();
+            const uint32_t components = vec ? x.count() : 1;
+            Emitted result, out_value;
+            result.uniform = x.uniform;
+            out_value.uniform = x.uniform;
+            for (uint32_t c = 0; c < components; ++c) {
+                const Emitted& in = vec ? x.comp(c) : x;
+                if (in.ty != "float" && in.ty != "i16")
+                    return fail(error,
+                                "GLSL.std.450 Modf/Frexp requires float "
+                                "operands");
+                const bool half = in.ty == "i16";
+                const std::string xf =
+                    half ? f16_to_f32_value(in.text) : in.text;
+                std::string a_f32, b_f32;
+                if (op == GlslModf) {
+                    emit_modf_f32(xf, &a_f32, &b_f32);
+                } else {
+                    emit_frexp_f32(xf, &a_f32, &b_f32);
+                }
+                Emitted rc, oc;
+                rc.uniform = in.uniform;
+                oc.uniform = in.uniform;
+                if (op == GlslModf) {
+                    rc.ty = half ? "i16" : "float";
+                    oc.ty = half ? "i16" : "float";
+                    rc.text = half ? f32_to_f16_value(a_f32) : a_f32;
+                    oc.text = half ? f32_to_f16_value(b_f32) : b_f32;
+                } else {
+                    rc.ty = half ? "i16" : "float";
+                    rc.text = half ? f32_to_f16_value(a_f32) : a_f32;
+                    oc.ty = "i32";
+                    oc.text = b_f32;
+                }
+                if (vec) {
+                    result.comps.push_back(rc);
+                    out_value.comps.push_back(oc);
+                } else {
+                    result = rc;
+                    out_value = oc;
+                }
+            }
+            if (vec) {
+                result.ty = result.comps[0].ty;
+                out_value.ty = out_value.comps[0].ty;
+            }
+            if (!emitted_matches_type(result, rt))
+                return fail(error,
+                            "GLSL.std.450 Modf/Frexp result type does not "
+                            "match the operand type");
+            if (!emitted_matches_type(out_value, pointee))
+                return fail(error,
+                            "GLSL.std.450 Modf/Frexp output pointer type does "
+                            "not match the result type");
+            if (!store_ptr_value(out_ptr, out_ptr.cur_type, out_value, error))
+                return false;
+            values_[result_id] = result;
+            return true;
+        }
+        if (op == GlslModfStruct || op == GlslFrexpStruct) {
+            if (ins.args.size() != 5)
+                return fail(error, "GLSL.std.450 ModfStruct/FrexpStruct "
+                                   "expects one operand");
+            if (rt->kind != Type::Struct || rt->members.size() != 2)
+                return fail(error,
+                            "GLSL.std.450 ModfStruct/FrexpStruct result must "
+                            "be a two-member struct");
+            Emitted x;
+            if (!operand(ins.args[4], &x, error)) return false;
+            const bool vec = x.is_vector();
+            const uint32_t components = vec ? x.count() : 1;
+            std::vector<Emitted> first_parts, second_parts;
+            for (uint32_t c = 0; c < components; ++c) {
+                const Emitted& in = vec ? x.comp(c) : x;
+                if (in.ty != "float" && in.ty != "i16")
+                    return fail(error,
+                                "GLSL.std.450 ModfStruct/FrexpStruct "
+                                "requires float operands");
+                const bool half = in.ty == "i16";
+                const std::string xf =
+                    half ? f16_to_f32_value(in.text) : in.text;
+                std::string a_f32, b_f32;
+                if (op == GlslModfStruct)
+                    emit_modf_f32(xf, &a_f32, &b_f32);
+                else
+                    emit_frexp_f32(xf, &a_f32, &b_f32);
+                Emitted a, b;
+                a.uniform = in.uniform;
+                b.uniform = in.uniform;
+                if (op == GlslModfStruct) {
+                    a.ty = half ? "i16" : "float";
+                    b.ty = half ? "i16" : "float";
+                    a.text = half ? f32_to_f16_value(a_f32) : a_f32;
+                    b.text = half ? f32_to_f16_value(b_f32) : b_f32;
+                } else {
+                    a.ty = half ? "i16" : "float";
+                    a.text = half ? f32_to_f16_value(a_f32) : a_f32;
+                    b.ty = "i32";
+                    b.text = b_f32;
+                }
+                first_parts.push_back(a);
+                second_parts.push_back(b);
+            }
+            Emitted out;
+            out.struct_value = true;
+            out.aggregate_type = result_type;
+            out.uniform = x.uniform;
+            for (const Emitted& e : first_parts) out.comps.push_back(e);
+            for (const Emitted& e : second_parts) out.comps.push_back(e);
+            out.ty = out.comps.empty() ? "" : out.comps[0].ty;
+            if (!validate_emitted_comps(result_type, out.comps, error))
+                return false;
+            values_[result_id] = out;
+            return true;
+        }
         std::vector<Emitted> args;
         for (size_t k = 4; k < ins.args.size(); ++k) {
             Emitted e;
@@ -2725,11 +3830,22 @@ namespace spirv_detail {
                 if (ins.args.size() < 3) return fail(error, "malformed copy");
                 const Type* crt = type_of(ins.args[0]);
                 if (crt && crt->kind == Type::Pointer) {
-                    if (!validate_pointer_value_type(
-                            ins.args[0], "OpCopyObject pointer", error))
-                        return false;
                     const uint32_t src = ins.args[2];
                     Ptr np;
+                    bool require_variable_pointer = pointer_constant_null(src);
+                    if (!require_variable_pointer) {
+                        auto spit = ptrs_.find(src);
+                        if (spit == ptrs_.end())
+                            return fail(error,
+                                        "pointer OpCopyObject operand has no "
+                                        "pointer definition");
+                        require_variable_pointer =
+                            spit->second.variable_pointer;
+                    }
+                    if (require_variable_pointer &&
+                        !validate_pointer_value_type(
+                            ins.args[0], "OpCopyObject pointer", error))
+                        return false;
                     if (pointer_constant_null(src)) {
                         if (crt->width == StorageStorageBuffer) {
                             if (!pointer_from_components(
@@ -2754,16 +3870,13 @@ namespace spirv_detail {
                                         "pointer OpCopyObject operand has no "
                                         "pointer definition");
                         np = spit->second;
-                        if (!np.pointer_value_ready) {
+                        if (np.variable_pointer && !np.pointer_value_ready) {
                             Ptr sp = np;
                             if (!materialize_pointer_value(src, &sp, error))
                                 return false;
                             ptrs_[src] = sp;
                             np = sp;
                         }
-                        if (crt->width == StorageStorageBuffer ||
-                            crt->width == StorageWorkgroup)
-                            np.variable_pointer = true;
                         np.cur_type = crt->elem;
                     }
                     auto oit = ptr_origin_.find(ins.args[1]);
@@ -3009,6 +4122,7 @@ namespace spirv_detail {
             case OpSNegate:
             case OpFNegate:
             case OpFConvert:
+            case OpQuantizeToF16:
             case OpSConvert:
             case OpUConvert:
                 return convert(ins, error);
@@ -3155,8 +4269,70 @@ namespace spirv_detail {
                 const uint32_t result_id = ins.args[1];
                 const Type* t = type_of(result_type);
                 if (!t) return fail(error, "OpPhi has an unknown type");
-                if (t->kind == Type::Vector)
-                    return fail(error, "vector OpPhi is not supported");
+                if (t->kind == Type::Vector || t->kind == Type::Matrix ||
+                    t->kind == Type::Array || t->kind == Type::Struct) {
+                    std::vector<uint32_t> leaf_types;
+                    if (!leaf_scalar_types(result_type, &leaf_types, error))
+                        return false;
+                    if (leaf_types.empty())
+                        return fail(error,
+                                    "aggregate OpPhi has no scalar leaves");
+                    std::vector<std::string> lines;
+                    lines.reserve(leaf_types.size());
+                    for (size_t k = 0; k < leaf_types.size(); ++k) {
+                        const Type* lt = type_of(leaf_types[k]);
+                        const std::string ty =
+                            lt ? promoted_ty(*lt) : "";
+                        if (ty.empty())
+                            return fail(error,
+                                        "aggregate OpPhi leaf type is "
+                                        "unsupported");
+                        lines.push_back(
+                            "%vphi" + std::to_string(result_id) + "_" +
+                            std::to_string(k) + " = phi " + ty);
+                    }
+                    for (size_t k = 2; k + 1 < ins.args.size(); k += 2) {
+                        Emitted ev;
+                        if (!operand(ins.args[k], &ev, error)) return false;
+                        std::vector<Emitted> flat;
+                        if (!flatten_emitted_scalars(ev, &flat, error))
+                            return false;
+                        if (flat.size() != leaf_types.size())
+                            return fail(error,
+                                        "aggregate OpPhi incoming value "
+                                        "shape does not match its type");
+                        for (size_t c = 0; c < leaf_types.size(); ++c) {
+                            const std::string want =
+                                promoted_ty(*type_of(leaf_types[c]));
+                            if (flat[c].ty != want)
+                                return fail(error,
+                                            "aggregate OpPhi incoming "
+                                            "element type mismatch");
+                            lines[c] += " [ " + flat[c].text + ", %bb" +
+                                        std::to_string(ins.args[k + 1]) +
+                                        " ]";
+                            if (k + 3 < ins.args.size()) lines[c] += ",";
+                        }
+                    }
+                    std::vector<Emitted> comps;
+                    comps.reserve(leaf_types.size());
+                    for (size_t k = 0; k < leaf_types.size(); ++k) {
+                        emit_line(lines[k]);
+                        Emitted ce;
+                        ce.ty = promoted_ty(*type_of(leaf_types[k]));
+                        ce.uniform = false;
+                        ce.text = "%vphi" + std::to_string(result_id) + "_" +
+                                  std::to_string(k);
+                        comps.push_back(ce);
+                    }
+                    Emitted out;
+                    if (!build_aggregate_emitted(result_type, comps, &out,
+                                                 error))
+                        return false;
+                    out.uniform = false;
+                    values_[result_id] = out;
+                    return true;
+                }
                 if (t->kind == Type::Pointer &&
                     t->width != StoragePhysicalStorageBuffer) {
                     if (!validate_pointer_value_type(result_type,
@@ -3472,9 +4648,13 @@ namespace spirv_detail {
                     if (!leaf_scalar_types(cur->return_type, &leaf_ids,
                                            error))
                         return false;
-                    if (flat.size() != leaf_ids.size() || leaf_ids.empty())
+                    if (flat.size() != leaf_ids.size())
                         return fail(error,
                                     "helper aggregate return shape mismatch");
+                    if (leaf_ids.empty()) {
+                        emit_line("ret void");
+                        return true;
+                    }
                     std::string sig;
                     if (!signature_type(rt, &sig, error)) return false;
                     for (size_t k = 0; k < leaf_ids.size(); ++k) {

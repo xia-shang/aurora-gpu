@@ -566,6 +566,7 @@ namespace spirv_detail {
             }
             case OpMemberName:
             case OpSource:
+            case OpSourceContinued:
             case OpString:
             case OpLine:
             case OpNoLine:
@@ -903,7 +904,7 @@ namespace spirv_detail {
                 break;
             case OpTypeStruct:
                 t.kind = Type::Struct;
-                if (a.size() < 2) return fail(error, "malformed OpTypeStruct");
+                if (a.empty()) return fail(error, "malformed OpTypeStruct");
                 t.members.assign(a.begin() + 1, a.end());
                 break;
             case OpTypePointer:
@@ -1305,10 +1306,11 @@ namespace spirv_detail {
         // real target).
         group_decorations_.clear();
         for (const RawDecoration& rec : raw_decorations_) {
-            if (rec.op != OpDecorate || rec.args.size() < 3) continue;
+            if (rec.op != OpDecorate || rec.args.size() < 2) continue;
             if (!decoration_groups_.count(rec.args[0])) continue;
             const uint32_t dec = rec.args[1];
             const bool known =
+                dec == DecBlock || dec == DecBufferBlock ||
                 dec == DecRelaxedPrecision || dec == DecRowMajor ||
                 dec == DecColMajor || dec == DecArrayStride ||
                 dec == DecMatrixStride || dec == DecBuiltIn ||
@@ -1971,15 +1973,17 @@ namespace spirv_detail {
         if (pointee->kind == Type::Pointer)
             return fail(error, std::string(what) +
                                    " cannot be a pointer to a pointer value");
-        if (pointee->kind == Type::Matrix)
-            return fail(error, std::string(what) +
-                                   " pointer to a matrix is not supported");
-        if (sc == StorageStorageBuffer || sc == StorageWorkgroup) {
+        if (sc == StorageStorageBuffer) {
+            if (pointee->kind == Type::Matrix)
+                return fail(error, std::string(what) +
+                                       " pointer to a matrix is not supported");
             if (type_contains_matrix(t->elem))
                 return fail(error,
                             std::string(what) +
                                 " must not point to an object containing an "
                                 "OpTypeMatrix");
+        }
+        if (sc == StorageStorageBuffer || sc == StorageWorkgroup) {
             if (type_is_array_of_block_structure(t->elem))
                 return fail(error,
                             std::string(what) +
@@ -2418,6 +2422,11 @@ namespace spirv_detail {
                         // pointer value is validated when lowered.
                         const Type* rt = type_of(ins.args[0]);
                         if (rt && rt->kind == Type::Pointer) {
+                            if (ins.op == OpCopyObject &&
+                                ins.args.size() >= 3 &&
+                                (variables_.count(ins.args[2]) ||
+                                 f.vars.count(ins.args[2])))
+                                continue;  // plain alias of a variable pointer
                             // OpSelect of two descriptor-array StorageBuffer
                             // variables is lowered specially (the descriptor
                             // index in the following OpAccessChain selects the
@@ -2671,8 +2680,43 @@ namespace spirv_detail {
     std::string Frontend::new_tmp() { return "%g" + std::to_string(temp_++); }
     void Frontend::emit_line(const std::string& text) { os_ << "  " << text << "\n"; }
     std::string Frontend::tmp_expr(const std::string& expr) {
+        const bool safe_ptr_call =
+            expr.rfind("call ptr @aurora.", 0) == 0;
+        const bool pure =
+            expr.find("load ") == std::string::npos &&
+            expr.find("store ") == std::string::npos &&
+            (safe_ptr_call ||
+             expr.find("call ") == std::string::npos) &&
+            expr.find("atomic") == std::string::npos &&
+            expr.find("fence") == std::string::npos &&
+            expr.find("alloca ") == std::string::npos;
+        constexpr uint64_t kExprCacheWindow = 8;
+        ++expr_cache_clock_;
+        if (expr_cache_enabled_ && pure) {
+            auto it = expr_cache_.find(expr);
+            if (it != expr_cache_.end() &&
+                expr_cache_clock_ - it->second.second <= kExprCacheWindow)
+                return it->second.first;
+        }
         const std::string t = new_tmp();
         os_ << "  " << t << " = " << expr << "\n";
+        if (expr_cache_enabled_ && pure) {
+            // Keep only a short emission-distance window so identical
+            // address/index chains inside one aggregate operation are shared
+            // without merging unrelated statements and extending live ranges
+            // across a large block.
+            if (expr_cache_.size() > 64) {
+                for (auto it = expr_cache_.begin();
+                     it != expr_cache_.end();) {
+                    if (expr_cache_clock_ - it->second.second >
+                        kExprCacheWindow)
+                        it = expr_cache_.erase(it);
+                    else
+                        ++it;
+                }
+            }
+            expr_cache_[expr] = {t, expr_cache_clock_};
+        }
         return t;
     }
     // Emit a helper-invocation state query at the current insertion point.

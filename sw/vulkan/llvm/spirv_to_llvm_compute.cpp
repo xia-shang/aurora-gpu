@@ -1635,8 +1635,7 @@ namespace spirv_detail {
         const bool narrow_int_cmp =
             !is_float && cmp_elem && cmp_elem->kind == Type::Int &&
             cmp_elem->width < 32;
-        const bool signed_pred =
-            std::string(pred).rfind("s", 0) == 0;
+        const bool signed_pred = pred && pred[0] == 's';
         auto scalar_compare = [&](const Emitted& ca, const Emitted& cb,
                                   Emitted* out) -> bool {
             if (is_float && (ca.ty == "i16" || cb.ty == "i16") &&
@@ -2748,6 +2747,38 @@ namespace spirv_detail {
                 }
                 return fail(error, "OpFConvert supports only 16<->32-bit "
                                    "float conversions");
+            case OpQuantizeToF16:
+                if (t->kind != Type::Float || t->width != 32)
+                    return fail(error,
+                                "OpQuantizeToF16 result must be 32-bit float");
+                if (a.ty != "float")
+                    return fail(error,
+                                "OpQuantizeToF16 operand must be a 32-bit "
+                                "float");
+                {
+                    // OpQuantizeToF16 rounds to binary16 precision and flushes
+                    // binary16 denormals (exponent field zero with non-zero
+                    // mantissa) to +0/-0, as required by the SPIR-V spec.
+                    const std::string h32 =
+                        tmp_expr("zext i16 " + f32_to_f16_value(a.text) +
+                                 " to i32");
+                    const std::string exp_field = tmp_expr(
+                        "and i32 " + tmp_expr("lshr i32 " + h32 + ", 10") +
+                        ", 31");
+                    const std::string is_sub = tmp_expr(
+                        "icmp eq i32 " + exp_field + ", 0");
+                    const std::string sign_bit =
+                        tmp_expr("and i32 " + h32 + ", 32768");
+                    const std::string flushed = tmp_expr(
+                        "select i1 " + is_sub + ", i32 " + sign_bit +
+                        ", i32 " + h32);
+                    const std::string hclean = tmp_expr(
+                        "trunc i32 " + flushed + " to i16");
+                    out->ty = "float";
+                    out->uniform = a.uniform;
+                    out->text = f16_to_f32_value(hclean);
+                    return true;
+                }
             case OpConvertSToF:
             case OpConvertUToF:
                 if (t->kind != Type::Float ||
@@ -3055,10 +3086,12 @@ namespace spirv_detail {
                 for (uint32_t m = 0; m < idx; ++m) {
                     const Type* mt = type_of(ct->members[m]);
                     const uint32_t n = value_scalars(mt);
-                    if (n == 0)
+                    if (n == 0) {
+                        if (is_empty_aggregate_type(ct->members[m])) continue;
                         return fail(error,
                                     "OpCompositeExtract has an empty or "
                                     "unbounded struct member");
+                    }
                     off += n;
                 }
                 const uint32_t mt_id = ct->members[idx];
@@ -3151,10 +3184,12 @@ namespace spirv_detail {
                 for (uint32_t m = 0; m < idx; ++m) {
                     const uint32_t n =
                         value_scalars(type_of(ct->members[m]));
-                    if (n == 0)
+                    if (n == 0) {
+                        if (is_empty_aggregate_type(ct->members[m])) continue;
                         return fail(error,
                                     "OpCompositeInsert has an empty or "
                                     "unbounded struct member");
+                    }
                     flat_offset += n;
                 }
                 cur_type = ct->members[idx];

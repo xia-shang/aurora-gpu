@@ -7,6 +7,20 @@ namespace aurora {
 namespace llvm_backend {
 namespace spirv_detail {
 
+    bool Frontend::is_empty_aggregate_type(uint32_t type_id) const {
+        const Type* t = type_of(type_id);
+        if (!t) return false;
+        if (t->kind == Type::Struct) {
+            for (uint32_t m : t->members)
+                if (!is_empty_aggregate_type(m)) return false;
+            return true;
+        }
+        if (t->kind == Type::Array) {
+            return t->count > 0 && is_empty_aggregate_type(t->elem);
+        }
+        return false;
+    }
+
     uint32_t Frontend::value_scalars(const Type* t) const {
         if (!t) return 0;
         if (t->kind == Type::Vector) return t->count;
@@ -18,13 +32,16 @@ namespace spirv_detail {
         }
         if (t->kind == Type::Array) {
             if (t->count == 0) return 0;
-            return t->count * value_scalars(type_of(t->elem));
+            const uint32_t en = value_scalars(type_of(t->elem));
+            if (en == 0 && !is_empty_aggregate_type(t->elem)) return 0;
+            return t->count * en;
         }
         if (t->kind == Type::Struct) {
             uint32_t total = 0;
             for (uint32_t m : t->members) {
                 const uint32_t n = value_scalars(type_of(m));
-                if (n == 0 || total > 4096 - n) return 0;
+                if (n == 0 && !is_empty_aggregate_type(m)) return 0;
+                if (total > 4096 - n) return 0;
                 total += n;
             }
             return total;
@@ -163,8 +180,10 @@ namespace spirv_detail {
             if (st) e.ty = promoted_ty(*st);
             e.array_value = true;
             e.array_count = t->count;
+            e.aggregate_type = type_id;
         } else if (t->kind == Type::Struct) {
             e.struct_value = true;
+            e.aggregate_type = type_id;
             if (n != 0) e.ty = flat[offset].ty;
         } else {
             return fail(error, "aggregate view type is not composite");
@@ -441,6 +460,13 @@ namespace spirv_detail {
         bool output_init_done = false;
         for (const Block& b : f.blocks) {
             ++block_serial_;
+            expr_cache_.clear();
+            expr_cache_clock_ = 0;
+            // Helpers are inlined later, so their small blocks benefit from
+            // short-window address-expression reuse; avoid applying it to the
+            // whole entry block where a long straight-line shader can be
+            // close to the backend register budget.
+            expr_cache_enabled_ = !entry;
             os_ << "bb" << b.id << ":\n";
             if (first) {
                 if (!emit_function_prologue(f, entry, error)) return false;
@@ -475,8 +501,32 @@ namespace spirv_detail {
                     if (!store(st, error)) return false;
                 }
             }
-            for (const Insn& ins : b.insns) {
+            for (size_t bi = 0; bi < b.insns.size(); ++bi) {
+                const Insn& ins = b.insns[bi];
                 if (ins.op == OpVariable) continue;
+                // Fold the straight-line copy-through-temporary idiom
+                // (OpCopyMemory temp, src; OpCopyMemory dst, temp) into a
+                // direct src->dst copy.  Scalarised Function arrays would
+                // otherwise promote every element into an SSA value live
+                // across the whole block and exhaust the 23-GPR budget.
+                if (ins.op == OpCopyMemory && ins.args.size() >= 2 &&
+                    bi + 1 < b.insns.size()) {
+                    const Insn& next = b.insns[bi + 1];
+                    if (next.op == OpCopyMemory && next.args.size() >= 2 &&
+                        next.args[1] == ins.args[0]) {
+                        auto pit = ptrs_.find(ins.args[0]);
+                        if (pit != ptrs_.end() &&
+                            pit->second.space == Ptr::Space::Function &&
+                            !pit->second.scalars.empty()) {
+                            Insn fused;
+                            fused.op = OpCopyMemory;
+                            fused.args = {next.args[0], ins.args[1]};
+                            if (!lower_insn(fused, error)) return false;
+                            ++bi;
+                            continue;
+                        }
+                    }
+                }
                 if (!lower_insn(ins, error)) return false;
                 if (produces_result(ins.op) && ins.args.size() > 1)
                     if (!alias_forward_result(ins.args[1], error))
@@ -488,6 +538,7 @@ namespace spirv_detail {
         // branches here so the CFG has one post-dominant exit after all body
         // blocks (the mask-stack region for the invocation guard encloses the
         // whole shader body).
+        expr_cache_enabled_ = false;
         if (entry && graphics_) os_ << "gfx_exit:\n  ret void\n";
         os_ << "}\n";
         return true;
@@ -553,9 +604,10 @@ namespace spirv_detail {
                 p.space = Ptr::Space::Function;
                 p.llvm = arg;
                 p.cur_type = t->elem;
-                p.helper_aggregate =
-                    pointee->kind == Type::Vector ||
-                    pointee->kind == Type::Matrix;
+                // Aggregate pointer arguments are passed through a
+                // contiguous temporary and copied back after the call, so
+                // writes through the parameter are preserved.
+                p.helper_aggregate = false;
                 ptrs_[id] = p;
                 continue;
             }
@@ -1044,7 +1096,11 @@ namespace spirv_detail {
                             crt->kind == Type::Array ||
                             crt->kind == Type::Struct)) {
                     std::string agg_sig;
-                    if (!signature_type(crt, &agg_sig, error)) return false;
+                    if (is_empty_aggregate_type(callee->return_type)) {
+                        agg_sig = "i8";
+                    } else if (!signature_type(crt, &agg_sig, error)) {
+                        return false;
+                    }
                     const std::string rslot =
                         "%callret" + std::to_string(ins.args[1]);
                     call_ret_slots_[ins.args[1]] = rslot;
@@ -1100,6 +1156,14 @@ namespace spirv_detail {
                 emit_line("call void @aurora.coop_fill(i32 " +
                           std::to_string(tile) + ", i32 " +
                           std::to_string(bits) + ")");
+                continue;
+            }
+            if (is_empty_aggregate_type(vt->elem)) {
+                const std::string name =
+                    "%var" + std::to_string(kv.first);
+                alloca_names_[kv.first] = name;
+                os_ << "  " << name << " = alloca i8, align 1\n";
+                os_ << "  store i8 0, ptr " << name << ", align 1\n";
                 continue;
             }
             if (pt->kind == Type::Vector || pt->kind == Type::Matrix ||
@@ -1339,6 +1403,14 @@ namespace spirv_detail {
                             return false;
                         break;
                     }
+                    if (is_empty_aggregate_type(vt->elem)) {
+                        const std::string name =
+                            "%priv" + std::to_string(kv.first);
+                        os_ << "  " << name << " = alloca i8, align 1\n";
+                        os_ << "  store i8 0, ptr " << name << ", align 1\n";
+                        p.llvm = name;
+                        break;
+                    }
                     if (pt->kind == Type::Array ||
                         pt->kind == Type::Vector ||
                         pt->kind == Type::Matrix ||
@@ -1529,6 +1601,12 @@ namespace spirv_detail {
             Ptr p;
             p.var_id = kv.first;
             p.cur_type = vt->elem;
+            if (is_empty_aggregate_type(vt->elem)) {
+                p.space = Ptr::Space::Function;
+                p.llvm = alloca_names_.at(kv.first);
+                ptrs_[kv.first] = p;
+                continue;
+            }
             if (pt->kind == Type::Coop) {
                 p.space = Ptr::Space::Coop;
                 p.coop_tile = coop_var_tiles_.at(kv.first);

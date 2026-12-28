@@ -116,14 +116,18 @@ bool Storage16State::validate_variable_storage(uint32_t storage_class,
                                         : "16-bit float elements");
     // UniformAndStorageBuffer16BitAccess statically implies
     // StorageBuffer16BitAccess in SPIR-V, so either capability allows
-    // StorageBuffer variables at compile time.  The device feature gate
-    // (storageBuffer16BitAccess) is still recorded separately below.
+    // StorageBuffer variables at compile time.  SPIR-V also permits 16-bit
+    // types in any storage class when the full arithmetic capability for the
+    // type (Int16 / Float16) is declared; the device feature gate for the
+    // storage class is still recorded separately below.
     const bool implied_storage_buffer_cap =
         storage_buffer_cap || uniform_storage_cap;
+    const bool full_cap_ok =
+        (!has_int16 || int16_cap) && (!has_float16 || float16_cap);
     switch (storage_class) {
         case kStorageStorageBuffer:
         case kStoragePhysicalStorageBuffer:
-            if (!implied_storage_buffer_cap) {
+            if (!implied_storage_buffer_cap && !full_cap_ok) {
                 *error = std::string("16-bit elements in the ") + sc +
                          " storage class require the "
                          "StorageBuffer16BitAccess capability";
@@ -132,7 +136,7 @@ bool Storage16State::validate_variable_storage(uint32_t storage_class,
             uses_storage_buffer = true;
             return true;
         case kStorageUniform:
-            if (!uniform_storage_cap) {
+            if (!uniform_storage_cap && !full_cap_ok) {
                 *error = "16-bit elements in the Uniform Block storage class "
                          "require the UniformAndStorageBuffer16BitAccess "
                          "capability";
@@ -141,7 +145,7 @@ bool Storage16State::validate_variable_storage(uint32_t storage_class,
             uses_uniform_storage = true;
             return true;
         case kStoragePushConstant:
-            if (!push_constant_cap) {
+            if (!push_constant_cap && !full_cap_ok) {
                 *error = std::string(kind) +
                          " in the PushConstant storage class require the "
                          "StoragePushConstant16 capability";
@@ -151,7 +155,7 @@ bool Storage16State::validate_variable_storage(uint32_t storage_class,
             return true;
         case kStorageInput:
         case kStorageOutput:
-            if (!input_output_cap) {
+            if (!input_output_cap && !full_cap_ok) {
                 *error = std::string(kind) + " in the " + sc +
                          " storage class require the StorageInputOutput16 "
                          "capability";

@@ -30,6 +30,7 @@ namespace spirv_detail {
 enum SpvOp : uint16_t {
     OpNop = 0,
     OpUndef = 1,
+    OpSourceContinued = 2,
     OpSource = 3,
     OpSourceExtension = 4,
     OpName = 5,
@@ -118,6 +119,7 @@ enum SpvOp : uint16_t {
     OpUConvert = 113,
     OpSConvert = 114,
     OpFConvert = 115,
+    OpQuantizeToF16 = 116,
     OpConvertPtrToU = 117,
     OpConvertUToPtr = 120,
     OpBitcast = 124,
@@ -391,12 +393,30 @@ enum GlslStd450 : uint32_t {
     GlslFract = 10,
     GlslRadians = 11,
     GlslDegrees = 12,
+    GlslSin = 13,
+    GlslCos = 14,
+    GlslTan = 15,
+    GlslAsin = 16,
+    GlslAcos = 17,
+    GlslAtan = 18,
+    GlslSinh = 19,
+    GlslCosh = 20,
+    GlslTanh = 21,
+    GlslAsinh = 22,
+    GlslAcosh = 23,
+    GlslAtanh = 24,
+    GlslAtan2 = 25,
+    GlslPow = 26,
+    GlslExp = 27,
+    GlslLog = 28,
     GlslExp2 = 29,
     GlslLog2 = 30,
     GlslSqrt = 31,
     GlslInverseSqrt = 32,
     GlslDeterminant = 33,
     GlslMatrixInverse = 34,
+    GlslModf = 35,
+    GlslModfStruct = 36,
     GlslFMin = 37,
     GlslUMin = 38,
     GlslSMin = 39,
@@ -410,6 +430,9 @@ enum GlslStd450 : uint32_t {
     GlslStep = 48,
     GlslSmoothStep = 49,
     GlslFma = 50,
+    GlslFrexp = 51,
+    GlslFrexpStruct = 52,
+    GlslLdexp = 53,
     GlslPackSnorm4x8 = 54,
     GlslPackUnorm4x8 = 55,
     GlslPackSnorm2x16 = 56,
@@ -1076,12 +1099,37 @@ private:
     std::string new_tmp();
     void emit_line(const std::string& text);
     std::string tmp_expr(const std::string& expr);
+    // Per-SPIR-V-instruction CSE for pure scalar/address expressions.  LLVM
+    // early-cse cannot be run globally here: it merges identical address
+    // calculations across statements and extends pointer live ranges past the
+    // AISA 23-GPR SSA budget.  Reusing duplicates only within one lowering
+    // operation collapses matrix store/load address chains without changing
+    // cross-statement liveness.
+    bool expr_cache_enabled_ = false;
+    uint64_t expr_cache_clock_ = 0;
+    // expression text -> (SSA temp, emission clock)
+    std::map<std::string, std::pair<std::string, uint64_t>> expr_cache_;
     // Portable binary32 log2 in pure LLVM IR float/integer ops (bit
     // exponent extraction + minimax/Taylor polynomial on the mantissa).
     // Used by GLSL.std.450 Log2 and OpImageQueryLod.
     std::string emit_float_log2(const std::string& x);
     // Bounded 32-bit float exp2 (range-reduced IEEE exponent + polynomial).
     std::string exp2_expr(const std::string& x);
+    // Extended GLSL.std.450 binary32 math helpers evaluated in portable LLVM
+    // IR.  All results are ordinary float expressions using only AISA FPU,
+    // integer, and comparison operations.
+    std::string emit_float_exp2_safe(const std::string& x);
+    std::string emit_float_exp(const std::string& x);
+    std::string emit_float_log(const std::string& x);
+    std::string emit_float_sincos(const std::string& x, bool cosine);
+    std::string emit_float_atan(const std::string& x);
+    std::string emit_float_atan2(const std::string& y, const std::string& x);
+    void emit_modf_f32(const std::string& x, std::string* frac,
+                       std::string* intpart);
+    void emit_frexp_f32(const std::string& x, std::string* sig,
+                        std::string* exp_i32);
+    std::string emit_ldexp_f32(const std::string& x,
+                               const std::string& exp_i32);
     // Emit a helper-invocation state query at the current insertion point.
     // `helper_state_ptr_` is the per-invocation alloca in the entry function,
     // or the hidden pointer argument of an inlined helper function.
@@ -1172,6 +1220,10 @@ private:
     // Scalar members of a vector/matrix signature, or 1 for a scalar and 0
     // for void.  Matrix columns are flattened column-major.
     uint32_t value_scalars(const Type* t) const;
+    // True for aggregate types that are structurally present but have no
+    // scalar leaves (an empty struct, or arrays/structs composed only of
+    // empty structs).  Such values are legal SPIR-V zero-sized aggregates.
+    bool is_empty_aggregate_type(uint32_t type_id) const;
 
     const Type* scalar_of(const Type* t) const;
 

@@ -636,7 +636,7 @@ namespace spirv_detail {
                         workgroup_zero_init_ = true;
                     }
                     const uint32_t bytes = size_bytes(vt->elem);
-                    if (bytes == 0)
+                    if (bytes == 0 && !is_empty_aggregate_type(vt->elem))
                         return fail(error, "workgroup variable '" + label +
                                                "' has an unsized type");
                     smem_bytes_ = (smem_bytes_ + 15) & ~15u;
@@ -677,7 +677,8 @@ namespace spirv_detail {
                                      : nullptr;
                 if (!pt)
                     return fail(error, "function variable has a bad type");
-                if (pt->kind != Type::Coop && size_bytes(vt->elem) == 0)
+                if (pt->kind != Type::Coop && size_bytes(vt->elem) == 0 &&
+                    !is_empty_aggregate_type(vt->elem))
                     return fail(error,
                                 "function variable has an unsized type");
             }

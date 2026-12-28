@@ -963,8 +963,20 @@ bool Backend::collect_phis(const std::string& ir) {
 
 bool Backend::emit_edges(const std::string& pred, const std::string& succ) {
     auto it = block_phis_.find(succ);
-    if (it == block_phis_.end()) return true;
+    if (it == block_phis_.end() || it->second.empty()) return true;
     if (!emitted_phi_edges_.insert({pred, succ}).second) return true;
+    struct Copy {
+        Phi* phi = nullptr;
+        std::string from;
+        Val v;
+        bool has_reg = false;
+        bool use_temp = false;
+        int src_base = -1;
+        int temp_base = -1;
+        bool done = false;
+    };
+    std::vector<Copy> copies;
+    copies.reserve(it->second.size());
     for (const std::string& name : it->second) {
         auto pit = phis_by_result_.find(name);
         if (pit == phis_by_result_.end())
@@ -980,40 +992,159 @@ bool Backend::emit_edges(const std::string& pred, const std::string& succ) {
         if (!edge)
             return fail("LLVM backend: phi " + name + " has no incoming value "
                         "for predecessor " + pred);
-        Val v;
-        if (!resolve(edge->first, phi.ty, &v)) return false;
+        Copy c;
+        c.phi = &phi;
+        c.from = edge->first;
+        if (!resolve(c.from, phi.ty, &c.v)) return false;
         if (phi.ty == "i64" || phi.ty == "ptr") {
-            int sr = -1;
-            if (!reg_pair_of(v, kImplScratch0, &sr)) return false;
-            if (sr != phi.reg) b_.emit(aisa::make_sys_mov64(phi.reg, sr));
-            // A GEP pointer may carry a constant byte offset separately from
-            // its register pair; fold it into the carried pointer value so
-            // the phi result (used as a pointer on the next edge) includes it.
-            if (phi.ty == "ptr" && v.kind == Val::Ptr &&
-                v.const_offset != 0) {
+            if ((c.v.kind == Val::Reg || c.v.kind == Val::Ptr) &&
+                c.v.nregs >= 2) {
+                c.has_reg = true;
+                c.src_base = c.v.reg;
+            }
+        } else if (c.v.kind == Val::Reg) {
+            c.has_reg = true;
+            c.src_base = c.v.reg;
+        }
+        copies.push_back(c);
+    }
+    auto overlaps = [](int a, int an, int b, int bn) {
+        return a < b + bn && b < a + an;
+    };
+    auto copy_nregs = [](const Phi& phi) {
+        return (phi.ty == "i64" || phi.ty == "ptr") ? 2 : 1;
+    };
+    auto emit_copy = [&](Copy& c, int from_base, bool use_temp) -> bool {
+        Phi& phi = *c.phi;
+        const int dst = phi.reg;
+        if (phi.ty == "i64" || phi.ty == "ptr") {
+            int sr = from_base;
+            if (!use_temp) {
+                if (!(c.v.kind == Val::Reg || c.v.kind == Val::Ptr)) {
+                    if (!reg_pair_of(c.v, kImplScratch0, &sr))
+                        return false;
+                } else {
+                    sr = c.v.reg;
+                }
+            }
+            if (sr != dst) b_.emit(aisa::make_sys_mov64(dst, sr));
+            if (!use_temp && c.v.kind == Val::Ptr && c.v.const_offset != 0) {
                 materialize_i64(kImplScratch0,
-                                static_cast<uint64_t>(v.const_offset));
-                b_.emit(aisa::make_alu(aisa::alu::IADD64, phi.reg, phi.reg,
+                                static_cast<uint64_t>(c.v.const_offset));
+                b_.emit(aisa::make_alu(aisa::alu::IADD64, dst, dst,
                                        kImplScratch0, aisa::TYP_U32));
             }
         } else if (phi.ty == "i1") {
-            if (v.kind == Val::Pred) {
-                b_.emit(aisa::make_p2r(phi.reg, v.reg));
-            } else if (v.kind == Val::ImmInt) {
-                materialize_int(phi.reg, v.imm != 0 ? 1 : 0);
-            } else if (v.kind == Val::Reg) {
-                if (v.reg != phi.reg)
-                    b_.emit(aisa::make_mov(phi.reg, v.reg));
+            if (use_temp) {
+                if (from_base != dst)
+                    b_.emit(aisa::make_mov(dst, from_base));
+            } else if (c.v.kind == Val::Pred) {
+                b_.emit(aisa::make_p2r(dst, c.v.reg));
+            } else if (c.v.kind == Val::ImmInt) {
+                materialize_int(dst, c.v.imm != 0 ? 1 : 0);
+            } else if (c.v.kind == Val::Reg) {
+                if (c.v.reg != dst)
+                    b_.emit(aisa::make_mov(dst, c.v.reg));
             } else {
                 return fail("LLVM backend: unsupported i1 phi operand");
             }
         } else {
-            int sr = -1;
-            if (!reg_of(v, kScratchA, &sr)) return false;
-            if (sr != phi.reg) b_.emit(aisa::make_mov(phi.reg, sr));
+            int sr = from_base;
+            if (!use_temp) {
+                if (c.v.kind == Val::Reg || c.v.kind == Val::Ptr)
+                    sr = c.v.reg;
+                else if (!reg_of(c.v, kScratchA, &sr))
+                    return false;
+            }
+            if (sr != dst) b_.emit(aisa::make_mov(dst, sr));
         }
-        maybe_release(edge->first);
+        maybe_release(c.from);
+        return true;
+    };
+    std::vector<std::pair<int, int>> temps;
+    size_t pending = copies.size();
+    while (pending > 0) {
+        auto is_ready = [&](size_t idx) {
+            const Copy& c = copies[idx];
+            const int dn = copy_nregs(*c.phi);
+            const int d = c.phi->reg;
+            for (size_t j = 0; j < copies.size(); ++j) {
+                if (j == idx || copies[j].done) continue;
+                const Copy& o = copies[j];
+                if (!o.has_reg) continue;
+                const int sn = copy_nregs(*o.phi);
+                if (overlaps(d, dn, o.src_base, sn)) return false;
+            }
+            return true;
+        };
+        size_t choose = copies.size();
+        for (size_t i = 0; i < copies.size(); ++i) {
+            if (copies[i].done) continue;
+            if (is_ready(i)) {
+                choose = i;
+                break;
+            }
+        }
+        if (choose != copies.size()) {
+            Copy& c = copies[choose];
+            if (!emit_copy(c, c.use_temp ? c.temp_base : c.src_base,
+                           c.use_temp))
+                return false;
+            c.done = true;
+            --pending;
+            continue;
+        }
+        // Every pending copy's destination is still read by another pending
+        // copy: break the cycle by saving one destination to a temporary.
+        size_t idx = 0;
+        while (copies[idx].done) ++idx;
+        Copy& c = copies[idx];
+        const int dn = copy_nregs(*c.phi);
+        const int tmp = alloc_regs(dn);
+        if (tmp < 0)
+            return fail("LLVM backend: no free register for parallel phi copy "
+                        "cycle in block " + succ);
+        temps.push_back({tmp, dn});
+        if (dn == 2)
+            b_.emit(aisa::make_sys_mov64(tmp, c.phi->reg));
+        else
+            b_.emit(aisa::make_mov(tmp, c.phi->reg));
+        for (size_t j = 0; j < copies.size(); ++j) {
+            if (j == idx || copies[j].done) continue;
+            Copy& o = copies[j];
+            if (!o.has_reg || o.use_temp) continue;
+            if (overlaps(o.src_base, copy_nregs(*o.phi), c.phi->reg, dn)) {
+                o.use_temp = true;
+                o.temp_base = tmp;
+                o.src_base = tmp;
+            }
+        }
+        if (!emit_copy(c, c.src_base, c.use_temp)) return false;
+        c.done = true;
+        --pending;
     }
+    for (const auto& t : temps) free_regs(t.first, t.second);
+    return true;
+}
+
+bool Backend::flush_deferred_edges_for(const std::string& block) {
+    auto it = deferred_edges_.find(block);
+    if (it == deferred_edges_.end()) return true;
+    auto edges = std::move(it->second);
+    deferred_edges_.erase(it);
+    const std::string saved_block = current_block_;
+    for (const auto& e : edges) {
+        const std::string key =
+            "__phi_edge_" + e.first + "_" + e.second;
+        current_block_ = e.first;
+        b_.bind(label_for(key));
+        if (!emit_edges(e.first, e.second)) {
+            current_block_ = saved_block;
+            return false;
+        }
+        b_.bra(label_for(e.second));
+    }
+    current_block_ = saved_block;
     return true;
 }
 
@@ -1039,10 +1170,48 @@ bool Backend::lower_branch(const std::string& rest) {
     if (f.rfind("label ", 0) == 0) f = trim(f.substr(6));
     if (!t.empty() && t[0] == '%') t = t.substr(1);
     if (!f.empty() && f[0] == '%') f = f.substr(1);
-    if (!emit_edges(current_block_, t)) return false;
-    if (!emit_edges(current_block_, f)) return false;
+
+    auto has_phis = [&](const std::string& target) {
+        auto it = block_phis_.find(target);
+        return it != block_phis_.end() && !it->second.empty();
+    };
+    std::vector<std::string> pending_succs;
+    auto edge_label = [&](const std::string& target) {
+        if (!has_phis(target)) return label_for(target);
+        const std::string key =
+            "__phi_edge_" + current_block_ + "_" + target;
+        auto cit = block_ix_.find(current_block_);
+        auto tit = block_ix_.find(target);
+        const bool forward = cit != block_ix_.end() &&
+                             tit != block_ix_.end() &&
+                             tit->second > cit->second;
+        if (forward) {
+            auto& v = deferred_edges_[target];
+            const std::pair<std::string, std::string> e{current_block_,
+                                                        target};
+            if (std::find(v.begin(), v.end(), e) == v.end()) v.push_back(e);
+            return label_for(key);
+        }
+        if (std::find(pending_succs.begin(), pending_succs.end(), target) ==
+            pending_succs.end())
+            pending_succs.push_back(target);
+        return label_for(key);
+    };
+    auto emit_pending = [&]() -> bool {
+        for (const std::string& target : pending_succs) {
+            const int entry =
+                label_for("__phi_edge_" + current_block_ + "_" + target);
+            b_.bind(entry);
+            if (!emit_edges(current_block_, target)) return false;
+            b_.bra(label_for(target));
+        }
+        return true;
+    };
+
     if (c.kind == Val::ImmInt) {
-        b_.bra(label_for(c.imm != 0 ? t : f));
+        const std::string target = c.imm != 0 ? t : f;
+        if (!emit_edges(current_block_, target)) return false;
+        b_.bra(label_for(target));
         return true;
     }
     int cond_pred = -1, cond_tmp = -1;
@@ -1075,17 +1244,33 @@ bool Backend::lower_branch(const std::string& rest) {
         if (plan->mode == BranchPlan::PBreakTrue ||
             plan->mode == BranchPlan::PBreakFalse) {
             const bool exit_on_true = plan->mode == BranchPlan::PBreakTrue;
+            const std::string exit_target = exit_on_true ? t : f;
+            const std::string body_target = exit_on_true ? f : t;
+            // Lanes parked by PBREAK resume directly at the region's BSYNC,
+            // so their exit-edge phi copies must happen before the break;
+            // continuing lanes copy the loop-body phis after it.
+            if (!emit_edges(current_block_, exit_target)) {
+                if (cond_tmp >= 0) free_pred(cond_tmp);
+                return false;
+            }
             b_.pbreak(cond_pred, !exit_on_true);
-            b_.bra(label_for(exit_on_true ? f : t));
+            if (!emit_edges(current_block_, body_target)) {
+                if (cond_tmp >= 0) free_pred(cond_tmp);
+                return false;
+            }
+            b_.bra(label_for(body_target));
             if (cond_tmp >= 0) free_pred(cond_tmp);
             return true;
         }
         if (plan->mode == BranchPlan::Selection && plan->open_region)
             b_.bssy(label_for(plan->join));
     }
-    b_.bra_pred(cond_pred, false, label_for(t));
-    b_.bra(label_for(f));
+    const int t_label = edge_label(t);
+    const int f_label = edge_label(f);
+    b_.bra_pred(cond_pred, false, t_label);
+    b_.bra(f_label);
     if (cond_tmp >= 0) free_pred(cond_tmp);
+    if (!emit_pending()) return false;
     return true;
 }
 
@@ -1101,20 +1286,50 @@ bool Backend::lower_switch(const std::string& rest) {
         return fail("LLVM backend: cannot resolve the switch selector");
     int ra = -1;
     if (!reg_of(sel, kScratchA, &ra)) return false;
+    auto has_phis = [&](const std::string& target) {
+        auto it = block_phis_.find(target);
+        return it != block_phis_.end() && !it->second.empty();
+    };
+    std::vector<std::string> pending_succs;
+    auto edge_label = [&](const std::string& target) {
+        if (!has_phis(target)) return label_for(target);
+        const std::string key =
+            "__phi_edge_" + current_block_ + "_" + target;
+        auto cit = block_ix_.find(current_block_);
+        auto tit = block_ix_.find(target);
+        const bool forward = cit != block_ix_.end() &&
+                             tit != block_ix_.end() &&
+                             tit->second > cit->second;
+        if (forward) {
+            auto& v = deferred_edges_[target];
+            const std::pair<std::string, std::string> e{current_block_,
+                                                        target};
+            if (std::find(v.begin(), v.end(), e) == v.end()) v.push_back(e);
+            return label_for(key);
+        }
+        if (std::find(pending_succs.begin(), pending_succs.end(), target) ==
+            pending_succs.end())
+            pending_succs.push_back(target);
+        return label_for(key);
+    };
     const int pred = alloc_pred();
     if (pred < 0) return false;
     for (const auto& c : term.cases) {
-        if (!emit_edges(current_block_, c.second)) return false;
+        const int clabel = edge_label(c.second);
         materialize_int(kScratchB, c.first);
         b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, pred, ra, kScratchB,
                                aisa::TYP_U32));
-        b_.bra_pred(pred, false, label_for(c.second));
+        b_.bra_pred(pred, false, clabel);
     }
     free_pred(pred);
     if (term.t.empty())
         return fail("LLVM backend: switch has no default label");
-    if (!emit_edges(current_block_, term.t)) return false;
-    b_.bra(label_for(term.t));
+    b_.bra(edge_label(term.t));
+    for (const std::string& target : pending_succs) {
+        b_.bind(label_for("__phi_edge_" + current_block_ + "_" + target));
+        if (!emit_edges(current_block_, target)) return false;
+        b_.bra(label_for(target));
+    }
     return true;
 }
 
@@ -1274,11 +1489,82 @@ bool Backend::lower_select(const std::string& lhs, const std::string& rest) {
     if (ty != "float" && ty != "i32" && ty != "i8" && ty != "i16")
         return fail("LLVM backend: select supports float/i8/i16/i32/i64/i1/ptr "
                     "only");
-    int rd = alloc_regs(1);
-    if (rd < 0) return false;
     int ra = -1, rb = -1;
     if (!reg_of(a, kScratchA, &ra) || !reg_of(b, kScratchB, &rb))
         return false;
+    // Coalesce the result with a dying operand (last textual use, including
+    // any phi-edge uses counted by analyze_uses).  Loop-carried scalarised
+    // arrays update each phi with `select cond, new, old`; reusing the old
+    // phi register as the result keeps the old and new values from needing
+    // two live registers at every update, without changing SSA semantics.
+    int rd = -1;
+    bool borrowed = false;
+    auto try_borrow = [&](const std::string& name, const Val& v) {
+        if (rd >= 0) return;
+        if (v.kind != Val::Reg || v.reg < 1 || v.reg >= value_limit_)
+            return;
+        auto uit = uses_left_.find(name);
+        if (uit == uses_left_.end()) return;
+        if (uit->second != 1) {
+            // The phi update can also coalesce when the old phi still has
+            // textual uses after the loop (for example a later loop reading
+            // the scalarised array).  It is safe when this select is the last
+            // use in the current loop body block, the block branches straight
+            // back to the phi header, and no phi edge reads the old value.
+            if (!pinned_.count(name) || phi_operand_uses_.count(name))
+                return;
+            auto pit = phis_by_result_.find(name);
+            if (pit == phis_by_result_.end()) return;
+            bool updates_same_phi = false;
+            for (const auto& e : pit->second.incoming) {
+                if (e.first == lhs && e.second == current_block_) {
+                    updates_same_phi = true;
+                    break;
+                }
+            }
+            if (!updates_same_phi) return;
+            auto pbit = phi_block_.find(name);
+            if (pbit == phi_block_.end()) return;
+            auto lit = loops_.find(pbit->second);
+            if (lit == loops_.end() ||
+                !lit->second.body.count(current_block_))
+                return;
+            auto tit = terms_.find(current_block_);
+            if (tit == terms_.end() || tit->second.kind != Term::Branch ||
+                tit->second.t != pbit->second)
+                return;
+            auto cbit = current_block_uses_.find(name);
+            if (cbit == current_block_uses_.end() || cbit->second != 1)
+                return;
+        } else if (pinned_.count(name)) {
+            auto pit = phis_by_result_.find(name);
+            if (pit == phis_by_result_.end()) return;
+            bool updates_same_phi = false;
+            for (const auto& e : pit->second.incoming) {
+                if (e.first == lhs && e.second == current_block_) {
+                    updates_same_phi = true;
+                    break;
+                }
+            }
+            if (!updates_same_phi) return;
+        }
+        rd = v.reg;
+        borrowed = true;
+    };
+    // FSEL reads both sources before writing the destination, so either
+    // operand register may be reused.  Integer/i8/i16 selects expand to
+    // `mov rd, rb; @p mov rd, ra`; reusing the true operand would let the
+    // first move destroy `ra` before the predicated restore, so only reuse
+    // the false operand there.
+    if (ty == "float") try_borrow(av, a);
+    if (rd < 0) try_borrow(bv, b);
+    if (rd < 0) {
+        rd = alloc_regs(1);
+        if (rd < 0) return false;
+    } else if (borrowed) {
+        used_regs_[rd] = true;
+        reg_refs_[rd]++;
+    }
     if (ty == "float") {
         aisa::Instr sel = aisa::make_fp(aisa::fp::FSEL, rd, ra, rb);
         sel.pred = static_cast<uint8_t>(cond_pred);

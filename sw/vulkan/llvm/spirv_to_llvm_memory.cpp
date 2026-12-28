@@ -46,10 +46,18 @@ namespace spirv_detail {
                                           std::string* error) const {
         std::vector<uint32_t> flat;
         append_flat_scalar_types(type_id, &flat);
-        if (flat.empty())
+        if (flat.empty()) {
+            if (is_empty_aggregate_type(type_id)) {
+                if (!comps.empty())
+                    return fail(error,
+                                "empty aggregate value has scalar "
+                                "components");
+                return true;
+            }
             return fail(error,
                         "aggregate type " + std::to_string(type_id) +
                             " has no scalar components");
+        }
         if (comps.size() != flat.size())
             return fail(error,
                         "aggregate value has " + std::to_string(comps.size()) +
@@ -529,6 +537,12 @@ namespace spirv_detail {
         if (t->kind == Type::Array) {
             const Type* et = type_of(t->elem);
             const uint32_t part = et ? value_scalars(et) : 0;
+            if (part == 0 && is_empty_aggregate_type(t->elem)) {
+                if (!flat.empty())
+                    return fail(error,
+                                "empty array store has scalar components");
+                return true;
+            }
             if (part == 0 || flat.size() != static_cast<size_t>(t->count) *
                                                part)
                 return fail(error,
@@ -551,8 +565,13 @@ namespace spirv_detail {
             for (size_t m = 0; m < t->members.size(); ++m) {
                 const Type* mt = type_of(t->members[m]);
                 const uint32_t count = mt ? value_scalars(mt) : 0;
-                if (count == 0 ||
-                    offset + count > flat.size())
+                if (count == 0) {
+                    if (is_empty_aggregate_type(t->members[m])) continue;
+                    return fail(error,
+                                "struct store scalar count does not match "
+                                "type");
+                }
+                if (offset + count > flat.size())
                     return fail(error,
                                 "struct store scalar count does not match "
                                 "type");
@@ -607,8 +626,15 @@ namespace spirv_detail {
                     e.uniform = e.uniform && ce.uniform;
                 }
             }
-            if (e.comps.empty())
-                return fail(error, "empty struct loads are not supported");
+            if (e.comps.empty()) {
+                if (!is_empty_aggregate_type(type_id))
+                    return fail(error,
+                                "empty struct loads are not supported");
+                e.aggregate_type = type_id;
+                e.ty = "";
+                *out = e;
+                return true;
+            }
             e.ty = e.comps[0].ty;
             *out = e;
             return true;
@@ -828,10 +854,41 @@ namespace spirv_detail {
     bool Frontend::copy_memory(const Insn& ins, std::string* error) {
         if (ins.args.size() < 2)
             return fail(error, "malformed OpCopyMemory");
-        if (ins.args.size() > 2)
-            return fail(error,
-                        "OpCopyMemory with explicit memory access operands is "
-                        "not supported");
+        // Parse the optional target and source MemoryAccess operands.  The
+        // bounded core subset supports the memory-class cache/alignment hints
+        // (Volatile, Aligned with its literal, Nontemporal); stronger Vulkan
+        // memory-model flags are rejected loudly.
+        {
+            constexpr uint32_t kAccessVolatile = 0x1u;
+            constexpr uint32_t kAccessAligned = 0x2u;
+            constexpr uint32_t kAccessNontemporal = 0x4u;
+            const uint32_t supported =
+                kAccessVolatile | kAccessAligned | kAccessNontemporal;
+            size_t pos = 2;
+            for (int operand = 0; pos < ins.args.size(); ++operand) {
+                if (operand >= 2)
+                    return fail(error,
+                                "OpCopyMemory has more than two memory "
+                                "access operands");
+                const uint32_t mask = ins.args[pos++];
+                if (mask & ~supported)
+                    return fail(error,
+                                "OpCopyMemory memory access uses unsupported "
+                                "flags (only Volatile, Aligned and "
+                                "Nontemporal are supported)");
+                if (mask & kAccessAligned) {
+                    if (pos >= ins.args.size())
+                        return fail(error,
+                                    "OpCopyMemory Aligned operand is missing "
+                                    "its alignment literal");
+                    const uint32_t alignment = ins.args[pos++];
+                    if (alignment == 0 || (alignment & (alignment - 1u)))
+                        return fail(error,
+                                    "OpCopyMemory alignment literal must be "
+                                    "a non-zero power of two");
+                }
+            }
+        }
         const uint32_t target_id = ins.args[0];
         const uint32_t source_id = ins.args[1];
         auto tit = ptrs_.find(target_id);
@@ -857,21 +914,83 @@ namespace spirv_detail {
         if (tt->kind == Type::Pointer)
             return fail(error,
                         "OpCopyMemory of pointer values is not supported");
-        uint32_t tmp = 0x7F000000u;
-        while (ptrs_.count(tmp) || values_.count(tmp) ||
-               constants_.count(tmp) || value_type_ids_.count(tmp))
-            ++tmp;
-        Insn li;
-        li.op = OpLoad;
-        li.args = {target.cur_type, tmp, source_id};
-        if (!load(li, error)) return false;
-        Insn si;
-        si.op = OpStore;
-        si.args = {target_id, tmp};
-        const bool ok = store(si, error);
-        values_.erase(tmp);
-        value_type_ids_.erase(tmp);
-        return ok;
+        std::function<bool(Ptr, uint32_t, Ptr, uint32_t)> copy_typed =
+            [&](Ptr tgt, uint32_t ttid, Ptr src, uint32_t stid) -> bool {
+            const Type* tt = type_of(ttid);
+            const Type* st = type_of(stid);
+            if (!tt || !st || !types_logically_match(tt, st))
+                return fail(error,
+                            "OpCopyMemory source and target pointee types do "
+                            "not match");
+            if (tt->kind == Type::Struct) {
+                if (tt->members.size() != st->members.size())
+                    return fail(error,
+                                "OpCopyMemory struct member count mismatch");
+                for (size_t m = 0; m < tt->members.size(); ++m) {
+                    Ptr tq, sq;
+                    if (!descend_aggregate_member(
+                            tgt, ttid, static_cast<uint32_t>(m), &tq, error) ||
+                        !descend_aggregate_member(
+                            src, stid, static_cast<uint32_t>(m), &sq, error))
+                        return false;
+                    if (!copy_typed(tq, tt->members[m], sq, st->members[m]))
+                        return false;
+                }
+                return true;
+            }
+            if (tt->kind == Type::Array) {
+                if (tt->count != st->count)
+                    return fail(error,
+                                "OpCopyMemory array length mismatch");
+                for (uint32_t i = 0; i < tt->count; ++i) {
+                    const Ptr tq =
+                        descend_aggregate_array(tgt, ttid, i, error);
+                    const Ptr sq =
+                        descend_aggregate_array(src, stid, i, error);
+                    if (!copy_typed(tq, tt->elem, sq, st->elem))
+                        return false;
+                }
+                return true;
+            }
+            if (tt->kind == Type::Matrix) {
+                const uint32_t trows = matrix_rows(ttid);
+                const uint32_t scols = matrix_cols(stid);
+                if (scols == 0 || matrix_cols(ttid) != scols)
+                    return fail(error,
+                                "OpCopyMemory matrix shape mismatch");
+                for (uint32_t c = 0; c < scols; ++c) {
+                    Ptr tq = tgt, sq = src;
+                    const uint32_t tstride =
+                        tgt.matrix_stride ? tgt.matrix_stride
+                                          : matrix_stride(ttid);
+                    const uint32_t sstride =
+                        src.matrix_stride ? src.matrix_stride
+                                          : matrix_stride(stid);
+                    if (tstride == 0 || sstride == 0)
+                        return fail(error,
+                                    "OpCopyMemory matrix stride is unknown");
+                    tq.cur_type = tt->elem;
+                    sq.cur_type = st->elem;
+                    if (tq.matrix_row_major) {
+                        const Type* cole = type_of(
+                            type_of(tt->elem) ? type_of(tt->elem)->elem : 0);
+                        (void)cole;
+                        return fail(error,
+                                    "OpCopyMemory of row-major matrices is "
+                                    "not supported");
+                    }
+                    tq.const_offset += static_cast<int64_t>(c) * tstride;
+                    sq.const_offset += static_cast<int64_t>(c) * sstride;
+                    if (!copy_typed(tq, tt->elem, sq, st->elem)) return false;
+                }
+                (void)trows;
+                return true;
+            }
+            Emitted v;
+            if (!load_ptr_value(src, stid, &v, error)) return false;
+            return store_ptr_value(tgt, ttid, v, error);
+        };
+        return copy_typed(target, target.cur_type, source, source.cur_type);
     }
 
     bool Frontend::load(const Insn& ins, std::string* error) {
@@ -984,15 +1103,134 @@ namespace spirv_detail {
                 ptrs_[result_id] = np;
                 return true;
             }
-            // Load a PhysicalStorageBuffer pointer value from memory (for
-            // example the next-node address in a linked list).  The address is
-            // a 64-bit integer in memory; the shader pointer is the same pair.
-            // Logical pointer values are only supported through pointer
-            // variables (Function/Private pointer storage), not memory.
             if (rt->width != StoragePhysicalStorageBuffer)
                 return fail(error,
                             "loading a logical pointer value from non-variable "
                             "memory is not supported");
+            if (p.space == Ptr::Space::Push ||
+                p.space == Ptr::Space::InlineUniform) {
+                auto read_addr_at = [&](int64_t off, Emitted* out_addr) -> bool {
+                    if (off < 0)
+                        return fail(error,
+                                    "pointer address offset is negative");
+                    if (p.space == Ptr::Space::Push) {
+                        note_push_access(off, 8);
+                        const std::string lo = tmp_expr(
+                            "call i32 @aurora.push_i32(i32 " +
+                            std::to_string(off) + ")");
+                        const std::string hi = tmp_expr(
+                            "call i32 @aurora.push_i32(i32 " +
+                            std::to_string(off + 4) + ")");
+                        const std::string lo64 =
+                            tmp_expr("zext i32 " + lo + " to i64");
+                        const std::string hi64 =
+                            tmp_expr("zext i32 " + hi + " to i64");
+                        const std::string sh =
+                            tmp_expr("shl i64 " + hi64 + ", 32");
+                        out_addr->ty = "i64";
+                        out_addr->uniform = true;
+                        out_addr->text =
+                            tmp_expr("or i64 " + lo64 + ", " + sh);
+                        return true;
+                    }
+                    if (!p.dyn.empty())
+                        return fail(error,
+                                    "dynamic indexing into an inline uniform "
+                                    "block is not supported");
+                    if ((off & 7) != 0)
+                        return fail(error,
+                                    "inline uniform block 64-bit pointer is "
+                                    "not 8-byte aligned");
+                    if (static_cast<uint64_t>(off) + 8 >
+                        p.inline_capacity)
+                        return fail(error,
+                                    "inline uniform block pointer access "
+                                    "exceeds the layout descriptorCount");
+                    const uint64_t abs =
+                        static_cast<uint64_t>(p.inline_base) +
+                        static_cast<uint64_t>(off);
+                    const std::string lo = tmp_expr(
+                        "call i32 @aurora.inline_i32(i32 " +
+                        std::to_string(abs) + ")");
+                    const std::string hi = tmp_expr(
+                        "call i32 @aurora.inline_i32(i32 " +
+                        std::to_string(abs + 4) + ")");
+                    const std::string lo64 =
+                        tmp_expr("zext i32 " + lo + " to i64");
+                    const std::string hi64 =
+                        tmp_expr("zext i32 " + hi + " to i64");
+                    const std::string sh =
+                        tmp_expr("shl i64 " + hi64 + ", 32");
+                    out_addr->ty = "i64";
+                    out_addr->uniform = true;
+                    out_addr->text =
+                        tmp_expr("or i64 " + lo64 + ", " + sh);
+                    return true;
+                };
+                Emitted addr;
+                if (p.space == Ptr::Space::Push && !p.push_dyn.empty()) {
+                    size_t combos = 1;
+                    for (const Ptr::PushDynTerm& term : p.push_dyn) {
+                        if (term.count == 0 || term.count > 4096 ||
+                            combos > 4096 / term.count)
+                            return fail(error,
+                                        "dynamic push-constant index "
+                                        "expansion exceeds 4096 candidates");
+                        combos *= term.count;
+                    }
+                    bool have_acc = false;
+                    for (size_t linear = 0; linear < combos; ++linear) {
+                        size_t rem = linear;
+                        int64_t extra = 0;
+                        std::string cond;
+                        bool baseline = true;
+                        for (const Ptr::PushDynTerm& term : p.push_dyn) {
+                            const uint32_t k =
+                                static_cast<uint32_t>(rem % term.count);
+                            rem /= term.count;
+                            extra += static_cast<int64_t>(k) * term.stride;
+                            if (k != 0) baseline = false;
+                            const std::string eq = tmp_expr(
+                                "icmp eq i32 " + term.index + ", " +
+                                std::to_string(k));
+                            cond = cond.empty()
+                                       ? eq
+                                       : tmp_expr("and i1 " + cond + ", " +
+                                                  eq);
+                        }
+                        Emitted cand;
+                        if (!read_addr_at(p.const_offset + extra, &cand))
+                            return false;
+                        if (baseline) {
+                            addr = cand;
+                            have_acc = true;
+                        } else {
+                            Emitted sel;
+                            if (!select_emitted_value(cond, cand, addr, &sel,
+                                                      error))
+                                return false;
+                            addr = sel;
+                        }
+                    }
+                    if (!have_acc)
+                        return fail(error,
+                                    "dynamic push-constant pointer load "
+                                    "produced no values");
+                } else {
+                    if (!read_addr_at(p.const_offset, &addr)) return false;
+                }
+                Ptr np;
+                np.space = Ptr::Space::Physical;
+                np.storage = StoragePhysicalStorageBuffer;
+                np.cur_type = rt->elem;
+                np.val_addr = addr.text;
+                np.pointer_value_ready = true;
+                np.llvm = tmp_expr("inttoptr i64 " + addr.text + " to ptr");
+                ptrs_[result_id] = np;
+                uses_bda_ = true;
+                values_[result_id] = addr;
+                return true;
+            }
             if (!p.scalars.empty())
                 return fail(error,
                             "pointer loads from aggregate slots are not "
@@ -2263,8 +2501,9 @@ namespace spirv_detail {
                             : static_cast<int64_t>(c) * stride +
                                   static_cast<int64_t>(r) * elem_size;
                     if (!p.scalars.empty()) {
-                        if (!store_slot(p, c * rows + r, ct->elem,
-                                        v.comp(c * rows + r), error))
+                        if (!store_slot(p, p.scalar_element + c * rows + r,
+                                        ct->elem, v.comp(c * rows + r),
+                                        error))
                             return false;
                     } else {
                         Ptr q = p;

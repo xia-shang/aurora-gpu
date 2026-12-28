@@ -10254,7 +10254,144 @@ std::vector<uint8_t> bad_bitcast_spirv() {
     return bytes;
 }
 
+std::vector<uint8_t> compiler_breadth_spirv() {
+    std::vector<uint32_t> w;
+    auto emit = [&](uint16_t op, const std::vector<uint32_t>& args) {
+        w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+        w.insert(w.end(), args.begin(), args.end());
+    };
+    w = {0x07230203u, 0x00010000u, 0u, 128u, 0u};
+    emit(17, {1});  // Shader
+    emit(11, {1, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0u});
+    emit(3, {2, 450});           // OpSource GLSL 450
+    emit(2, {0x656e694cu});      // OpSourceContinued metadata
+    emit(14, {0, 1});
+    emit(15, {5, 40, 0x6e69616du});
+    emit(16, {40, 17, 32, 1, 1});
+    emit(71, {7, 6, 4});         // ArrayStride 4 on runtime array
+    emit(72, {8, 0, 35, 0});     // Block member 0 offset 0
+    emit(71, {41, 34, 0});       // DescriptorSet 0
+    emit(71, {41, 33, 0});       // Binding 0
+    emit(19, {2});               // void
+    emit(33, {3, 2});            // fn void
+    emit(22, {4, 32});           // float
+    emit(21, {5, 32, 0});        // uint
+    emit(21, {6, 32, 1});        // int
+    emit(29, {7, 4});            // runtime array float
+    emit(30, {8, 7});            // block
+    emit(32, {9, 12, 8});        // ptr StorageBuffer block
+    emit(32, {10, 12, 4});       // ptr StorageBuffer float
+    emit(30, {11, 4, 4});        // ModfStruct {float, float}
+    emit(30, {12, 4, 6});        // FrexpStruct {float, int}
+    for (uint32_t k = 0; k < 16; ++k) emit(43, {5, 13 + k, k});
+    emit(43, {6, 29, 4});
+    const uint32_t fbits[4] = {0x3fc00000u, 0x40200000u, 0x40600000u,
+                               0x40900000u};  // 1.5, 2.5, 3.5, 4.5
+    for (uint32_t k = 0; k < 4; ++k) emit(43, {4, 30 + k, fbits[k]});
+    emit(28, {34, 4, 17});       // array[4] float
+    emit(32, {35, 7, 34});       // ptr Function array[4]
+    emit(32, {36, 7, 4});        // ptr Function float
+    emit(59, {9, 41, 12});       // buffer variable
+    emit(54, {2, 40, 0, 3});     // OpFunction main
+    emit(248, {60});             // OpLabel
+    emit(59, {35, 42, 7});       // local src array
+    emit(59, {35, 43, 7});       // local dst array
+    uint32_t nid = 61;
+    auto res = [&](uint16_t op, uint32_t type,
+                   const std::vector<uint32_t>& rest) -> uint32_t {
+        const uint32_t id = nid++;
+        std::vector<uint32_t> a;
+        a.push_back(type);
+        a.push_back(id);
+        a.insert(a.end(), rest.begin(), rest.end());
+        emit(op, a);
+        return id;
+    };
+    auto buf_ptr = [&](uint32_t idx_const) {
+        return res(65, 10, {41, 13, idx_const});
+    };
+    auto load_at = [&](uint32_t idx_const) {
+        const uint32_t p = buf_ptr(idx_const);
+        return res(61, 4, {p});
+    };
+    auto store_at = [&](uint32_t idx_const, uint32_t val) {
+        const uint32_t p = buf_ptr(idx_const);
+        emit(62, {p, val});
+    };
+    for (uint32_t k = 0; k < 4; ++k) {
+        const uint32_t p = res(65, 36, {42, 13 + k});
+        emit(62, {p, 30 + k});
+    }
+    // Aggregate OpCopyMemory with explicit Aligned memory-access operands.
+    emit(63, {43, 42, 2, 4, 2, 4});
+    const uint32_t x0 = load_at(13);
+    const uint32_t x1 = load_at(14);
+    const uint32_t x2 = load_at(15);
+    const uint32_t x3 = load_at(16);
+    const uint32_t x4 = load_at(17);
+    const uint32_t q0 = res(116, 4, {x0});  // OpQuantizeToF16
+    const uint32_t q1 = res(116, 4, {x1});
+    store_at(21, q0);
+    store_at(22, q1);
+    const uint32_t modf = res(12, 11, {1, 36, x2});  // ModfStruct
+    const uint32_t whole = res(81, 4, {modf, 0});
+    const uint32_t frac = res(81, 4, {modf, 1});
+    store_at(23, whole);
+    store_at(24, frac);
+    const uint32_t frexp = res(12, 12, {1, 52, x3});  // FrexpStruct
+    const uint32_t sig = res(81, 4, {frexp, 0});
+    const uint32_t expi = res(81, 6, {frexp, 1});
+    const uint32_t expf = res(124, 4, {expi});
+    store_at(25, sig);
+    store_at(26, expf);
+    const uint32_t ldexp = res(12, 4, {1, 53, x4, 29});
+    store_at(27, ldexp);
+    const uint32_t src2 = res(65, 36, {43, 15});
+    const uint32_t copied = res(61, 4, {src2});
+    store_at(28, copied);
+    emit(253, {});
+    emit(56, {});
+    std::vector<uint8_t> bytes(w.size() * 4);
+    std::memcpy(bytes.data(), w.data(), bytes.size());
+    return bytes;
+}
+
 void test_spirv_ops_breadth() {
+    // OpSourceContinued metadata, OpQuantizeToF16 tie/denormal flush,
+    // GLSL.std.450 ModfStruct/FrexpStruct/Ldexp, and streaming aggregate
+    // OpCopyMemory with Aligned memory-access operands.
+    {
+        const std::vector<uint8_t> blob = compiler_breadth_spirv();
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(lr.result.ok, ("compiler_breadth: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            std::vector<uint8_t> in(16 * 4, 0), out;
+            put_u32(in, 0, 0x33800000u);   // 2^-24 -> half subnormal -> +0
+            put_u32(in, 4, 0x3f801000u);   // 1 + 2^-12 tie -> 1.0
+            put_f32(in, 8, 3.5f);
+            put_f32(in, 12, 8.0f);
+            put_f32(in, 16, 0.5f);
+            CHECK(run_buffer_kernel(lr.result, in, &out, nullptr),
+                  "compiler_breadth dispatch");
+            auto word_at = [&](uint32_t i) {
+                uint32_t v = 0xdeadbeefu;
+                if (out.size() >= (i + 1) * 4)
+                    std::memcpy(&v, out.data() + i * 4, 4);
+                return v;
+            };
+            CHECK(word_at(8) == 0u, "OpQuantizeToF16 flushes subnormal to 0");
+            CHECK(word_at(9) == 0x3f800000u,
+                  "OpQuantizeToF16 rounds tie to even");
+            CHECK(word_at(10) == 0x3f000000u && word_at(11) == 0x40400000u,
+                  "GLSL ModfStruct fraction/whole");
+            CHECK(word_at(12) == 0x3f000000u && word_at(13) == 4u,
+                  "GLSL FrexpStruct significand/exponent");
+            CHECK(word_at(14) == 0x41000000u, "GLSL Ldexp");
+            CHECK(word_at(15) == 0x40600000u,
+                  "aggregate OpCopyMemory copies last element");
+        }
+    }
     // Vector bitcast pack/unpack, narrow SConvert/UConvert signedness, and
     // f16 vector conversions.
     {

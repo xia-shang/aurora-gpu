@@ -100,10 +100,18 @@ namespace spirv_detail {
                     if (!operand(word, &ce, error)) return false;
                     if (!flatten(ce)) return false;
                 }
-                if (e.comps.empty())
-                    return fail(error, "empty struct constants are not "
-                                       "supported");
+                if (e.comps.empty()) {
+                    if (!is_empty_aggregate_type(c.type))
+                        return fail(error,
+                                    "empty struct constants are not "
+                                    "supported");
+                    e.aggregate_type = c.type;
+                    e.ty = "";
+                    *out = e;
+                    return true;
+                }
                 e.ty = e.comps[0].ty;
+                e.aggregate_type = c.type;
                 *out = e;
                 return true;
             }
@@ -340,9 +348,9 @@ namespace spirv_detail {
             p->offset_expr = tmp_expr(
                 "add i64 " + cur + ", " + std::to_string(p->const_offset));
         }
-        const std::string t = new_tmp();
-        os_ << "  " << t << " = getelementptr i8, ptr " << p->llvm << ", i64 "
-            << p->const_offset << "\n";
+        const std::string t = tmp_expr(
+            "getelementptr i8, ptr " + p->llvm + ", i64 " +
+            std::to_string(p->const_offset));
         p->llvm = t;
         p->const_offset = 0;
     }
@@ -387,9 +395,9 @@ namespace spirv_detail {
                 tmp_expr("add i64 " + cur + ", " + term);
         }
         flush_ptr(p);
-        const std::string t = new_tmp();
-        os_ << "  " << t << " = getelementptr i8, ptr " << p->llvm << ", "
-            << idx.ty << " " << scaled << "\n";
+        const std::string t = tmp_expr(
+            "getelementptr i8, ptr " + p->llvm + ", " + idx.ty + " " +
+            scaled);
         p->llvm = t;
         return true;
     }
@@ -2184,8 +2192,7 @@ namespace spirv_detail {
     bool Frontend::load_slot(const Ptr& p, uint32_t flat, uint32_t type_id,
                    Emitted* out, std::string* error) {
         if (!p.dyn_index.empty()) {
-            if (p.dyn_count == 0 || p.dyn_stride == 0 ||
-                flat >= p.dyn_stride)
+            if (p.dyn_count == 0 || p.dyn_stride == 0)
                 return fail(error,
                             "dynamic function aggregate load is out of range");
             const Type* t = type_of(type_id);
@@ -2250,10 +2257,41 @@ namespace spirv_detail {
 
     bool Frontend::store_slot(const Ptr& p, uint32_t flat, uint32_t type_id,
                     const Emitted& v, std::string* error) {
-        if (!p.dyn_index.empty())
-            return fail(error,
-                        "dynamic-index stores to function/private arrays are "
-                        "not supported");
+        if (!p.dyn_index.empty()) {
+            if (p.dyn_count == 0 || p.dyn_stride == 0)
+                return fail(error,
+                            "dynamic function aggregate store is out of "
+                            "range");
+            Ptr q = p;
+            q.dyn_index.clear();
+            q.dyn_count = 0;
+            q.dyn_stride = 0;
+            q.scalar_element = 0;
+            for (uint32_t i = 0; i < p.dyn_count; ++i) {
+                const size_t slot =
+                    static_cast<size_t>(i) * p.dyn_stride + flat;
+                if (slot >= p.scalars.size())
+                    return fail(error,
+                                "dynamic function aggregate slot out of "
+                                "range");
+                Emitted old;
+                if (!load_slot(q, static_cast<uint32_t>(slot), type_id, &old,
+                               error))
+                    return false;
+                const std::string eq = tmp_expr(
+                    "icmp eq i32 " + p.dyn_index + ", " +
+                    std::to_string(i));
+                Emitted sel;
+                sel.ty = old.ty;
+                sel.uniform = false;
+                sel.text = tmp_expr("select i1 " + eq + ", " + v.ty + " " +
+                                    v.text + ", " + old.ty + " " + old.text);
+                if (!store_slot(q, static_cast<uint32_t>(slot), type_id, sel,
+                                error))
+                    return false;
+            }
+            return true;
+        }
         if (flat >= p.scalars.size())
             return fail(error, "function aggregate store is out of range");
         const Type* t = type_of(type_id);
@@ -2305,7 +2343,8 @@ namespace spirv_detail {
                               static_cast<int64_t>(r) * elem_size;
                 Emitted ce;
                 if (!p.scalars.empty()) {
-                    if (!load_slot(p, c * rows + r, scalar_id, &ce, error))
+                    if (!load_slot(p, p.scalar_element + c * rows + r,
+                                   scalar_id, &ce, error))
                         return false;
                 } else if (p.space == Ptr::Space::Push) {
                     if (!load_push_scalar(scalar_id, p.const_offset + off,

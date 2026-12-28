@@ -1,6 +1,7 @@
 ; Negative: 16-bit type in Uniform Block without UniformAndStorageBuffer16BitAccess.
                OpCapability Shader
-               OpCapability Float16
+               OpCapability StorageBuffer16BitAccess
+               OpExtension "SPV_KHR_16bit_storage"
                OpMemoryModel Logical GLSL450
                OpEntryPoint GLCompute %main "main"
                OpExecutionMode %main LocalSize 1 1 1

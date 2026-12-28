@@ -210,6 +210,10 @@ private:
     bool lower_select(const std::string& lhs, const std::string& rest);
     bool lower_ret(const std::string& rest);
     bool emit_edges(const std::string& pred, const std::string& succ);
+    // Emit edge-trampoline phi copies for forward targets just before the
+    // target block is lowered, so target phi destination registers are not
+    // reserved across unrelated earlier blocks.
+    bool flush_deferred_edges_for(const std::string& block);
     bool parse_typed(const std::string& part, std::string* ty,
                      std::string* value) const;
     bool resolve(const std::string& value, const std::string& ty, Val* out);
@@ -315,6 +319,20 @@ private:
     // Pred/successor phi-edge copies are emitted once; switch cases (or a
     // degenerate conditional branch) may name the same successor repeatedly.
     std::set<std::pair<std::string, std::string>> emitted_phi_edges_;
+    std::map<std::string,
+             std::vector<std::pair<std::string, std::string>>>
+        deferred_edges_;
+    // Loops whose back edges can re-enter a textual use of a pinned value.
+    // A value pinned for a loop body use (for example a value produced by an
+    // earlier loop and read inside a later loop) must stay allocated until
+    // execution leaves every such loop, not merely until its last textual use.
+    std::map<std::string, std::set<std::string>> pinned_loops_;
+    // Per-block textual operand use counts (non-phi instructions) and values
+    // consumed as phi incoming operands on some edge.  Used by select
+    // coalescing to prove a phi update is the last use in its body block.
+    std::map<std::string, std::map<std::string, int>> block_uses_;
+    std::map<std::string, int> current_block_uses_;
+    std::set<std::string> phi_operand_uses_;
     std::map<std::string, int> labels_;
     std::string current_block_;
     aisa::Builder b_;

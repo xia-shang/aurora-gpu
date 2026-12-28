@@ -170,7 +170,14 @@ bool Backend::pred_to_bool(int pred, Val* out) {
     int free_gprs = 0;
     for (int r = 1; r < value_limit_; ++r)
         if (reg_refs_[r] == 0) ++free_gprs;
-    if (free_gprs <= 12) {
+    int pred_live = 0;
+    for (int p = 0; p < kValuePredEnd; ++p)
+        if (used_preds_[p]) ++pred_live;
+    // Prefer the predicate file under GPR pressure, but cap how many live
+    // boolean values we keep there: long straight-line expressions (glsl
+    // atan/atan2) accumulate many comparisons before their selects, and
+    // converting some to GPRs avoids exhausting the 8-predicate file.
+    if (free_gprs <= 12 && (pred_live < 5 || free_gprs == 0)) {
         *out = Val{Val::Pred, "i1", pred, 1, 0, 0, 0};
         return true;
     }
@@ -459,6 +466,22 @@ void Backend::release_operands(const std::vector<std::string>& names) {
 }
 
 bool Backend::can_release_pinned(const std::string& name) const {
+    // A pinned value used inside a loop body (or a loop-header phi) must stay
+    // allocated while execution is inside any loop that can re-enter that
+    // use, even after its last textual use has been lowered.
+    auto li = pinned_loops_.find(name);
+    if (li != pinned_loops_.end()) {
+        auto cit = block_ix_.find(current_block_);
+        if (cit == block_ix_.end()) return false;
+        for (const std::string& header : li->second) {
+            auto lp = loops_.find(header);
+            if (lp != loops_.end() && lp->second.body.count(current_block_))
+                return false;
+        }
+        // A non-phi cross-loop value becomes dead once execution leaves all
+        // loops that re-enter its uses.
+        if (!phi_last_pred_.count(name)) return true;
+    }
     auto pit = phi_last_pred_.find(name);
     if (pit == phi_last_pred_.end()) return false;
     auto cit = block_ix_.find(current_block_);
@@ -521,6 +544,8 @@ void Backend::release_if_unused(const std::string& name) {
 // ---------------------------------------------------------------------------
 
 bool Backend::analyze_uses(const std::string& ir) {
+    block_uses_.clear();
+    phi_operand_uses_.clear();
     struct Line {
         std::string text;
         std::string lhs;
@@ -570,8 +595,10 @@ bool Backend::analyze_uses(const std::string& ir) {
     // after their last use like ordinary values.
     for (const Line& ln : lines) {
         if (ln.lhs.empty()) continue;
-        if (ln.text.rfind("phi ", 0) == 0 && loops_.count(ln.block))
+        if (ln.text.rfind("phi ", 0) == 0 && loops_.count(ln.block)) {
             pinned_.insert(ln.lhs);
+            pinned_loops_[ln.lhs].insert(ln.block);
+        }
     }
     // A value defined earlier in the emitted order can be released at its
     // last textual use even when crossing blocks.  Pin only values whose use
@@ -581,6 +608,11 @@ bool Backend::analyze_uses(const std::string& ir) {
     for (const Line& ln : lines) {
         const bool is_phi = ln.text.rfind("phi ", 0) == 0;
         for (const std::string& op : ssa_operands(ln.text)) {
+            if (is_phi) {
+                phi_operand_uses_.insert(op);
+            } else {
+                block_uses_[ln.block][op]++;
+            }
             auto dit = def_block.find(op);
             if (dit == def_block.end()) continue;
             ++uses_left_[op];
@@ -594,7 +626,8 @@ bool Backend::analyze_uses(const std::string& ir) {
                     if (lp.second.body.count(ln.block) &&
                         !lp.second.body.count(dit->second)) {
                         keep = true;
-                        break;
+                        pinned_.insert(op);
+                        pinned_loops_[op].insert(lp.first);
                     }
                 }
             }
@@ -3443,6 +3476,33 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
         return true;
     }
+    if (name == "@llvm.copysign.f32") {
+        if (args.size() != 2)
+            return fail("LLVM backend: llvm.copysign expects 2 arguments");
+        int ra = -1, rb = -1;
+        if (!reg_arg(0, kScratchA, &ra) || !reg_arg(1, kScratchB, &rb))
+            return false;
+        int t = alloc_regs(1);
+        if (t < 0) return false;
+        int m = alloc_regs(1);
+        if (m < 0) {
+            free_regs(t, 1);
+            return false;
+        }
+        int rd = alloc_regs(1);
+        if (rd < 0) {
+            free_regs(t, 2);
+            return false;
+        }
+        materialize_int(t, 0x7fffffffu);
+        b_.emit(aisa::make_alu(aisa::alu::AND, t, ra, t, aisa::TYP_U32));
+        materialize_int(m, 0x80000000u);
+        b_.emit(aisa::make_alu(aisa::alu::AND, rd, rb, m, aisa::TYP_U32));
+        b_.emit(aisa::make_alu(aisa::alu::OR, rd, rd, t, aisa::TYP_U32));
+        free_regs(t, 2);
+        vals_[lhs] = Val{Val::Reg, "float", rd, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@llvm.fabs.f32") {
         if (args.size() != 1)
             return fail("LLVM backend: llvm.fabs expects 1 argument");
@@ -3803,6 +3863,13 @@ bool Backend::lower_line(const std::string& raw) {
         std::string name = trim(line.substr(0, line.size() - 1));
         if (!name.empty() && name[0] == '%') name = name.substr(1);
         current_block_ = name;
+        {
+            auto bit = block_uses_.find(name);
+            if (bit != block_uses_.end())
+                current_block_uses_ = bit->second;
+            else
+                current_block_uses_.clear();
+        }
         b_.bind(label_for(name));
         if (bsync_blocks_.count(name)) b_.bsync();
         auto oit = bssy_opens_.find(name);
@@ -3850,12 +3917,20 @@ bool Backend::lower_line(const std::string& raw) {
     const bool is_phi = instr.rfind("phi ", 0) == 0;
     const std::vector<std::string> operands = ssa_operands(instr);
     if (!lower_instr(lhs, instr)) return false;
-    if (!is_phi) release_operands(operands);
+    if (!is_phi) {
+        release_operands(operands);
+        for (const std::string& op : operands) {
+            auto it = current_block_uses_.find(op);
+            if (it != current_block_uses_.end() && it->second > 0)
+                --it->second;
+        }
+    }
     if (!lhs.empty()) release_if_unused(lhs);
     return true;
 }
 
 bool Backend::parse_and_lower(const std::string& ir) {
+    deferred_edges_.clear();
     if (!collect_phis(ir)) return false;
     std::istringstream is(ir);
     std::string line;
@@ -3874,11 +3949,25 @@ bool Backend::parse_and_lower(const std::string& ir) {
         }
         if (t == "}") {
             if (!in_function) return fail("LLVM backend: stray '}'");
+            // Flush any deferred edge trampolines whose target block was not
+            // emitted (for example a block removed by simplification).
+            std::vector<std::string> pending_targets;
+            for (const auto& kv : deferred_edges_)
+                pending_targets.push_back(kv.first);
+            for (const std::string& target : pending_targets)
+                if (!flush_deferred_edges_for(target)) return false;
+            deferred_edges_.clear();
             in_function = false;
             continue;
         }
         if (!in_function) continue;
         if (t.rfind("declare ", 0) == 0) continue;
+        if (t.size() > 1 && t.back() == ':' &&
+            t.find('=') == std::string::npos) {
+            std::string name = trim(t.substr(0, t.size() - 1));
+            if (!name.empty() && name[0] == '%') name = name.substr(1);
+            if (!flush_deferred_edges_for(name)) return false;
+        }
         if (!lower_line(t)) return false;
     }
     if (in_function) return fail("LLVM backend: unterminated function");

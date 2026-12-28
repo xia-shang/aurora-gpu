@@ -518,7 +518,16 @@ allocator rather than silently spilled.  Write each result to memory before
 computing the next one when a shader needs several large matrices.  Function
 local matrices/vectors are promoted by `sroa`+`mem2reg`; helper pointer
 parameters are passed through temporary contiguous allocas that the same
-passes remove.
+passes remove.  The backend keeps this budget as tight as it can without
+spilling: constant-offset GEP SSA values alias their base pointer pair through
+reference counts, scalar `select` results may reuse a dying operand register,
+loop/cross-loop pinned values stay live until the owning loop exits, helper
+shader blocks use a short-window pure-expression cache, and half matrix
+operations convert/wrap components in a bounded order.  The remaining
+23-GPR rejects in the 1,279-case compute probe are heavy float16 3x3/4x4
+matrix operations and large scalarised composite extracts/inserts whose live
+input plus operand-conversion working sets exceed 23 GPRs even after these
+reductions; they reject loudly and are tracked as a bounded compiler gap.
 
 Helper-function calls disappear before the AISA backend.  The front end emits
 real LLVM calls (so the SPIR-V control flow, including helper loops and
@@ -808,19 +817,24 @@ FrontFacing CCW/CW, and flat varying red=459/green=459 on the RTL.
 unsupported, so the RTL math vector omits sqrt; the RTL FPU gap is deferred.
 
 Matrix/helper/specialization-constant evidence (this increment):
-`llvm_compiler` reports `matrix_ops` 771 AISA words / 771 warp instructions
+`llvm_compiler` reports `matrix_ops` 467 AISA words / 467 warp instructions
 (the full `mat4`/`mat3` differential: transpose, matrix*vector,
 vector*matrix, `mat3*mat3`, matrix*scalar, std430 stride-16 `mat3` loads and
-element access), `helper_functions` 101 words / 138 instructions (scalar,
+element access; lower than the earlier 771-word snapshot after
+pointer-alias/select/liveness pressure reductions), `helper_functions` 101
+words / 138 instructions (scalar,
 vector and matrix helpers, nested call, loop helper; `always-inline` leaves
 only `@main` and SROA removes every alloca) and `spec_const` 33 words.  The
 vertex-stage `mat_transform.vert` compiles a push-constant `mat3 * vec3`
 through the staging ABI (92 words; 184 RefBackend warp instructions for 64
 vertex records).  `sim_backend_unit` executes the same
-three compute kernels on the RTL model: `matrix_ops` 22,505 cycles,
-`helper_functions` 1,001 cycles and `spec_const` 1,001 cycles, with every
-differential value matching the CPU reference; the vertex stage runs on the
-RTL too (64 staging records, 5,097 cycles).
+three compute kernels on the RTL model (the G2.5 snapshot before the later
+local lowering-pressure reductions measured `matrix_ops` 22,505 cycles,
+`helper_functions` 1,001 cycles and `spec_const` 1,001 cycles; this
+compiler-only batch re-ran the host/RefBackend differentials and default RTL
+contracts, not that full RTL matrix benchmark), with every differential value
+matching the CPU reference; the vertex stage runs on the RTL too (64 staging
+records, 5,097 cycles).
 
 Batch-15 residual G5 evidence: `g5_residual_host` / `g5_residual_rtl`
 compile and execute `uniform_block.comp`/`uniform_robust.comp`,
