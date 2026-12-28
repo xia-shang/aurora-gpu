@@ -216,7 +216,12 @@ bool Backend::lower_binary(const std::string& lhs, const std::string& op,
         vals_[lhs] = Val{Val::Reg, ty, out, 1, 0, 0, 0};
         return true;
     }
-    int rd = alloc_regs(1);
+    int rd = try_alloc_regs(1);
+    if (rd < 0) {
+        rd = try_borrow_dying(av, a);
+        if (rd < 0) rd = try_borrow_dying(bv, b);
+        if (rd < 0) rd = alloc_regs(1);
+    }
     if (rd < 0) return false;
     if ((ty == "i8" || ty == "i16") && (op == "ashr" || op == "lshr")) {
         int ra = -1;
@@ -658,6 +663,22 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
             return true;
         }
         if (from_ty == "i32" && to_ty == "i64") {
+            if (gep_index_only_.count(lhs) && v.kind != Val::Ptr) {
+                int rd = try_alloc_regs(1);
+                if (rd < 0 && v.kind == Val::Reg)
+                    rd = try_borrow_dying(from_val, v);
+                if (rd < 0) rd = alloc_regs(1);
+                if (rd < 0) return false;
+                if (v.kind == Val::ImmInt) {
+                    materialize_int(rd, v.imm);
+                } else {
+                    int ra = -1;
+                    if (!reg_of(v, kScratchA, &ra)) return false;
+                    if (rd != ra) b_.emit(aisa::make_mov(rd, ra));
+                }
+                vals_[lhs] = Val{Val::Reg, "i64", rd, 1, 0, 0, 0};
+                return true;
+            }
             int ra = -1;
             if (!reg_of(v, kScratchA, &ra)) return false;
             int rd = alloc_regs(2);
@@ -779,9 +800,11 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
             (from_ty == "i64" || type_size(to_ty) <= type_size(from_ty))) {
             int ra = -1;
             if (!reg_of(v, kScratchA, &ra)) return false;
-            int rd = alloc_regs(1);
+            int rd = try_alloc_regs(1);
+            if (rd < 0) rd = try_borrow_dying(from_val, v);
+            if (rd < 0) rd = alloc_regs(1);
             if (rd < 0) return false;
-            b_.emit(aisa::make_mov(rd, ra));
+            if (rd != ra) b_.emit(aisa::make_mov(rd, ra));
             if (to_ty == "i8") {
                 materialize_int(kScratchB, 0xFF);
                 b_.emit(aisa::make_alu(aisa::alu::AND, rd, rd, kScratchB,
@@ -1925,7 +1948,45 @@ int Backend::ensure_phi_reg(Phi& phi) {
         }
         return hreg;
     }
-    const int reg = alloc_regs(phi.nregs);
+    int reg = try_alloc_regs(phi.nregs);
+    if (reg < 0 && phi.nregs == 1 && phi.ty != "ptr" &&
+        !pinned_.count(phi.name)) {
+        // Pressure fallback for scalar merge phis: when an incoming SSA value
+        // is consumed exclusively by this phi (no non-phi uses and no other
+        // phi result), share its register as the phi destination.  On the
+        // edge carrying that value the copy is a no-op; on the other edges
+        // the branch-local copy overwrites a value no longer needed there.
+        std::string best;
+        int best_count = 0;
+        for (const auto& e : phi.incoming) {
+            const std::string& src = e.first;
+            if (src.empty() || src[0] != '%') continue;
+            auto uit = phi_operand_users_.find(src);
+            if (uit == phi_operand_users_.end() ||
+                uit->second.size() != 1 || !uit->second.count(phi.name))
+                continue;
+            auto nit = nonphi_uses_.find(src);
+            if (nit != nonphi_uses_.end() && nit->second != 0) continue;
+            if (phis_by_result_.count(src)) continue;
+            auto vit = vals_.find(src);
+            if (vit == vals_.end() || vit->second.kind != Val::Reg ||
+                vit->second.nregs != 1)
+                continue;
+            int count = 0;
+            for (const auto& in : phi.incoming)
+                if (in.first == src) ++count;
+            if (count > best_count) {
+                best = src;
+                best_count = count;
+            }
+        }
+        if (!best.empty()) {
+            reg = vals_[best].reg;
+            used_regs_[reg] = true;
+            reg_refs_[reg]++;
+        }
+    }
+    if (reg < 0) reg = alloc_regs(phi.nregs);
     if (reg < 0) return -1;
     phi.reg = reg;
     if (phi.ty == "ptr") {

@@ -187,6 +187,12 @@ private:
     bool lower_convert(const std::string& lhs, const std::string& op,
                        const std::string& rest);
     bool lower_call(const std::string& lhs, const std::string& rest);
+    // Exact binary16 <-> binary32 bit conversion through AISA integer ALU
+    // ops.  Live temporaries use R24..R29; R30 may hold an immediate operand
+    // and R31 is only clobbered inside materialize_int().  `rd` is an
+    // allocated value register (R1..R23); `arg` is the i16/float operand Val.
+    bool lower_f16_to_f32_alu(int rd, const Val& arg);
+    bool lower_f32_to_f16_alu(int rd, const Val& arg, bool round_to_zero);
     bool lower_gep(const std::string& lhs, const std::string& rest);
     bool lower_load(const std::string& lhs, const std::string& rest);
     bool lower_store(const std::string& rest);
@@ -226,6 +232,8 @@ private:
     void materialize_i64(int base, uint64_t v);
     void materialize_float(int rd, double f);
     int alloc_regs(int n);
+    int try_alloc_regs(int n);
+    int try_borrow_dying(const std::string& name, const Val& v);
     int alloc_vec4();
     void free_regs(int r, int n);
     int alloc_pred();
@@ -333,6 +341,15 @@ private:
     std::map<std::string, std::map<std::string, int>> block_uses_;
     std::map<std::string, int> current_block_uses_;
     std::set<std::string> phi_operand_uses_;
+    // Value -> set of phi results that consume it as an incoming operand,
+    // and non-phi textual use counts.  Used to coalesce merge-phi
+    // destinations onto dead-only-incoming SSA registers under pressure.
+    std::map<std::string, std::set<std::string>> phi_operand_users_;
+    std::map<std::string, int> nonphi_uses_;
+    // SSA values whose every use is a getelementptr operand (so an
+    // i32->i64 extension can keep only the low 32-bit word live).
+    std::map<std::string, int> gep_uses_;
+    std::set<std::string> gep_index_only_;
     std::map<std::string, int> labels_;
     std::string current_block_;
     aisa::Builder b_;

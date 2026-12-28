@@ -520,14 +520,20 @@ local matrices/vectors are promoted by `sroa`+`mem2reg`; helper pointer
 parameters are passed through temporary contiguous allocas that the same
 passes remove.  The backend keeps this budget as tight as it can without
 spilling: constant-offset GEP SSA values alias their base pointer pair through
-reference counts, scalar `select` results may reuse a dying operand register,
-loop/cross-loop pinned values stay live until the owning loop exits, helper
-shader blocks use a short-window pure-expression cache, and half matrix
-operations convert/wrap components in a bounded order.  The remaining
-23-GPR rejects in the 1,279-case compute probe are heavy float16 3x3/4x4
-matrix operations and large scalarised composite extracts/inserts whose live
-input plus operand-conversion working sets exceed 23 GPRs even after these
-reductions; they reject loudly and are tracked as a bounded compiler gap.
+reference counts, i32->i64 extensions used only as GEP indices stay a single
+low-word register, scalar select/binary/trunc dying operands and merge-phi
+destinations coalesce under pressure, loop/cross-loop pinned values stay live
+until the owning loop exits, helper shader blocks use a short-window
+pure-expression cache, half conversions run as exact backend integer-ALU
+sequences in R24–R29 scratch (no post-opt SSA expansion and no F2F word), a
+conservative straight-line block scheduler reorders only pure non-trapping
+half-heavy ops while preserving all fixed memory/side-effect order, and half
+matrix operations convert/wrap components in a bounded shape-aware order.  The
+remaining 7 rejects in the 1,279-case compute probe are structurally over-
+budget float16 matrix×matrix operations (`3x4_3x3`, `3x4_4x3`, `4x3_3x4`,
+`4x3_4x4`, `4x4_2x4`, `4x4_3x4`, `4x4_4x4`) whose 21–32 scalarised half inputs
+plus outputs cannot fit in 23 GPRs without a packed-half representation; they
+reject loudly and are tracked as a bounded compiler gap.
 
 Helper-function calls disappear before the AISA backend.  The front end emits
 real LLVM calls (so the SPIR-V control flow, including helper loops and

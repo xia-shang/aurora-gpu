@@ -176,12 +176,12 @@ namespace spirv_detail {
         };
         auto dot_f32 = [&](const Emitted& x0, const Emitted& y0,
                            auto&& more) -> std::string {
-            std::vector<std::string> terms;
-            terms.push_back(mul_f32(x0, y0));
+            std::string acc = mul_f32(x0, y0);
             more([&](const Emitted& x, const Emitted& y) {
-                terms.push_back(mul_f32(x, y));
+                const std::string term = mul_f32(x, y);
+                acc = tmp_expr("fadd float " + acc + ", " + term);
             });
-            return sum_terms(std::move(terms));
+            return acc;
         };
 
         if (ins.op == OpOuterProduct) {
@@ -307,20 +307,29 @@ namespace spirv_detail {
             out.rows = arows;
             out.ty = half_result ? "i16" : "float";
             out.uniform = a.uniform && b.uniform;
-            for (uint32_t c = 0; c < bcols; ++c) {
-                for (uint32_t r = 0; r < arows; ++r) {
-                    const std::string acc = dot_f32(
-                        a.comps[r], b.comps[c * brows], [&](auto&& add_term) {
-                            for (uint32_t k = 1; k < acols; ++k)
-                                add_term(a.comps[k * arows + r],
-                                         b.comps[c * brows + k]);
-                        });
-                    Emitted ce;
-                    ce.ty = "float";
-                    ce.uniform = out.uniform;
-                    ce.text = acc;
-                    out.comps.push_back(ce);
-                }
+            out.comps.resize(static_cast<size_t>(arows) * bcols);
+            auto compute_cell = [&](uint32_t c, uint32_t r) {
+                const std::string acc = dot_f32(
+                    a.comps[r], b.comps[c * brows], [&](auto&& add_term) {
+                        for (uint32_t k = 1; k < acols; ++k)
+                            add_term(a.comps[k * arows + r],
+                                     b.comps[c * brows + k]);
+                    });
+                Emitted ce;
+                ce.ty = "float";
+                ce.uniform = out.uniform;
+                ce.text = acc;
+                out.comps[c * arows + r] = ce;
+            };
+            // Keep the smaller operand matrix live across the result sweep:
+            // column-major result order retains all of A, row-major retains
+            // all of B.  Each output dot product keeps its k-order unchanged.
+            if (a.comps.size() <= b.comps.size()) {
+                for (uint32_t c = 0; c < bcols; ++c)
+                    for (uint32_t r = 0; r < arows; ++r) compute_cell(c, r);
+            } else {
+                for (uint32_t r = 0; r < arows; ++r)
+                    for (uint32_t c = 0; c < bcols; ++c) compute_cell(c, r);
             }
             // Convert matrix results after all arithmetic so the widened
             // operands are dead before the half conversion expansions run.

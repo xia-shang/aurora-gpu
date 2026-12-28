@@ -16,7 +16,7 @@ bool Backend::fail(const std::string& msg) {
     return false;
 }
 
-int Backend::alloc_regs(int n) {
+int Backend::try_alloc_regs(int n) {
     if (n <= 0) return -1;
     auto take = [&](int r) {
         for (int i = 0; i < n; ++i) {
@@ -51,6 +51,25 @@ int Backend::alloc_regs(int n) {
             }
         }
     }
+    return -1;
+}
+
+int Backend::try_borrow_dying(const std::string& name, const Val& v) {
+    if (v.kind != Val::Reg || v.reg < 1 || v.reg >= value_limit_ ||
+        v.nregs != 1)
+        return -1;
+    if (pinned_.count(name)) return -1;
+    auto uit = uses_left_.find(name);
+    if (uit == uses_left_.end() || uit->second != 1) return -1;
+    if (reg_refs_[v.reg] != 1) return -1;
+    used_regs_[v.reg] = true;
+    reg_refs_[v.reg]++;
+    return v.reg;
+}
+
+int Backend::alloc_regs(int n) {
+    const int r = try_alloc_regs(n);
+    if (r >= 0) return r;
     int live_gprs = 0;
     for (int r = 1; r < value_limit_; ++r)
         if (reg_refs_[r] > 0) ++live_gprs;
@@ -546,6 +565,10 @@ void Backend::release_if_unused(const std::string& name) {
 bool Backend::analyze_uses(const std::string& ir) {
     block_uses_.clear();
     phi_operand_uses_.clear();
+    phi_operand_users_.clear();
+    nonphi_uses_.clear();
+    gep_uses_.clear();
+    gep_index_only_.clear();
     struct Line {
         std::string text;
         std::string lhs;
@@ -610,8 +633,12 @@ bool Backend::analyze_uses(const std::string& ir) {
         for (const std::string& op : ssa_operands(ln.text)) {
             if (is_phi) {
                 phi_operand_uses_.insert(op);
+                phi_operand_users_[op].insert(ln.lhs);
             } else {
                 block_uses_[ln.block][op]++;
+                nonphi_uses_[op]++;
+                if (ln.text.rfind("getelementptr ", 0) == 0)
+                    gep_uses_[op]++;
             }
             auto dit = def_block.find(op);
             if (dit == def_block.end()) continue;
@@ -637,6 +664,271 @@ bool Backend::analyze_uses(const std::string& ir) {
     for (const auto& kv : def_block) {
         if (!uses_left_.count(kv.first)) uses_left_[kv.first] = 0;
     }
+    for (const auto& kv : gep_uses_) {
+        auto uit = uses_left_.find(kv.first);
+        if (uit != uses_left_.end() && kv.second > 0 &&
+            uit->second == kv.second)
+            gep_index_only_.insert(kv.first);
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Integer-ALU binary16 <-> binary32 conversion intrinsics.
+//
+// The RTL FPU has no F2F.F16/F2F.F32 unit, so @aurora.f16_to_f32,
+// @aurora.f32_to_f16 and @aurora.f32_to_f16_rtz are lowered here to the
+// existing AISA integer ALU words.  All live temporaries stay in the backend
+// scratch file R24..R29 (`s0..s5`); R30 (`kImplScratch0`) may hold an
+// immediate operand, and R31 (`kImplScratch1`) is only touched inside
+// materialize_int(), never held live.  `rd` is a value-pool GPR (R1..R23) and
+// is also usable as temporary storage before the final result write.  At most
+// two predicates are leased here (one for the f32 path), independent of the
+// caller's live SSA predicates.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Select-like update helper shared by the two lowering routines: write `src`
+// to `dst` only on lanes where `pred` is true, leaving other lanes intact
+// (the caller first initialises `dst` with the false-path value).
+inline void emit_pred_mov(aisa::Builder& b, int pred, int dst, int src) {
+    aisa::Instr i = aisa::make_mov(dst, src);
+    i.pe = true;
+    i.pred = static_cast<uint8_t>(pred);
+    b.emit(i);
+}
+
+inline void emit_pred_iadd_imm(aisa::Builder& b, int pred, int dst, int src,
+                               int32_t imm) {
+    aisa::Instr i = aisa::make_alu_imm(aisa::alu::IADD, dst, src, imm,
+                                       aisa::TYP_U32);
+    i.pe = true;
+    i.pred = static_cast<uint8_t>(pred);
+    b.emit(i);
+}
+
+}  // namespace
+
+bool Backend::lower_f16_to_f32_alu(int rd, const Val& arg) {
+    int in = -1;
+    if (arg.kind == Val::Reg) {
+        if (arg.reg < 1 || arg.reg >= 32 || arg.nregs != 1)
+            return fail("LLVM backend: @aurora.f16_to_f32 operand is not a "
+                        "scalar register");
+        in = arg.reg;
+    } else if (arg.kind == Val::ImmInt) {
+        materialize_int(kImplScratch0, arg.imm);
+        in = kImplScratch0;
+    } else {
+        return fail("LLVM backend: @aurora.f16_to_f32 operand has no integer "
+                    "value");
+    }
+
+    const int s0 = kScratchA;  // R24
+    const int s1 = kScratchB;  // R25
+    const int s2 = kScratchC;  // R26
+    const int s3 = kScratchD;  // R27
+    const int s4 = kScratchE;  // R28
+    (void)kScratchF;           // R29 stays untouched in this routine
+
+    PredGuard p_zero(this);    // exp == 0, kept for exp/mant/signed-zero
+    PredGuard p_tmp(this);     // exp == 31, then mant == 0
+    if (p_zero.p < 0 || p_tmp.p < 0) return false;
+
+    auto alu = [&](uint8_t op, int d, int a, int b) {
+        b_.emit(aisa::make_alu(op, d, a, b, aisa::TYP_U32));
+    };
+    auto alu_imm = [&](uint8_t op, int d, int a, int32_t imm) {
+        b_.emit(aisa::make_alu_imm(op, d, a, imm, aisa::TYP_U32));
+    };
+    auto setp_imm = [&](int p, uint8_t op, int a, int32_t imm,
+                        bool is_unsigned) {
+        b_.emit(aisa::make_alu_imm(op, p, a, imm,
+                                   static_cast<uint8_t>(is_unsigned ? 1 : 0)));
+    };
+    auto mov = [&](int d, int a) { b_.emit(aisa::make_mov(d, a)); };
+    auto movi = [&](int d, int32_t imm) { b_.emit(aisa::make_mov_imm(d, imm)); };
+    auto mov_if = [&](int p, int d, int a) { emit_pred_mov(b_, p, d, a); };
+
+    // h16 in rd; keep the original input register untouched so immediate
+    // materialisation in R30 remains safe to read-only use below.
+    alu_imm(aisa::alu::AND, rd, in, 0xFFFF);
+    alu_imm(aisa::alu::AND, s0, rd, 1023);          // mant = h & 1023
+    b_.emit(aisa::make_alu(aisa::alu::CLZ, s1, s0, 0, aisa::TYP_U32));
+    movi(s3, 134);
+    alu(aisa::alu::ISUB, s2, s3, s1);               // sub_exp = 134 - lz
+    alu_imm(aisa::alu::ISUB, s1, s1, 8);            // sub_shift = lz - 8
+    alu(aisa::alu::SHL, s1, s0, s1);                // sub_shifted
+    materialize_int(s3, 8380416);                   // clobbers R31 only
+    alu(aisa::alu::AND, s1, s1, s3);                // sub_mant
+    alu_imm(aisa::alu::SHL, s0, s0, 13);            // norm_mant
+    alu_imm(aisa::alu::SHR, s3, rd, 10);            // exp_shift
+    alu_imm(aisa::alu::AND, s3, s3, 31);            // exp
+    setp_imm(p_zero.p, aisa::alu::SETP_EQ, s3, 0, false);
+    setp_imm(p_tmp.p, aisa::alu::SETP_EQ, s3, 31, false);
+    alu_imm(aisa::alu::IADD, s3, s3, 112);          // norm_exp
+    mov_if(p_zero.p, s3, s2);                       // exp_field0
+    movi(s4, 255);
+    mov_if(p_tmp.p, s3, s4);                        // exp_field
+    mov_if(p_zero.p, s0, s1);                       // mant_field
+    alu_imm(aisa::alu::SHL, s3, s3, 23);            // exp_bits
+    alu(aisa::alu::OR, s3, s3, s0);                 // body
+    mov(s1, s3);                                    // tmp = body
+    alu_imm(aisa::alu::AND, s4, rd, 1023);          // recompute mant
+    setp_imm(p_tmp.p, aisa::alu::SETP_EQ, s4, 0, false);  // mant_zero
+    movi(s2, 0);
+    mov_if(p_tmp.p, s1, s2);                        // tmp = 0 if mant_zero
+    mov_if(p_zero.p, s3, s1);                       // signed zero -> 0 body
+    alu_imm(aisa::alu::AND, rd, rd, 32768);
+    alu_imm(aisa::alu::SHL, rd, rd, 16);            // sign
+    alu(aisa::alu::OR, rd, rd, s3);                 // sign | mag
+    return true;
+}
+
+bool Backend::lower_f32_to_f16_alu(int rd, const Val& arg,
+                                   bool round_to_zero) {
+    int in = -1;
+    if (arg.kind == Val::Reg) {
+        if (arg.reg < 1 || arg.reg >= 32 || arg.nregs != 1)
+            return fail("LLVM backend: @aurora.f32_to_f16 operand is not a "
+                        "scalar register");
+        in = arg.reg;
+    } else if (arg.kind == Val::ImmFloat) {
+        materialize_float(kImplScratch0, arg.fimm);
+        in = kImplScratch0;
+    } else if (arg.kind == Val::ImmInt) {
+        materialize_int(kImplScratch0, arg.imm);
+        in = kImplScratch0;
+    } else {
+        return fail("LLVM backend: @aurora.f32_to_f16 operand has no float "
+                    "value");
+    }
+
+    const int s0 = kScratchA;  // R24: sign16
+    const int s1 = kScratchB;  // R25: exp/e/sh/scratch
+    const int s2 = kScratchC;  // R26: mant/mant_s/rem/inf_bits
+    const int s3 = kScratchD;  // R27: half_norm/finite/overflow/special
+    const int s4 = kScratchE;  // R28: scratch/constants
+    const int s5 = kScratchF;  // R29: half_sub/etc.
+    // When the argument lives in a value register (and may be coalesced with
+    // rd), R30 is free for the subnormal halfway value; with an immediate
+    // argument R30 holds the input and rd is still a safe temporary.
+    const int half_tmp = (arg.kind == Val::Reg) ? kImplScratch0 : rd;
+
+    PredGuard pt(this);        // one reusable predicate; at most 1 live
+    if (pt.p < 0) return false;
+
+    auto alu = [&](uint8_t op, int d, int a, int b) {
+        b_.emit(aisa::make_alu(op, d, a, b, aisa::TYP_U32));
+    };
+    auto alu_imm = [&](uint8_t op, int d, int a, int32_t imm) {
+        b_.emit(aisa::make_alu_imm(op, d, a, imm, aisa::TYP_U32));
+    };
+    auto setp_imm = [&](uint8_t op, int a, int32_t imm, bool is_unsigned) {
+        b_.emit(aisa::make_alu_imm(op, pt.p, a, imm,
+                                   static_cast<uint8_t>(is_unsigned ? 1 : 0)));
+    };
+    auto setp_reg = [&](uint8_t op, int a, int b, bool is_unsigned) {
+        b_.emit(aisa::make_alu(op, pt.p, a, b,
+                               static_cast<uint8_t>(is_unsigned ? 1 : 0)));
+    };
+    auto mov = [&](int d, int a) { b_.emit(aisa::make_mov(d, a)); };
+    auto movi = [&](int d, int32_t imm) { b_.emit(aisa::make_mov_imm(d, imm)); };
+    auto mov_if = [&](int d, int a) { emit_pred_mov(b_, pt.p, d, a); };
+    auto iadd_if = [&](int d, int a, int32_t imm) {
+        emit_pred_iadd_imm(b_, pt.p, d, a, imm);
+    };
+
+    // sign16 = (fbits >> 16) & 0x8000.
+    alu_imm(aisa::alu::SHR, s0, in, 16);
+    alu_imm(aisa::alu::AND, s0, s0, 32768);
+    // mant = fbits & 0x7FFFFF (mask materialised in s2; R31 clobbered).
+    materialize_int(s2, 8388607);
+    alu(aisa::alu::AND, s2, in, s2);
+    // e = ((fbits >> 23) & 0xFF) - 112.
+    alu_imm(aisa::alu::SHR, s1, in, 23);
+    alu_imm(aisa::alu::AND, s1, s1, 255);
+    alu_imm(aisa::alu::ISUB, s1, s1, 112);
+
+    // Normal path: half_norm0 = (e << 10) | (mant >> 13).
+    alu_imm(aisa::alu::SHL, s3, s1, 10);
+    alu_imm(aisa::alu::SHR, s4, s2, 13);
+    alu(aisa::alu::OR, s3, s3, s4);
+    if (!round_to_zero) {
+        // RNE: inc = (norm_rem > 4096) || (norm_rem == 4096 && lsb).
+        alu_imm(aisa::alu::AND, s4, s2, 8191);      // norm_rem
+        movi(s5, 0);
+        setp_imm(aisa::alu::SETP_GT, s4, 4096, true);
+        iadd_if(s5, s5, 1);
+        setp_imm(aisa::alu::SETP_EQ, s4, 4096, false);
+        alu_imm(aisa::alu::AND, s4, s3, 1);         // lsb
+        mov_if(s5, s4);
+        alu(aisa::alu::IADD, s3, s3, s5);           // half_norm
+    }
+
+    // Subnormal/underflow path.
+    movi(s4, 14);
+    alu(aisa::alu::ISUB, s1, s4, s1);               // sh_raw = 14 - e
+    setp_imm(aisa::alu::SETP_LT, s1, 4, false);
+    movi(s4, 4);
+    mov_if(s1, s4);                                 // sh_lo
+    setp_imm(aisa::alu::SETP_GT, s1, 24, false);
+    movi(s4, 24);
+    mov_if(s1, s4);                                 // sh
+    materialize_int(s4, 8388608);                   // clobbers R31 only
+    alu(aisa::alu::OR, s2, s2, s4);                 // mant_s = mant | 1<<23
+    alu(aisa::alu::SHR, s5, s2, s1);                // half_sub
+    if (!round_to_zero) {
+        movi(s4, 1);
+        alu(aisa::alu::SHL, s4, s4, s1);            // mask_shift = 1 << sh
+        alu_imm(aisa::alu::SHR, half_tmp, s4, 1);   // halfway
+        alu_imm(aisa::alu::ISUB, s4, s4, 1);        // mask
+        alu(aisa::alu::AND, s2, s2, s4);            // rem
+        movi(s4, 0);
+        setp_reg(aisa::alu::SETP_GT, s2, half_tmp, true);
+        iadd_if(s4, s4, 1);                         // inc if rem > halfway
+        setp_reg(aisa::alu::SETP_EQ, s2, half_tmp, false);
+        alu_imm(aisa::alu::AND, s2, s5, 1);         // lsb
+        mov_if(s4, s2);                             // inc = lsb on equal
+        alu(aisa::alu::IADD, s5, s5, s4);           // half_sub_r
+    }
+
+    // Recompute e from `in` (kept intact; never overwritten) so no long-lived
+    // predicates are needed: sub_bits / finite_bits / overflow.
+    alu_imm(aisa::alu::SHR, s1, in, 23);
+    alu_imm(aisa::alu::AND, s1, s1, 255);
+    alu_imm(aisa::alu::ISUB, s1, s1, 112);          // e
+    movi(s2, 0);
+    setp_imm(aisa::alu::SETP_LT, s1, -10, false);
+    mov_if(s5, s2);                                 // sub_bits
+    setp_imm(aisa::alu::SETP_LE, s1, 0, false);
+    mov_if(s3, s5);                                 // finite_bits
+    alu(aisa::alu::OR, s3, s0, s3);                 // finite = sign | bits
+    movi(s2, 31744);
+    alu(aisa::alu::OR, s2, s0, s2);                 // inf_bits
+    int overflow_bits = s2;
+    if (round_to_zero) {
+        movi(s4, 31743);
+        alu(aisa::alu::OR, s4, s0, s4);             // sign | max finite
+        overflow_bits = s4;
+    }
+    setp_imm(aisa::alu::SETP_GE, s1, 31, false);
+    mov_if(s3, overflow_bits);                      // overflow
+
+    // special NaN/Inf path: recompute mant_nz and exp_ff from `in`.
+    materialize_int(s4, 8388607);
+    alu(aisa::alu::AND, s1, in, s4);                // mant
+    setp_imm(aisa::alu::SETP_NE, s1, 0, false);
+    movi(s1, 512);
+    movi(s4, 0);
+    mov_if(s4, s1);                                 // nan_bit
+    alu(aisa::alu::OR, s2, s2, s4);                 // spec_body
+    alu_imm(aisa::alu::SHR, s1, in, 23);
+    alu_imm(aisa::alu::AND, s1, s1, 255);           // exp2
+    setp_imm(aisa::alu::SETP_EQ, s1, 255, false);
+    mov_if(s3, s2);                                 // special
+    alu_imm(aisa::alu::AND, rd, s3, 0xFFFF);        // low 16 bits in rd
     return true;
 }
 
@@ -660,6 +952,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
     const std::vector<std::string> arg_text =
         split_top(rest.substr(lp + 1, rp - lp - 1), ',');
     std::vector<Val> args;
+    std::vector<std::string> arg_names;
     for (const std::string& at : arg_text) {
         if (trim(at).empty()) continue;
         std::string ty, v;
@@ -668,6 +961,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         Val val;
         if (!resolve(v, ty, &val)) return false;
         args.push_back(val);
+        arg_names.push_back(v);
     }
     auto int_arg = [&](size_t i, int64_t* out) -> bool {
         if (i >= args.size()) return fail("LLVM backend: missing call argument");
@@ -1935,20 +2229,27 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         return true;
     }
     if (name == "@aurora.f16_to_f32") {
-        int ra = -1;
-        if (!reg_arg(0, kScratchA, &ra)) return false;
-        int rd = alloc_regs(1);
+        if (args.size() != 1)
+            return fail("LLVM backend: @aurora.f16_to_f32 expects 1 argument");
+        int rd = try_alloc_regs(1);
+        if (rd < 0 && !arg_names.empty())
+            rd = try_borrow_dying(arg_names[0], args[0]);
+        if (rd < 0) rd = alloc_regs(1);
         if (rd < 0) return false;
-        b_.emit(aisa::make_fp1(aisa::fp::F2F_F32, rd, ra));
+        if (!lower_f16_to_f32_alu(rd, args[0])) return false;
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
         return true;
     }
-    if (name == "@aurora.f32_to_f16") {
-        int ra = -1;
-        if (!reg_arg(0, kScratchA, &ra)) return false;
-        int rd = alloc_regs(1);
+    if (name == "@aurora.f32_to_f16" || name == "@aurora.f32_to_f16_rtz") {
+        if (args.size() != 1)
+            return fail("LLVM backend: " + name + " expects 1 argument");
+        const bool rtz = name == "@aurora.f32_to_f16_rtz";
+        int rd = try_alloc_regs(1);
+        if (rd < 0 && !arg_names.empty())
+            rd = try_borrow_dying(arg_names[0], args[0]);
+        if (rd < 0) rd = alloc_regs(1);
         if (rd < 0) return false;
-        b_.emit(aisa::make_fp1(aisa::fp::F2F_F16, rd, ra));
+        if (!lower_f32_to_f16_alu(rd, args[0], rtz)) return false;
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
         return true;
     }
@@ -3491,7 +3792,8 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         }
         int rd = alloc_regs(1);
         if (rd < 0) {
-            free_regs(t, 2);
+            free_regs(t, 1);
+            free_regs(m, 1);
             return false;
         }
         materialize_int(t, 0x7fffffffu);
@@ -3499,7 +3801,8 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         materialize_int(m, 0x80000000u);
         b_.emit(aisa::make_alu(aisa::alu::AND, rd, rb, m, aisa::TYP_U32));
         b_.emit(aisa::make_alu(aisa::alu::OR, rd, rd, t, aisa::TYP_U32));
-        free_regs(t, 2);
+        free_regs(t, 1);
+        free_regs(m, 1);
         vals_[lhs] = Val{Val::Reg, "float", rd, 1, 0, 0, 0};
         return true;
     }
@@ -4060,6 +4363,428 @@ std::string reorder_terminal_blocks(const std::string& ir) {
     return out;
 }
 
+namespace {
+
+// ---------------------------------------------------------------------------
+// Conservative straight-line basic-block pressure scheduler.
+//
+// The post-opt half-matrix kernels spend most of their live GPRs on widened
+// f32 dot products, packed i16 results, and address temporaries.  Reordering
+// only pure, non-trapping value producers inside one basic block lets each
+// temporary die close to its use without changing memory/side-effect order,
+// CFG edges, or phi placement.
+//
+// Safety model:
+//   * Phi instructions stay at the top of the block in original order.
+//   * The block terminator stays last.
+//   * All non-whitelisted instructions -- loads, stores, atomics, fences,
+//     barriers, helper calls, trapping division/remainder, pointer casts,
+//     guards, and unknown intrinsics -- are "fixed" and retain their exact
+//     relative order.  They are never split or reordered against each other.
+//   * Only pure arithmetic/conversion/packing/address instructions may move;
+//     they have no memory effects, no side effects and no trapping behaviour,
+//     so moving them across fixed instructions cannot change observable state
+//     or move a guard/trap relative to its use.
+//   * Def-use dependencies among all instructions in the block are preserved
+//     (a definition stays before every in-block use, and after every in-block
+//     operand definition).  Cross-block values are treated as live external
+//     inputs and are never reordered across block boundaries.
+//   * A block is scheduled only when it contains @aurora.f16_to_f32 /
+//     @aurora.f32_to_f16 conversion intrinsics (the target pattern); all
+//     other shaders keep their existing instruction order and contracts.
+//     The pass is also skipped for cooperative-matrix kernels (R1..R15).
+//   * If parsing or scheduling is ambiguous, the block is emitted unchanged.
+// ---------------------------------------------------------------------------
+struct SchedInsn {
+    std::string line;
+    std::string lhs;
+    std::vector<std::string> operands;
+    bool movable = false;
+    bool terminator = false;
+    int orig = 0;
+    int regs = 1;
+};
+
+std::string sched_strip(const std::string& raw) {
+    std::string s = raw;
+    const size_t semi = s.find(';');
+    if (semi != std::string::npos) s = s.substr(0, semi);
+    return trim(s);
+}
+
+bool sched_is_terminator(const std::string& instr) {
+    if (instr == "ret" || instr.rfind("ret ", 0) == 0) return true;
+    if (instr == "unreachable" || instr.rfind("unreachable ", 0) == 0)
+        return true;
+    if (instr == "br" || instr.rfind("br ", 0) == 0) return true;
+    if (instr.rfind("switch ", 0) == 0) return true;
+    return false;
+}
+
+bool sched_is_pure(const std::string& lhs, const std::string& instr,
+                   bool* ptr_result) {
+    *ptr_result = false;
+    if (lhs.empty() || lhs[0] != '%') return false;
+    const std::vector<std::string> w = words(instr);
+    if (w.empty()) return false;
+    const std::string& op = w[0];
+    static const std::set<std::string> kPureOps = {
+        "add", "sub", "mul", "shl", "lshr", "ashr", "and", "or", "xor",
+        "fadd", "fsub", "fmul", "fneg", "select", "icmp", "fcmp",
+        "trunc", "zext", "sext", "bitcast", "sitofp", "uitofp",
+        "fptosi", "fptoui", "extractelement", "insertelement"};
+    if (kPureOps.count(op)) return true;
+    if (op == "getelementptr") {
+        // Pure address arithmetic; lower_gep has no memory side effect and
+        // only materialises pointer/index ALU / stealable address pairs.
+        *ptr_result = true;
+        return true;
+    }
+    if (op == "call") {
+        // Only the half-conversion bits and descriptor base materialisation
+        // are pure here.  @aurora.buffer is readnone nounwind in the front-end
+        // IR and lowers to constant-bank LDC reads; all other calls (barriers,
+        // atomics, textures, guards, helpers) stay fixed.
+        if (instr.rfind("call float @aurora.f16_to_f32(", 0) == 0 ||
+            instr.rfind("call i16 @aurora.f32_to_f16(", 0) == 0 ||
+            instr.rfind("call i16 @aurora.f32_to_f16_rtz(", 0) == 0)
+            return true;
+        if (instr.rfind("call ptr @aurora.buffer(", 0) == 0) {
+            *ptr_result = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Rewrite one function body using per-block backward pressure scheduling.
+// Returns the input unchanged for any block that cannot be scheduled safely.
+std::string schedule_straight_line_function(
+    const std::string& header,
+    const std::vector<std::string>& prefix,
+    const std::vector<std::string>& block_order,
+    const std::map<std::string, std::vector<std::string>>& chunks) {
+    // Collect every SSA definition in the function so block-label operands
+    // (branch targets) and undefined externals are not counted as live GPRs.
+    std::set<std::string> function_defs;
+    for (const auto& name : block_order) {
+        auto cit = chunks.find(name);
+        if (cit == chunks.end()) continue;
+        for (const std::string& raw : cit->second) {
+            const std::string code = sched_strip(raw);
+            if (code.empty()) continue;
+            const size_t eq = code.find(" = ");
+            if (eq == std::string::npos) continue;
+            const std::string lhs = trim(code.substr(0, eq));
+            if (!lhs.empty() && lhs[0] == '%') function_defs.insert(lhs);
+        }
+    }
+
+    std::ostringstream out;
+    out << header << "\n";
+    for (const std::string& l : prefix) out << l << "\n";
+
+    for (const std::string& name : block_order) {
+        auto cit = chunks.find(name);
+        if (cit == chunks.end()) continue;
+        const std::vector<std::string>& chunk = cit->second;
+        if (chunk.empty()) continue;
+        const std::string& label = chunk[0];
+
+        // Parse the block.  Phi lines must be a leading run, and the block
+        // must have exactly one terminator at its end; otherwise leave the
+        // whole block untouched.
+        bool parse_ok = true;
+        bool seen_body = false;
+        bool seen_term = false;
+        bool has_term = false;
+        std::vector<std::string> phis;
+        std::vector<SchedInsn> body;
+        std::vector<std::string> term_lines;
+        int half_conv_calls = 0;
+
+        for (size_t ci = 1; ci < chunk.size(); ++ci) {
+            const std::string& raw = chunk[ci];
+            const std::string code = sched_strip(raw);
+            if (code.empty()) continue;
+            std::string lhs;
+            std::string instr = code;
+            const size_t eq = code.find(" = ");
+            if (eq != std::string::npos) {
+                lhs = trim(code.substr(0, eq));
+                instr = trim(code.substr(eq + 3));
+                if (lhs.empty() || lhs[0] != '%') {
+                    parse_ok = false;
+                    break;
+                }
+            }
+            const std::vector<std::string> w = words(instr);
+            if (w.empty()) continue;
+            const std::string& op = w[0];
+            if (op == "phi") {
+                if (!lhs.empty() && !seen_body && !seen_term) {
+                    phis.push_back(raw);
+                    continue;
+                }
+                parse_ok = false;
+                break;
+            }
+            seen_body = true;
+            if (sched_is_terminator(instr)) {
+                if (seen_term) {
+                    parse_ok = false;
+                    break;
+                }
+                seen_term = true;
+                has_term = true;
+                term_lines.push_back(raw);
+                if (instr.find("%") == std::string::npos) {
+                    // no operands; still fixed terminator
+                }
+                continue;
+            }
+            if (seen_term) {
+                // Anything after the terminator means an unexpected layout.
+                parse_ok = false;
+                break;
+            }
+            SchedInsn si;
+            si.line = raw;
+            si.lhs = lhs;
+            bool ptr_result = false;
+            const bool pure = sched_is_pure(lhs, instr, &ptr_result);
+            si.movable = pure;
+            si.orig = static_cast<int>(body.size());
+            si.regs = ptr_result ? 2 : 1;
+            if (instr.find("@aurora.f32_to_f16(") != std::string::npos ||
+                instr.find("@aurora.f32_to_f16_rtz(") != std::string::npos)
+                ++half_conv_calls;
+            for (const std::string& opname : ssa_operands(instr)) {
+                if (function_defs.count(opname)) si.operands.push_back(opname);
+            }
+            body.push_back(std::move(si));
+        }
+
+        if (!parse_ok || !has_term || seen_term == false) {
+            for (const std::string& raw : chunk) out << raw << "\n";
+            continue;
+        }
+
+        size_t movable_count = 0;
+        for (const SchedInsn& si : body)
+            if (si.movable) ++movable_count;
+        if (half_conv_calls < 8 || movable_count < 2) {
+            for (const std::string& raw : chunk) out << raw << "\n";
+            continue;
+        }
+
+        // Build SSA dependency metadata for this block.
+        std::map<std::string, int> defs;
+        for (size_t i = 0; i < body.size(); ++i) {
+            if (!body[i].lhs.empty()) {
+                if (defs.count(body[i].lhs)) {
+                    parse_ok = false;
+                    break;
+                }
+                defs[body[i].lhs] = static_cast<int>(i);
+            }
+        }
+        if (!parse_ok) {
+            for (const std::string& raw : chunk) out << raw << "\n";
+            continue;
+        }
+
+        std::vector<SchedInsn> all = body;
+        SchedInsn term;
+        term.line = term_lines.empty() ? "" : term_lines[0];
+        term.terminator = true;
+        term.movable = false;
+        term.orig = static_cast<int>(body.size());
+        term.regs = 0;
+        {
+            const std::string tcode = sched_strip(term.line);
+            std::string tinstr = tcode;
+            const size_t eq = tcode.find(" = ");
+            if (eq != std::string::npos)
+                tinstr = trim(tcode.substr(eq + 3));
+            for (const std::string& opname : ssa_operands(tinstr)) {
+                if (function_defs.count(opname)) term.operands.push_back(opname);
+            }
+        }
+        all.push_back(term);
+        const int n = static_cast<int>(all.size());
+
+        // lhs -> consumer instruction indices within this block.
+        std::map<std::string, std::vector<int>> users;
+        for (int i = 0; i < n; ++i) {
+            for (const std::string& opname : all[i].operands) {
+                auto dit = defs.find(opname);
+                if (dit != defs.end()) users[opname].push_back(i);
+            }
+        }
+        // A dead pure result would otherwise float freely; treat it as fixed
+        // so scheduling never manufactures dead-code motion.
+        for (int i = 0; i < n; ++i) {
+            if (all[i].terminator) continue;
+            if (all[i].movable && all[i].lhs.size() &&
+                users.find(all[i].lhs) == users.end())
+                all[i].movable = false;
+        }
+
+        std::set<int> unplaced_fixed;
+        std::map<std::string, int> weight;
+        for (int i = 0; i < n; ++i) {
+            if (!all[i].movable) unplaced_fixed.insert(i);
+            if (!all[i].lhs.empty()) weight[all[i].lhs] = all[i].regs;
+        }
+
+        // Backward pressure schedule.  A definition is eligible only after
+        // every in-block consumer has been placed (so it stays earlier in the
+        // forward block), and it may not be placed after an operand definition
+        // that is already placed (which would invert def/use order).
+        std::vector<char> placed(static_cast<size_t>(n), 0);
+        std::vector<int> order_back;
+        order_back.reserve(static_cast<size_t>(n));
+        std::set<std::string> live;
+        bool deadlock = false;
+
+        auto cost_of = [&](const std::string& v) -> int {
+            auto wit = weight.find(v);
+            return wit == weight.end() ? 1 : wit->second;
+        };
+
+        while (static_cast<int>(order_back.size()) < n) {
+            int best = -1;
+            int best_delta = 0;
+            int best_orig = -1;
+            for (int i = 0; i < n; ++i) {
+                if (placed[static_cast<size_t>(i)]) continue;
+                const SchedInsn& si = all[static_cast<size_t>(i)];
+                if (!si.lhs.empty()) {
+                    auto uit = users.find(si.lhs);
+                    if (uit != users.end()) {
+                        bool all_placed = true;
+                        for (int u : uit->second)
+                            if (!placed[static_cast<size_t>(u)]) {
+                                all_placed = false;
+                                break;
+                            }
+                        if (!all_placed) continue;
+                    }
+                }
+                bool def_placed = false;
+                for (const std::string& opname : si.operands) {
+                    auto dit = defs.find(opname);
+                    if (dit != defs.end() &&
+                        placed[static_cast<size_t>(dit->second)]) {
+                        def_placed = true;
+                        break;
+                    }
+                }
+                if (def_placed) continue;
+                if (!si.movable) {
+                    if (unplaced_fixed.empty() ||
+                        *unplaced_fixed.rbegin() != i)
+                        continue;
+                }
+
+                int freed = 0;
+                if (!si.lhs.empty() && live.count(si.lhs))
+                    freed = cost_of(si.lhs);
+                int added = 0;
+                std::set<std::string> seen;
+                for (const std::string& opname : si.operands) {
+                    if (!seen.insert(opname).second) continue;
+                    if (!live.count(opname)) added += cost_of(opname);
+                }
+                const int delta = added - freed;
+                if (best < 0 || delta < best_delta ||
+                    (delta == best_delta && si.orig > best_orig)) {
+                    best = i;
+                    best_delta = delta;
+                    best_orig = si.orig;
+                }
+            }
+            if (best < 0) {
+                deadlock = true;
+                break;
+            }
+            const SchedInsn& si = all[static_cast<size_t>(best)];
+            if (!si.lhs.empty()) live.erase(si.lhs);
+            for (const std::string& opname : si.operands) live.insert(opname);
+            if (!si.movable) unplaced_fixed.erase(best);
+            placed[static_cast<size_t>(best)] = 1;
+            order_back.push_back(best);
+        }
+
+        if (deadlock) {
+            for (const std::string& raw : chunk) out << raw << "\n";
+            continue;
+        }
+
+        out << label << "\n";
+        for (const std::string& p : phis) out << p << "\n";
+        for (auto rit = order_back.rbegin(); rit != order_back.rend(); ++rit) {
+            const SchedInsn& si = all[static_cast<size_t>(*rit)];
+            if (si.terminator) continue;
+            out << si.line << "\n";
+        }
+        for (const std::string& tl : term_lines) out << tl << "\n";
+    }
+    return out.str();
+}
+
+std::string schedule_straight_line_blocks(const std::string& ir) {
+    std::istringstream is(ir);
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(is, line)) lines.push_back(line);
+    std::string out;
+    size_t i = 0;
+    while (i < lines.size()) {
+        const std::string t = trim(lines[i]);
+        if (t.rfind("define ", 0) != 0) {
+            out += lines[i] + "\n";
+            ++i;
+            continue;
+        }
+        const std::string header = lines[i++];
+        std::vector<std::string> prefix;
+        std::vector<std::string> order;
+        std::map<std::string, std::vector<std::string>> chunks;
+        std::string cur;
+        while (i < lines.size()) {
+            std::string code = lines[i];
+            const size_t semi = code.find(';');
+            if (semi != std::string::npos) code = code.substr(0, semi);
+            const std::string lt = trim(code);
+            if (lt == "}") {
+                ++i;
+                break;
+            }
+            const bool is_label = lt.size() > 1 && lt.back() == ':' &&
+                                  lt.find('=') == std::string::npos;
+            if (is_label) {
+                std::string name = trim(lt.substr(0, lt.size() - 1));
+                if (!name.empty() && name[0] == '%') name = name.substr(1);
+                cur = name;
+                order.push_back(name);
+                chunks[name].push_back(lines[i]);
+            } else if (cur.empty()) {
+                prefix.push_back(lines[i]);
+            } else {
+                chunks[cur].push_back(lines[i]);
+            }
+            ++i;
+        }
+        out += schedule_straight_line_function(header, prefix, order, chunks);
+        out += "}\n";
+    }
+    return out;
+}
+
+}  // namespace
+
 bool Backend::run(const std::string& ir, std::vector<uint64_t>* code,
                   std::string* listing) {
     // LLVM prints a switch with case list on continuation lines.  Collapse
@@ -4120,6 +4845,8 @@ bool Backend::run(const std::string& ir, std::vector<uint64_t>* code,
         }
     }
     joined = reorder_terminal_blocks(joined);
+    if (value_limit_ == kNormalValueEnd)
+        joined = schedule_straight_line_blocks(joined);
     if (!analyze_cfg(joined)) return false;
     if (!analyze_uses(joined)) return false;
     if (!parse_and_lower(joined)) return false;

@@ -6,7 +6,6 @@
 #include "aurora/compiler_llvm.hpp"
 #include "llvm_backend.hpp"
 #include "spirv_module.hpp"
-#include "storage16.hpp"
 
 namespace aurora {
 namespace {
@@ -21,7 +20,7 @@ namespace {
 // set of generated shaders whose first round still exposes another combine
 // opportunity; allow a few iterations so those reach a fixpoint.
 constexpr const char* kOptPasses =
-    "verify,always-inline,globaldce,sroa,mem2reg,instcombine<max-iterations=8>,simplifycfg,lowerswitch";
+    "verify,always-inline,globaldce,sroa,mem2reg,instcombine<max-iterations=8>,simplifycfg,lowerswitch,sink";
 
 }  // namespace
 
@@ -75,16 +74,15 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
         }
     }
 
-    std::string expand_error;
-    const std::string backend_ir =
-        llvm_backend::expand_storage16_intrinsics(opt.output_ir,
-                                                   &expand_error);
-    if (backend_ir.empty() && !expand_error.empty()) {
-        out.result.error = "LLVM 16-bit expansion: " + expand_error;
-        return out;
-    }
+    // Leave @aurora.f16_to_f32, @aurora.f32_to_f16 and
+    // @aurora.f32_to_f16_rtz as calls: the AISA backend lowers them to
+    // integer ALU ops using scratch R24..R29 so the RTL needs no FP16 F2F
+    // unit and no temporary-hold SSA chain is emitted around each call.  The
+    // front-end declarations remain valid (the backend skips `declare`
+    // lines); the direct inline bit-sequence helpers in storage16.cpp remain
+    // in use by storage-image and subgroup consumers.
     llvm_backend::BackendResult be = llvm_backend::llvm_ir_to_aisa(
-        backend_ir, options, fe.graphics, fe.smem_bytes);
+        opt.output_ir, options, fe.graphics, fe.smem_bytes);
     if (!be.ok) {
         out.result.error = "LLVM backend: " + be.error;
         return out;
