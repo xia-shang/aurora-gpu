@@ -710,7 +710,8 @@ inline void emit_pred_iadd_imm(aisa::Builder& b, int pred, int dst, int src,
 
 }  // namespace
 
-bool Backend::lower_f16_to_f32_alu(int rd, const Val& arg) {
+bool Backend::lower_f16_to_f32_alu(int rd, const Val& arg,
+                                   int subword_shift) {
     int in = -1;
     if (arg.kind == Val::Reg) {
         if (arg.reg < 1 || arg.reg >= 32 || arg.nregs != 1)
@@ -751,9 +752,14 @@ bool Backend::lower_f16_to_f32_alu(int rd, const Val& arg) {
     auto movi = [&](int d, int32_t imm) { b_.emit(aisa::make_mov_imm(d, imm)); };
     auto mov_if = [&](int p, int d, int a) { emit_pred_mov(b_, p, d, a); };
 
-    // h16 in rd; keep the original input register untouched so immediate
-    // materialisation in R30 remains safe to read-only use below.
-    alu_imm(aisa::alu::AND, rd, in, 0xFFFF);
+    // Extract the selected 16-bit subword into rd; all later uses read rd, so
+    // in-place rd == in borrowing is safe for both low and high halves.
+    if (subword_shift == 16) {
+        alu_imm(aisa::alu::SHR, rd, in, 16);
+        alu_imm(aisa::alu::AND, rd, rd, 0xFFFF);
+    } else {
+        alu_imm(aisa::alu::AND, rd, in, 0xFFFF);
+    }
     alu_imm(aisa::alu::AND, s0, rd, 1023);          // mant = h & 1023
     b_.emit(aisa::make_alu(aisa::alu::CLZ, s1, s0, 0, aisa::TYP_U32));
     movi(s3, 134);
@@ -2228,15 +2234,18 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                                       static_cast<uint32_t>(order)));
         return true;
     }
-    if (name == "@aurora.f16_to_f32") {
+    if (name == "@aurora.f16_to_f32" ||
+        name == "@aurora.f16_to_f32_lo" ||
+        name == "@aurora.f16_to_f32_hi") {
         if (args.size() != 1)
-            return fail("LLVM backend: @aurora.f16_to_f32 expects 1 argument");
+            return fail("LLVM backend: " + name + " expects 1 argument");
         int rd = try_alloc_regs(1);
         if (rd < 0 && !arg_names.empty())
             rd = try_borrow_dying(arg_names[0], args[0]);
         if (rd < 0) rd = alloc_regs(1);
         if (rd < 0) return false;
-        if (!lower_f16_to_f32_alu(rd, args[0])) return false;
+        const int shift = name == "@aurora.f16_to_f32_hi" ? 16 : 0;
+        if (!lower_f16_to_f32_alu(rd, args[0], shift)) return false;
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
         return true;
     }
@@ -4401,6 +4410,9 @@ struct SchedInsn {
     std::vector<std::string> operands;
     bool movable = false;
     bool terminator = false;
+    bool pack_result = false;  // zext/shl/or result (output packing chain)
+    bool out_conv = false;     // f32_to_f16 / f32_to_f16_rtz call
+    bool store = false;        // fixed store instruction
     int orig = 0;
     int regs = 1;
 };
@@ -4446,6 +4458,8 @@ bool sched_is_pure(const std::string& lhs, const std::string& instr,
         // IR and lowers to constant-bank LDC reads; all other calls (barriers,
         // atomics, textures, guards, helpers) stay fixed.
         if (instr.rfind("call float @aurora.f16_to_f32(", 0) == 0 ||
+            instr.rfind("call float @aurora.f16_to_f32_lo(", 0) == 0 ||
+            instr.rfind("call float @aurora.f16_to_f32_hi(", 0) == 0 ||
             instr.rfind("call i16 @aurora.f32_to_f16(", 0) == 0 ||
             instr.rfind("call i16 @aurora.f32_to_f16_rtz(", 0) == 0)
             return true;
@@ -4556,9 +4570,14 @@ std::string schedule_straight_line_function(
             si.movable = pure;
             si.orig = static_cast<int>(body.size());
             si.regs = ptr_result ? 2 : 1;
-            if (instr.find("@aurora.f32_to_f16(") != std::string::npos ||
-                instr.find("@aurora.f32_to_f16_rtz(") != std::string::npos)
-                ++half_conv_calls;
+            si.pack_result = (op == "zext" || op == "shl" || op == "or");
+            si.out_conv = (op == "call" &&
+                           (instr.find("@aurora.f32_to_f16(") !=
+                                std::string::npos ||
+                            instr.find("@aurora.f32_to_f16_rtz(") !=
+                                std::string::npos));
+            si.store = (op == "store");
+            if (si.out_conv) ++half_conv_calls;
             for (const std::string& opname : ssa_operands(instr)) {
                 if (function_defs.count(opname)) si.operands.push_back(opname);
             }
@@ -4635,7 +4654,14 @@ std::string schedule_straight_line_function(
         std::map<std::string, int> weight;
         for (int i = 0; i < n; ++i) {
             if (!all[i].movable) unplaced_fixed.insert(i);
-            if (!all[i].lhs.empty()) weight[all[i].lhs] = all[i].regs;
+            if (!all[i].lhs.empty()) {
+                int w = all[i].regs;
+                // Output pack chains combine two i16 halves into one i32 word;
+                // weight their live results so the scheduler prefers closing
+                // the pack/store chain before accumulating more f32 outputs.
+                if (all[i].pack_result) w *= 2;
+                weight[all[i].lhs] = w;
+            }
         }
 
         // Backward pressure schedule.  A definition is eligible only after
@@ -4655,7 +4681,7 @@ std::string schedule_straight_line_function(
 
         while (static_cast<int>(order_back.size()) < n) {
             int best = -1;
-            int best_delta = 0;
+            int best_score = 0;
             int best_orig = -1;
             for (int i = 0; i < n; ++i) {
                 if (placed[static_cast<size_t>(i)]) continue;
@@ -4698,10 +4724,16 @@ std::string schedule_straight_line_function(
                     if (!live.count(opname)) added += cost_of(opname);
                 }
                 const int delta = added - freed;
-                if (best < 0 || delta < best_delta ||
-                    (delta == best_delta && si.orig > best_orig)) {
+                // Prefer closing output conversion/pack/store chains: an
+                // output f32->f16 call and a store get a small selection bonus
+                // while a pack-chain live result carries doubled weight above.
+                const int score = delta
+                    - (si.out_conv ? 1 : 0)
+                    - (si.store ? 2 : 0);
+                if (best < 0 || score < best_score ||
+                    (score == best_score && si.orig > best_orig)) {
                     best = i;
-                    best_delta = delta;
+                    best_score = score;
                     best_orig = si.orig;
                 }
             }
@@ -4783,6 +4815,184 @@ std::string schedule_straight_line_blocks(const std::string& ir) {
     return out;
 }
 
+// Fold i32->i16 truncation/extraction results whose only consumers are
+// @aurora.f16_to_f32 calls into direct low/high-subword half-conversion calls.
+// This lets the backend extract and convert a packed half word without an
+// intermediate i16 SSA value while keeping the packed word itself live.
+std::string fold_packed_half_extracts(const std::string& ir) {
+    std::istringstream is(ir);
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(is, line)) lines.push_back(line);
+
+    auto strip_code = [](const std::string& raw) {
+        std::string s = raw;
+        const size_t semi = s.find(';');
+        if (semi != std::string::npos) s = s.substr(0, semi);
+        return trim(s);
+    };
+    auto split_lhs = [&](const std::string& code, std::string* lhs,
+                         std::string* instr) -> bool {
+        const size_t eq = code.find(" = ");
+        if (eq == std::string::npos) {
+            *lhs = "";
+            *instr = code;
+            return false;
+        }
+        *lhs = trim(code.substr(0, eq));
+        *instr = trim(code.substr(eq + 3));
+        return !lhs->empty() && (*lhs)[0] == '%';
+    };
+    auto parse_trunc_i32_to_i16 = [&](const std::string& instr,
+                                      std::string* src) -> bool {
+        const std::vector<std::string> w = words(instr);
+        if (w.size() != 5 || w[0] != "trunc" || w[1] != "i32" ||
+            w[3] != "to" || w[4] != "i16")
+            return false;
+        if (w[2].empty() || w[2][0] != '%') return false;
+        *src = w[2];
+        return true;
+    };
+    auto parse_lshr16 = [&](const std::string& instr,
+                            std::string* src) -> bool {
+        const std::vector<std::string> w = words(instr);
+        size_t i = 0;
+        if (w.empty() || w[0] != "lshr") return false;
+        ++i;
+        if (i < w.size() && w[i] == "exact") ++i;
+        if (i + 2 >= w.size() || w[i] != "i32" || w[i + 2] != "16")
+            return false;
+        std::string operand = w[i + 1];
+        if (operand.empty() || operand[0] != '%') return false;
+        if (operand.back() != ',') return false;
+        operand.pop_back();
+        if (operand.empty()) return false;
+        *src = operand;
+        return true;
+    };
+    auto is_half_conv_call = [&](const std::string& instr,
+                                 const std::string& t) -> bool {
+        return instr ==
+               "call float @aurora.f16_to_f32(i16 " + t + ")";
+    };
+
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < lines.size()) {
+        if (strip_code(lines[i]).rfind("define ", 0) != 0) {
+            out.push_back(lines[i]);
+            ++i;
+            continue;
+        }
+        const std::string header = lines[i++];
+        std::vector<std::string> body;
+        std::string close;
+        while (i < lines.size()) {
+            const std::string t = strip_code(lines[i]);
+            if (t == "}") {
+                close = lines[i++];
+                break;
+            }
+            body.push_back(lines[i++]);
+        }
+        // Per-function SSA maps.
+        std::map<std::string, int> def_line;
+        std::map<std::string, std::string> def_instr;
+        std::vector<std::vector<std::string>> operands(body.size());
+        bool duplicate_def = false;
+        for (size_t j = 0; j < body.size(); ++j) {
+            const std::string code = strip_code(body[j]);
+            if (code.empty()) continue;
+            std::string lhs, instr;
+            if (split_lhs(code, &lhs, &instr)) {
+                if (def_line.count(lhs)) duplicate_def = true;
+                def_line[lhs] = static_cast<int>(j);
+                def_instr[lhs] = instr;
+            }
+            operands[j] = ssa_operands(instr);
+        }
+        std::map<std::string, std::vector<int>> uses;
+        for (size_t j = 0; j < body.size(); ++j) {
+            for (const std::string& op : operands[j])
+                if (def_line.count(op)) uses[op].push_back(static_cast<int>(j));
+        }
+
+        struct Fold {
+            std::string word;
+            int shift;
+        };
+        std::map<std::string, Fold> folds;
+        std::set<int> remove_lines;
+        if (!duplicate_def) {
+            for (const auto& kv : def_line) {
+                const std::string& t = kv.first;
+                const int j = kv.second;
+                std::string src;
+                if (!parse_trunc_i32_to_i16(def_instr[t], &src)) continue;
+                auto uit = uses.find(t);
+                if (uit == uses.end() || uit->second.empty()) continue;
+                bool all_calls = true;
+                for (int uj : uit->second) {
+                    const std::string ucode = strip_code(body[uj]);
+                    std::string ulhs, uinstr;
+                    if (!split_lhs(ucode, &ulhs, &uinstr) ||
+                        !is_half_conv_call(uinstr, t)) {
+                        all_calls = false;
+                        break;
+                    }
+                }
+                if (!all_calls) continue;
+                std::string word = src;
+                int shift = 0;
+                auto sit = def_line.find(src);
+                if (sit == def_line.end()) continue;
+                std::string lsrc;
+                if (parse_lshr16(def_instr[src], &lsrc)) {
+                    auto huit = uses.find(src);
+                    if (huit != uses.end() && huit->second.size() == 1 &&
+                        huit->second[0] == j) {
+                        word = lsrc;
+                        shift = 16;
+                        remove_lines.insert(sit->second);
+                    }
+                }
+                folds[t] = Fold{word, shift};
+                remove_lines.insert(j);
+            }
+        }
+
+        std::vector<std::string> new_body = body;
+        if (!folds.empty()) {
+            for (size_t j = 0; j < new_body.size(); ++j) {
+                if (remove_lines.count(static_cast<int>(j))) continue;
+                std::string raw = new_body[j];
+                for (const auto& kv : folds) {
+                    const std::string& t = kv.first;
+                    const Fold& f = kv.second;
+                    const std::string old_lo =
+                        "call float @aurora.f16_to_f32(i16 " + t + ")";
+                    const std::string new_lo =
+                        std::string("call float @aurora.") +
+                        (f.shift == 16 ? "f16_to_f32_hi" : "f16_to_f32_lo") +
+                        "(i32 " + f.word + ")";
+                    const size_t pos = raw.find(old_lo);
+                    if (pos != std::string::npos)
+                        raw.replace(pos, old_lo.size(), new_lo);
+                }
+                new_body[j] = raw;
+            }
+        }
+        out.push_back(header);
+        for (size_t j = 0; j < new_body.size(); ++j)
+            if (!remove_lines.count(static_cast<int>(j)))
+                out.push_back(new_body[j]);
+        if (!close.empty()) out.push_back(close);
+    }
+    std::ostringstream os;
+    for (const std::string& l : out) os << l << "\n";
+    return os.str();
+}
+
 }  // namespace
 
 bool Backend::run(const std::string& ir, std::vector<uint64_t>* code,
@@ -4845,8 +5055,10 @@ bool Backend::run(const std::string& ir, std::vector<uint64_t>* code,
         }
     }
     joined = reorder_terminal_blocks(joined);
-    if (value_limit_ == kNormalValueEnd)
+    if (value_limit_ == kNormalValueEnd) {
+        joined = fold_packed_half_extracts(joined);
         joined = schedule_straight_line_blocks(joined);
+    }
     if (!analyze_cfg(joined)) return false;
     if (!analyze_uses(joined)) return false;
     if (!parse_and_lower(joined)) return false;

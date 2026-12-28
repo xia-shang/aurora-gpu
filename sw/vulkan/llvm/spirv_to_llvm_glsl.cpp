@@ -158,11 +158,39 @@ namespace spirv_detail {
             }
             return true;
         };
+        const bool lazy_half_mm =
+            half_result && ins.op == OpMatrixTimesMatrix;
+        auto validate_half_operand = [&](const Emitted& v) -> bool {
+            if (v.is_matrix() || v.is_vector()) {
+                if (v.comps.empty()) return false;
+                for (const Emitted& c : v.comps)
+                    if (c.ty != "i16" && c.ty != "float") return false;
+                return true;
+            }
+            return v.ty == "i16" || v.ty == "float";
+        };
         if (half_result) {
-            if (!to_f32_value(a) || !to_f32_value(b))
+            if (lazy_half_mm) {
+                if (!validate_half_operand(a) ||
+                    !validate_half_operand(b))
+                    return fail(error, "matrix op half operand type mismatch");
+            } else if (!to_f32_value(a) || !to_f32_value(b)) {
                 return fail(error, "matrix op half operand type mismatch");
+            }
         }
         auto mul_f32 = [&](const Emitted& x, const Emitted& y) -> std::string {
+            // Half matrix*matrix converts operands at each dot term so the
+            // scalarized operand matrices do not all need widened f32 SSA
+            // values live simultaneously; other ops keep the eager widening
+            // above (their shapes have enough headroom and benefit from one
+            // conversion per component).
+            if (lazy_half_mm) {
+                const std::string xs =
+                    x.ty == "i16" ? f16_to_f32_value(x.text) : x.text;
+                const std::string ys =
+                    y.ty == "i16" ? f16_to_f32_value(y.text) : y.text;
+                return tmp_expr("fmul float " + xs + ", " + ys);
+            }
             return fmul(x, y);
         };
         auto store_comp = [&](const std::string& f32_expr, Emitted* ce) {

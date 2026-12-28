@@ -191,7 +191,8 @@ private:
     // ops.  Live temporaries use R24..R29; R30 may hold an immediate operand
     // and R31 is only clobbered inside materialize_int().  `rd` is an
     // allocated value register (R1..R23); `arg` is the i16/float operand Val.
-    bool lower_f16_to_f32_alu(int rd, const Val& arg);
+    bool lower_f16_to_f32_alu(int rd, const Val& arg,
+                              int subword_shift = 0);
     bool lower_f32_to_f16_alu(int rd, const Val& arg, bool round_to_zero);
     bool lower_gep(const std::string& lhs, const std::string& rest);
     bool lower_load(const std::string& lhs, const std::string& rest);

@@ -512,28 +512,31 @@ keeps uniformity/divergence analysis unchanged and runs on both backends, but
 the AISA liveness allocator has a hard R1–R23 budget and there is no spill.
 The peak live set therefore bounds the matrix shapes a shader may hold at
 once: `mat4 * vec4` (16 + 4 elements), `vec4 * mat4`, `mat3 * mat3`
-(9 + 9), `transpose(mat4)` and `matrix * scalar` fit; a live `mat4 * mat4`
-(32 elements plus the result) does not and is rejected by the register
-allocator rather than silently spilled.  Write each result to memory before
-computing the next one when a shader needs several large matrices.  Function
-local matrices/vectors are promoted by `sroa`+`mem2reg`; helper pointer
-parameters are passed through temporary contiguous allocas that the same
-passes remove.  The backend keeps this budget as tight as it can without
-spilling: constant-offset GEP SSA values alias their base pointer pair through
-reference counts, i32->i64 extensions used only as GEP indices stay a single
-low-word register, scalar select/binary/trunc dying operands and merge-phi
-destinations coalesce under pressure, loop/cross-loop pinned values stay live
-until the owning loop exits, helper shader blocks use a short-window
-pure-expression cache, half conversions run as exact backend integer-ALU
-sequences in R24–R29 scratch (no post-opt SSA expansion and no F2F word), a
-conservative straight-line block scheduler reorders only pure non-trapping
-half-heavy ops while preserving all fixed memory/side-effect order, and half
-matrix operations convert/wrap components in a bounded shape-aware order.  The
-remaining 7 rejects in the 1,279-case compute probe are structurally over-
-budget float16 matrix×matrix operations (`3x4_3x3`, `3x4_4x3`, `4x3_3x4`,
-`4x3_4x4`, `4x4_2x4`, `4x4_3x4`, `4x4_4x4`) whose 21–32 scalarised half inputs
-plus outputs cannot fit in 23 GPRs without a packed-half representation; they
-reject loudly and are tracked as a bounded compiler gap.
+(9 + 9), `transpose(mat4)` and `matrix * scalar` fit.  Half-precision
+`matrix * matrix` at `mat4 * mat4` (32 scalarised half inputs) also fits now
+by converting operands lazily per dot-product use and folding packed-word
+extraction directly into low/high `f16_to_f32` calls.  A full fp32
+`mat4 * mat4` with all 32 widened elements live still exceeds the scalar
+budget and is rejected by the register allocator rather than silently
+spilled.  Write each result to memory before computing the next one when a
+shader needs several large fp32 matrices.  Function local matrices/vectors
+are promoted by `sroa`+`mem2reg`; helper pointer parameters are passed through
+temporary contiguous allocas that the same passes remove.  The backend keeps
+this budget as tight as it can without spilling: constant-offset GEP SSA
+values alias their base pointer pair through reference counts, i32->i64
+extensions used only as GEP indices stay a single low-word register, scalar
+select/binary/trunc dying operands and merge-phi destinations coalesce under
+pressure, loop/cross-loop pinned values stay live until the owning loop exits,
+helper shader blocks use a short-window pure-expression cache, half
+conversions run as exact backend integer-ALU sequences in R24–R29 scratch (no
+post-opt SSA expansion and no F2F word), a conservative straight-line block
+scheduler reorders only pure non-trapping half-heavy ops while preserving all
+fixed memory/side-effect order, and half matrix operations use lazy per-use
+conversion, interleaved dot products, shape-aware loop order and packed
+subword extraction folding.  The 1,279-case compute probe has zero supported-
+case failures after these reductions; the 113 NotSupported cases are Float64
+or unadvertised optional extension/format gates.  The 23-GPR limit remains a
+hard compile-time bound for larger scalar live sets with no silent spill.
 
 Helper-function calls disappear before the AISA backend.  The front end emits
 real LLVM calls (so the SPIR-V control flow, including helper loops and
