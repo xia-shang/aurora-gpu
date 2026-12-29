@@ -537,10 +537,14 @@ next load, and half matrix operations use lazy per-use conversion, interleaved
 dot products, shape-aware loop order and packed subword extraction folding.
 Adjacent 16-bit storage vector/matrix elements that are 4-byte aligned are
 emitted as packed 32-bit stores when robust buffer guards are not active (the
-guarded path keeps per-element scalar stores).  The 1,279-case compute probe
-and 2,431-case graphics 16-bit-storage probe now have zero supported-case
-failures after these reductions (1,166 Pass / 113 NotSupported and 706 Pass /
-1,725 NotSupported respectively); the NotSupported cases are Float64 or
+guarded path keeps per-element scalar stores).  In straight-line high-pressure
+blocks, an insertelement chain that feeds an aligned `<4 x float>`/`<4 x i32>`
+store from a plain descriptor-backed pointer is folded into four scalar
+stores, avoiding an extra aligned four-register window while low-pressure
+vector stores keep `STG.128`.  The 1,279-case compute probe and 2,431-case
+graphics 16-bit-storage probe now have zero supported-case failures after
+these reductions (1,166 Pass / 113 NotSupported and 706 Pass / 1,725
+NotSupported respectively); the NotSupported cases are Float64 or
 unadvertised optional extension/format gates.  The 23-GPR limit remains a
 hard compile-time bound for larger scalar live sets with no silent spill.
 

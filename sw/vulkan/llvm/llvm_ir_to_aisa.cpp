@@ -5023,6 +5023,321 @@ std::string fold_packed_half_extracts(const std::string& ir) {
     return os.str();
 }
 
+// Straight-line high-pressure blocks built from many fixed call results can
+// exhaust the aligned four-register windows required by 128-bit vector
+// stores.  When an insertelement chain constructed solely for a <4 x T> store
+// lives in such a block, fold the chain into four scalar stores so the four
+// component registers are consumed directly without an extra aligned window.
+// Low-pressure vector stores are left untouched to retain STG.128.
+std::string scalarize_pressure_vector_stores(const std::string& ir) {
+    std::istringstream is(ir);
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(is, line)) lines.push_back(line);
+
+    auto strip_code = [](const std::string& raw) {
+        std::string s = raw;
+        const size_t semi = s.find(';');
+        if (semi != std::string::npos) s = s.substr(0, semi);
+        return trim(s);
+    };
+    auto starts_with = [](const std::string& s, const std::string& p) {
+        return s.rfind(p, 0) == 0;
+    };
+
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < lines.size()) {
+        if (!starts_with(strip_code(lines[i]), "define ")) {
+            out.push_back(lines[i++]);
+            continue;
+        }
+        const std::string header = lines[i++];
+        std::vector<std::string> body;
+        std::string close;
+        while (i < lines.size()) {
+            if (strip_code(lines[i]) == "}") {
+                close = lines[i++];
+                break;
+            }
+            body.push_back(lines[i++]);
+        }
+
+        int labels = 0;
+        bool duplicate_def = false;
+        std::map<std::string, int> def_line;
+        std::map<std::string, std::string> def_instr;
+        std::map<std::string, int> def_weight;
+        std::map<std::string, std::vector<int>> uses;
+        std::vector<std::string> code(body.size());
+        for (size_t j = 0; j < body.size(); ++j) {
+            code[j] = strip_code(body[j]);
+            if (code[j].empty()) continue;
+            if (code[j].back() == ':' &&
+                code[j].find('=') == std::string::npos) {
+                ++labels;
+                continue;
+            }
+            std::string lhs, instr = code[j];
+            const size_t eq = code[j].find(" = ");
+            if (eq != std::string::npos) {
+                lhs = trim(code[j].substr(0, eq));
+                instr = trim(code[j].substr(eq + 3));
+                if (lhs.empty() || lhs[0] != '%' || def_line.count(lhs))
+                    duplicate_def = true;
+                else {
+                    int weight = 1;
+                    if (starts_with(instr, "insertelement <4 x") ||
+                        starts_with(instr, "load <4 x"))
+                        weight = 4;
+                    else if (starts_with(instr, "call ptr ") ||
+                             starts_with(instr, "getelementptr ") ||
+                             starts_with(instr, "inttoptr ") ||
+                             starts_with(instr, "ptrtoint "))
+                        weight = 2;
+                    else if (instr.find(" to i64") != std::string::npos ||
+                             starts_with(instr, "load i64") ||
+                             starts_with(instr, "load double"))
+                        weight = 2;
+                    def_line[lhs] = static_cast<int>(j);
+                    def_instr[lhs] = instr;
+                    def_weight[lhs] = weight;
+                }
+            }
+            for (const std::string& op : ssa_operands(instr))
+                uses[op].push_back(static_cast<int>(j));
+        }
+        if (labels != 1 || duplicate_def) {
+            out.push_back(header);
+            for (const std::string& b : body) out.push_back(b);
+            if (!close.empty()) out.push_back(close);
+            continue;
+        }
+
+        std::map<std::string, int> last_use;
+        for (const auto& kv : uses)
+            if (!kv.second.empty())
+                last_use[kv.first] = *std::max_element(kv.second.begin(),
+                                                       kv.second.end());
+
+        struct VecStore {
+            int line = 0;
+            std::string elem_ty;
+            std::string ptr;
+            std::string elems[4];
+            std::vector<int> chain;
+            int pressure = 0;
+        };
+        std::vector<VecStore> stores;
+        for (size_t j = 0; j < body.size(); ++j) {
+            const std::string& c = code[j];
+            const bool is_float = starts_with(c, "store <4 x float>");
+            const bool is_i32 = starts_with(c, "store <4 x i32>");
+            if ((!is_float && !is_i32) ||
+                c.find("volatile") != std::string::npos ||
+                c.find("align 16") == std::string::npos)
+                continue;
+            const std::string vty = is_float ? "<4 x float>" : "<4 x i32>";
+            const std::string elem_ty = is_float ? "float" : "i32";
+            const std::vector<std::string> parts =
+                split_top(c.substr(6), ',');
+            if (parts.size() < 2) continue;
+            const std::string vpart = trim(parts[0]);
+            const size_t sp = vpart.rfind(' ');
+            if (sp == std::string::npos ||
+                trim(vpart.substr(0, sp)) != vty)
+                continue;
+            std::string cur = trim(vpart.substr(sp + 1));
+            if (cur.empty() || cur[0] != '%') continue;
+            const std::string pfield = trim(parts[1]);
+            if (!starts_with(pfield, "ptr ")) continue;
+            const std::string pv = trim(pfield.substr(4));
+            if (pv.empty() || pv[0] != '%') continue;
+            // Only scalarize plain descriptor-backed global stores.  Robust
+            // null-store selects, PhysicalStorageBuffer inttoptr addresses and
+            // other guarded pointer forms must keep their 128-bit access.
+            bool plain_global = false;
+            std::string pp = pv;
+            for (int depth = 0; depth < 8; ++depth) {
+                auto pit = def_line.find(pp);
+                if (pit == def_line.end()) break;
+                const std::string& pins = def_instr[pp];
+                if (starts_with(pins, "call ptr @aurora.buffer(") ||
+                    starts_with(pins, "call ptr @aurora.uniform_buffer(")) {
+                    plain_global = true;
+                    break;
+                }
+                if (!starts_with(pins, "getelementptr ")) break;
+                const size_t ppos = pins.find(" ptr ");
+                if (ppos == std::string::npos) break;
+                std::string base = trim(pins.substr(ppos + 5));
+                const size_t comma = base.find(',');
+                if (comma != std::string::npos)
+                    base = trim(base.substr(0, comma));
+                else {
+                    const size_t sp2 = base.find(' ');
+                    if (sp2 != std::string::npos)
+                        base = trim(base.substr(0, sp2));
+                }
+                if (base.empty() || base[0] != '%') break;
+                pp = base;
+            }
+            if (!plain_global) continue;
+
+            VecStore st;
+            st.line = static_cast<int>(j);
+            st.elem_ty = elem_ty;
+            st.ptr = pv;
+            int seen_mask = 0;
+            bool ok = true;
+            bool got_base = false;
+            for (int depth = 0; depth < 7 && ok; ++depth) {
+                auto dit = def_line.find(cur);
+                if (dit == def_line.end()) {
+                    ok = false;
+                    break;
+                }
+                const int dl = dit->second;
+                if (dl >= st.line) {
+                    ok = false;
+                    break;
+                }
+                const std::string ins = def_instr[cur];
+                const std::string prefix = "insertelement " + vty + " ";
+                if (!starts_with(ins, prefix)) {
+                    ok = false;
+                    break;
+                }
+                const std::vector<std::string> ip =
+                    split_top(ins.substr(prefix.size()), ',');
+                if (ip.size() != 3) {
+                    ok = false;
+                    break;
+                }
+                const std::string src = trim(ip[0]);
+                const std::string epart = trim(ip[1]);
+                const std::string ipart = trim(ip[2]);
+                const size_t esp = epart.rfind(' ');
+                const size_t isp = ipart.rfind(' ');
+                if (esp == std::string::npos ||
+                    isp == std::string::npos) {
+                    ok = false;
+                    break;
+                }
+                const std::string ev = trim(epart.substr(esp + 1));
+                const std::string ity = trim(ipart.substr(0, isp));
+                const std::string ival = trim(ipart.substr(isp + 1));
+                if (ev.empty() || ev[0] != '%' || ity != "i64" ||
+                    trim(epart.substr(0, esp)) != elem_ty) {
+                    ok = false;
+                    break;
+                }
+                int idx = -1;
+                try {
+                    size_t pos = 0;
+                    idx = std::stoi(ival, &pos);
+                    if (pos != ival.size()) idx = -1;
+                } catch (...) {
+                    idx = -1;
+                }
+                if (idx < 0 || idx > 3 || (seen_mask & (1 << idx))) {
+                    ok = false;
+                    break;
+                }
+                seen_mask |= 1 << idx;
+                st.elems[idx] = ev;
+                st.chain.push_back(dl);
+                if (src == "poison" || src == "undef" ||
+                    src == "zeroinitializer") {
+                    got_base = true;
+                    break;
+                }
+                if (src.empty() || src[0] != '%') {
+                    ok = false;
+                    break;
+                }
+                cur = src;
+            }
+            if (!ok || !got_base || seen_mask != 0xF) continue;
+            bool single_use = true;
+            for (int dl : st.chain) {
+                const std::string* name = nullptr;
+                for (const auto& kv : def_line)
+                    if (kv.second == dl) {
+                        name = &kv.first;
+                        break;
+                    }
+                if (!name) {
+                    single_use = false;
+                    break;
+                }
+                auto uit = uses.find(*name);
+                if (uit == uses.end() || uit->second.size() != 1) {
+                    single_use = false;
+                    break;
+                }
+            }
+            if (!single_use) continue;
+            int pressure = 0;
+            for (const auto& kv : def_line) {
+                auto lu = last_use.find(kv.first);
+                if (lu == last_use.end()) continue;
+                if (kv.second < st.line && lu->second >= st.line)
+                    pressure += def_weight[kv.first];
+            }
+            st.pressure = pressure;
+            stores.push_back(st);
+        }
+        int max_pressure = 0;
+        for (const VecStore& st : stores)
+            max_pressure = std::max(max_pressure, st.pressure);
+        if (max_pressure < 12) {
+            out.push_back(header);
+            for (const std::string& b : body) out.push_back(b);
+            if (!close.empty()) out.push_back(close);
+            continue;
+        }
+
+        std::set<int> removed;
+        std::map<int, std::vector<std::string>> repl;
+        int serial = 0;
+        for (const VecStore& st : stores) {
+            for (int dl : st.chain) removed.insert(dl);
+            std::vector<std::string> nl;
+            std::string ptr[4];
+            ptr[0] = st.ptr;
+            for (int k = 1; k < 4; ++k) {
+                std::string name;
+                do {
+                    name = "%__aurora_sv" + std::to_string(serial++) + "_g" +
+                           std::to_string(k);
+                } while (def_line.count(name));
+                nl.push_back("  " + name + " = getelementptr i8, ptr " +
+                             st.ptr + ", i64 " + std::to_string(4 * k));
+                ptr[k] = name;
+            }
+            for (int k = 0; k < 4; ++k)
+                nl.push_back("  store " + st.elem_ty + " " + st.elems[k] +
+                             ", ptr " + ptr[k] + ", align 4");
+            repl[st.line] = nl;
+        }
+        out.push_back(header);
+        for (size_t j = 0; j < body.size(); ++j) {
+            if (removed.count(static_cast<int>(j))) continue;
+            auto rit = repl.find(static_cast<int>(j));
+            if (rit != repl.end()) {
+                for (const std::string& l : rit->second) out.push_back(l);
+            } else {
+                out.push_back(body[j]);
+            }
+        }
+        if (!close.empty()) out.push_back(close);
+    }
+    std::ostringstream os;
+    for (const std::string& l : out) os << l << "\n";
+    return os.str();
+}
+
 }  // namespace
 
 bool Backend::run(const std::string& ir, std::vector<uint64_t>* code,
@@ -5088,6 +5403,7 @@ bool Backend::run(const std::string& ir, std::vector<uint64_t>* code,
     if (value_limit_ == kNormalValueEnd) {
         joined = fold_packed_half_extracts(joined);
         joined = schedule_straight_line_blocks(joined);
+        joined = scalarize_pressure_vector_stores(joined);
     }
     if (!analyze_cfg(joined)) return false;
     if (!analyze_uses(joined)) return false;

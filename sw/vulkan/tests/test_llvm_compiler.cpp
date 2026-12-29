@@ -2466,6 +2466,51 @@ void test_half_matrix_pack_pressure() {
     CHECK(be.ok, ("half matrix pack pressure: " + be.error).c_str());
 }
 
+void test_pressure_vector_store_scalarize() {
+    // A straight-line block with sixteen live scalar call results and four
+    // insertelement-built <4 x i32> stores exceeds the aligned four-register
+    // window pressure point.  The backend must fold the chains into scalar
+    // stores instead of rejecting the vector window.
+    std::string ir = "define void @main() {\nentry:\n";
+    for (int k = 0; k < 16; ++k)
+        ir += "  %s" + std::to_string(k) +
+              " = call i32 @aurora.global_id_x()\n";
+    ir += "  %out = call ptr @aurora.buffer(i32 0)\n";
+    for (int g = 0; g < 4; ++g) {
+        if (g != 0)
+            ir += "  %op" + std::to_string(g) +
+                  " = getelementptr i8, ptr %out, i64 " +
+                  std::to_string(16 * g) + "\n";
+        const std::string ptr = g == 0 ? "%out" : "%op" + std::to_string(g);
+        for (int c = 0; c < 4; ++c) {
+            const int e = g * 4 + c;
+            const std::string src = c == 0 ? "poison" : "%v" +
+                                                  std::to_string(e - 1);
+            ir += "  %v" + std::to_string(e) +
+                  " = insertelement <4 x i32> " + src + ", i32 %s" +
+                  std::to_string(e) + ", i64 " + std::to_string(c) + "\n";
+        }
+        ir += "  store <4 x i32> %v" + std::to_string(g * 4 + 3) + ", ptr " +
+              ptr + ", align 16\n";
+    }
+    ir += "  ret void\n}\n";
+    aurora::llvm_backend::BackendResult be =
+        aurora::llvm_backend::llvm_ir_to_aisa(ir, {}, {}, 0);
+    CHECK(be.ok, ("pressure vector store scalarize: " + be.error).c_str());
+    if (!be.ok) return;
+    uint32_t stg128 = 0, stg32 = 0;
+    for (uint64_t word : be.code) {
+        const aurora::aisa::Instr in = aurora::aisa::Instr::decode(word);
+        if (in.cls != aurora::aisa::CLS_MEM) continue;
+        if (in.op_base() == aurora::aisa::mem::STG) {
+            if (in.typ == aurora::aisa::TYP_128) ++stg128;
+            if (in.typ == aurora::aisa::TYP_U32) ++stg32;
+        }
+    }
+    CHECK(stg128 == 0, "pressure block scalarizes vector stores");
+    CHECK(stg32 == 16, "pressure block emits 16 scalar STG.U32 stores");
+}
+
 void test_diagnostics() {
     std::vector<uint8_t> garbage(64, 0xAB);
     aurora::LlvmCompileResult bad =
@@ -10710,6 +10755,7 @@ int main() {
     test_image_queries_and_log2();
     test_fragment_outputs();
     test_half_matrix_pack_pressure();
+    test_pressure_vector_store_scalarize();
     if (g_failures) {
         std::fprintf(stderr, "test_llvm_compiler: %d failure(s)\n", g_failures);
         return 1;
