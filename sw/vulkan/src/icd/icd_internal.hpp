@@ -2122,9 +2122,9 @@ bool validate_derivative_base(VkDevice_T* d, PipelineKind kind,
                               const VkPipeline* created, uint32_t index,
                               const char* api, VkResult* error);
 
-bool collect_specialization_constants(const VkSpecializationInfo* si,
-                                     const char* api,
-                                     std::map<uint32_t, uint32_t>* out);
+bool collect_specialization_constants(
+    const VkSpecializationInfo* si, const char* api,
+    std::map<uint32_t, aurora::SpecConstantOverride>* out);
 
 VkResult validate_pipeline_cache(VkDevice_T* d, VkPipelineCache cache,
                                  const char* api);

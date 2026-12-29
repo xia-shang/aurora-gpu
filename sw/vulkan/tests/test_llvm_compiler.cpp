@@ -8227,6 +8227,79 @@ std::vector<uint8_t> spec_workgroup_size_spirv() {
     return bytes;
 }
 
+std::vector<uint8_t> spec_const16_spirv() {
+    // Scalar 16-bit specialization constants and OpSpecConstantOp
+    // FConvert/UConvert folding: writes five u32 outputs (SpecId overrides
+    // 0..3 -> 0xBEEF, 0x40000000, 0xABCD, 0xBEEF, 0x40000000).
+    std::vector<uint32_t> w;
+    auto ins = [&](uint16_t op, std::initializer_list<uint32_t> args) {
+        w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+        w.insert(w.end(), args.begin(), args.end());
+    };
+    w = {0x07230203u, 0x00010300u, 0u, 90u, 0u};
+    ins(17, {1});                        // OpCapability Shader
+    ins(17, {9});                        // OpCapability Float16
+    ins(17, {22});                       // OpCapability Int16
+    ins(14, {0, 1});                     // OpMemoryModel Logical GLSL450
+    ins(15, {5, 50, 0x6e69616du});       // OpEntryPoint GLCompute %main
+    ins(16, {50, 17, 1, 1, 1});          // LocalSize 1 1 1
+    ins(71, {30, 1, 0});                 // SpecId 0
+    ins(71, {31, 1, 1});                 // SpecId 1
+    ins(71, {32, 1, 2});                 // SpecId 2
+    ins(71, {33, 1, 3});                 // SpecId 3
+    ins(71, {4, 6, 4});                  // ArrayStride 4
+    ins(72, {5, 0, 35, 0});              // Member 0 Offset 0
+    ins(71, {45, 34, 0});                // DescriptorSet 0
+    ins(71, {45, 33, 0});                // Binding 0
+    ins(19, {1});                        // OpTypeVoid
+    ins(33, {2, 1});                     // OpTypeFunction
+    ins(21, {3, 32, 0});                 // uint32
+    ins(29, {4, 3});                     // runtime array uint32
+    ins(30, {5, 4});                     // block { uint32[] }
+    ins(32, {6, 12, 5});                 // ptr StorageBuffer block
+    ins(32, {7, 12, 3});                 // ptr StorageBuffer uint32
+    ins(21, {8, 16, 0});                 // uint16
+    ins(22, {10, 32});                   // float32
+    ins(22, {11, 16});                   // float16
+    ins(43, {3, 20, 0});                 // uint 0
+    ins(43, {3, 21, 1});                 // uint 1
+    ins(43, {3, 22, 2});                 // uint 2
+    ins(43, {3, 23, 3});                 // uint 3
+    ins(43, {3, 24, 4});                 // uint 4
+    ins(50, {10, 30, 0x3FC00000u});      // OpSpecConstant f32 1.5
+    ins(50, {8, 31, 0x1234u});           // OpSpecConstant u16
+    ins(50, {3, 32, 0x0000ABCDu});       // OpSpecConstant u32
+    ins(50, {11, 33, 0x3E00u});          // OpSpecConstant f16 1.5
+    ins(52, {11, 40, 115, 30});          // FConvert f32->f16
+    ins(52, {10, 41, 115, 40});          // FConvert f16->f32
+    ins(52, {8, 42, 113, 32});           // UConvert u32->u16
+    ins(52, {3, 43, 113, 31});           // UConvert u16->u32
+    ins(52, {10, 44, 115, 33});          // FConvert f16->f32
+    ins(59, {6, 45, 12});                // OpVariable out StorageBuffer
+    ins(54, {1, 50, 0, 2});              // OpFunction void main
+    ins(248, {60});                      // OpLabel
+    ins(113, {3, 61, 31});               // u16 -> u32
+    ins(124, {3, 62, 41});               // bitcast f32 -> u32
+    ins(113, {3, 63, 42});               // u16 -> u32
+    ins(113, {3, 64, 43});               // u32 identity
+    ins(124, {3, 65, 44});               // bitcast f32 -> u32
+    ins(65, {7, 80, 45, 20, 20});        // &out[0]
+    ins(62, {80, 61});                   // store
+    ins(65, {7, 81, 45, 20, 21});        // &out[1]
+    ins(62, {81, 62});
+    ins(65, {7, 82, 45, 20, 22});        // &out[2]
+    ins(62, {82, 63});
+    ins(65, {7, 83, 45, 20, 23});        // &out[3]
+    ins(62, {83, 64});
+    ins(65, {7, 84, 45, 20, 24});        // &out[4]
+    ins(62, {84, 65});
+    ins(253, {});                        // OpReturn
+    ins(56, {});                         // OpFunctionEnd
+    std::vector<uint8_t> bytes(w.size() * 4);
+    std::memcpy(bytes.data(), w.data(), bytes.size());
+    return bytes;
+}
+
 void test_compute_pipeline_breadth() {
     // Shared atomic with LLVM-opt-inferred `ptr nonnull` argument.
     {
@@ -8328,6 +8401,43 @@ void test_compute_pipeline_breadth() {
                       lr.result.local_size[2] == 1,
                   "BuiltIn WorkgroupSize specialization override applied");
         }
+    }
+
+    // 16-bit specialization constants and FConvert/UConvert SpecConstantOp
+    // re-folding after typed override application.
+    {
+        const std::vector<uint8_t> blob = spec_const16_spirv();
+        aurora::CompileOptions o;
+        o.spec_constant_overrides[0] = {0x40000000ull, 4u};  // 2.0f
+        o.spec_constant_overrides[1] = {0xBEEFull, 2u};
+        o.spec_constant_overrides[2] = {0x1234ABCDull, 4u};
+        o.spec_constant_overrides[3] = {0x4000ull, 2u};      // half 2.0
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), o);
+        CHECK(lr.result.ok, ("spec16 override: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            std::vector<uint8_t> in(20, 0), out;
+            uint64_t insns = 0;
+            CHECK(run_buffer_kernel(lr.result, in, &out, &insns, 1),
+                  "spec16 override dispatch");
+            const uint32_t want[5] = {0xBEEFu, 0x40000000u, 0xABCDu,
+                                      0xBEEFu, 0x40000000u};
+            for (int k = 0; k < 5 && out.size() >= 20; ++k) {
+                uint32_t got = 0;
+                std::memcpy(&got, out.data() + 4 * k, 4);
+                CHECK(got == want[k],
+                      ("spec16 output " + std::to_string(k) +
+                       " mismatch: " + std::to_string(got) + " vs " +
+                       std::to_string(want[k])).c_str());
+            }
+        }
+        aurora::CompileOptions bad;
+        bad.spec_constant_overrides[1] = {0xBEEFull, 4u};
+        aurora::LlvmCompileResult br =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), bad);
+        CHECK(!br.result.ok &&
+                  br.result.error.find("requires 2 bytes") != std::string::npos,
+              "16-bit specialization constant mismatched size rejected");
     }
 
     // Long-lived boolean SSA values live in GPRs, so eight comparisons can be

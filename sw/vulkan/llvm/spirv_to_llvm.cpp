@@ -969,6 +969,52 @@ namespace spirv_detail {
         return true;
     }
 
+    namespace {
+    uint32_t spec_f32_to_f16_bits(uint32_t x) {
+        const uint32_t sign = (x >> 16) & 0x8000u;
+        const uint32_t exp = (x >> 23) & 0xFFu;
+        uint32_t mant = x & 0x7FFFFFu;
+        if (exp == 0xFFu)
+            return sign | 0x7C00u | (mant ? 0x200u : 0u);
+        const int32_t e = static_cast<int32_t>(exp) - 127 + 15;
+        if (e >= 31) return sign | 0x7C00u;
+        if (e <= 0) {
+            if (e < -10) return sign;
+            mant |= 0x800000u;
+            const uint32_t shift = static_cast<uint32_t>(14 - e);
+            uint32_t half = mant >> shift;
+            const uint32_t rem = mant & ((1u << shift) - 1u);
+            const uint32_t halfway = 1u << (shift - 1);
+            if (rem > halfway || (rem == halfway && (half & 1u))) ++half;
+            return sign | half;
+        }
+        uint32_t half = (static_cast<uint32_t>(e) << 10) | (mant >> 13);
+        const uint32_t rem = mant & 0x1FFFu;
+        if (rem > 0x1000u || (rem == 0x1000u && (half & 1u))) ++half;
+        return sign | half;
+    }
+    uint32_t spec_f16_to_f32_bits(uint32_t h16) {
+        const uint32_t h = h16 & 0xFFFFu;
+        const uint32_t sign = (h & 0x8000u) << 16;
+        uint32_t exp = (h >> 10) & 0x1Fu;
+        uint32_t mant = h & 0x3FFu;
+        if (exp == 0) {
+            if (mant == 0) return sign;
+            int e = -14;
+            while (!(mant & 0x400u)) {
+                mant <<= 1;
+                --e;
+            }
+            mant &= 0x3FFu;
+            return sign | (static_cast<uint32_t>(e + 127) << 23) |
+                   (mant << 13);
+        }
+        if (exp == 31)
+            return sign | 0x7F800000u | (mant << 13);
+        return sign | ((exp - 15 + 127) << 23) | (mant << 13);
+    }
+    }  // namespace
+
     bool Frontend::handle_spec_constant_op(const std::vector<uint32_t>& a,
                                  std::string* error) {
         if (a.size() < 4)
@@ -982,12 +1028,23 @@ namespace spirv_detail {
                         "OpSpecConstantOp result type is unknown (id " +
                             std::to_string(result_type) + ")");
         const bool result_bool = rt->kind == Type::Bool;
-        const bool result_int = rt->kind == Type::Int &&
-                                (rt->width == 32 || rt->width == 64);
-        if (!result_bool && !result_int)
+        const bool result_int =
+            rt->kind == Type::Int &&
+            (rt->width == 8 || rt->width == 16 || rt->width == 32 ||
+             rt->width == 64);
+        const bool result_float =
+            rt->kind == Type::Float &&
+            (rt->width == 16 || rt->width == 32);
+        if (!result_bool && !result_int && !result_float)
             return fail(error,
-                        "OpSpecConstantOp supports scalar 32/64-bit integer "
-                        "and boolean result types only");
+                        "OpSpecConstantOp supports scalar 8/16/32/64-bit "
+                        "integer, 16/32-bit float and boolean result types "
+                        "only");
+        auto mask_for = [](uint32_t bits) -> uint64_t {
+            if (bits == 0) return 0;
+            if (bits >= 64) return ~uint64_t(0);
+            return (uint64_t(1) << bits) - 1;
+        };
         auto const_scalar = [&](uint32_t id, uint64_t* value,
                                 const Type** ty_out) -> bool {
             auto cit = constants_.find(id);
@@ -1001,13 +1058,18 @@ namespace spirv_detail {
             if (t->kind == Type::Bool) {
                 v = c.words[0] & 1u;
             } else if (t->kind == Type::Int &&
-                       (t->width == 32 || t->width == 64)) {
+                       (t->width == 8 || t->width == 16 ||
+                        t->width == 32 || t->width == 64)) {
                 v = c.words[0];
                 if (t->width == 64) {
                     if (c.words.size() < 2) return false;
                     v |= static_cast<uint64_t>(c.words[1]) << 32;
+                } else {
+                    v &= mask_for(t->width);
                 }
-                if (t->width == 32) v &= 0xFFFFFFFFull;
+            } else if (t->kind == Type::Float &&
+                       (t->width == 16 || t->width == 32)) {
+                v = c.words[0] & mask_for(t->width);
             } else {
                 return false;
             }
@@ -1024,20 +1086,21 @@ namespace spirv_detail {
             if (!const_scalar(id, value, ty))
                 return fail(error,
                             "OpSpecConstantOp operand %" + std::to_string(id) +
-                                " is not a scalar 32/64-bit integer/boolean "
-                                "constant");
+                                " is not a scalar 8/16/32/64-bit integer, "
+                                "16/32-bit float or boolean constant");
             *width = ((*ty)->kind == Type::Bool) ? 1u : (*ty)->width;
             return true;
         };
-        auto mask_for = [](uint32_t bits) -> uint64_t {
-            return bits == 64 ? ~uint64_t(0)
-                              : (bits == 32 ? 0xFFFFFFFFull : 1ull);
-        };
-        auto sx = [](uint64_t v, uint32_t bits) -> int64_t {
-            if (bits == 32)
-                return static_cast<int64_t>(static_cast<int32_t>(
-                    static_cast<uint32_t>(v)));
-            return static_cast<int64_t>(v);
+        auto sx = [&](uint64_t v, uint32_t bits) -> int64_t {
+            if (bits >= 64) return static_cast<int64_t>(v);
+            const uint64_t m = mask_for(bits);
+            uint64_t u = v & m;
+            const uint64_t sign = uint64_t(1) << (bits - 1);
+            if (u & sign) u |= ~m;
+            if (bits <= 32)
+                return static_cast<int64_t>(
+                    static_cast<int32_t>(static_cast<uint32_t>(u)));
+            return static_cast<int64_t>(u);
         };
         auto put_result = [&](uint64_t v) {
             Constant c;
@@ -1045,12 +1108,18 @@ namespace spirv_detail {
             c.composite = false;
             if (result_bool) {
                 c.words = {v ? 1u : 0u};
-            } else {
+            } else if (result_float) {
+                c.words = {static_cast<uint32_t>(v & mask_for(rt->width))};
+            } else if (rt->width == 64) {
                 c.words.push_back(static_cast<uint32_t>(v & 0xFFFFFFFFull));
-                if (rt->width == 64)
-                    c.words.push_back(static_cast<uint32_t>(v >> 32));
+                c.words.push_back(static_cast<uint32_t>(v >> 32));
+            } else {
+                c.words = {static_cast<uint32_t>(v & mask_for(rt->width))};
             }
             constants_[result_id] = c;
+        };
+        auto int_operand_ok = [&](const Type* t) {
+            return t && t->kind != Type::Float;
         };
         const uint32_t rbits = result_bool ? 1u : rt->width;
         uint64_t a0 = 0, a1 = 0, a2 = 0;
@@ -1062,22 +1131,37 @@ namespace spirv_detail {
             return operand(0, &a0, &t0, &w0) &&
                    operand(1, &a1, &t1, &w1);
         };
+        auto need2_int = [&]() -> bool {
+            if (!need2()) return false;
+            if (!int_operand_ok(t0) || !int_operand_ok(t1))
+                return fail(error,
+                            "OpSpecConstantOp integer/bitwise opcode requires "
+                            "integer or boolean operands");
+            return true;
+        };
+        auto check_not_float = [&](const Type* t) -> bool {
+            if (t && t->kind == Type::Float)
+                return fail(error,
+                            "OpSpecConstantOp integer/bitwise opcode requires "
+                            "integer or boolean operands");
+            return true;
+        };
         switch (opcode) {
             case OpIAdd:
-                if (!need2()) return false;
+                if (!need2_int()) return false;
                 put_result((a0 + a1) & mask_for(rbits));
                 return true;
             case OpISub:
-                if (!need2()) return false;
+                if (!need2_int()) return false;
                 put_result((a0 - a1) & mask_for(rbits));
                 return true;
             case OpIMul:
-                if (!need2()) return false;
+                if (!need2_int()) return false;
                 put_result((a0 * a1) & mask_for(rbits));
                 return true;
             case OpUDiv:
             case OpUMod: {
-                if (!need2()) return false;
+                if (!need2_int()) return false;
                 if (a1 == 0)
                     return fail(error,
                                 "OpSpecConstantOp division by zero");
@@ -1087,18 +1171,17 @@ namespace spirv_detail {
             case OpSDiv:
             case OpSRem:
             case OpSMod: {
-                if (!need2()) return false;
-                const uint32_t bits = w0 == 64 ? 64u : 32u;
+                if (!need2_int()) return false;
+                const uint32_t bits = w0 == 0 ? 32u : w0;
                 const int64_t sa = sx(a0, bits);
                 const int64_t sb = sx(a1, bits);
                 if (sb == 0)
                     return fail(error,
                                 "OpSpecConstantOp division by zero");
-                const bool min_neg =
-                    (bits == 32 &&
-                     sa == static_cast<int64_t>(INT32_MIN) && sb == -1) ||
-                    (bits == 64 &&
-                     sa == std::numeric_limits<int64_t>::min() && sb == -1);
+                const int64_t min_val =
+                    bits >= 64 ? std::numeric_limits<int64_t>::min()
+                               : -(int64_t(1) << (bits - 1));
+                const bool min_neg = sa == min_val && sb == -1;
                 int64_t r = 0;
                 if (opcode == OpSDiv) {
                     r = min_neg ? sa : sa / sb;
@@ -1113,42 +1196,45 @@ namespace spirv_detail {
                         if (r != 0 && ((r < 0) != (sb < 0))) r += sb;
                     }
                 }
-                put_result(static_cast<uint64_t>(r) & mask_for(bits));
+                put_result(static_cast<uint64_t>(r) & mask_for(rbits));
                 return true;
             }
             case OpSNegate:
-                if (!operand(0, &a0, &t0, &w0)) return false;
+                if (!operand(0, &a0, &t0, &w0) || !check_not_float(t0))
+                    return false;
                 put_result((~a0 + 1ull) & mask_for(rbits));
                 return true;
             case OpNot:
-                if (!operand(0, &a0, &t0, &w0)) return false;
+                if (!operand(0, &a0, &t0, &w0) || !check_not_float(t0))
+                    return false;
                 put_result((~a0) & mask_for(rbits));
                 return true;
             case OpBitwiseAnd:
             case OpLogicalAnd:
-                if (!need2()) return false;
+                if (!need2_int()) return false;
                 put_result((a0 & a1) & mask_for(rbits));
                 return true;
             case OpBitwiseOr:
             case OpLogicalOr:
-                if (!need2()) return false;
+                if (!need2_int()) return false;
                 put_result((a0 | a1) & mask_for(rbits));
                 return true;
             case OpBitwiseXor:
-                if (!need2()) return false;
+                if (!need2_int()) return false;
                 put_result((a0 ^ a1) & mask_for(rbits));
                 return true;
             case OpLogicalNot:
-                if (!operand(0, &a0, &t0, &w0)) return false;
+                if (!operand(0, &a0, &t0, &w0) || !check_not_float(t0))
+                    return false;
                 put_result((a0 & 1u) ? 0u : 1u);
                 return true;
             case OpLogicalEqual:
             case OpLogicalNotEqual:
             case OpIEqual:
             case OpINotEqual:
-                if (!need2()) return false;
+                if (!need2_int()) return false;
                 if (opcode == OpIEqual || opcode == OpINotEqual) {
-                    const uint32_t bits = w0 == 64 ? 64u : 32u;
+                    const uint32_t bits = w0 == 0 ? 32u : w0;
                     const uint64_t m = mask_for(bits);
                     const bool eq = (a0 & m) == (a1 & m);
                     put_result((opcode == OpIEqual) == eq ? 1u : 0u);
@@ -1165,21 +1251,23 @@ namespace spirv_detail {
             case OpSGreaterThanEqual:
             case OpSLessThan:
             case OpSLessThanEqual: {
-                if (!need2()) return false;
-                const uint32_t bits = w0 == 64 ? 64u : 32u;
+                if (!need2_int()) return false;
+                const uint32_t bits = w0 == 0 ? 32u : w0;
                 const uint64_t m = mask_for(bits);
                 const uint64_t ua = a0 & m, ub = a1 & m;
                 const int64_t sa = sx(a0, bits), sb = sx(a1, bits);
+                const bool signed_op =
+                    t0 && t0->kind == Type::Int && t0->is_signed;
                 bool truth = false;
                 switch (opcode) {
                     case OpUGreaterThan: truth = ua > ub; break;
                     case OpUGreaterThanEqual: truth = ua >= ub; break;
                     case OpULessThan: truth = ua < ub; break;
                     case OpULessThanEqual: truth = ua <= ub; break;
-                    case OpSGreaterThan: truth = sa > sb; break;
-                    case OpSGreaterThanEqual: truth = sa >= sb; break;
-                    case OpSLessThan: truth = sa < sb; break;
-                    default: truth = sa <= sb; break;
+                    case OpSGreaterThan: truth = signed_op ? (sa > sb) : (ua > ub); break;
+                    case OpSGreaterThanEqual: truth = signed_op ? (sa >= sb) : (ua >= ub); break;
+                    case OpSLessThan: truth = signed_op ? (sa < sb) : (ua < ub); break;
+                    default: truth = signed_op ? (sa <= sb) : (ua <= ub); break;
                 }
                 put_result(truth ? 1u : 0u);
                 return true;
@@ -1187,8 +1275,8 @@ namespace spirv_detail {
             case OpShiftLeftLogical:
             case OpShiftRightLogical:
             case OpShiftRightArithmetic: {
-                if (!need2()) return false;
-                const uint32_t bits = rbits == 64 ? 64u : 32u;
+                if (!need2_int()) return false;
+                const uint32_t bits = rbits == 0 ? 32u : rbits;
                 if (a1 >= bits)
                     return fail(error,
                                 "OpSpecConstantOp shift amount " +
@@ -1214,14 +1302,56 @@ namespace spirv_detail {
                     !operand(1, &a1, &t1, &w1) ||
                     !operand(2, &a2, &t2, &w2))
                     return false;
+                if (!check_not_float(t0)) return false;
                 put_result((a0 & 1u) ? a1 : a2);
                 return true;
             }
             case OpUConvert:
-            case OpSConvert:
+            case OpSConvert: {
+                if (!operand(0, &a0, &t0, &w0)) return false;
+                if (!result_int || !int_operand_ok(t0))
+                    return fail(error,
+                                "OpSpecConstantOp integer conversion requires "
+                                "integer result and operand types");
+                uint64_t v = a0;
+                if (opcode == OpSConvert && t0->kind == Type::Int &&
+                    t0->is_signed && w0 < rbits)
+                    v = static_cast<uint64_t>(sx(a0, w0));
+                else if (opcode == OpSConvert && w0 >= rbits)
+                    v &= mask_for(rbits);
+                put_result(v & mask_for(rbits));
+                return true;
+            }
             case OpBitcast: {
                 if (!operand(0, &a0, &t0, &w0)) return false;
+                if (result_bool || !t0 || t0->kind == Type::Bool ||
+                    w0 != rbits)
+                    return fail(error,
+                                "OpSpecConstantOp Bitcast requires equal-width "
+                                "scalar integer/float operand and result");
                 put_result(a0 & mask_for(rbits));
+                return true;
+            }
+            case OpFConvert: {
+                if (!operand(0, &a0, &t0, &w0)) return false;
+                if (!result_float || !t0 || t0->kind != Type::Float ||
+                    (w0 != 16 && w0 != 32))
+                    return fail(error,
+                                "OpSpecConstantOp FConvert requires scalar "
+                                "16/32-bit float operand and result");
+                if (w0 == rbits) {
+                    put_result(a0 & mask_for(rbits));
+                } else if (w0 == 32 && rbits == 16) {
+                    put_result(spec_f32_to_f16_bits(
+                        static_cast<uint32_t>(a0)));
+                } else if (w0 == 16 && rbits == 32) {
+                    put_result(spec_f16_to_f32_bits(
+                        static_cast<uint32_t>(a0)));
+                } else {
+                    return fail(error,
+                                "OpSpecConstantOp FConvert supports only "
+                                "16<->32-bit scalar conversion");
+                }
                 return true;
             }
             case OpCompositeExtract: {
@@ -1247,8 +1377,7 @@ namespace spirv_detail {
                 if (!const_scalar(cur, &value, &cty))
                     return fail(error,
                                 "OpSpecConstantOp CompositeExtract result is "
-                                "not a scalar 32/64-bit integer/boolean "
-                                "constant");
+                                "not a scalar constant");
                 put_result(value & mask_for(rbits));
                 return true;
             }
@@ -1256,9 +1385,11 @@ namespace spirv_detail {
                 return fail(error,
                             "OpSpecConstantOp opcode " +
                                 std::to_string(opcode) +
-                                " is not supported (bounded scalar 32/64-bit "
-                                "integer/boolean arithmetic, bitwise, shift, "
-                                "compare, logical, select and convert ops)");
+                                " is not supported (bounded scalar "
+                                "8/16/32/64-bit integer/boolean arithmetic, "
+                                "bitwise, shift, compare, logical, select, "
+                                "UConvert/SConvert/Bitcast and 16/32-bit "
+                                "FConvert ops)");
         }
     }
 

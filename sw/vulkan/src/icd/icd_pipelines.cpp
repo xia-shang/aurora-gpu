@@ -297,9 +297,9 @@ bool validate_derivative_base(VkDevice_T* d, PipelineKind kind,
     return true;
 }
 
-bool collect_specialization_constants(const VkSpecializationInfo* si,
-                                     const char* api,
-                                     std::map<uint32_t, uint32_t>* out) {
+bool collect_specialization_constants(
+    const VkSpecializationInfo* si, const char* api,
+    std::map<uint32_t, aurora::SpecConstantOverride>* out) {
     if (!si || si->mapEntryCount == 0) return true;
     if (!si->pMapEntries || (si->dataSize > 0 && !si->pData)) {
         ICD_ERROR("%s: malformed specialization info (null map entries/data)",
@@ -308,16 +308,15 @@ bool collect_specialization_constants(const VkSpecializationInfo* si,
     }
     for (uint32_t e = 0; e < si->mapEntryCount; ++e) {
         const VkSpecializationMapEntry& me = si->pMapEntries[e];
-        if (me.size != 4) {
-            ICD_ERROR("%s: specialization constant %u has size %u; only "
-                      "4-byte scalar overrides are supported",
+        if (me.size != 1 && me.size != 2 && me.size != 4 && me.size != 8) {
+            ICD_ERROR("%s: specialization constant %u has unsupported size %u "
+                      "(scalar 1/2/4/8-byte overrides supported)",
                       api, me.constantID, static_cast<unsigned>(me.size));
             return false;
         }
-        if ((me.offset % 4) != 0 ||
-            static_cast<uint64_t>(me.offset) + me.size > si->dataSize) {
+        if (static_cast<uint64_t>(me.offset) + me.size > si->dataSize) {
             ICD_ERROR("%s: specialization constant %u range [%llu, +%llu) is "
-                      "outside the %llu-byte data block or misaligned",
+                      "outside the %llu-byte data block",
                       api, me.constantID,
                       static_cast<unsigned long long>(me.offset),
                       static_cast<unsigned long long>(me.size),
@@ -329,10 +328,11 @@ bool collect_specialization_constants(const VkSpecializationInfo* si,
                       me.constantID);
             return false;
         }
-        uint32_t value = 0;
-        std::memcpy(&value,
+        aurora::SpecConstantOverride value;
+        value.size = me.size;
+        std::memcpy(&value.bits,
                     static_cast<const uint8_t*>(si->pData) + me.offset,
-                    sizeof(value));
+                    me.size);
         (*out)[me.constantID] = value;
     }
     return true;
@@ -483,7 +483,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         aurora::CompileOptions opts;
         if (!collect_specialization_constants(
                 stage.pSpecializationInfo, "vkCreateComputePipelines",
-                &opts.spec_constant_u32)) {
+                &opts.spec_constant_overrides)) {
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
@@ -2577,7 +2577,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             aurora::CompileOptions stage_opts = opts;
             if (!collect_specialization_constants(
                     st->pSpecializationInfo, "vkCreateGraphicsPipelines",
-                    &stage_opts.spec_constant_u32)) {
+                    &stage_opts.spec_constant_overrides)) {
                 *err_out = VK_ERROR_FEATURE_NOT_PRESENT;
                 return false;
             }

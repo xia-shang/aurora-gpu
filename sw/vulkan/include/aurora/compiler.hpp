@@ -159,6 +159,15 @@ struct BindingSlot {
     uint32_t input_attachment_index = 0;
 };
 
+// Exact specialization-constant override bytes.  `size` is the byte width
+// from VkSpecializationMapEntry (1/2/4/8) and `bits` stores the little-endian
+// value in its low bytes; the front end validates the size against the
+// declared SPIR-V scalar type.
+struct SpecConstantOverride {
+    uint64_t bits = 0;
+    uint32_t size = 0;
+};
+
 struct CompileOptions {
     // Explicit (descriptor set, binding) -> constant-bank slot byte offset.
     // The ICD builds this from VkPipelineLayout so a layout with unused
@@ -172,11 +181,15 @@ struct CompileOptions {
     // populates this from VkPipelineLayout; standalone compilation without a
     // layout bound rejects runtime descriptor arrays loudly.
     std::map<std::pair<uint32_t, uint32_t>, uint32_t> binding_counts;
-    // Bounded specialization-constant overrides: maps SPIR-V specialization
-    // constant IDs to 32-bit scalar values supplied through
-    // VkSpecializationInfo.  Only 32/boolean scalar constants are accepted;
-    // malformed, duplicate or unbound overrides are rejected loudly.
+    // Legacy shorthand specialization-constant overrides: maps SPIR-V
+    // specialization constant IDs to 32-bit scalar values (equivalent to a
+    // 4-byte SpecConstantOverride).
     std::map<uint32_t, uint32_t> spec_constant_u32;
+    // Typed specialization-constant overrides from VkSpecializationInfo
+    // (1/2/4/8-byte scalar bool/int/float, including Float16/Int16).
+    // Malformed, duplicate, mismatched-size or unbound overrides are rejected
+    // loudly.
+    std::map<uint32_t, SpecConstantOverride> spec_constant_overrides;
     // Vulkan 1.3 inline uniform blocks: (set, binding) -> constant-bank byte
     // offset of the binding's data in abi::INLINE_UNIFORM_TABLE and the
     // layout descriptorCount (capacity in bytes).  Presence in

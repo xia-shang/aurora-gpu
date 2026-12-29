@@ -199,13 +199,13 @@ bool test_compute_specialization(Ctx& ctx) {
                                            &cpi, nullptr, &pipe),
                   VK_ERROR_FEATURE_NOT_PRESENT,
                   "null specialization map entries rejected");
-    VkSpecializationMapEntry bad_size_entry{0u, 0u, 2u};
+    VkSpecializationMapEntry bad_size_entry{0u, 0u, 3u};
     VkSpecializationInfo bad_size{1u, &bad_size_entry, 4u, data};
     cpi.stage.pSpecializationInfo = &bad_size;
     EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
                                            &cpi, nullptr, &pipe),
                   VK_ERROR_FEATURE_NOT_PRESENT,
-                  "non-4-byte specialization entry rejected");
+                  "unsupported specialization entry size rejected");
     VkSpecializationMapEntry bad_id_entry{9u, 0u, 4u};
     VkSpecializationInfo bad_id{1u, &bad_id_entry, 4u, data};
     cpi.stage.pSpecializationInfo = &bad_id;

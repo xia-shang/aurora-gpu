@@ -55,7 +55,14 @@ namespace spirv_detail {
                 if (!type_of(ptid))
                     return fail(error, "helper parameter has an unknown type");
         }
-        if (!opts_.spec_constant_u32.empty()) {
+        std::map<uint32_t, SpecConstantOverride> overrides =
+            opts_.spec_constant_overrides;
+        for (const auto& kv : opts_.spec_constant_u32) {
+            if (!overrides.count(kv.first))
+                overrides[kv.first] =
+                    SpecConstantOverride{static_cast<uint64_t>(kv.second), 4u};
+        }
+        if (!overrides.empty()) {
             // glslang may emit multiple SPIR-V constants carrying the same
             // SpecId (for example the declared constant and a duplicate used
             // by gl_WorkGroupSize).  The application override applies to all
@@ -67,7 +74,7 @@ namespace spirv_detail {
                     continue;
                 spec_id_to_results[dit->second.spec_id].push_back(id);
             }
-            for (const auto& kv : opts_.spec_constant_u32) {
+            for (const auto& kv : overrides) {
                 auto sit = spec_id_to_results.find(kv.first);
                 if (sit == spec_id_to_results.end() ||
                     sit->second.empty())
@@ -95,16 +102,51 @@ namespace spirv_detail {
                                         std::to_string(kv.first) +
                                         " has no constant value");
                     const Type* ct = type_of(cit->second.type);
-                    if (ct && ct->kind == Type::Int && ct->width == 32) {
-                        cit->second.words = {kv.second};
-                    } else if (ct && ct->kind == Type::Bool) {
-                        cit->second.words = {kv.second ? 1u : 0u};
+                    if (!ct)
+                        return fail(error,
+                                    "specialization constant SpecId " +
+                                        std::to_string(kv.first) +
+                                        " has an unknown type");
+                    uint32_t expected_size = 0;
+                    if (ct->kind == Type::Bool) {
+                        expected_size = 4;
+                    } else if (ct->kind == Type::Int &&
+                               (ct->width == 8 || ct->width == 16 ||
+                                ct->width == 32 || ct->width == 64)) {
+                        expected_size = ct->width / 8;
+                    } else if (ct->kind == Type::Float &&
+                               (ct->width == 16 || ct->width == 32)) {
+                        expected_size = ct->width / 8;
                     } else {
                         return fail(error,
                                     "specialization override of SpecId " +
                                         std::to_string(kv.first) +
-                                        " requires a 32-bit scalar integer or "
+                                        " requires a scalar 8/16/32/64-bit "
+                                        "integer, 16/32-bit float or "
                                         "boolean constant");
+                    }
+                    if (kv.second.size != expected_size)
+                        return fail(error,
+                                    "specialization override of SpecId " +
+                                        std::to_string(kv.first) + " has size " +
+                                        std::to_string(kv.second.size) +
+                                        " but the constant requires " +
+                                        std::to_string(expected_size) +
+                                        " bytes");
+                    const uint64_t bits = kv.second.bits;
+                    if (ct->kind == Type::Bool) {
+                        cit->second.words = {bits ? 1u : 0u};
+                    } else if (ct->width <= 16) {
+                        const uint32_t mask =
+                            (1u << static_cast<uint32_t>(ct->width)) - 1u;
+                        cit->second.words = {
+                            static_cast<uint32_t>(bits) & mask};
+                    } else if (ct->width == 32) {
+                        cit->second.words = {static_cast<uint32_t>(bits)};
+                    } else {
+                        cit->second.words = {
+                            static_cast<uint32_t>(bits & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(bits >> 32)};
                     }
                 }
             }

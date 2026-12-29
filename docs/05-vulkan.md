@@ -125,8 +125,9 @@ and `Float64` rejected loudly), 16/8-bit storage buffers **and 8/16-bit storage
 push constants**, read-only compute **uniform buffer blocks** (std140/std430,
 static and non-zero dynamic offsets, robust1/robust2 guards), packed INT8 dot
 products (`OpSDot`/`OpUDot` and saturating variants), atomics, shared memory,
-timeline semaphores, `synchronization2`, bounded scalar 32/64-bit integer and
-boolean `OpSpecConstantOp` default folding, and bounded wave32 subgroup
+timeline semaphores, `synchronization2`, scalar 8/16/32/64-bit integer, boolean
+and 16/32-bit float `OpSpecConstantOp` folding with 1/2/4/8-byte
+specialization overrides, and bounded wave32 subgroup
 operations (Vulkan 1.1 `VkPhysicalDeviceSubgroupProperties`/Vulkan 11
 properties: size 32, compute stage, basic/vote/arithmetic/ballot/shuffle/
 shuffle-relative/quad; `VK_KHR_shader_subgroup_extended_types` is advertised
@@ -758,10 +759,12 @@ and 16-bit graphics stage I/O remain rejected (R3). `VK_KHR_shader_subgroup_exte
 is advertised with flat and Vulkan 1.2 `shaderSubgroupExtendedTypes = TRUE`;
 bounded signed/unsigned 8/16-bit subgroup reductions, broadcasts, shuffles and
 quad operations execute, while 64-bit and clustered/partitioned forms reject
-loudly (R4). Scalar 32/64-bit integer and boolean `OpSpecConstantOp` default
-folding supports arithmetic/div/mod/negate/not, bitwise/logical, shifts,
-comparisons, select and convert ops; zero-divisor, out-of-width shift,
-non-scalar/float result and unsupported opcodes reject loudly (R5). Evidence:
+loudly (R4). Scalar 8/16/32/64-bit integer, boolean and 16/32-bit float
+`OpSpecConstantOp` folding supports arithmetic/div/mod/negate/not,
+bitwise/logical, shifts, comparisons, select, UConvert/SConvert/Bitcast and
+FConvert ops with 1/2/4/8-byte typed specialization overrides; zero-divisor,
+out-of-width shift, mismatched override sizes and unsupported result/operand
+types reject loudly (R5). Evidence:
 `g5_residual_host`/`g5_residual_rtl` (6208-byte Ref-vs-RTL dump, 0 byte
 differences, eight 32-lane RTL kernels `1001, 1001, 20457, 2025, 3049, 1001,
 1001, 2025` cycles), `test_extensions`/`test_conformance`
