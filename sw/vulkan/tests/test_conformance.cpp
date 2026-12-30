@@ -205,6 +205,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_KHR_16bit_storage",
         "VK_KHR_8bit_storage",
         "VK_KHR_storage_buffer_storage_class",
+        "VK_KHR_shader_non_semantic_info",
         "VK_KHR_shader_integer_dot_product",
         "VK_KHR_timeline_semaphore",
         "VK_KHR_synchronization2",
@@ -212,7 +213,6 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_descriptor_indexing",
         "VK_EXT_robustness2",
         "VK_KHR_buffer_device_address",
-        "VK_KHR_cooperative_matrix",
         "VK_KHR_shader_subgroup_extended_types",
         "VK_KHR_driver_properties",
         "VK_KHR_shader_atomic_int64",
@@ -227,6 +227,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_subgroup_size_control",
         "VK_EXT_shader_atomic_float",
         "VK_KHR_shader_subgroup_clustered",
+        "VK_KHR_cooperative_matrix",
     };
     for (const char* name : absent) {
         const bool found = has_extension(exts, name);
@@ -1003,7 +1004,8 @@ bool test_limits_and_features(Ctx& ctx) {
                p.limits.framebufferStencilSampleCounts ==
                    (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT) &&
                p.limits.sampledImageColorSampleCounts ==
-                   (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT),
+                   (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT) &&
+               p.limits.storageImageSampleCounts == VK_SAMPLE_COUNT_1_BIT,
            "sample-count limit matrix exact");
     VkPhysicalDeviceFeatures f{};
     vkGetPhysicalDeviceFeatures(ctx.phys, &f);
@@ -1046,7 +1048,7 @@ bool test_limits_and_features(Ctx& ctx) {
         "VK_KHR_copy_commands2", "VK_KHR_draw_indirect_count",
         "VK_EXT_vertex_attribute_divisor", "VK_EXT_descriptor_indexing",
         "VK_EXT_conditional_rendering", "VK_EXT_robustness2",
-        "VK_KHR_buffer_device_address", "VK_KHR_cooperative_matrix",
+        "VK_KHR_buffer_device_address", "VK_KHR_shader_non_semantic_info",
         "VK_EXT_texture_compression_astc_hdr",
         "VK_KHR_descriptor_update_template",
     };

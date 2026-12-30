@@ -135,7 +135,9 @@ VkPhysicalDevice_T* physical_device() {
         l.sampledImageIntegerSampleCounts = VK_SAMPLE_COUNT_1_BIT;
         l.sampledImageDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
         l.sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
-        l.storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+        // 1x storage-image accesses only; shaderStorageImageMultisample is
+        // false and multisampled storage images are rejected.
+        l.storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT;
         l.maxSampleMaskWords = 1;
         // Timestamp queries execute on the graphics/compute queue: the host
         // steady clock on RefBackend and the RTL CP TIMESTAMP counter on the

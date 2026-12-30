@@ -27,8 +27,9 @@ one physical device/queue, compute + headless graphics. Only features that
 execute on the RTL path (or, for host reference coverage, are explicitly
 labelled as the host reference path) may be advertised. Tensor cores, MMA,
 `VK_KHR_cooperative_matrix` and LLM acceleration are **legacy, out of scope**
-and must not be advertised. Unsupported work fails at creation time; there is
-no silent fallback.
+and must not be advertised: the extension is hidden from extension, feature,
+property and proc-address queries, and device creation rejects enabling it.
+Unsupported work fails at creation time; there is no silent fallback.
 
 ## 1. What CTS would and would not prove
 

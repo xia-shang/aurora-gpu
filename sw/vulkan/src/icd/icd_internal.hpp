@@ -936,29 +936,6 @@ constexpr VkSubgroupFeatureFlags kSubgroupOperations =
 // moved from icd.cpp: constexpr VkShaderStageFlags kSubgroupStages = VK_SHADER_STAGE_COMPUTE_BIT;
 constexpr VkShaderStageFlags kSubgroupStages = VK_SHADER_STAGE_COMPUTE_BIT;
 
-// moved from icd.cpp: struct CoopMatProperty {
-struct CoopMatProperty {
-    uint32_t m;
-    uint32_t n;
-    uint32_t k;
-    VkComponentTypeKHR a;
-    VkComponentTypeKHR b;
-    VkComponentTypeKHR c;
-    VkComponentTypeKHR r;
-    VkBool32 saturating;
-    VkScopeKHR scope;
-};
-
-// moved from icd.cpp: const CoopMatProperty kCoopMatProperties[] = {
-const CoopMatProperty kCoopMatProperties[] = {
-    {16, 16, 16, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR,
-     VK_COMPONENT_TYPE_SINT32_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_FALSE,
-     VK_SCOPE_SUBGROUP_KHR},
-    {16, 16, 16, VK_COMPONENT_TYPE_FLOAT16_KHR,
-     VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR,
-     VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE, VK_SCOPE_SUBGROUP_KHR},
-};
-
 // moved from icd.cpp: struct ResolvedDescriptor {
 struct ResolvedDescriptor {
     uint64_t address = 0;

@@ -87,9 +87,8 @@ struct Ctx {
         vkGetPhysicalDeviceProperties(phys, &props);
         EXPECT(props.limits.maxPerStageDescriptorStorageImages >= 1,
                "storage images are advertised per stage");
-        EXPECT(props.limits.storageImageSampleCounts &
-                   VK_SAMPLE_COUNT_1_BIT,
-               "1x storage-image sample count is advertised");
+        EXPECT(props.limits.storageImageSampleCounts == VK_SAMPLE_COUNT_1_BIT,
+               "storageImageSampleCounts is 1x only");
         VkPhysicalDeviceFeatures feats{};
         vkGetPhysicalDeviceFeatures(phys, &feats);
         EXPECT(feats.shaderStorageImageExtendedFormats == VK_TRUE,

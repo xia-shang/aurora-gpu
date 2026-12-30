@@ -1914,6 +1914,9 @@ private:
     std::map<uint32_t, std::string> names_;
     std::map<uint32_t, uint32_t> input_builtins_;
     std::map<uint32_t, std::string> ext_imports_;
+    // Result ids of ignored non-semantic OpExtInst instructions.  They
+    // have no semantic value; using one in a semantic instruction is rejected.
+    std::set<uint32_t> non_semantic_result_ids_;
     std::map<uint32_t, uint32_t> buffer_slots_;
     std::map<uint32_t, uint32_t> descriptor_counts_;
     std::map<uint32_t, uint32_t> storage_slots_;

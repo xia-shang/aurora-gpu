@@ -8,6 +8,11 @@ namespace llvm_backend {
 namespace spirv_detail {
 
     bool Frontend::operand(uint32_t id, Emitted* out, std::string* error) {
+        if (non_semantic_result_ids_.count(id) != 0)
+            return fail(error,
+                        "SPIR-V semantic instruction uses the result of a "
+                        "non-semantic OpExtInst (id " +
+                            std::to_string(id) + ")");
         auto vit = values_.find(id);
         if (vit != values_.end()) {
             *out = vit->second;

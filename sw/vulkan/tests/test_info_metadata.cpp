@@ -552,10 +552,12 @@ void test_default_api13() {
              "VK_KHR_maintenance4", "VK_KHR_separate_depth_stencil_layouts",
              "VK_EXT_inline_uniform_block", "VK_EXT_private_data",
              "VK_KHR_buffer_device_address",
-             "VK_KHR_cooperative_matrix", "VK_KHR_driver_properties",
+             "VK_KHR_shader_non_semantic_info", "VK_KHR_driver_properties",
              "VK_KHR_shader_atomic_int64", "VK_KHR_spirv_1_4",
              "VK_EXT_pipeline_protected_access"})
         EXPECT(has_ext(dexts, name), name);
+    EXPECT(!has_ext(dexts, "VK_KHR_cooperative_matrix"),
+           "cooperative matrix is not advertised");
 
     // Proc-addr global table cases for a non-NULL instance.
     EXPECT(vkGetInstanceProcAddr(inst, "vkCreateInstance") == nullptr,
@@ -595,10 +597,9 @@ void test_default_api13() {
            "KHR external fence capability query is null when its extension is "
            "not enabled");
     EXPECT(vkGetInstanceProcAddr(
-               inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR") !=
+               inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR") ==
                nullptr,
-           "available device-extension physical query resolves through the "
-           "instance");
+           "hidden cooperative-matrix physical query does not resolve");
     EXPECT(vkGetInstanceProcAddr(inst, "vkCmdPushDescriptorSetKHR") != nullptr,
            "available device-extension command resolves through the instance");
     EXPECT(vkGetInstanceProcAddr(inst, "vkSomeName") == nullptr &&
@@ -869,8 +870,9 @@ void test_default_api13() {
                         VK_SAMPLE_COUNT_1_BIT) &&
                        (l.sampledImageStencilSampleCounts &
                         VK_SAMPLE_COUNT_1_BIT) &&
-                       (l.storageImageSampleCounts & VK_SAMPLE_COUNT_1_BIT),
-                   "sample-count limit bits satisfy core minimums");
+                       l.storageImageSampleCounts == VK_SAMPLE_COUNT_1_BIT,
+                   "sample-count limit bits satisfy core minimums and "
+                   "storage images are 1x only");
 
             // Query limits mirror the advertised 256-layer image capability.
             VkImageFormatProperties ifp{};
@@ -993,11 +995,13 @@ void test_profile11() {
            "1.1 profile device extensions are duplicate-free");
     for (const char* hidden : {
              "VK_KHR_shader_integer_dot_product", "VK_KHR_synchronization2",
-             "VK_KHR_copy_commands2", "VK_KHR_cooperative_matrix",
+             "VK_KHR_copy_commands2",
              "VK_KHR_index_type_uint8", "VK_KHR_maintenance4",
              "VK_KHR_shader_terminate_invocation",
              "VK_KHR_zero_initialize_workgroup_memory"})
         EXPECT(!has_ext(dexts, hidden), hidden);
+    EXPECT(!has_ext(dexts, "VK_KHR_cooperative_matrix"),
+           "cooperative matrix is never advertised");
     EXPECT(has_ext(dexts, "VK_EXT_index_type_uint8") &&
                has_ext(dexts, "VK_EXT_host_query_reset") &&
                has_ext(dexts, "VK_EXT_inline_uniform_block") &&
@@ -1214,6 +1218,7 @@ void test_profile11() {
                    sds.separateDepthStencilLayouts == VK_TRUE &&
                    dot.shaderIntegerDotProduct == VK_FALSE &&
                    coop.cooperativeMatrix == VK_FALSE &&
+                   coop.cooperativeMatrixRobustBufferAccess == VK_FALSE &&
                    dr.dynamicRendering == VK_FALSE,
                "hidden post-1.1 extension features report false and visible "
                "separate-depth-stencil-layouts reports true at 1.1");

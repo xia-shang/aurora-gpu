@@ -101,7 +101,11 @@ const CapabilityName kCapabilityNames[] = {
     {4448, "StorageBuffer8BitAccess"},
     {4449, "UniformAndStorageBuffer8BitAccess"},
     {4450, "StoragePushConstant8"},
+    {4464, "DenormPreserve"},
+    {4465, "DenormFlushToZero"},
     {4466, "SignedZeroInfNanPreserve"},
+    {4467, "RoundingModeRTE"},
+    {4468, "RoundingModeRTZ"},
     {5254, "ShaderViewportIndexLayerEXT"},
     {5301, "ShaderNonUniform"},
     {5302, "RuntimeDescriptorArray"},
@@ -180,7 +184,9 @@ bool capability_supported(uint32_t cap) {
         case 4448:  // StorageBuffer8BitAccess
         case 4449:  // UniformAndStorageBuffer8BitAccess
         case 4450:  // StoragePushConstant8
+        case 4464:  // DenormPreserve (IEEE default, declaration-only)
         case 4466:  // SignedZeroInfNanPreserve
+        case 4467:  // RoundingModeRTE (IEEE default, declaration-only)
         case 5254:  // ShaderViewportIndexLayerEXT
         case 5301:  // ShaderNonUniform
         case 5302:  // RuntimeDescriptorArray
@@ -221,6 +227,7 @@ const char* const kSupportedExtensions[] = {
     "SPV_KHR_shader_subgroup_vote",
     "SPV_KHR_shader_subgroup_arithmetic",
     "SPV_KHR_shader_subgroup_rotate",
+    "SPV_KHR_non_semantic_info",
     "SPV_EXT_demote_to_helper_invocation",
     "SPV_KHR_demote_to_helper_invocation",
     "SPV_EXT_shader_atomic_float_add",

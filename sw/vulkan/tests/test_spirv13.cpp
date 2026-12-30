@@ -961,6 +961,177 @@ void test_terminate_extension() {
           "OpTerminateInvocation without extension rejected");
 }
 
+void test_float_controls_modes() {
+    auto compile_modes =
+        [&](std::vector<uint32_t> caps,
+            std::vector<std::vector<uint32_t>> modes) {
+            Module m;
+            for (uint32_t cap : caps) m.ins(17, {cap});
+            m.ins(14, {0, 1});
+            m.entry_point(5, 5, "main");
+            for (const auto& mode : modes) m.ins(16, mode);
+            m.ins(19, {1});
+            m.ins(33, {2, 1});
+            m.ins(54, {1, 5, 0, 2});
+            m.ins(248, {6});
+            m.ins(253, {});
+            m.ins(56, {});
+            m.set_bound(7);
+            return compile_words(m.w);
+        };
+    // IEEE-default modes (RNE rounding, denormals preserved) are accepted for
+    // 16- and 32-bit floats with their required capabilities.
+    for (uint32_t width : {16u, 32u}) {
+        aurora::CompileResult denorm = compile_modes(
+            {1, 4464}, {{5, 17, 1, 1, 1}, {5, 4459, width}});
+        CHECK(denorm.ok, ("DenormPreserve accepted: " + denorm.error).c_str());
+        aurora::CompileResult rte = compile_modes(
+            {1, 4467}, {{5, 17, 1, 1, 1}, {5, 4462, width}});
+        CHECK(rte.ok, ("RoundingModeRTE accepted: " + rte.error).c_str());
+        aurora::CompileResult sz =
+            compile_modes({1, 4466}, {{5, 17, 1, 1, 1}, {5, 4461, width}});
+        CHECK(sz.ok, ("SignedZeroInfNanPreserve accepted: " + sz.error)
+                         .c_str());
+    }
+    {
+        aurora::CompileResult r = compile_modes(
+            {1, 4464, 4467},
+            {{5, 17, 1, 1, 1}, {5, 4459, 16}, {5, 4462, 32}});
+        CHECK(r.ok, ("combined IEEE-default float modes accepted: " + r.error)
+                        .c_str());
+    }
+    // Missing capability, wider than 32-bit and non-default modes reject.
+    {
+        aurora::CompileResult r =
+            compile_modes({1}, {{5, 17, 1, 1, 1}, {5, 4459, 32}});
+        CHECK(error_has(r, "DenormPreserve"),
+              "DenormPreserve without capability rejected");
+        r = compile_modes({1}, {{5, 17, 1, 1, 1}, {5, 4462, 32}});
+        CHECK(error_has(r, "RoundingModeRTE"),
+              "RoundingModeRTE without capability rejected");
+        r = compile_modes({1, 4464}, {{5, 17, 1, 1, 1}, {5, 4459, 64}});
+        CHECK(error_has(r, "width"), "DenormPreserve float64 rejected");
+        r = compile_modes({1}, {{5, 17, 1, 1, 1}, {5, 4460, 32}});
+        CHECK(error_has(r, "DenormFlushToZero"),
+              "DenormFlushToZero mode rejected loudly");
+        r = compile_modes({1}, {{5, 17, 1, 1, 1}, {5, 4463, 32}});
+        CHECK(error_has(r, "RoundingModeRTZ"),
+              "RoundingModeRTZ mode rejected loudly");
+        r = compile_modes({1, 4465}, {{5, 17, 1, 1, 1}, {5, 4460, 32}});
+        CHECK(error_has(r, "DenormFlushToZero"),
+              "DenormFlushToZero capability rejected loudly");
+        r = compile_modes({1, 4468}, {{5, 17, 1, 1, 1}, {5, 4463, 32}});
+        CHECK(error_has(r, "RoundingModeRTZ"),
+              "RoundingModeRTZ capability rejected loudly");
+    }
+}
+
+void test_nonsemantic_info() {
+    auto ns_import = [](uint32_t id, const char* name) {
+        std::vector<uint32_t> a = {id};
+        auto w = Module::str_words(name);
+        a.insert(a.end(), w.begin(), w.end());
+        return a;
+    };
+    // NonSemantic.* and OpenCL.DebugInfo.100 sets are ignored at global scope
+    // and inside a function, including large opcodes and chained operands.
+    {
+        Module m;
+        m.ins(17, {1});
+        m.ins(10, Module::str_words("SPV_KHR_non_semantic_info"));
+        m.ins(11, ns_import(10, "NonSemantic.Shader.DebugInfo.100"));
+        m.ins(11, ns_import(11, "OpenCL.DebugInfo.100"));
+        m.ins(14, {0, 1});
+        m.entry_point(5, 5, "main");
+        m.ins(16, {5, 17, 1, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(12, {1, 3, 10, 1, 5});
+        m.ins(54, {1, 5, 0, 2});
+        m.ins(248, {6});
+        m.ins(12, {1, 4, 11, 55, 6});
+        m.ins(12, {1, 7, 10, 4294967290u, 4});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(8);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(r.ok, ("non-semantic OpExtInst ignored: " + r.error).c_str());
+    }
+    // A dead loaded image (only consumed by dropped non-semantic instructions)
+    // must not register a descriptor binding or require a bound image format.
+    {
+        Module m;
+        m.ins(17, {1});
+        m.ins(10, Module::str_words("SPV_KHR_non_semantic_info"));
+        m.ins(11, ns_import(10, "NonSemantic.Shader.DebugInfo.100"));
+        m.ins(14, {0, 1});
+        m.entry_point(5, 8, "main");
+        m.ins(16, {8, 17, 1, 1, 1});
+        m.ins(19, {1});             // OpTypeVoid
+        m.ins(22, {3, 32});         // OpTypeFloat f32
+        m.ins(25, {4, 3, 1, 0, 0, 0, 2, 4});  // OpTypeImage storage Rgba8 2D
+        m.ins(32, {5, 0, 4});       // OpTypePointer UniformConstant image
+        m.ins(59, {5, 6, 0});       // OpVariable image
+        m.ins(33, {7, 1});          // OpTypeFunction
+        m.ins(54, {1, 8, 0, 7});    // OpFunction
+        m.ins(248, {9});            // OpLabel
+        m.ins(61, {4, 10, 6});      // dead OpLoad image
+        m.ins(12, {1, 11, 10, 1});  // dropped non-semantic use
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(12);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(r.ok, ("dead image load ignored under non-semantic info: " +
+                     r.error).c_str());
+        if (r.ok)
+            CHECK(r.bindings.empty(),
+                  "dead image load registers no descriptor binding");
+    }
+    // Unknown semantic extended-instruction sets still reject loudly.
+    {
+        Module m;
+        m.ins(17, {1});
+        m.ins(11, ns_import(10, "OpenCL.std"));
+        m.ins(14, {0, 1});
+        m.entry_point(5, 5, "main");
+        m.ins(16, {5, 17, 1, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(54, {1, 5, 0, 2});
+        m.ins(248, {6});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(7);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(error_has(r, "extended-instruction set"),
+              "unsupported semantic extended-instruction set rejected");
+    }
+    // A semantic instruction consuming a dropped non-semantic result rejects.
+    {
+        Module m;
+        m.ins(17, {1});
+        m.ins(10, Module::str_words("SPV_KHR_non_semantic_info"));
+        m.ins(11, ns_import(10, "NonSemantic.Shader.DebugInfo.100"));
+        m.ins(14, {0, 1});
+        m.entry_point(5, 5, "main");
+        m.ins(16, {5, 17, 1, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(21, {3, 32, 0});    // OpTypeInt u32
+        m.ins(43, {3, 4, 1});     // OpConstant 1
+        m.ins(54, {1, 5, 0, 2});
+        m.ins(248, {6});
+        m.ins(12, {1, 7, 10, 1}); // non-semantic result %7 (void)
+        m.ins(128, {3, 8, 4, 7}); // OpIAdd uses %7 semantically
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(9);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(error_has(r, "non-semantic"),
+              "semantic use of non-semantic result rejected loudly");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -972,6 +1143,8 @@ int main() {
     test_subgroup_and_copy_logical();
     test_decorations_and_module_scope();
     test_terminate_extension();
+    test_float_controls_modes();
+    test_nonsemantic_info();
     if (g_failures) {
         std::fprintf(stderr, "test_spirv13: FAIL (%d failures)\n",
                      g_failures);

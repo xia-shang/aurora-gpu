@@ -62,7 +62,7 @@ accelerator path is legacy and out of product scope (see
 | Pipelines | `vkCreateComputePipelines` compiles SPIR-V at pipeline creation; push constants (≤256 B); one entry point per module |
 | Commands | `vkCmdDispatch`, `vkCmdCopyBuffer`/`vkCmdCopyBuffer2` (+KHR aliases), `vkCmdCopyImage`/`vkCmdCopyImage2`, `vkCmdCopyBufferToImage`/`vkCmdCopyBufferToImage2`, `vkCmdCopyImageToBuffer`/`vkCmdCopyImageToBuffer2`, `vkCmdBlitImage`/`vkCmdBlitImage2`, `vkCmdResolveImage`/`vkCmdResolveImage2`, `vkCmdFillBuffer`, `vkCmdUpdateBuffer`, `vkCmdPipelineBarrier`, `vkCmdPushConstants` |
 | Synchronisation | fences signal synchronously on submit; timeline semaphores with feature-gated creation, monotonic host/queue signals, host `vkWaitSemaphores` (ALL/ANY, timeout, threaded wake), and a real CP `FENCE` acknowledgement on the RTL path; `vkQueueSubmit2` + `vkCmdPipelineBarrier2`; binary semaphores and events |
-| Device extensions | 19 product extensions on both the host RefBackend and the RTL SimBackend (including the bounded G5.xb BDA path and Batch-15 bounded subgroup extended types), see the [extension matrix](#extension-and-feature-matrix); the legacy matrix extension is quarantined in [Legacy](#legacy-out-of-product-scope) |
+| Device extensions | 68 device extensions at the default Vulkan 1.3 profile on both the host RefBackend and the RTL SimBackend (fewer at 1.1 because post-1.1 extensions are hidden; including the bounded G5.xb BDA path and Batch-15 bounded subgroup extended types), see the [extension matrix](#extension-and-feature-matrix); the legacy out-of-scope extension path is not advertised and is quarantined in [Legacy](#legacy-out-of-product-scope) |
 | Compute shader features | FP16 arithmetic + conversions, 16/8-bit storage-buffer access and **8/16-bit storage push constants** (`storagePushConstant16/8`), INT16/INT8 arithmetic (`shaderInt16`, `shaderInt8`), `OpSDot`/`OpUDot`/`OpSUDot`/`Op*AccSat` (packed 4x8 and i8-vector), **read-only uniform buffer blocks** (std140/std430, dynamic offsets, robust guards), **bounded scalar 32/64-bit integer/boolean `OpSpecConstantOp` folding**, bounded 8/16-bit `VK_KHR_shader_subgroup_extended_types`; **seventeen-format storage images** (`RGBA8_UNORM/UINT/SINT`, `R32_UINT/SINT/SFLOAT`, `RGBA16F/UINT/SINT`, and narrow `R8/R16/RG16_UINT/SINT/SFLOAT`, fixed/runtime descriptor arrays, R32_UINT unsigned and R32_SINT signed integer image atomics); **bounded BDA pointer graphs/atomics/barriers**; **robustBufferAccess/nullDescriptor** guarded scalar/64/128-bit buffer accesses and null buffer/image reads-zero/discard; 10-binding mix tested on RefBackend |
 | API tracing | `AURORA_VK_TRACE=<path.json>` Chrome Trace of host API calls + GPU-timeline spans; `tools/perf/aurora_api_trace.py` summary and self-contained HTML report |
 | Backend | AISA ALU/FP/MEM/CTRL/MISC interpreter plus the class-5 `TEX`/`TLD` texture unit, warp-synchronous scheduling, shared memory, workgroup barriers, bounds-checked device memory; the legacy matrix units are documented in [Legacy](#legacy-out-of-product-scope) |
@@ -538,7 +538,7 @@ C++17 compiler, no external runtime dependency; the AISA encoder is a port of
 | Category | Supported | Rejected (with diagnostic) |
 |---|---|---|
 | Versions | SPIR-V 1.0–1.6, `Logical` memory model | physical addressing, unknown capabilities/extensions |
-| Capabilities/extensions | `Shader`, `Float16`, `Int16`, `Int8`, the 16/8-bit storage capabilities, `DotProduct*`, `VulkanMemoryModel`, `GroupNonUniform`, `GroupNonUniformVote/Arithmetic/Ballot/Shuffle/ShuffleRelative/Quad`; `SPV_KHR_shader_float16_int8`, `SPV_KHR_16bit_storage`, `SPV_KHR_8bit_storage`, `SPV_KHR_storage_buffer_storage_class`, `SPV_KHR_integer_dot_product`, `SPV_KHR_vulkan_memory_model`; bounded 8/16-bit subgroup extended result types | everything else (named in the diagnostic), including `GroupNonUniformClustered`/partitioned subgroup capabilities and 64-bit subgroup forms |
+| Capabilities/extensions | `Shader`, `Float16`, `Int16`, `Int8`, the 16/8-bit storage capabilities, `DotProduct*`, `VulkanMemoryModel`, `GroupNonUniform`, `GroupNonUniformVote/Arithmetic/Ballot/Shuffle/ShuffleRelative/Quad`, `DenormPreserve`/`RoundingModeRTE`/`SignedZeroInfNanPreserve` (IEEE-default modes); `SPV_KHR_shader_float16_int8`, `SPV_KHR_16bit_storage`, `SPV_KHR_8bit_storage`, `SPV_KHR_storage_buffer_storage_class`, `SPV_KHR_integer_dot_product`, `SPV_KHR_vulkan_memory_model`, `SPV_KHR_non_semantic_info`; `NonSemantic.*` and `OpenCL.DebugInfo.100` `OpExtInstImport` sets (ignored); bounded 8/16-bit subgroup extended result types | everything else (named in the diagnostic), including `GroupNonUniformClustered`/partitioned subgroup capabilities, 64-bit subgroup forms, `DenormFlushToZero`/`RoundingModeRTZ`, non-GLSL semantic extended-instruction sets and semantic use of a dropped non-semantic result |
 | Types | `void`, `bool`, 8/16/32-bit int, 16/32-bit float, vectors 2–4, arrays, runtime arrays, structs, pointers, `OpTypeImage`/`Sampler`/`SampledImage` (2D, non-array, non-MS, sampled=1 for `sampler2D`/`texture2D`, sampled=2 for `image2D` with RGBA8/R32/RGBA16/R8/R16/RG16 bounded formats) | matrices, 64-bit int/float, other storage-image formats, cube/3D/array/MS images |
 | Storage | StorageBuffer, Uniform (read-only `Block` uniform buffers and std430/std140 offsets including packed 8/16-bit elements), PushConstant (32-bit plus 8/16-bit fields), Workgroup (32-bit), Private/Function locals, compute Input builtins, UniformConstant sampled images/samplers and **storage images** | Output, cross-workgroup, generic pointers; 16-bit workgroup memory, graphics stage records and uniform-block writes |
 | Memory | `OpLoad`, `OpStore`, `OpAccessChain`/`OpInBoundsAccessChain`, dynamic array indices, constant struct/vector indices; `LDG`/`STG` with U8/S8/U16/S16 element widths; `OpImageSampleImplicitLod`/`ExplicitLod` (Lod 0)/`OpImageFetch`/`OpImage` → `TEX`/`TLD`; `OpImageRead`/`OpImageWrite`/`OpImageQuerySize` → guarded `LDG`/`STG`/`LDC` (narrow stores via guarded 32-bit `ATOM` AND/OR RMW) | pointer phi/select, local arrays, `OpArrayLength`, `OpCopyMemory`, `OpImageTexelPointer`; Volatile/MakePointerAvailable memory operands; explicit LOD ≠ 0, bias/gradients/offsets |
@@ -590,7 +590,8 @@ claim.
 | `VK_KHR_8bit_storage` | yes (`storageBuffer8BitAccess`, `uniformAndStorageBuffer8BitAccess`, `storagePushConstant8`) | packed `i8`/`u8` scalars and vectors in storage/uniform buffers and 8-bit compute push constants | no 8-bit workgroup memory or graphics stage I/O |
 | `VK_KHR_shader_subgroup_extended_types` | yes (bounded 8/16-bit result types; flat and Vulkan 1.2 `shaderSubgroupExtendedTypes`) | wave32 compute subgroup reductions/scans/broadcasts/shuffles/quad forms over signed/unsigned 8/16-bit values | 64-bit subgroup forms, clustered/partitioned ops and non-compute subgroup use reject loudly; variable subgroup size is not advertised (`VK_EXT_subgroup_size_control` absent) |
 | `VK_KHR_storage_buffer_storage_class` | yes | the StorageBuffer storage class is what the compiler already uses; extension is a compatibility alias | none |
-| `VK_KHR_shader_float_controls` | yes | properties report the host IEEE-754 default: RTE rounding, denormals preserved, independence `NONE` | no execution-mode control (`DenormPreserve` etc. are not lowered); only the default mode is guaranteed |
+| `VK_KHR_shader_float_controls` | yes | properties report the host/RTL IEEE-754 defaults: RTE rounding, denormals preserved, signed zero/Inf/NaN preserved, independence `NONE`; `DenormPreserve` and `RoundingModeRTE` SPIR-V execution modes for 16/32-bit floats are accepted because they match that default and need no lowering | no mode switching: `DenormFlushToZero` and `RoundingModeRTZ` capabilities/modes are rejected loudly; `Float64` is unsupported |
+| `VK_KHR_shader_non_semantic_info` | yes (Vulkan 1.3 core and extension alias) | accepts `SPV_KHR_non_semantic_info`; `OpExtInstImport`/`OpExtInst` from `NonSemantic.*` (for example `NonSemantic.Shader.DebugInfo.100`) and `OpenCL.DebugInfo.100` sets are ignored at global and function scope, with results discarded and no emitted code | metadata only: no debug-info fidelity, `DebugPrintf` output or side effects are claimed; using a discarded non-semantic result in a semantic instruction rejects loudly; unknown semantic extended-instruction sets stay rejected |
 | `VK_KHR_shader_integer_dot_product` | yes (`shaderIntegerDotProduct`) | `OpSDot`/`OpUDot`/`OpSUDot` and the AccSat variants for packed `PackedVectorFormat4x8Bit` operands and 2–4-component i8 vectors, with saturating accumulator clamping | all `*_accelerated` property flags are false; dot is emulated with shifts and `IMAD`, not a matrix unit |
 | `VK_KHR_timeline_semaphore` | yes (`timelineSemaphore`; feature must be enabled at `vkCreateDevice`) | timeline semaphore type/initial value, host signal and counter query, queue wait/signal values from `VkTimelineSemaphoreSubmitInfo`/`VkSemaphoreSubmitInfo`, `vkWaitSemaphores` with timeout and ANY/ALL, strict monotonicity, no signal on a failed submission, binary/timeline mixing where Vulkan allows it | queue-side waits block the submitting thread (10 s cap, then `VK_ERROR_DEVICE_LOST`); binary semaphore waits are treated as already satisfied because submission is synchronous; on `AURORA_VK_BACKEND=sim` a timeline signal runs a CP `FENCE` and waits for `CP_FENCE_ACK >= value` before publishing |
 | `VK_KHR_synchronization2` | yes (`synchronization2`) | `vkQueueSubmit2`, `vkCmdPipelineBarrier2` (memory/buffer/image barriers, image layout tracking) | stage/access masks are accepted but ignored because execution is synchronous; `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2` and queue-family ownership transfers are not implemented |
@@ -610,7 +611,7 @@ extension enablement failing:
 
 | Feature | Why not | Status / next |
 |---|---|---|
-| `VK_KHR_shader_float_controls` execution modes, `VK_EXT_shader_atomic_float` | not implemented | not claimed |
+| `DenormFlushToZero`/`RoundingModeRTZ` float-controls modes, `VK_EXT_shader_atomic_float` | not implemented | not claimed and rejected loudly; only IEEE-default `DenormPreserve`/`RoundingModeRTE` declarations are accepted |
 | `VK_EXT_subgroup_size_control`, clustered/partitioned subgroup ops, 64-bit subgroup forms | not implemented; subgroup size is fixed at 32 and wave32 only | not claimed; 64-bit and clustered/partitioned forms are rejected loudly (8/16-bit result types are advertised via `VK_KHR_shader_subgroup_extended_types`) |
 
 ### Subgroup operations (wave32 compute)
@@ -1247,15 +1248,17 @@ removed in a later cleanup.
 
 ### Legacy product-boundary note
 
-`VK_KHR_cooperative_matrix` is still advertised by the RefBackend for
-16×16×16 Subgroup tiles and lowered to two `MMA.M16N8K16` ops per tile
-(`saturatingAccumulation = VK_FALSE`). Only M=N=K=16, Subgroup scope and a
-32-invocation workgroup are accepted; the compute-only stage supports A/B
-`SINT8` with `SINT32` C/Result or A/B `FLOAT16` with `FLOAT32` C/Result. FP16
-uses the RefBackend `MMA.M16N8K16.F16` model and is functional emulation (the
-RTL `MMAUnit` faults on FP16). There is no cooperative matrix2, tensor-load,
-broadcast/reduce/transpose or conversion support and no RTL `SimBackend`
-product path.
+`VK_KHR_cooperative_matrix` is **not advertised** or accepted by the ICD:
+extension enumeration, feature/property queries and entry-point lookup hide
+it, and device creation rejects the extension or feature request. The legacy
+RefBackend compiler lowering for 16×16×16 Subgroup tiles to two
+`MMA.M16N8K16` ops per tile remains as unmaintained regression history only
+(`saturatingAccumulation = VK_FALSE`; M=N=K=16, Subgroup scope, a
+32-invocation workgroup, A/B `SINT8` with `SINT32` C/Result or A/B `FLOAT16`
+with `FLOAT32` C/Result). FP16 uses the RefBackend `MMA.M16N8K16.F16` model
+and is functional emulation (the RTL `MMAUnit` faults on FP16). There is no
+cooperative matrix2, tensor-load, broadcast/reduce/transpose or conversion
+support and no RTL `SimBackend` product path.
 
 ### Legacy lowering (`VK_KHR_cooperative_matrix`)
 
@@ -1284,7 +1287,10 @@ hardware projections.
 
 ### Legacy demos and tests
 
-The legacy demos enable the extra extensions and run through the loader:
+The legacy LLM GEMV demo enables its extra extensions and runs through the
+loader; the cooperative-matrix GEMM demo is retained for compiler history and
+skips with status 77 because the ICD does not expose
+`VK_KHR_cooperative_matrix` or `vulkanMemoryModel`:
 
 ```sh
 VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
@@ -1300,15 +1306,17 @@ The recorded outputs are 1024×128 INT8 and FP16 GEMV (max abs err 0) and
 latencies are ~20.2 ms/~53.6 ms (GEMV) and ~11.3 ms/~12.9 ms (GEMM). The
 throughput figures are interpreter measurements, not hardware projections.
 
-- `llm_extensions` (`test_extensions`) checks the legacy extension feature and
-  properties queries, `vkCreateDevice`, timeline wait/signal and
+- `llm_extensions` (`test_extensions`) checks the advertised extension
+  feature/property queries, the absence and rejection of
+  `VK_KHR_cooperative_matrix`, `vkCreateDevice`, timeline wait/signal and
   `vkQueueSubmit2`.
 - `coopmat_lowering` (`test_coopmat`) compiles and runs the INT8/FP16
   64×64×64 GEMM kernels against CPU references, executes `MMA.M16N8K16` and
   `MMA.M16N8K16.F16` against the fragment golden model, and checks rejection
   of 32×32 shapes, non-Subgroup workgroup sizes, FP32 components and
   over-large strides.
-- `demo_llm` and `demo_coopmat` run the two demos above through the loader.
+- `demo_llm` runs the GEMV demo through the loader; `demo_coopmat` skips with
+  status 77 at the removed cooperative-matrix/missing memory-model boundary.
 - `spirv_compiler` also compiles the `llm_features` kernel; `llvm_compiler`
   also compiles the three LLM kernels and both cooperative-matrix GEMMs.
 - Source paths are `demos/llm/` (GEMV and GEMM shaders plus `gemm_demo.cpp`),

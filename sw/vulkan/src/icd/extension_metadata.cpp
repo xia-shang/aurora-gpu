@@ -25,6 +25,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_KHR_bind_memory2", 1},
     {"VK_KHR_get_memory_requirements2", 1},
     {"VK_KHR_shader_float_controls", 1},
+    {"VK_KHR_shader_non_semantic_info", 1},
     {"VK_KHR_shader_integer_dot_product", 1},
     {"VK_KHR_timeline_semaphore", 1},
     {"VK_KHR_synchronization2", 1},
@@ -48,7 +49,6 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_KHR_variable_pointers", 1},
     {"VK_EXT_multi_draw", 1},
     {"VK_EXT_host_query_reset", 1},
-    {"VK_KHR_cooperative_matrix", 2},
     {"VK_EXT_texture_compression_astc_hdr", 1},
     {"VK_EXT_sampler_filter_minmax", 2},
     {"VK_KHR_sampler_mirror_clamp_to_edge", 3},
@@ -91,7 +91,6 @@ const char* const kHiddenBelow12[] = {
     "VK_KHR_shader_integer_dot_product",
     "VK_KHR_synchronization2",
     "VK_KHR_copy_commands2",
-    "VK_KHR_cooperative_matrix",
     "VK_KHR_index_type_uint8",
     "VK_KHR_maintenance4",
     "VK_KHR_shader_terminate_invocation",
@@ -372,7 +371,6 @@ const DepExtension kDepExtensions[] = {
     {"VK_KHR_16bit_storage", 38, 2},  // (VK_KHR_get_physical_device_properties2 & VK_KHR_storage_buffer_storage_class) OR (VK_VERSION_1_1)
     {"VK_KHR_8bit_storage", 40, 2},  // (VK_KHR_get_physical_device_properties2 & VK_KHR_storage_buffer_storage_class) OR (VK_VERSION_1_1)
     {"VK_KHR_buffer_device_address", 42, 2},  // (VK_KHR_get_physical_device_properties2 & VK_KHR_device_group) OR (VK_VERSION_1_1)
-    {"VK_KHR_cooperative_matrix", 44, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_copy_commands2", 46, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_dedicated_allocation", 48, 2},  // (VK_KHR_get_memory_requirements2) OR (VK_VERSION_1_1)
     {"VK_KHR_device_group", 50, 1},  // (VK_KHR_device_group_creation)
@@ -583,8 +581,6 @@ const char* const kOwners_246[] = {"VK_KHR_external_memory_fd"};
 const bool kOwnerIsInstance_246[] = {false};
 const char* const kOwners_247[] = {"VK_KHR_external_memory_fd"};
 const bool kOwnerIsInstance_247[] = {false};
-const char* const kOwners_248[] = {"VK_KHR_cooperative_matrix"};
-const bool kOwnerIsInstance_248[] = {false};
 const char* const kOwners_250[] = {"VK_KHR_external_memory_capabilities"};
 const bool kOwnerIsInstance_250[] = {true};
 const char* const kOwners_252[] = {"VK_KHR_external_fence_capabilities"};
@@ -885,7 +881,6 @@ const CommandEntry kCommands[] = {
     {"vkGetImageSubresourceLayout", 0x00400000u, nullptr, nullptr, 0},
     {"vkGetMemoryFdKHR", 0u, kOwners_246, kOwnerIsInstance_246, 1},
     {"vkGetMemoryFdPropertiesKHR", 0u, kOwners_247, kOwnerIsInstance_247, 1},
-    {"vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR", 0u, kOwners_248, kOwnerIsInstance_248, 1},
     {"vkGetPhysicalDeviceExternalBufferProperties", 0x00401000u, nullptr, nullptr, 0},
     {"vkGetPhysicalDeviceExternalBufferPropertiesKHR", 0u, kOwners_250, kOwnerIsInstance_250, 1},
     {"vkGetPhysicalDeviceExternalFenceProperties", 0x00401000u, nullptr, nullptr, 0},

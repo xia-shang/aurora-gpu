@@ -7,6 +7,14 @@ namespace aurora {
 namespace llvm_backend {
 namespace spirv_detail {
 
+    // SPV_KHR_non_semantic_info extended instruction sets are debug/metadata
+    // carriers only.  The spec reserves the "NonSemantic." prefix; accept the
+    // legacy OpenCL.DebugInfo.100 set name as well.
+    static bool is_non_semantic_ext_set(const std::string& name) {
+        return name == "OpenCL.DebugInfo.100" ||
+               name.rfind("NonSemantic.", 0) == 0;
+    }
+
     Frontend::Frontend(const uint8_t* data, size_t size, const CompileOptions& options)
         : bytes_(data),
           size_(size),
@@ -286,8 +294,12 @@ namespace spirv_detail {
                                 "execution modes");
                 depth_relation_ = mode.mode;
                 return true;
+            case 4459:
             case 4461:
-                // SignedZeroInfNanPreserve (validated at parse time).
+            case 4462:
+                // DenormPreserve, SignedZeroInfNanPreserve and RoundingModeRTE
+                // match the default IEEE/FPU behavior and require no lowering.
+                // Other float-controls modes are rejected at parse time.
                 return true;
             default:
                 return fail(error, "unsupported execution mode " +
@@ -492,6 +504,30 @@ namespace spirv_detail {
                         return fail(error,
                                     "SignedZeroInfNanPreserve width must be "
                                     "16 or 32 (Float64 is not supported)");
+                } else if (a[1] == 4459 || a[1] == 4462) {
+                    const bool denorm = a[1] == 4459;
+                    const char* name =
+                        denorm ? "DenormPreserve" : "RoundingModeRTE";
+                    const uint32_t cap = denorm ? 4464 : 4467;
+                    if (!env_.has_capability(cap))
+                        return fail(error, std::string(name) +
+                                               " execution mode requires the " +
+                                               name + " capability");
+                    if (a.size() != 3)
+                        return fail(error, "malformed " + std::string(name) +
+                                               " execution mode");
+                    if (a[2] != 16 && a[2] != 32)
+                        return fail(error, std::string(name) +
+                                               " width must be 16 or 32 "
+                                               "(Float64 is not supported)");
+                } else if (a[1] == 4460) {
+                    return fail(error,
+                                "DenormFlushToZero execution mode is not "
+                                "supported (denormals are preserved)");
+                } else if (a[1] == 4463) {
+                    return fail(error,
+                                "RoundingModeRTZ execution mode is not "
+                                "supported (rounding mode is RTE)");
                 } else {
                     return fail(error, "unsupported execution mode " +
                                            std::to_string(a[1]));
@@ -618,14 +654,25 @@ namespace spirv_detail {
                 if (a.empty()) return fail(error, "malformed OpExtInstImport");
                 size_t pos = 1;
                 const std::string name = decode_string(a, &pos);
-                ext_imports_[a[0]] = name;
-                if (name != "GLSL.std.450")
+                if (name != "GLSL.std.450" && !is_non_semantic_ext_set(name))
                     return fail(error, "unsupported extended-instruction set '" +
                                            name + "'");
+                ext_imports_[a[0]] = name;
                 return true;
             }
-            case OpExtInst:
+            case OpExtInst: {
+                if (a.size() < 4) return fail(error, "malformed OpExtInst");
+                auto eit = ext_imports_.find(a[2]);
+                if (eit != ext_imports_.end() &&
+                    is_non_semantic_ext_set(eit->second)) {
+                    // Drop non-semantic instructions at any module/function
+                    // placement.  Their result has no semantic value; record
+                    // the id so a semantic use can be rejected loudly.
+                    non_semantic_result_ids_.insert(a[1]);
+                    return true;
+                }
                 return append(op, a);
+            }
             case OpTypeVoid:
             case OpTypeBool:
             case OpTypeInt:

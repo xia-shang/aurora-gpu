@@ -137,6 +137,15 @@ AISA GPR holds one 32-bit value.  Mapping:
 | `OpBranch`/`OpBranchConditional`/`OpPhi` | `br`, `br i1`, `phi` |
 | structured non-uniform branch / loop exit | `BSSY <join>` + `BSYNC` at the join; per-lane loop exits use `PBREAK` inside the loop's region; uniform conditions keep plain `BRA`/`BRA.P` |
 
+`OpExtInstImport` accepts `GLSL.std.450`, `NonSemantic.*` sets and the legacy
+`OpenCL.DebugInfo.100` set; non-semantic `OpExtInst` calls are dropped and a
+semantic use of their discarded result is rejected loudly. Dead plain
+`OpLoad` results of opaque image/sampler type are removed before descriptor
+analysis so non-semantic-only image references do not create bindings.
+`DenormPreserve`, `RoundingModeRTE` and `SignedZeroInfNanPreserve` execution
+modes for 16/32-bit floats are accepted as declaration-only IEEE-default
+modes; flush-to-zero/RTZ modes and capabilities reject loudly.
+
 Descriptor slots use `CompileOptions::binding_offsets` when the ICD supplies a
 pipeline layout, otherwise ascending `(set, binding)` slots at `0x100 + 16*i`.
 The graphics staging layout is the same constant-bank ABI the deleted

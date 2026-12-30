@@ -124,12 +124,6 @@ bool validate_external_fd_basic(int fd, std::string* error) {
     return true;
 }
 
-// Cooperative matrix configurations the RefBackend lowering actually
-// executes.  The compiler supports M=N=K=16 with Subgroup scope and either
-// 8-bit signed integer inputs (SINT32 accumulate) or FP16 inputs (FP32
-// accumulate); see the cooperative matrix case in
-// sw/vulkan/llvm/ and the extension matrix in sw/vulkan/README.md.
-
 // Forward declarations for all exported entry points (the tables below need
 // their addresses).
 
@@ -174,7 +168,6 @@ const FnEntry kInstanceFns[] = {
     AURORA_FN(vkGetPhysicalDeviceExternalFencePropertiesKHR),
     AURORA_FN(vkGetPhysicalDeviceExternalSemaphorePropertiesKHR),
     AURORA_FN(vkGetPhysicalDeviceToolProperties),
-    AURORA_FN(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR),
     AURORA_FN(vkEnumerateDeviceExtensionProperties),
     AURORA_FN(vkEnumerateDeviceLayerProperties),
     AURORA_FN(vkCreateDevice),
@@ -538,7 +531,6 @@ PFN_vkVoidFunction lookup_physical(VkInstance_T* inst, const char* name) {
         "vkGetPhysicalDeviceExternalFencePropertiesKHR",
         "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR",
         "vkGetPhysicalDeviceToolProperties",
-        "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR",
         "vkEnumerateDeviceExtensionProperties",
         "vkEnumerateDeviceLayerProperties",
         "vkCreateDevice",

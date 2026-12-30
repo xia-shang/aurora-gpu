@@ -331,6 +331,41 @@ namespace spirv_detail {
                                 "the matrix element size");
             }
         }
+        // Drop dead plain OpLoad instructions whose result is an opaque
+        // sampler/image object and is never consumed by a retained semantic
+        // instruction (for example an image loaded only to feed a dropped
+        // non-semantic OpExtInst).  Such a load has no semantic effect and its
+        // UniformConstant variable must not create a descriptor requirement.
+        {
+            std::map<uint32_t, int> id_refs;
+            for (const Function& f : functions_)
+                for (const Block& b : f.blocks)
+                    for (const Insn& ins : b.insns)
+                        for (uint32_t id : ins.args) ++id_refs[id];
+            for (Function& f : functions_) {
+                for (Block& b : f.blocks) {
+                    std::vector<Insn> kept;
+                    kept.reserve(b.insns.size());
+                    for (Insn& ins : b.insns) {
+                        bool drop = false;
+                        if (ins.op == OpLoad && ins.args.size() == 3) {
+                            const Type* rt = type_of(ins.args[0]);
+                            const bool opaque =
+                                rt && (rt->kind == Type::Image ||
+                                       rt->kind == Type::Sampler ||
+                                       rt->kind == Type::SampledImage);
+                            const uint32_t result_id = ins.args[1];
+                            const auto rit = id_refs.find(result_id);
+                            if (opaque && rit != id_refs.end() &&
+                                rit->second == 1)
+                                drop = true;
+                        }
+                        if (!drop) kept.push_back(std::move(ins));
+                    }
+                    b.insns = std::move(kept);
+                }
+            }
+        }
         static_used_ids_.clear();
         {
             std::set<uint32_t> reachable;

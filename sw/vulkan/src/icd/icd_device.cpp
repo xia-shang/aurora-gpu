@@ -756,26 +756,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceCooperativeMatrixFeaturesKHR*>(s);
-                if (f->cooperativeMatrixRobustBufferAccess &&
-                    !f->cooperativeMatrix) {
-                    ICD_ERROR("vkCreateDevice: "
-                              "cooperativeMatrixRobustBufferAccess requires "
-                              "cooperativeMatrix");
+                if (f->cooperativeMatrix ||
+                    f->cooperativeMatrixRobustBufferAccess) {
+                    ICD_ERROR("vkCreateDevice: VK_KHR_cooperative_matrix "
+                              "features are out of product scope and not "
+                              "supported");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
-                if (f->cooperativeMatrix) {
-                    bool enabled = false;
-                    for (uint32_t i = 0;
-                         i < pCreateInfo->enabledExtensionCount; ++i)
-                        if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
-                                        "VK_KHR_cooperative_matrix") == 0)
-                            enabled = true;
-                    if (!enabled) {
-                        ICD_ERROR("vkCreateDevice: cooperativeMatrix requires "
-                                  "the VK_KHR_cooperative_matrix extension to "
-                                  "be enabled");
-                        return VK_ERROR_FEATURE_NOT_PRESENT;
-                    }
                 }
                 break;
             }

@@ -2,9 +2,9 @@
 //
 // Covers the advertised device-extension list, the feature/property queries
 // that back it, vkCreateDevice with those extensions enabled, timeline
-// semaphores, vkQueueSubmit2/vkCmdPipelineBarrier2, the VK_KHR_cooperative_
-// matrix feature/properties table, and the honest "not advertised" status of
-// descriptor indexing and buffer device address.
+// semaphores, vkQueueSubmit2/vkCmdPipelineBarrier2, the absence of the
+// legacy/out-of-scope VK_KHR_cooperative_matrix extension, and the honest
+// "not advertised" status of descriptor indexing and buffer device address.
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
@@ -122,6 +122,7 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_8bit_storage",
     "VK_KHR_storage_buffer_storage_class",
     "VK_KHR_shader_float_controls",
+    "VK_KHR_shader_non_semantic_info",
     "VK_KHR_shader_integer_dot_product",
     "VK_KHR_timeline_semaphore",
     "VK_KHR_synchronization2",
@@ -131,7 +132,6 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_descriptor_indexing",
     "VK_EXT_robustness2",
     "VK_KHR_buffer_device_address",
-    "VK_KHR_cooperative_matrix",
     "VK_EXT_scalar_block_layout",
     "VK_KHR_uniform_buffer_standard_layout",
     "VK_EXT_shader_demote_to_helper_invocation",
@@ -194,8 +194,10 @@ int main(int argc, char** argv) {
                                                       exts.data()));
         for (const char* name : kEnabledExtensions)
             EXPECT(has_extension(exts, name), name);
-        EXPECT(has_extension(exts, "VK_KHR_cooperative_matrix"),
-               "cooperative matrix is advertised");
+        EXPECT(!has_extension(exts, "VK_KHR_cooperative_matrix"),
+               "cooperative matrix is not advertised");
+        EXPECT(has_extension(exts, "VK_KHR_shader_non_semantic_info"),
+               "shader non-semantic info is advertised");
         EXPECT(has_extension(exts, "VK_KHR_copy_commands2"),
                "copy_commands2 is advertised");
         EXPECT(has_extension(exts, "VK_EXT_descriptor_indexing"),
@@ -276,10 +278,10 @@ int main(int argc, char** argv) {
         EXPECT(sync2.synchronization2 == VK_TRUE, "synchronization2 advertised");
         EXPECT(f2.features.shaderInt64 == VK_TRUE,
                "shaderInt64 advertised");
-        EXPECT(coop.cooperativeMatrix == VK_TRUE,
-               "cooperativeMatrix advertised");
-        EXPECT(coop.cooperativeMatrixRobustBufferAccess == VK_TRUE,
-               "cooperativeMatrixRobustBufferAccess advertised");
+        EXPECT(coop.cooperativeMatrix == VK_FALSE,
+               "cooperativeMatrix is not advertised");
+        EXPECT(coop.cooperativeMatrixRobustBufferAccess == VK_FALSE,
+               "cooperativeMatrixRobustBufferAccess is not advertised");
         EXPECT(f2.features.shaderStorageBufferArrayDynamicIndexing == VK_TRUE,
                "storage-buffer descriptor array dynamic indexing advertised");
         EXPECT(f2.features.shaderSampledImageArrayDynamicIndexing == VK_TRUE &&
@@ -360,49 +362,12 @@ int main(int argc, char** argv) {
                "advertised");
     }
 
-    // ---- cooperative matrix properties -----------------------------------
+    // ---- cooperative matrix absence --------------------------------------
     {
-        uint32_t n = 0;
-        VK_CHECK(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(phys, &n,
-                                                                   nullptr));
-        EXPECT(n >= 2, "at least the INT8 and FP16 cooperative matrix "
-                       "configurations are advertised");
-        std::vector<VkCooperativeMatrixPropertiesKHR> table(n);
-        for (auto& e : table)
-            e.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
-        VK_CHECK(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
-            phys, &n, table.data()));
-        bool found_int8 = false, found_fp16 = false;
-        for (const auto& e : table) {
-            EXPECT(e.MSize == 16 && e.NSize == 16 && e.KSize == 16,
-                   "cooperative matrix entry is 16x16x16");
-            EXPECT(e.scope == VK_SCOPE_SUBGROUP_KHR,
-                   "cooperative matrix entry is subgroup-scoped");
-            EXPECT(e.saturatingAccumulation == VK_FALSE,
-                   "saturating accumulation is not claimed");
-            if (e.AType == VK_COMPONENT_TYPE_SINT8_KHR &&
-                e.BType == VK_COMPONENT_TYPE_SINT8_KHR &&
-                e.CType == VK_COMPONENT_TYPE_SINT32_KHR &&
-                e.ResultType == VK_COMPONENT_TYPE_SINT32_KHR)
-                found_int8 = true;
-            if (e.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
-                e.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
-                e.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
-                e.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR)
-                found_fp16 = true;
-        }
-        EXPECT(found_int8, "SINT8xSINT8->SINT32 entry advertised");
-        EXPECT(found_fp16, "FLOAT16xFLOAT16->FLOAT32 entry advertised");
-        // A short buffer reports the full count and VK_INCOMPLETE.
-        VkCooperativeMatrixPropertiesKHR one{};
-        one.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
-        uint32_t short_count = 1;
-        EXPECT(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
-                   phys, &short_count, &one) == VK_INCOMPLETE,
-               "short cooperative matrix query returns VK_INCOMPLETE");
-        EXPECT(short_count == n,
-               "short cooperative matrix query reports the full count");
-        std::printf("  cooperative matrix entries: %u\n", n);
+        EXPECT(vkGetInstanceProcAddr(
+                   inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR") ==
+                   nullptr,
+               "cooperative matrix properties query is hidden");
     }
 
     // Batch-15 R4: flat subgroup extended-types feature struct is filled.
@@ -547,15 +512,23 @@ int main(int argc, char** argv) {
         p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         p2.pNext = &fc;
         vkGetPhysicalDeviceProperties2(phys, &p2);
-        EXPECT(fc.shaderRoundingModeRTEFloat32 == VK_TRUE,
-               "float controls: RTE fp32 advertised");
-        EXPECT(fc.shaderRoundingModeRTEFloat16 == VK_TRUE,
-               "float controls: RTE fp16 advertised");
+        EXPECT(fc.shaderRoundingModeRTEFloat32 == VK_TRUE &&
+                   fc.shaderRoundingModeRTEFloat16 == VK_TRUE &&
+                   fc.shaderDenormPreserveFloat32 == VK_TRUE &&
+                   fc.shaderDenormPreserveFloat16 == VK_TRUE &&
+                   fc.shaderSignedZeroInfNanPreserveFloat32 == VK_TRUE &&
+                   fc.shaderSignedZeroInfNanPreserveFloat16 == VK_TRUE,
+               "float controls: IEEE-default RTE/denorm-preserve/signed-zero "
+               "properties advertised");
+        EXPECT(fc.shaderDenormFlushToZeroFloat16 == VK_FALSE &&
+                   fc.shaderDenormFlushToZeroFloat32 == VK_FALSE &&
+                   fc.shaderRoundingModeRTZFloat16 == VK_FALSE &&
+                   fc.shaderRoundingModeRTZFloat32 == VK_FALSE,
+               "float controls: flush-to-zero/RTZ not advertised");
         EXPECT(tp.maxTimelineSemaphoreValueDifference > 0,
                "timeline max value difference is nonzero");
-        EXPECT(cmprops.cooperativeMatrixSupportedStages &
-                   VK_SHADER_STAGE_COMPUTE_BIT,
-               "properties2 chain reports cooperative matrix compute support");
+        EXPECT(cmprops.cooperativeMatrixSupportedStages == 0,
+               "properties2 chain reports no cooperative matrix stages");
         EXPECT(r2props.robustStorageBufferAccessSizeAlignment == 1 &&
                    r2props.robustUniformBufferAccessSizeAlignment == 1,
                "robustness2 properties report byte-granular alignment");
@@ -618,11 +591,6 @@ int main(int argc, char** argv) {
     VkPhysicalDeviceSynchronization2Features sync2{};
     sync2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
     sync2.synchronization2 = VK_TRUE;
-    VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop{};
-    coop.sType =
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
-    coop.cooperativeMatrix = VK_TRUE;
-    coop.cooperativeMatrixRobustBufferAccess = VK_TRUE;
     VkPhysicalDeviceDescriptorIndexingFeatures di{};
     di.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
@@ -680,8 +648,7 @@ int main(int argc, char** argv) {
     subsg.pNext = &dot;
     dot.pNext = &tl;
     tl.pNext = &sync2;
-    sync2.pNext = &coop;
-    coop.pNext = &di;
+    sync2.pNext = &di;
     di.pNext = &rob2;
     rob2.pNext = &bda;
     bda.pNext = &sbl;
@@ -794,16 +761,38 @@ int main(int argc, char** argv) {
         }
     }
 
-    // cooperativeMatrix requires the extension to be enabled.
+    // VK_KHR_cooperative_matrix is legacy/out of product scope and must be
+    // rejected both as an extension and as a requested feature.
     {
-        const char* only_core[] = {"VK_KHR_shader_float16_int8"};
+        const char* coop_ext[] = {"VK_KHR_cooperative_matrix"};
         VkDeviceCreateInfo d2 = dci;
+        d2.pNext = nullptr;
         d2.enabledExtensionCount = 1;
-        d2.ppEnabledExtensionNames = only_core;
+        d2.ppEnabledExtensionNames = coop_ext;
         VkDevice dev2 = VK_NULL_HANDLE;
         EXPECT(vkCreateDevice(phys, &d2, nullptr, &dev2) ==
+                   VK_ERROR_EXTENSION_NOT_PRESENT,
+               "VK_KHR_cooperative_matrix extension request is refused");
+        if (dev2) vkDestroyDevice(dev2, nullptr);
+
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop_req{};
+        coop_req.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+        coop_req.cooperativeMatrix = VK_TRUE;
+        coop_req.cooperativeMatrixRobustBufferAccess = VK_TRUE;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &coop_req;
+        const char* core_only[] = {"VK_KHR_shader_float16_int8"};
+        VkDeviceCreateInfo d3 = dci;
+        d3.pNext = &f2;
+        d3.enabledExtensionCount = 1;
+        d3.ppEnabledExtensionNames = core_only;
+        dev2 = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &d3, nullptr, &dev2) ==
                    VK_ERROR_FEATURE_NOT_PRESENT,
-               "cooperativeMatrix feature without the extension is refused");
+               "cooperativeMatrix feature request is refused");
+        if (dev2) vkDestroyDevice(dev2, nullptr);
     }
 
     // The aggregate Vulkan 1.1/1.2/1.3 feature structs are accepted too.

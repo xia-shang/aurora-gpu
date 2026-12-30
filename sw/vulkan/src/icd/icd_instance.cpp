@@ -616,7 +616,6 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
         !find_device_extension("VK_KHR_shader_terminate_invocation");
     const bool zero_init_hidden =
         !find_device_extension("VK_KHR_zero_initialize_workgroup_memory");
-    const bool coop_hidden = !find_device_extension("VK_KHR_cooperative_matrix");
     const bool sds_hidden =
         !find_device_extension("VK_KHR_separate_depth_stencil_layouts");
     const bool core13_unavailable = effective_api_version() < VK_API_VERSION_1_3;
@@ -827,12 +826,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 std::memset(f, 0, sizeof *f);
                 f->sType =
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
-                // The lowering is emulated on the AISA ALU, and every global
-                // access is bounds-checked by the RefBackend, so robust
-                // buffer access is honest too.
-                f->cooperativeMatrix = coop_hidden ? VK_FALSE : VK_TRUE;
-                f->cooperativeMatrixRobustBufferAccess =
-                    coop_hidden ? VK_FALSE : VK_TRUE;
+                // Cooperative matrix is legacy/out of product scope and is
+                // never advertised; both feature bits report false.
+                f->cooperativeMatrix = VK_FALSE;
+                f->cooperativeMatrixRobustBufferAccess = VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT: {
@@ -1668,9 +1665,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 std::memset(p, 0, sizeof *p);
                 p->sType =
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
-                // The lowering is compute-only.
-                p->cooperativeMatrixSupportedStages =
-                    VK_SHADER_STAGE_COMPUTE_BIT;
+                // Cooperative matrix is not advertised or supported.
+                p->cooperativeMatrixSupportedStages = 0;
                 break;
             }
             default:
@@ -2223,34 +2219,12 @@ vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
     VkPhysicalDevice physicalDevice, uint32_t* pPropertyCount,
     VkCooperativeMatrixPropertiesKHR* pProperties) {
     (void)physicalDevice;
-    if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
-    const uint32_t count =
-        sizeof(kCoopMatProperties) / sizeof(kCoopMatProperties[0]);
-    if (!pProperties) {
-        *pPropertyCount = count;
-        return VK_SUCCESS;
-    }
-    if (*pPropertyCount < count) {
-        *pPropertyCount = count;
-        return VK_INCOMPLETE;
-    }
-    for (uint32_t i = 0; i < count; ++i) {
-        std::memset(&pProperties[i], 0, sizeof pProperties[i]);
-        pProperties[i].sType =
-            VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
-        pProperties[i].MSize = kCoopMatProperties[i].m;
-        pProperties[i].NSize = kCoopMatProperties[i].n;
-        pProperties[i].KSize = kCoopMatProperties[i].k;
-        pProperties[i].AType = kCoopMatProperties[i].a;
-        pProperties[i].BType = kCoopMatProperties[i].b;
-        pProperties[i].CType = kCoopMatProperties[i].c;
-        pProperties[i].ResultType = kCoopMatProperties[i].r;
-        pProperties[i].saturatingAccumulation =
-            kCoopMatProperties[i].saturating;
-        pProperties[i].scope = kCoopMatProperties[i].scope;
-    }
-    *pPropertyCount = count;
-    return VK_SUCCESS;
+    (void)pPropertyCount;
+    (void)pProperties;
+    ICD_ERROR("vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR: "
+              "VK_KHR_cooperative_matrix is out of product scope and not "
+              "supported");
+    return VK_ERROR_FEATURE_NOT_PRESENT;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL

@@ -177,18 +177,6 @@ void destroy_buffer(Context& c, Buffer& b) {
     b = {};
 }
 
-const char* component_name(VkComponentTypeKHR t) {
-    switch (t) {
-        case VK_COMPONENT_TYPE_FLOAT16_KHR: return "FLOAT16";
-        case VK_COMPONENT_TYPE_FLOAT32_KHR: return "FLOAT32";
-        case VK_COMPONENT_TYPE_SINT8_KHR: return "SINT8";
-        case VK_COMPONENT_TYPE_SINT32_KHR: return "SINT32";
-        case VK_COMPONENT_TYPE_UINT8_KHR: return "UINT8";
-        case VK_COMPONENT_TYPE_UINT32_KHR: return "UINT32";
-        default: return "?";
-    }
-}
-
 void init_context(Context& c) {
     VkApplicationInfo app{};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -211,13 +199,14 @@ void init_context(Context& c) {
     std::printf("physical device: %s\n", props.deviceName);
     vkGetPhysicalDeviceMemoryProperties(c.phys, &c.mem_props);
 
-    // Cooperative-matrix feature + properties through the real loader.
+    // VK_KHR_cooperative_matrix is out of product scope and must not be
+    // exposed; the legacy demo therefore only runs the skip path below.
     auto get_props =
         reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
             vkGetInstanceProcAddr(c.instance,
                                   "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
-    EXPECT(get_props != nullptr,
-           "loader exposes vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+    EXPECT(get_props == nullptr,
+           "loader hides vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop_features{};
     coop_features.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
@@ -239,27 +228,11 @@ void init_context(Context& c) {
     fmm.pNext = &vmm;
     vkGetPhysicalDeviceFeatures2(c.phys, &fmm);
     c.vulkan_memory_model = vmm.vulkanMemoryModel == VK_TRUE;
-    EXPECT(coop_features.cooperativeMatrix == VK_TRUE,
-           "cooperativeMatrix feature advertised");
-    EXPECT(coop_props.cooperativeMatrixSupportedStages &
-               VK_SHADER_STAGE_COMPUTE_BIT,
-           "cooperative matrix is supported in compute");
-    if (get_props) {
-        uint32_t n = 0;
-        VK_CHECK(get_props(c.phys, &n, nullptr));
-        std::vector<VkCooperativeMatrixPropertiesKHR> table(n);
-        for (auto& e : table)
-            e.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
-        VK_CHECK(get_props(c.phys, &n, table.data()));
-        std::printf("cooperative matrix properties: %u\n", n);
-        for (const auto& e : table)
-            std::printf("  M=%u N=%u K=%u A=%s B=%s C=%s Result=%s scope=%d "
-                        "saturating=%d\n",
-                        e.MSize, e.NSize, e.KSize, component_name(e.AType),
-                        component_name(e.BType), component_name(e.CType),
-                        component_name(e.ResultType), static_cast<int>(e.scope),
-                        e.saturatingAccumulation ? 1 : 0);
-    }
+    EXPECT(coop_features.cooperativeMatrix == VK_FALSE &&
+               coop_features.cooperativeMatrixRobustBufferAccess == VK_FALSE,
+           "cooperativeMatrix features are not advertised");
+    EXPECT(coop_props.cooperativeMatrixSupportedStages == 0,
+           "cooperative matrix properties are not advertised");
 
     uint32_t families = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(c.phys, &families, nullptr);
@@ -280,7 +253,6 @@ void init_context(Context& c) {
         "VK_KHR_shader_integer_dot_product",
         "VK_KHR_timeline_semaphore",
         "VK_KHR_synchronization2",
-        "VK_KHR_cooperative_matrix",
     };
     VkPhysicalDeviceShaderFloat16Int8Features f16i8{};
     f16i8.sType =
@@ -295,14 +267,8 @@ void init_context(Context& c) {
     s8.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
     s8.storageBuffer8BitAccess = VK_TRUE;
     s8.uniformAndStorageBuffer8BitAccess = VK_TRUE;
-    VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop{};
-    coop.sType =
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
-    coop.cooperativeMatrix = VK_TRUE;
-    coop.cooperativeMatrixRobustBufferAccess = VK_TRUE;
     f16i8.pNext = &s16;
     s16.pNext = &s8;
-    s8.pNext = &coop;
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{};
