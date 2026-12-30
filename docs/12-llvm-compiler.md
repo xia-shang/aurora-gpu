@@ -545,7 +545,12 @@ guarded path keeps per-element scalar stores).  In straight-line high-pressure
 blocks, an insertelement chain that feeds an aligned `<4 x float>`/`<4 x i32>`
 store from a plain descriptor-backed pointer is folded into four scalar
 stores, avoiding an extra aligned four-register window while low-pressure
-vector stores keep `STG.128`.  The 1,279-case compute probe and 2,431-case
+vector stores keep `STG.128`.  Dying 64-bit register pairs are coalesced into
+i64 results (`try_borrow_dying_pair`), and straight-line blocks with at least
+four i64 loads and an i64 shift run the pressure scheduler using width-aware
+result weights and i32-only pack-chain weights; this closes the vec4
+i16-modulo and signed/unsigned vec4 i64 shift pressure cases.  The 1,279-case
+compute probe and 2,431-case
 graphics 16-bit-storage probe now have zero supported-case failures after
 these reductions (1,166 Pass / 113 NotSupported and 706 Pass / 1,725
 NotSupported respectively); the NotSupported cases are Float64 or

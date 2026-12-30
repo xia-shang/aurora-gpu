@@ -235,6 +235,7 @@ private:
     int alloc_regs(int n);
     int try_alloc_regs(int n);
     int try_borrow_dying(const std::string& name, const Val& v);
+    int try_borrow_dying_pair(const std::string& name, const Val& v);
     int alloc_vec4();
     void free_regs(int r, int n);
     int alloc_pred();

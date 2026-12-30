@@ -83,7 +83,8 @@ bool Backend::lower_binary(const std::string& lhs, const std::string& op,
         // OpSNegate is emitted as `sub i64 0, x` and OpNot as `xor i64 x, -1`
         // by the front-end; match them to the dedicated NEG64/NOT64 words.
         if (op == "sub" && a.kind == Val::ImmInt && a.imm == 0) {
-            int rd = alloc_regs(2);
+            int rd = try_borrow_dying_pair(bv, b);
+            if (rd < 0) rd = alloc_regs(2);
             if (rd < 0) return false;
             int ra = -1;
             if (!reg_pair_of(b, kImplScratch0, &ra)) return false;
@@ -95,8 +96,11 @@ bool Backend::lower_binary(const std::string& lhs, const std::string& op,
             (a.kind == Val::ImmInt && a.imm == -1) ||
             (b.kind == Val::ImmInt && b.imm == -1);
         if (op == "xor" && not_neg1) {
-            const Val& src = (a.kind == Val::ImmInt && a.imm == -1) ? b : a;
-            int rd = alloc_regs(2);
+            const bool imm_a = a.kind == Val::ImmInt && a.imm == -1;
+            const Val& src = imm_a ? b : a;
+            const std::string& src_name = imm_a ? bv : av;
+            int rd = try_borrow_dying_pair(src_name, src);
+            if (rd < 0) rd = alloc_regs(2);
             if (rd < 0) return false;
             int ra = -1;
             if (!reg_pair_of(src, kImplScratch0, &ra)) return false;
@@ -133,7 +137,9 @@ bool Backend::lower_binary(const std::string& lhs, const std::string& op,
             return fail("LLVM backend: unsupported 64-bit integer op '" + op +
                         "' (add/sub/mul/div/rem/and/or/xor/shift only)");
         }
-        int rd = alloc_regs(2);
+        int rd = try_borrow_dying_pair(av, a);
+        if (rd < 0) rd = try_borrow_dying_pair(bv, b);
+        if (rd < 0) rd = alloc_regs(2);
         if (rd < 0) return false;
         int ra = -1, rb = -1;
         if (!reg_pair_of(a, kImplScratch0, &ra) ||

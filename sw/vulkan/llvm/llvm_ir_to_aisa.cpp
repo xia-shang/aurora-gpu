@@ -67,6 +67,21 @@ int Backend::try_borrow_dying(const std::string& name, const Val& v) {
     return v.reg;
 }
 
+int Backend::try_borrow_dying_pair(const std::string& name, const Val& v) {
+    if (v.kind != Val::Reg || v.reg < 2 || (v.reg & 1) != 0 ||
+        v.nregs != 2 || v.reg + 1 >= value_limit_)
+        return -1;
+    if (pinned_.count(name)) return -1;
+    auto uit = uses_left_.find(name);
+    if (uit == uses_left_.end() || uit->second != 1) return -1;
+    if (reg_refs_[v.reg] != 1 || reg_refs_[v.reg + 1] != 1) return -1;
+    for (int i = 0; i < 2; ++i) {
+        used_regs_[v.reg + i] = true;
+        reg_refs_[v.reg + i]++;
+    }
+    return v.reg;
+}
+
 int Backend::alloc_regs(int n) {
     const int r = try_alloc_regs(n);
     if (r >= 0) return r;
@@ -4472,6 +4487,72 @@ bool sched_is_pure(const std::string& lhs, const std::string& instr,
     return false;
 }
 
+int sched_result_regs(const std::string& op, const std::string& instr,
+                      bool ptr_result) {
+    if (ptr_result || op == "getelementptr") return 2;
+    if (op == "icmp" || op == "fcmp" || op == "extractelement") return 1;
+    if (op == "insertelement") return 4;
+    if (op == "select") {
+        const std::vector<std::string> parts =
+            split_top(trim(instr.substr(7)), ',');
+        if (parts.size() >= 2) {
+            const std::string tp = trim(parts[1]);
+            const size_t sp = tp.rfind(' ');
+            if (sp != std::string::npos)
+                return trim(tp.substr(0, sp)).rfind("<4 x", 0) == 0 ? 4 : 1;
+        }
+        return 1;
+    }
+    if (op == "load") {
+        const std::string rest = trim(instr.substr(4));
+        if (rest.rfind("<4 x", 0) == 0) return 4;
+        if (rest.rfind("i64", 0) == 0) return 2;
+        return 1;
+    }
+    if (op == "call") {
+        const std::vector<std::string> w = words(instr);
+        if (w.size() >= 2 && (w[1] == "ptr" || w[1] == "i64")) return 2;
+        if (w.size() >= 2 && w[1].rfind("<4 x", 0) == 0) return 4;
+        return 1;
+    }
+    if (op == "trunc" || op == "zext" || op == "sext" ||
+        op == "bitcast" || op == "sitofp" || op == "uitofp" ||
+        op == "fptosi" || op == "fptoui") {
+        const size_t pos = instr.rfind(" to ");
+        if (pos != std::string::npos) {
+            const std::string ty = trim(instr.substr(pos + 4));
+            if (ty.rfind("<4 x", 0) == 0) return 4;
+            if (ty.rfind("i64", 0) == 0 || ty.rfind("double", 0) == 0)
+                return 2;
+        }
+        return 1;
+    }
+    const std::vector<std::string> w = words(instr);
+    for (size_t i = 1; i < w.size(); ++i) {
+        const std::string& t = w[i];
+        if (t == "nuw" || t == "nsw" || t == "exact" || t == "disjoint" ||
+            t == "fast" || t == "nnan" || t == "ninf" || t == "nsz" ||
+            t == "arcp" || t == "contract" || t == "afn" ||
+            t == "reassoc")
+            continue;
+        if (t == "i64" || t == "double" || t == "ptr") return 2;
+        if (t == "<4" || t.rfind("<4 x", 0) == 0) return 4;
+        return 1;
+    }
+    return 1;
+}
+
+bool sched_is_i64_shift(const std::string& op, const std::string& instr) {
+    if (op != "shl" && op != "lshr" && op != "ashr") return false;
+    const std::vector<std::string> w = words(instr);
+    for (size_t i = 1; i < w.size(); ++i) {
+        const std::string& t = w[i];
+        if (t == "nuw" || t == "nsw" || t == "exact") continue;
+        return t == "i64";
+    }
+    return false;
+}
+
 // Rewrite one function body using per-block backward pressure scheduling.
 // Returns the input unchanged for any block that cannot be scheduled safely.
 std::string schedule_straight_line_function(
@@ -4517,6 +4598,8 @@ std::string schedule_straight_line_function(
         std::vector<SchedInsn> body;
         std::vector<std::string> term_lines;
         int half_conv_calls = 0;
+        int i64_loads = 0;
+        bool has_i64_shift = false;
 
         for (size_t ci = 1; ci < chunk.size(); ++ci) {
             const std::string& raw = chunk[ci];
@@ -4570,8 +4653,20 @@ std::string schedule_straight_line_function(
             const bool pure = sched_is_pure(lhs, instr, &ptr_result);
             si.movable = pure;
             si.orig = static_cast<int>(body.size());
-            si.regs = ptr_result ? 2 : 1;
-            si.pack_result = (op == "zext" || op == "shl" || op == "or");
+            si.regs = sched_result_regs(op, instr, ptr_result);
+            si.pack_result = (op == "zext");
+            if (op == "shl" || op == "or") {
+                std::string rty;
+                for (size_t wi = 1; wi < w.size(); ++wi) {
+                    const std::string& t = w[wi];
+                    if (t == "nuw" || t == "nsw" || t == "exact" ||
+                        t == "disjoint")
+                        continue;
+                    rty = t;
+                    break;
+                }
+                if (rty == "i32") si.pack_result = true;
+            }
             si.out_conv = (op == "call" &&
                            (instr.find("@aurora.f32_to_f16(") !=
                                 std::string::npos ||
@@ -4580,6 +4675,11 @@ std::string schedule_straight_line_function(
             si.store = (op == "store");
             si.wide_load = (op == "load" &&
                             instr.rfind("load <4 x", 0) == 0);
+            if (op == "load" &&
+                (instr.rfind("load i64", 0) == 0 ||
+                 instr.rfind("load double", 0) == 0))
+                ++i64_loads;
+            if (sched_is_i64_shift(op, instr)) has_i64_shift = true;
             if (si.out_conv) ++half_conv_calls;
             for (const std::string& opname : ssa_operands(instr)) {
                 if (function_defs.count(opname)) si.operands.push_back(opname);
@@ -4595,7 +4695,10 @@ std::string schedule_straight_line_function(
         size_t movable_count = 0;
         for (const SchedInsn& si : body)
             if (si.movable) ++movable_count;
-        if (half_conv_calls < 8 || movable_count < 2) {
+        const bool wide_shift_pressure =
+            i64_loads >= 4 && has_i64_shift;
+        if ((half_conv_calls < 8 && !wide_shift_pressure) ||
+            movable_count < 2) {
             for (const std::string& raw : chunk) out << raw << "\n";
             continue;
         }

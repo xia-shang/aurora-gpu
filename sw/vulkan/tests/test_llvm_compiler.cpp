@@ -2511,6 +2511,60 @@ void test_pressure_vector_store_scalarize() {
     CHECK(stg32 == 16, "pressure block emits 16 scalar STG.U32 stores");
 }
 
+void test_i64_shift_pressure() {
+    // Four 64-bit vector shifts with all eight i64 loads ahead of the stores
+    // exercise pair-borrow coalescing and the wide-shift pressure scheduler
+    // (the pattern used by vec4 i64/u64 shift SPIR-V tests).
+    std::string ir = "define void @main() {\nentry:\n";
+    ir += "  %in = call ptr @aurora.buffer(i32 0)\n";
+    ir += "  %sh_in = call ptr @aurora.buffer(i32 1)\n";
+    for (int k = 0; k < 4; ++k) {
+        if (k == 0) {
+            ir += "  %x0 = load i64, ptr %in, align 8\n";
+            ir += "  %c0 = load i64, ptr %sh_in, align 8\n";
+        } else {
+            ir += "  %xp" + std::to_string(k) +
+                  " = getelementptr i8, ptr %in, i64 " +
+                  std::to_string(8 * k) + "\n";
+            ir += "  %x" + std::to_string(k) + " = load i64, ptr %xp" +
+                  std::to_string(k) + ", align 8\n";
+            ir += "  %cp" + std::to_string(k) +
+                  " = getelementptr i8, ptr %sh_in, i64 " +
+                  std::to_string(8 * k) + "\n";
+            ir += "  %c" + std::to_string(k) + " = load i64, ptr %cp" +
+                  std::to_string(k) + ", align 8\n";
+        }
+    }
+    for (int k = 0; k < 4; ++k)
+        ir += "  %r" + std::to_string(k) + " = shl i64 %x" +
+              std::to_string(k) + ", %c" + std::to_string(k) + "\n";
+    ir += "  %out = call ptr @aurora.buffer(i32 2)\n";
+    for (int k = 0; k < 4; ++k) {
+        if (k == 0) {
+            ir += "  store i64 %r0, ptr %out, align 8\n";
+        } else {
+            ir += "  %op" + std::to_string(k) +
+                  " = getelementptr i8, ptr %out, i64 " +
+                  std::to_string(8 * k) + "\n";
+            ir += "  store i64 %r" + std::to_string(k) + ", ptr %op" +
+                  std::to_string(k) + ", align 8\n";
+        }
+    }
+    ir += "  ret void\n}\n";
+    aurora::llvm_backend::BackendResult be =
+        aurora::llvm_backend::llvm_ir_to_aisa(ir, {}, {}, 0);
+    CHECK(be.ok, ("i64 shift pressure: " + be.error).c_str());
+    if (!be.ok) return;
+    uint32_t shl64 = 0;
+    for (uint64_t word : be.code) {
+        const aurora::aisa::Instr in = aurora::aisa::Instr::decode(word);
+        if (in.cls == aurora::aisa::CLS_SYS &&
+            in.op_base() == aurora::aisa::sys::SHL64)
+            ++shl64;
+    }
+    CHECK(shl64 == 4, "i64 shift pressure emits four SHL64 words");
+}
+
 void test_diagnostics() {
     std::vector<uint8_t> garbage(64, 0xAB);
     aurora::LlvmCompileResult bad =
@@ -10866,6 +10920,7 @@ int main() {
     test_fragment_outputs();
     test_half_matrix_pack_pressure();
     test_pressure_vector_store_scalarize();
+    test_i64_shift_pressure();
     if (g_failures) {
         std::fprintf(stderr, "test_llvm_compiler: %d failure(s)\n", g_failures);
         return 1;
