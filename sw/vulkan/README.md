@@ -1158,8 +1158,9 @@ gate a later draw. Queue family 0 reports `timestampValidBits=64` and
 nanosecond per tick, the nominal 1 GHz model clock), and
 `occlusionQueryPrecise` is advertised.
 
-Deliberately unsupported (returns an error + log): image Bias/Offset/ConstOffset
-operands, Vulkan ASTC HDR/SFLOAT formats, unexposed footprint IDs 60..63,
+Deliberately unsupported (returns an error + log): image ConstOffsets/MinLod
+operands, unsupported offset/projection shapes and dynamic/nonzero Lod on
+`OpImageFetch`, Vulkan ASTC HDR/SFLOAT formats, unexposed footprint IDs 60..63,
 dual-plane four-partition/over-18-endpoint ASTC blocks, non-block-aligned/
 misaligned compressed copies, compressed 3D BC volumes, nonzero Dref Lod /
 compare+TXL, 2×/16× MSAA, multisampled sampling/copies, separate

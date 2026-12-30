@@ -13,15 +13,15 @@ mkdir -p "$WORKDIR"
 
 fail() { printf 'reject_unsupported: FAIL: %s\n' "$*" >&2; exit 1; }
 
-# 1. Explicit gradient/Lod sampling is supported, but ConstOffset image
-#    operands remain outside the bounded subset.
+# 1. Explicit offset/projection sampling is supported, but image gather
+#    (OpImageGather) remains outside the bounded subset.
 cat > "$WORKDIR/bad_image.frag" <<'GLSL'
 #version 450
 layout(location = 0) in vec2 vUV;
 layout(location = 0) out vec4 oColor;
 layout(binding = 0) uniform sampler2D tex;
 void main() {
-    oColor = textureOffset(tex, vUV, ivec2(1));
+    oColor = textureGather(tex, vUV);
 }
 GLSL
 "$GLSLANG" -V --target-env vulkan1.1 "$WORKDIR/bad_image.frag" \

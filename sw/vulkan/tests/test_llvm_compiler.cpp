@@ -9071,6 +9071,198 @@ std::vector<uint8_t> make_query_lod_module(const QueryLodVariant& v = {}) {
     m.set_bound(bound);
     return m.bytes();
 }
+struct ImageFixtureOpts {
+    uint32_t opcode = 87;       // OpImageSampleImplicitLod
+    bool dref = false;
+    uint32_t dim = 1;           // 0=1D, 1=2D, 2=3D, 3=Cube
+    bool arrayed = false;
+    uint32_t coord_comps = 2;
+    uint32_t mask = 0;          // 0 omits the Image Operands operand
+    uint32_t offset_comps = 2;
+};
+
+// Direct fragment SPIR-V fixture for projection/offset image sample tests.
+std::vector<uint8_t> make_image_sample_fixture(const ImageFixtureOpts& o) {
+    using aurora_spirv13_test::Module;
+    Module m(aurora_spirv13_test::kVersion13);
+    uint32_t id = 1;
+    auto nid = [&]() { return id++; };
+    const uint32_t void_t = nid();
+    const uint32_t fn_t = nid();
+    const uint32_t float_t = nid();
+    const uint32_t int_t = nid();
+    const uint32_t coord_t = nid();  // vector (or float for 1 comp)
+    const uint32_t out_t = nid();
+    const uint32_t img_t = nid();
+    const uint32_t samp_t = nid();
+    const uint32_t ptr_samp_t = nid();
+    const uint32_t ptr_in_t = nid();
+    const uint32_t ptr_out_t = nid();
+    const uint32_t tex_var = nid();
+    const uint32_t in_var = nid();
+    const uint32_t out_var = nid();
+    const uint32_t c_float0 = nid();
+    const uint32_t c_float05 = nid();
+    const uint32_t c_int0 = nid();
+    const uint32_t c_int1 = nid();
+    const uint32_t offset_t = nid();
+    const uint32_t offset_val = nid();
+    const uint32_t grad_t = nid();
+    const uint32_t grad0 = nid();
+    const uint32_t grad_val = nid();
+    const uint32_t mainf = nid();
+    const uint32_t label = nid();
+    const uint32_t sampv = nid();
+    const uint32_t coordv = nid();
+    const uint32_t res = nid();
+
+    m.ins(17, {1});
+    m.ins(14, {0, 1});
+    m.entry_point(4, mainf, "main", {out_var, in_var});
+    m.ins(16, {mainf, 7});  // OriginUpperLeft
+    m.ins(71, {out_var, 30, 0});
+    m.ins(71, {in_var, 30, 0});
+    m.ins(71, {tex_var, 34, 0});
+    m.ins(71, {tex_var, 33, 0});
+
+    m.ins(19, {void_t});
+    m.ins(33, {fn_t, void_t});
+    m.ins(22, {float_t, 32});
+    m.ins(21, {int_t, 32, 1});
+    if (o.coord_comps == 1) {
+        m.ins(22, {coord_t, 32});
+    } else {
+        m.ins(23, {coord_t, float_t, o.coord_comps});
+    }
+    if (o.dref) {
+        m.ins(22, {out_t, 32});
+    } else {
+        m.ins(23, {out_t, float_t, 4});
+    }
+    m.ins(25, {img_t, float_t, o.dim, o.dref ? 1u : 0u,
+               o.arrayed ? 1u : 0u, 0u, 1u, 0u});
+    m.ins(27, {samp_t, img_t});
+    m.ins(32, {ptr_samp_t, 0, samp_t});
+    m.ins(32, {ptr_in_t, 1, coord_t});
+    m.ins(32, {ptr_out_t, 3, out_t});
+    m.ins(43, {float_t, c_float0, 0u});
+    m.ins(43, {float_t, c_float05, 0x3f000000u});
+    m.ins(43, {int_t, c_int0, 0});
+    m.ins(43, {int_t, c_int1, 1});
+    if (o.mask & (0x8u | 0x10u | 0x20u)) {
+        if (o.offset_comps == 1) {
+            // Scalar offset uses the int type directly.
+        } else {
+            m.ins(23, {offset_t, int_t, o.offset_comps});
+        }
+        const uint32_t off_ty = o.offset_comps == 1 ? int_t : offset_t;
+        if (o.offset_comps == 1) {
+            m.ins(43, {off_ty, offset_val, 1});
+        } else {
+            std::vector<uint32_t> parts;
+            for (uint32_t k = 0; k < o.offset_comps; ++k)
+                parts.push_back(k == 0 ? c_int1 : c_int0);
+            std::vector<uint32_t> a = {off_ty, offset_val};
+            a.insert(a.end(), parts.begin(), parts.end());
+            m.ins(44, a);
+        }
+    }
+    if (o.mask & 0x4u) {
+        const uint32_t gcomps = 2u;
+        m.ins(23, {grad_t, float_t, gcomps});
+        m.ins(44, {grad_t, grad0, c_float0, c_float0});
+        m.ins(44, {grad_t, grad_val, c_float0, c_float0});
+    }
+    m.ins(59, {ptr_samp_t, tex_var, 0});
+    m.ins(59, {ptr_in_t, in_var, 1});
+    m.ins(59, {ptr_out_t, out_var, 3});
+    m.ins(54, {void_t, mainf, 0, fn_t});
+    m.ins(248, {label});
+    m.ins(61, {samp_t, sampv, tex_var});
+    m.ins(61, {coord_t, coordv, in_var});
+
+    std::vector<uint32_t> a = {out_t, res, sampv, coordv};
+    if (o.dref) a.push_back(c_float05);
+    if (o.mask != 0) {
+        a.push_back(o.mask);
+        if (o.mask & 0x2u) a.push_back(c_float0);
+        if (o.mask & 0x4u) {
+            a.push_back(grad0);
+            a.push_back(grad_val);
+        }
+        if (o.mask & (0x8u | 0x10u | 0x20u)) a.push_back(offset_val);
+    }
+    m.ins(o.opcode, a);
+    m.ins(62, {out_var, res});
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(id);
+    return m.bytes();
+}
+
+// Direct compute fixture for OpImageFetch with image operands.
+std::vector<uint8_t> make_image_fetch_offset_fixture(uint32_t mask,
+                                                     bool include_lod) {
+    using aurora_spirv13_test::Module;
+    Module m(aurora_spirv13_test::kVersion13);
+    uint32_t id = 1;
+    auto nid = [&]() { return id++; };
+    const uint32_t void_t = nid();
+    const uint32_t fn_t = nid();
+    const uint32_t float_t = nid();
+    const uint32_t int_t = nid();
+    const uint32_t uint_t = nid();
+    const uint32_t img_t = nid();
+    const uint32_t samp_t = nid();
+    const uint32_t v4f_t = nid();
+    const uint32_t v2i_t = nid();
+    const uint32_t ptr_samp_t = nid();
+    const uint32_t tex_var = nid();
+    const uint32_t c0 = nid();
+    const uint32_t c1 = nid();
+    const uint32_t coord = nid();
+    const uint32_t off = nid();
+    const uint32_t mainf = nid();
+    const uint32_t label = nid();
+    const uint32_t sampv = nid();
+    const uint32_t imgv = nid();
+    const uint32_t res = nid();
+
+    m.ins(17, {1});
+    m.ins(14, {0, 1});
+    m.entry_point_vec(5, mainf, "main", {});
+    m.ins(16, {mainf, 17, 1, 1, 1});
+    m.ins(71, {tex_var, 34, 0});
+    m.ins(71, {tex_var, 33, 0});
+    m.ins(19, {void_t});
+    m.ins(33, {fn_t, void_t});
+    m.ins(22, {float_t, 32});
+    m.ins(21, {int_t, 32, 1});
+    m.ins(21, {uint_t, 32, 0});
+    m.ins(25, {img_t, float_t, 1, 0, 0, 0, 1, 0});
+    m.ins(27, {samp_t, img_t});
+    m.ins(23, {v4f_t, float_t, 4});
+    m.ins(23, {v2i_t, int_t, 2});
+    m.ins(32, {ptr_samp_t, 0, samp_t});
+    m.ins(43, {int_t, c0, 0});
+    m.ins(43, {int_t, c1, 1});
+    m.ins(44, {v2i_t, coord, c0, c0});
+    m.ins(44, {v2i_t, off, c1, c0});
+    m.ins(59, {ptr_samp_t, tex_var, 0});
+    m.ins(54, {void_t, mainf, 0, fn_t});
+    m.ins(248, {label});
+    m.ins(61, {samp_t, sampv, tex_var});
+    m.ins(100, {img_t, imgv, sampv});
+    std::vector<uint32_t> a = {v4f_t, res, imgv, coord, mask};
+    if (include_lod) a.push_back(c0);
+    a.push_back(off);
+    m.ins(95, a);
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(id);
+    return m.bytes();
+}
+
 aurora::LlvmCompileResult llvm_compile_blob(const std::vector<uint8_t>& blob) {
     return aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
 }
@@ -11066,6 +11258,181 @@ void test_spirv_ops_breadth() {
                 "narrow extended arith, GLSL half/NMin ok\n");
 }
 
+
+void test_image_offsets_and_projection() {
+    // Projected sampling opcode family (color implicit/explicit Lod and Dref
+    // implicit) compiles through the existing TEX/TXL/TEX.GRAD path.
+    {
+        ImageFixtureOpts o;
+        o.opcode = 91;  // OpImageSampleProjImplicitLod
+        o.dim = 1;
+        o.coord_comps = 3;
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(lr.result.ok, ("proj implicit: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.spirv_ir.find("@aurora.texture_sample") != std::string::npos,
+                  "proj implicit lowers to TEX.GRAD");
+            CHECK(lr.result.listing.find("FDIV") == std::string::npos,
+                  "proj implicit avoids RTL-absent FDIV");
+        }
+    }
+    {
+        ImageFixtureOpts o;
+        o.opcode = 92;  // OpImageSampleProjExplicitLod
+        o.dim = 1;
+        o.coord_comps = 3;
+        o.mask = 0x2u;  // Lod 0
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(lr.result.ok, ("proj explicit lod0: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok)
+            CHECK(lr.result.listing.find("TEX") != std::string::npos,
+                  "proj explicit Lod 0 lowers to TEX");
+    }
+    {
+        ImageFixtureOpts o;
+        o.opcode = 93;  // OpImageSampleProjDrefImplicitLod
+        o.dref = true;
+        o.dim = 1;
+        o.coord_comps = 3;
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(lr.result.ok, ("proj dref implicit: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok)
+            CHECK(lr.spirv_ir.find("@aurora.texture_sample_dref") !=
+                      std::string::npos,
+                  "proj dref implicit lowers to compare sampling");
+    }
+
+    // ConstOffset/Offset sampling operands compile; mip-dependent offsets use
+    // per-level normalized offsets and TXL (no FDIV on RTL).
+    {
+        ImageFixtureOpts o;
+        o.opcode = 87;
+        o.dim = 1;
+        o.coord_comps = 2;
+        o.mask = 0x8u;  // ConstOffset
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(lr.result.ok, ("implicit ConstOffset: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.spirv_ir.find("@aurora.texture_sample_lod") !=
+                      std::string::npos,
+                  "implicit ConstOffset emits per-level TXL sampling");
+            CHECK(lr.result.listing.find("TXL") != std::string::npos,
+                  "implicit ConstOffset lowers to TXL");
+            CHECK(lr.result.listing.find("FDIV") == std::string::npos,
+                  "implicit ConstOffset avoids RTL-absent FDIV");
+        }
+    }
+    {
+        ImageFixtureOpts o;
+        o.opcode = 87;
+        o.dim = 1;
+        o.coord_comps = 2;
+        o.mask = 0x10u;  // Offset opcode (constant value here)
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(lr.result.ok, ("implicit Offset: " + lr.result.error).c_str());
+    }
+    {
+        ImageFixtureOpts o;
+        o.opcode = 88;  // OpImageSampleExplicitLod
+        o.dim = 1;
+        o.coord_comps = 2;
+        o.mask = 0x4u | 0x8u;  // Grad | ConstOffset
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(lr.result.ok, ("grad ConstOffset: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok)
+            CHECK(lr.result.listing.find("TXL") != std::string::npos,
+                  "grad ConstOffset emits per-level TXL");
+    }
+
+    // Fetch offset (Lod|ConstOffset) lowers to TLD with integer add.
+    {
+        auto lr = llvm_compile_blob(
+            make_image_fetch_offset_fixture(0x2u | 0x8u, true));
+        CHECK(lr.result.ok, ("fetch Lod|ConstOffset: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.spirv_ir.find("@aurora.texture_fetch") !=
+                      std::string::npos,
+                  "fetch offset emits TLD intrinsic");
+            CHECK(lr.result.listing.find("TLD") != std::string::npos,
+                  "fetch offset lowers to TLD");
+        }
+    }
+
+    // Loud negative matrix.
+    {
+        ImageFixtureOpts o;
+        o.opcode = 87;
+        o.dim = 1;
+        o.coord_comps = 2;
+        o.mask = 0x20u;  // ConstOffsets
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("ConstOffsets") != std::string::npos,
+              "ConstOffsets rejected explicitly");
+    }
+    {
+        ImageFixtureOpts o;
+        o.opcode = 87;
+        o.dim = 3;  // Cube
+        o.coord_comps = 3;
+        o.mask = 0x8u;
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("Cube") != std::string::npos,
+              "cube ConstOffset rejected loudly");
+    }
+    {
+        ImageFixtureOpts o;
+        o.opcode = 87;
+        o.dim = 1;
+        o.coord_comps = 2;
+        o.mask = 0x8u;
+        o.offset_comps = 3;
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("Offset must have 2") !=
+                      std::string::npos,
+              "2D offset component-count mismatch rejected");
+    }
+    {
+        ImageFixtureOpts o;
+        o.opcode = 91;
+        o.dim = 1;
+        o.coord_comps = 2;  // missing q component
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("coordinate") != std::string::npos,
+              "projected sample without q rejected");
+    }
+    {
+        ImageFixtureOpts o;
+        o.opcode = 91;
+        o.dim = 1;
+        o.arrayed = true;
+        o.coord_comps = 4;
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("Arrayed/Cube") != std::string::npos,
+              "arrayed projection rejected per SPIR-V rules");
+    }
+    {
+        ImageFixtureOpts o;
+        o.opcode = 91;
+        o.dim = 3;  // Cube
+        o.coord_comps = 3;
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("Arrayed/Cube") != std::string::npos,
+              "cube projection rejected per SPIR-V rules");
+    }
+    std::printf("  image offset/projection: positive/negative matrix ok\n");
+}
+
 int main() {
     const std::string opt = [] {
         std::string p;
@@ -11144,6 +11511,7 @@ int main() {
     test_primitive_id();
     test_draw_parameters();
     test_image_queries_and_log2();
+    test_image_offsets_and_projection();
     test_fragment_outputs();
     test_half_matrix_pack_pressure();
     test_pressure_vector_store_scalarize();

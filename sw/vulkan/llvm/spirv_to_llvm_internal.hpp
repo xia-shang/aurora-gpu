@@ -89,6 +89,10 @@ enum SpvOp : uint16_t {
     OpImageSampleExplicitLod = 88,
     OpImageSampleDrefImplicitLod = 89,
     OpImageSampleDrefExplicitLod = 90,
+    OpImageSampleProjImplicitLod = 91,
+    OpImageSampleProjExplicitLod = 92,
+    OpImageSampleProjDrefImplicitLod = 93,
+    OpImageSampleProjDrefExplicitLod = 94,
     OpImageFetch = 95,
     OpImageRead = 98,
     OpImageWrite = 99,
@@ -625,6 +629,34 @@ struct Function {
 };
 
 // A scalar SSA value, or a scalarised vector (components in `comps`).
+struct ImageOperandInfo {
+    bool has_bias = false;
+    uint32_t bias_id = 0;
+    bool has_lod = false;
+    uint32_t lod_id = 0;
+    bool has_grad = false;
+    uint32_t gradx_id = 0;
+    uint32_t grady_id = 0;
+    bool has_offset = false;
+    bool offset_const = false;
+    uint32_t offset_id = 0;
+};
+
+struct ImageOffsetDescInfo {
+    std::string flags;
+    std::string mips;
+    std::string bias_q44;
+    std::string bias_level;
+    std::string min_bits;
+    std::string max_bits;
+};
+
+struct ImageOffsetLevels {
+    std::string a_i;
+    std::string b_i;
+    std::string weight_f;
+};
+
 struct Emitted {
     std::string ty;
     std::string text;
@@ -1712,6 +1744,34 @@ private:
 
     bool image_sample_dref(const Insn& ins, bool explicit_lod,
                            std::string* error);
+
+    // Offset/projection helpers shared by the sampled-image lowering.  The
+    // front-end emits only portable LLVM IR / existing @aurora.texture_*
+    // intrinsics: the reciprocal keeps projected coordinates and offset
+    // normalization free of the RTL-absent FDIV instruction.
+    std::string emit_soft_recip(const std::string& x, int iterations = 3);
+    bool parse_image_sample_operands(const Insn& ins, size_t mask_pos,
+                                     bool explicit_lod, const char* what,
+                                     ImageOperandInfo* info,
+                                     std::string* error);
+    bool validate_image_offset_operand(uint32_t offset_id, uint32_t need_comps,
+                                       const char* what,
+                                       std::vector<Emitted>* comps,
+                                       bool* is_signed, bool* all_zero,
+                                       std::string* error);
+    bool image_offset_desc_info(const std::string& desc,
+                                ImageOffsetDescInfo* out, std::string* error);
+    bool image_offset_levels(const ImageOffsetDescInfo& di,
+                             const std::string& lq_i, ImageOffsetLevels* out,
+                             std::string* error);
+    std::string offset_level_dim(const std::string& base_i,
+                                 const std::string& level_i);
+    std::string offset_normalized_component(const Emitted& c, bool is_signed,
+                                            const std::string& dim_i);
+    bool projected_derivative(const Emitted& num, const Emitted& q,
+                              const std::string& invq, bool ddy,
+                              const char* what, std::string* out,
+                              std::string* error);
 
     bool image_fetch(const Insn& ins, std::string* error);
 

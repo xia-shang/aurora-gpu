@@ -1754,6 +1754,10 @@ namespace spirv_detail {
             case OpImageSampleExplicitLod:
             case OpImageSampleDrefImplicitLod:
             case OpImageSampleDrefExplicitLod:
+            case OpImageSampleProjImplicitLod:
+            case OpImageSampleProjExplicitLod:
+            case OpImageSampleProjDrefImplicitLod:
+            case OpImageSampleProjDrefExplicitLod:
             case OpAtomicLoad:
             case OpAtomicExchange:
             case OpAtomicCompareExchange:

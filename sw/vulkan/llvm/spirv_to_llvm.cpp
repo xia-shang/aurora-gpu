@@ -154,7 +154,9 @@ namespace spirv_detail {
                 // derivative area even when the shader never spells out
                 // dFdx/dFdy, so reserve it for these ops too.
                 op == OpImageSampleImplicitLod ||
+                op == OpImageSampleProjImplicitLod ||
                 op == OpImageSampleDrefImplicitLod ||
+                op == OpImageSampleProjDrefImplicitLod ||
                 op == OpImageQueryLod)
                 has_derivatives_ = true;
             if (!handle_instruction(op, args, error)) return false;

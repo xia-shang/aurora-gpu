@@ -4206,12 +4206,16 @@ namespace spirv_detail {
             case OpCooperativeMatrixLengthKHR:
                 return coop_length(ins, error);
             case OpImageSampleImplicitLod:
+            case OpImageSampleProjImplicitLod:
                 return image_sample(ins, false, error);
             case OpImageSampleExplicitLod:
+            case OpImageSampleProjExplicitLod:
                 return image_sample(ins, true, error);
             case OpImageSampleDrefImplicitLod:
+            case OpImageSampleProjDrefImplicitLod:
                 return image_sample_dref(ins, false, error);
             case OpImageSampleDrefExplicitLod:
+            case OpImageSampleProjDrefExplicitLod:
                 return image_sample_dref(ins, true, error);
             case OpImageFetch:
                 return image_fetch(ins, error);

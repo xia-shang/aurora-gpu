@@ -3591,49 +3591,27 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
             return true;
         }
-        const int nreg = 7;
-        const int uv = alloc_regs(nreg);
-        if (uv < 0) return false;
-        for (int i = 0; i < nreg; ++i) {
-            int r = -1;
-            if (!reg_arg(i + 1, kScratchA, &r)) {
-                free_regs(uv, nreg);
+        // The compare form uses the same reserved R24..R31 TEX scratch
+        // window as the colour form (ra+6 is the reference and R31 carries
+        // the descriptor offset) so graph-heavy offset/derivative lowering
+        // does not require an extra seven-register contiguous allocation.
+        for (size_t i = 0; i < 7; ++i) {
+            if (!put_arg(kArrBlock + static_cast<int>(i),
+                         static_cast<size_t>(i + 1)))
                 return false;
-            }
-            b_.emit(aisa::make_mov(uv + i, r));
         }
-        const int desc_reg = alloc_regs(1);
-        if (desc_reg < 0) {
-            free_regs(uv, nreg);
-            return false;
-        }
-        if (!put_desc(desc_reg, 0)) {
-            free_regs(desc_reg, 1);
-            free_regs(uv, nreg);
-            return false;
-        }
-        const int rd = alloc_regs(4);
-        if (rd < 0) {
-            free_regs(desc_reg, 1);
-            free_regs(uv, nreg);
-            return false;
-        }
-        aisa::Instr tex = aisa::make_tex(aisa::tex::TEX_GRAD, rd, uv,
-                                         desc_reg, aisa::TYP_F32);
+        if (!put_desc(kArrBlock + 7, 0)) return false;
+        aisa::Instr tex = aisa::make_tex(aisa::tex::TEX_GRAD, kArrRd,
+                                         kArrBlock, kArrBlock + 7,
+                                         aisa::TYP_F32);
         int bias_tmp = -1;
-        if (!attach_bias(8, &tex, &bias_tmp)) {
-            free_regs(rd, 4);
-            free_regs(desc_reg, 1);
-            free_regs(uv, nreg);
-            return false;
-        }
+        if (!attach_bias(8, &tex, &bias_tmp)) return false;
         b_.emit(tex);
         if (bias_tmp >= 0) free_regs(bias_tmp, 1);
-        // The scalar compare result is rd; rd+1..rd+3 are dead.
-        free_regs(rd + 1, 3);
-        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
-        free_regs(desc_reg, 1);
-        free_regs(uv, nreg);
+        const int out = alloc_regs(1);
+        if (out < 0) return false;
+        b_.emit(aisa::make_mov(out, kArrRd));
+        vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
     if (name == "@aurora.texture_sample_dref") {
