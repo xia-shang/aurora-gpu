@@ -205,6 +205,22 @@ bool validate_vulkan12_shader_features(VkDevice_T* d,
         *error = VK_ERROR_FEATURE_NOT_PRESENT;
         return false;
     }
+    if (cr.uses_subgroup_rotate && !d->shader_subgroup_rotate) {
+        ICD_ERROR("%s: %s stage '%s' uses subgroup rotate "
+                  "(GroupNonUniformRotateKHR/OpGroupNonUniformRotateKHR) but "
+                  "the shaderSubgroupRotate feature is not enabled", api,
+                  stage, entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
+    if (cr.uses_subgroup_rotate_clustered &&
+        !d->shader_subgroup_rotate_clustered) {
+        ICD_ERROR("%s: %s stage '%s' uses the OpGroupNonUniformRotateKHR "
+                  "ClusterSize operand but the shaderSubgroupRotateClustered "
+                  "feature is not enabled", api, stage, entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
     return true;
 }
 

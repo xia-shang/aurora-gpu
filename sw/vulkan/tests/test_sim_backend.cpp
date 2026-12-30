@@ -3518,6 +3518,7 @@ int main(int argc, char** argv) {
             {"subgroup_workgroup48.spv", 48, 2048, 0},
             {"subgroup_ext64.spv", 32, 2176, 4},
             {"subgroup_f16.spv", 32, 416, 5},
+            {"subgroup_rotate.spv", 32, 1184, 6},
         };
         auto run_one = [&](aurora::AuroraBackend* be,
                            const aurora::CompileResult& cr,
@@ -3654,6 +3655,63 @@ int main(int argc, char** argv) {
                     std::memcpy(reinterpret_cast<uint8_t*>(input.data()) +
                                     1600 + 2 * l,
                                 &h, 2);
+                }
+            } else if (c.input_kind == 6) {
+                auto half_bits = [](float v) -> uint16_t {
+                    uint32_t bits = 0;
+                    std::memcpy(&bits, &v, 4);
+                    const uint32_t sign = (bits >> 16) & 0x8000u;
+                    const int32_t exp =
+                        static_cast<int32_t>((bits >> 23) & 0xFFu) - 127;
+                    uint32_t mant = bits & 0x7FFFFFu;
+                    if (exp > 15)
+                        return static_cast<uint16_t>(sign | 0x7C00u);
+                    if (exp < -14) {
+                        if (exp < -24) return static_cast<uint16_t>(sign);
+                        mant |= 0x800000u;
+                        const int shift = -14 - exp + 13;
+                        uint32_t hm = mant >> shift;
+                        const uint32_t rem = mant & ((1u << shift) - 1);
+                        const uint32_t half = 1u << (shift - 1);
+                        if (rem > half || (rem == half && (hm & 1))) ++hm;
+                        return static_cast<uint16_t>(sign | hm);
+                    }
+                    uint32_t hm = mant >> 13;
+                    const uint32_t rem = mant & 0x1FFFu;
+                    if (rem > 0x1000u || (rem == 0x1000u && (hm & 1))) {
+                        ++hm;
+                        if (hm == 0x400u)
+                            return static_cast<uint16_t>(sign | 0x7C00u);
+                    }
+                    return static_cast<uint16_t>(
+                        sign | ((exp + 15) << 10) | hm);
+                };
+                uint8_t* raw = reinterpret_cast<uint8_t*>(input.data());
+                for (int l = 0; l < 32; ++l) {
+                    const int64_t sv =
+                        static_cast<int64_t>(l - 16) * 0x100000001ll +
+                        static_cast<int64_t>(l * 3 - 40);
+                    const uint64_t uv =
+                        0x8000000000000000ull +
+                        static_cast<uint64_t>(l) * 0x100000003ull +
+                        static_cast<uint64_t>(l * 7);
+                    const int16_t s16v =
+                        static_cast<int16_t>(l * 37 - 500);
+                    const uint16_t u16v =
+                        static_cast<uint16_t>(l * 100u + 1u);
+                    const int8_t s8v = static_cast<int8_t>(l * 7 - 100);
+                    const uint8_t u8v = static_cast<uint8_t>(l * 5u + 3u);
+                    const float fv =
+                        0.5f + 0.0625f * static_cast<float>(l % 4) -
+                        0.25f * static_cast<float>((l >> 2) % 2);
+                    const uint16_t hv = half_bits(fv);
+                    std::memcpy(raw + 3968 + 8 * l, &sv, 8);
+                    std::memcpy(raw + 4224 + 8 * l, &uv, 8);
+                    std::memcpy(raw + 4480 + 2 * l, &s16v, 2);
+                    std::memcpy(raw + 4544 + 2 * l, &u16v, 2);
+                    std::memcpy(raw + 4608 + l, &s8v, 1);
+                    std::memcpy(raw + 4640 + l, &u8v, 1);
+                    std::memcpy(raw + 4672 + 2 * l, &hv, 2);
                 }
             }
             std::vector<uint32_t> rtl, cpu;

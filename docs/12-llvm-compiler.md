@@ -564,7 +564,10 @@ willreturn`, and private scalar `@aurora.stage_in` load chains are sunk to their
 single later use block so pass-through varyings do not occupy GPRs across long
 loop/matrix regions; this closes the remaining 26-case graphics float16/struct
 and i16-modulo/i64-shift pressure subset without changing values or fixed
-memory order.  The 1,279-case
+memory order. 64-bit subgroup shuffles lower through `@aurora.subgroup_shfl64`
+(two backend `SHFL.IDX` words from the reserved scratch window), avoiding
+zext/shl/or SSA temporaries under pressure and reducing `subgroup_rotate.comp`
+to 478 AISA words.  The 1,279-case
 compute probe and 2,431-case
 graphics 16-bit-storage probe now have zero supported-case failures after
 these reductions (1,166 Pass / 113 NotSupported and 706 Pass / 1,725

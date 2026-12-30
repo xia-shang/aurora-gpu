@@ -248,21 +248,14 @@ namespace spirv_detail {
                               int mode, Emitted* out, std::string* error) {
         if (value.ty != "i64" || value.is_vector() || value.is_matrix())
             return fail(error, "64-bit subgroup shuffle operand must be i64");
-        const std::string lo = tmp_expr("trunc i64 " + value.text + " to i32");
-        const std::string hi_sh = tmp_expr("lshr i64 " + value.text + ", 32");
-        const std::string hi = tmp_expr("trunc i64 " + hi_sh + " to i32");
-        const std::string slo = tmp_expr(
-            "call i32 @aurora.subgroup_shfl(i32 " + lo + ", i32 " + amount +
-            ", i32 " + std::to_string(mode) + ")");
-        const std::string shi = tmp_expr(
-            "call i32 @aurora.subgroup_shfl(i32 " + hi + ", i32 " + amount +
-            ", i32 " + std::to_string(mode) + ")");
-        const std::string lo64 = tmp_expr("zext i32 " + slo + " to i64");
-        const std::string hi64 = tmp_expr("zext i32 " + shi + " to i64");
-        const std::string hi_shl = tmp_expr("shl i64 " + hi64 + ", 32");
+        // Keep the low/high pair shuffle inside the backend so its two SHFL
+        // words use the reserved scratch window instead of materialising
+        // zext/shl/or SSA temporaries under the 23-GPR budget.
         out->ty = "i64";
         out->uniform = false;
-        out->text = tmp_expr("or i64 " + lo64 + ", " + hi_shl);
+        out->text = tmp_expr(
+            "call i64 @aurora.subgroup_shfl64(i64 " + value.text + ", i32 " +
+            amount + ", i32 " + std::to_string(mode) + ")");
         return true;
     }
 
@@ -491,7 +484,9 @@ namespace spirv_detail {
             return fail(error,
                         "GroupNonUniform operations require SPIR-V 1.3 or "
                         "later (Vulkan 1.1 subgroup environment)");
-        if (!env_.has_capability(CapGroupNonUniform))
+        if (!env_.has_capability(CapGroupNonUniform) &&
+            !(op == OpGroupNonUniformRotateKHR &&
+              env_.has_capability(CapGroupNonUniformRotateKHR)))
             return fail(error,
                         "subgroup operation requires SPIR-V capability "
                         "GroupNonUniform");
@@ -912,6 +907,91 @@ namespace spirv_detail {
                                                  error))
                         return false;
                 }
+                values_[result_id] = e;
+                return true;
+            }
+            case OpGroupNonUniformRotateKHR: {
+                if (ins.args.size() != 5 && ins.args.size() != 6)
+                    return fail(error,
+                                "OpGroupNonUniformRotateKHR expects 5 or 6 "
+                                "operands");
+                if (!env_.has_capability(CapGroupNonUniformRotateKHR))
+                    return fail(error,
+                                "OpGroupNonUniformRotateKHR requires SPIR-V "
+                                "capability GroupNonUniformRotateKHR");
+                uses_subgroup_rotate_ = true;
+                Emitted value;
+                if (!operand(ins.args[3], &value, error)) return false;
+                Emitted delta_v;
+                if (!operand(ins.args[4], &delta_v, error)) return false;
+                std::string delta;
+                if (!subgroup_scalar_i32(delta_v, "Rotate delta", &delta,
+                                         error))
+                    return false;
+                const std::string lane = subgroup_local_id_expr();
+                const std::string sum =
+                    tmp_expr("add i32 " + lane + ", " + delta);
+                std::string source;
+                if (ins.args.size() == 6) {
+                    uint32_t cluster = 0;
+                    if (!constant_u32(ins.args[5], &cluster))
+                        return fail(error,
+                                    "OpGroupNonUniformRotateKHR ClusterSize "
+                                    "must be a compile-time constant");
+                    if (cluster == 0 ||
+                        (cluster & (cluster - 1u)) != 0)
+                        return fail(error,
+                                    "OpGroupNonUniformRotateKHR ClusterSize " +
+                                        std::to_string(cluster) +
+                                        " must be a non-zero power of two");
+                    uses_subgroup_rotate_clustered_ = true;
+                    // ClusterSize greater than the wave32 subgroup size is
+                    // undefined behavior in SPIR-V; accept it so unreachable
+                    // switch arms still compile, and lower it over the full
+                    // subgroup.
+                    if (cluster >= 32) {
+                        source = tmp_expr("and i32 " + sum + ", 31");
+                    } else {
+                        const uint32_t mask = cluster - 1u;
+                        const int32_t keep =
+                            static_cast<int32_t>(~mask);
+                        const std::string base = tmp_expr(
+                            "and i32 " + lane + ", " +
+                            std::to_string(keep));
+                        const std::string low = tmp_expr(
+                            "and i32 " + sum + ", " +
+                            std::to_string(mask));
+                        source = tmp_expr("or i32 " + base + ", " + low);
+                    }
+                } else {
+                    // Rotate is defined modulo the wave32 subgroup size:
+                    // result lane L reads lane (L + delta) mod 32.
+                    source = tmp_expr("and i32 " + sum + ", 31");
+                }
+                if (rt->kind == Type::Vector) {
+                    if (!value.is_vector() || value.count() != rt->count)
+                        return fail(error, "subgroup rotate vector operand "
+                                           "width mismatch");
+                    const Type* et = type_of(rt->elem);
+                    if (!et)
+                        return fail(error,
+                                    "subgroup rotate element type is unknown");
+                    Emitted out;
+                    out.ty = promoted_ty(*et);
+                    out.uniform = false;
+                    for (uint32_t c = 0; c < rt->count; ++c) {
+                        Emitted ce;
+                        if (!subgroup_shuffle_scalar(et, value.comp(c), source,
+                                                     0, &ce, error))
+                            return false;
+                        out.comps.push_back(ce);
+                    }
+                    values_[result_id] = out;
+                    return true;
+                }
+                Emitted e;
+                if (!subgroup_shuffle_scalar(rt, value, source, 0, &e, error))
+                    return false;
                 values_[result_id] = e;
                 return true;
             }

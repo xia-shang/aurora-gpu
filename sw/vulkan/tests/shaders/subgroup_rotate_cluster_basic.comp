@@ -1,0 +1,13 @@
+#version 450
+// Minimal clustered VK_KHR_shader_subgroup_rotate compute kernel.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_rotate : require
+layout(local_size_x = 32) in;
+
+layout(std430, set = 0, binding = 0) buffer B { uint v[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint x = v[i];
+    v[32u + i] = subgroupClusteredRotate(x, 3u, 4u);
+}

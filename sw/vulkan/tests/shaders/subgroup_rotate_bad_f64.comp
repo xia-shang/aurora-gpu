@@ -1,0 +1,13 @@
+#version 450
+// Negative case: Float64 is not advertised, so 64-bit floating-point
+// subgroup rotation must be rejected loudly.
+#extension GL_ARB_gpu_shader_fp64 : require
+#extension GL_KHR_shader_subgroup_rotate : require
+layout(local_size_x = 32) in;
+layout(std430, set = 0, binding = 0) buffer B { uint v[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    double x = double(i);
+    double r = subgroupRotate(x, 3u);
+    v[i] = uint(r);
+}

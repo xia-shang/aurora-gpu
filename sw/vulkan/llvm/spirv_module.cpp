@@ -124,6 +124,7 @@ const CapabilityName kCapabilityNames[] = {
     {6018, "DotProductInput4x8BitPacked"},
     {6019, "DotProduct"},
     {6022, "CooperativeMatrixKHR"},
+    {6026, "GroupNonUniformRotateKHR"},
     {6033, "AtomicFloat32AddEXT"},
 };
 
@@ -200,6 +201,7 @@ bool capability_supported(uint32_t cap) {
         case 6018:  // DotProductInput4x8BitPacked
         case 6019:  // DotProduct
         case 6022:  // CooperativeMatrixKHR
+        case 6026:  // GroupNonUniformRotateKHR
         case 6033:  // AtomicFloat32AddEXT
             return true;
         default:
@@ -226,6 +228,7 @@ const char* const kSupportedExtensions[] = {
     "SPV_KHR_shader_subgroup_ballot",
     "SPV_KHR_shader_subgroup_vote",
     "SPV_KHR_shader_subgroup_arithmetic",
+    "SPV_KHR_subgroup_rotate",
     "SPV_KHR_shader_subgroup_rotate",
     "SPV_KHR_non_semantic_info",
     "SPV_EXT_demote_to_helper_invocation",

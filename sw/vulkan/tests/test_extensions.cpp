@@ -128,6 +128,7 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_synchronization2",
     "VK_KHR_copy_commands2",
     "VK_KHR_shader_subgroup_extended_types",
+    "VK_KHR_shader_subgroup_rotate",
     "VK_KHR_descriptor_update_template",
     "VK_EXT_descriptor_indexing",
     "VK_EXT_robustness2",
@@ -208,6 +209,13 @@ int main(int argc, char** argv) {
                "buffer device address is advertised");
         EXPECT(has_extension(exts, "VK_KHR_shader_subgroup_extended_types"),
                "bounded 8/16-bit subgroup extended types are advertised");
+        bool rotate_v2 = false;
+        for (const auto& e : exts)
+            if (std::strcmp(e.extensionName,
+                            "VK_KHR_shader_subgroup_rotate") == 0)
+                rotate_v2 = e.specVersion == 2;
+        EXPECT(rotate_v2,
+               "VK_KHR_shader_subgroup_rotate advertised at spec version 2");
         EXPECT(!has_extension(exts, "VK_EXT_subgroup_size_control"),
                "variable subgroup size control is not advertised");
         std::printf("  device extensions: %u advertised\n", n);
@@ -381,6 +389,20 @@ int main(int argc, char** argv) {
         EXPECT(sf.shaderSubgroupExtendedTypes == VK_TRUE,
                "flat shaderSubgroupExtendedTypes feature advertised");
     }
+    // VK_KHR_shader_subgroup_rotate feature query (wave32 compute).
+    {
+        VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR rot{};
+        rot.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &rot;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(rot.shaderSubgroupRotate == VK_TRUE,
+               "shaderSubgroupRotate feature advertised");
+        EXPECT(rot.shaderSubgroupRotateClustered == VK_TRUE,
+               "shaderSubgroupRotateClustered feature advertised");
+    }
     {
         VkPhysicalDeviceVulkan12Features f12{};
         f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -451,7 +473,9 @@ int main(int argc, char** argv) {
             VK_SUBGROUP_FEATURE_BALLOT_BIT |
             VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
             VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
-            VK_SUBGROUP_FEATURE_QUAD_BIT;
+            VK_SUBGROUP_FEATURE_QUAD_BIT |
+            VK_SUBGROUP_FEATURE_ROTATE_BIT_KHR |
+            VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR;
         VkPhysicalDeviceSubgroupProperties sg{};
         sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
         VkPhysicalDeviceVulkan11Properties v11{};
@@ -615,6 +639,7 @@ int main(int argc, char** argv) {
     base.features.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
     base.features.shaderStorageImageArrayDynamicIndexing = VK_TRUE;
     base.features.shaderInt64 = VK_TRUE;
+    base.features.shaderInt16 = VK_TRUE;
     base.features.fragmentStoresAndAtomics = VK_TRUE;
     VkPhysicalDeviceScalarBlockLayoutFeatures sbl{};
     sbl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES;
@@ -640,6 +665,11 @@ int main(int argc, char** argv) {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
     a64.shaderBufferInt64Atomics = VK_TRUE;
     a64.shaderSharedInt64Atomics = VK_TRUE;
+    VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR rotate{};
+    rotate.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR;
+    rotate.shaderSubgroupRotate = VK_TRUE;
+    rotate.shaderSubgroupRotateClustered = VK_TRUE;
     base.features.vertexPipelineStoresAndAtomics = VK_TRUE;
     base.pNext = &f16i8;
     f16i8.pNext = &s16;
@@ -657,6 +687,7 @@ int main(int argc, char** argv) {
     demote.pNext = &term;
     term.pNext = &zinit;
     zinit.pNext = &a64;
+    a64.pNext = &rotate;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
@@ -700,6 +731,101 @@ int main(int argc, char** argv) {
                    "64-bit atomic pipeline rejected without enabled feature");
             vkDestroyDevice(no_atomic, nullptr);
         }
+    }
+
+    // VK_KHR_shader_subgroup_rotate feature gating: the enabled device
+    // accepts the basic and clustered kernels; devices missing the rotate or
+    // clustered feature reject the matching pipelines loudly.
+    {
+        const std::vector<uint32_t> basic =
+            read_spv("subgroup_rotate_basic.spv");
+        const std::vector<uint32_t> clustered =
+            read_spv("subgroup_rotate_cluster_basic.spv");
+        const std::vector<uint32_t> comprehensive =
+            read_spv("subgroup_rotate.spv");
+        EXPECT(!basic.empty() && !clustered.empty() && !comprehensive.empty(),
+               "subgroup rotate SPIR-V modules available");
+        VkPipeline p_ok = VK_NULL_HANDLE;
+        VkResult rr = create_atomic_compute_pipeline(dev, basic, &p_ok);
+        EXPECT(rr == VK_SUCCESS && p_ok != VK_NULL_HANDLE,
+               "basic subgroup rotate pipeline accepted");
+        if (p_ok) vkDestroyPipeline(dev, p_ok, nullptr);
+        p_ok = VK_NULL_HANDLE;
+        rr = create_atomic_compute_pipeline(dev, clustered, &p_ok);
+        EXPECT(rr == VK_SUCCESS && p_ok != VK_NULL_HANDLE,
+               "clustered subgroup rotate pipeline accepted");
+        if (p_ok) vkDestroyPipeline(dev, p_ok, nullptr);
+        p_ok = VK_NULL_HANDLE;
+        rr = create_atomic_compute_pipeline(dev, comprehensive, &p_ok);
+        EXPECT(rr == VK_SUCCESS && p_ok != VK_NULL_HANDLE,
+               "comprehensive rotate pipeline accepted with all features");
+        if (p_ok) vkDestroyPipeline(dev, p_ok, nullptr);
+
+        const char* rotate_ext[] = {"VK_KHR_shader_subgroup_rotate"};
+        VkDevice no_rotate = VK_NULL_HANDLE;
+        VkDeviceCreateInfo d_no = dci;
+        d_no.pNext = nullptr;
+        d_no.enabledExtensionCount = 1;
+        d_no.ppEnabledExtensionNames = rotate_ext;
+        EXPECT(vkCreateDevice(phys, &d_no, nullptr, &no_rotate) == VK_SUCCESS,
+               "device with subgroup rotate extension but feature disabled "
+               "created");
+        if (no_rotate) {
+            VkPipeline p_bad = VK_NULL_HANDLE;
+            const VkResult badr = create_atomic_compute_pipeline(
+                no_rotate, basic, &p_bad);
+            EXPECT(badr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p_bad == VK_NULL_HANDLE,
+                   "subgroup rotate pipeline rejected without "
+                   "shaderSubgroupRotate");
+            vkDestroyDevice(no_rotate, nullptr);
+        }
+
+        VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR rot_only{};
+        rot_only.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR;
+        rot_only.shaderSubgroupRotate = VK_TRUE;
+        VkPhysicalDeviceFeatures2 rot_f2{};
+        rot_f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        rot_f2.pNext = &rot_only;
+        VkDeviceCreateInfo d_cl = dci;
+        d_cl.pNext = &rot_f2;
+        d_cl.enabledExtensionCount = 1;
+        d_cl.ppEnabledExtensionNames = rotate_ext;
+        VkDevice no_clustered = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &d_cl, nullptr, &no_clustered) ==
+                   VK_SUCCESS,
+               "subgroup rotate without clustered feature created");
+        if (no_clustered) {
+            VkPipeline p_basic = VK_NULL_HANDLE;
+            const VkResult okr = create_atomic_compute_pipeline(
+                no_clustered, basic, &p_basic);
+            EXPECT(okr == VK_SUCCESS && p_basic != VK_NULL_HANDLE,
+                   "basic rotate accepted without clustered feature");
+            if (p_basic)
+                vkDestroyPipeline(no_clustered, p_basic, nullptr);
+            VkPipeline p_bad = VK_NULL_HANDLE;
+            const VkResult badr = create_atomic_compute_pipeline(
+                no_clustered, clustered, &p_bad);
+            EXPECT(badr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p_bad == VK_NULL_HANDLE,
+                   "clustered rotate rejected without "
+                   "shaderSubgroupRotateClustered");
+            vkDestroyDevice(no_clustered, nullptr);
+        }
+
+        // Requesting the feature without enabling the extension fails
+        // device creation.
+        rot_only.shaderSubgroupRotateClustered = VK_TRUE;
+        VkDeviceCreateInfo d_bad = dci;
+        d_bad.pNext = &rot_f2;
+        d_bad.enabledExtensionCount = 0;
+        d_bad.ppEnabledExtensionNames = nullptr;
+        VkDevice bad_dev = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &d_bad, nullptr, &bad_dev) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "shaderSubgroupRotate feature requires the extension");
+        if (bad_dev) vkDestroyDevice(bad_dev, nullptr);
     }
 
     // Unsupported extension is refused loudly.

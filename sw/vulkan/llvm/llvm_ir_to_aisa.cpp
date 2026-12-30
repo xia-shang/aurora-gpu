@@ -1223,6 +1223,28 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.subgroup_shfl64") {
+        if (args.size() != 3)
+            return fail("LLVM backend: subgroup_shfl64 expects 3 arguments");
+        int64_t mode = 0;
+        if (!int_arg(2, &mode)) return false;
+        if (mode < 0 || mode > 3)
+            return fail("LLVM backend: subgroup_shfl64 mode out of range");
+        uint8_t sop = aisa::misc::SHFL_IDX;
+        if (mode == 1) sop = aisa::misc::SHFL_XOR;
+        else if (mode == 2) sop = aisa::misc::SHFL_UP;
+        else if (mode == 3) sop = aisa::misc::SHFL_DOWN;
+        int ra = -1, rb = -1;
+        if (!reg_pair_of(args[0], kScratchA, &ra) ||
+            !bits_arg(1, kScratchC, &rb))
+            return false;
+        int rd = alloc_regs(2);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_shfl(sop, rd, ra, rb));
+        b_.emit(aisa::make_shfl(sop, rd + 1, ra + 1, rb));
+        vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.subgroup_broadcast_first") {
         if (args.size() != 1)
             return fail("LLVM backend: subgroup_broadcast_first expects 1 "

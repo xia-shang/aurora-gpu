@@ -62,8 +62,8 @@ accelerator path is legacy and out of product scope (see
 | Pipelines | `vkCreateComputePipelines` compiles SPIR-V at pipeline creation; push constants (≤256 B); one entry point per module |
 | Commands | `vkCmdDispatch`, `vkCmdCopyBuffer`/`vkCmdCopyBuffer2` (+KHR aliases), `vkCmdCopyImage`/`vkCmdCopyImage2`, `vkCmdCopyBufferToImage`/`vkCmdCopyBufferToImage2`, `vkCmdCopyImageToBuffer`/`vkCmdCopyImageToBuffer2`, `vkCmdBlitImage`/`vkCmdBlitImage2`, `vkCmdResolveImage`/`vkCmdResolveImage2`, `vkCmdFillBuffer`, `vkCmdUpdateBuffer`, `vkCmdPipelineBarrier`, `vkCmdPushConstants` |
 | Synchronisation | fences signal synchronously on submit; timeline semaphores with feature-gated creation, monotonic host/queue signals, host `vkWaitSemaphores` (ALL/ANY, timeout, threaded wake), and a real CP `FENCE` acknowledgement on the RTL path; `vkQueueSubmit2` + `vkCmdPipelineBarrier2`; binary semaphores and events |
-| Device extensions | 68 device extensions at the default Vulkan 1.3 profile on both the host RefBackend and the RTL SimBackend (fewer at 1.1 because post-1.1 extensions are hidden; including the bounded G5.xb BDA path and Batch-15 bounded subgroup extended types), see the [extension matrix](#extension-and-feature-matrix); the legacy out-of-scope extension path is not advertised and is quarantined in [Legacy](#legacy-out-of-product-scope) |
-| Compute shader features | FP16 arithmetic + conversions, 16/8-bit storage-buffer access and **8/16-bit storage push constants** (`storagePushConstant16/8`), INT16/INT8 arithmetic (`shaderInt16`, `shaderInt8`), `OpSDot`/`OpUDot`/`OpSUDot`/`Op*AccSat` (packed 4x8 and i8-vector), **read-only uniform buffer blocks** (std140/std430, dynamic offsets, robust guards), **bounded scalar 32/64-bit integer/boolean `OpSpecConstantOp` folding**, bounded 8/16-bit `VK_KHR_shader_subgroup_extended_types`; **seventeen-format storage images** (`RGBA8_UNORM/UINT/SINT`, `R32_UINT/SINT/SFLOAT`, `RGBA16F/UINT/SINT`, and narrow `R8/R16/RG16_UINT/SINT/SFLOAT`, fixed/runtime descriptor arrays, R32_UINT unsigned and R32_SINT signed integer image atomics); **bounded BDA pointer graphs/atomics/barriers**; **robustBufferAccess/nullDescriptor** guarded scalar/64/128-bit buffer accesses and null buffer/image reads-zero/discard; 10-binding mix tested on RefBackend |
+| Device extensions | 69 device extensions at the default Vulkan 1.3 profile on both the host RefBackend and the RTL SimBackend (fewer at 1.1 because post-1.1 extensions are hidden; including the bounded G5.xb BDA path, Batch-15 bounded subgroup extended types and spec-version-2 `VK_KHR_shader_subgroup_rotate`), see the [extension matrix](#extension-and-feature-matrix); the legacy out-of-scope extension path is not advertised and is quarantined in [Legacy](#legacy-out-of-product-scope) |
+| Compute shader features | FP16 arithmetic + conversions, 16/8-bit storage-buffer access and **8/16-bit storage push constants** (`storagePushConstant16/8`), INT16/INT8 arithmetic (`shaderInt16`, `shaderInt8`), `OpSDot`/`OpUDot`/`OpSUDot`/`Op*AccSat` (packed 4x8 and i8-vector), **read-only uniform buffer blocks** (std140/std430, dynamic offsets, robust guards), **bounded scalar 32/64-bit integer/boolean `OpSpecConstantOp` folding**, bounded 8/16-bit `VK_KHR_shader_subgroup_extended_types`, bounded wave32 `VK_KHR_shader_subgroup_rotate` (`shaderSubgroupRotate`/`shaderSubgroupRotateClustered`); **seventeen-format storage images** (`RGBA8_UNORM/UINT/SINT`, `R32_UINT/SINT/SFLOAT`, `RGBA16F/UINT/SINT`, and narrow `R8/R16/RG16_UINT/SINT/SFLOAT`, fixed/runtime descriptor arrays, R32_UINT unsigned and R32_SINT signed integer image atomics); **bounded BDA pointer graphs/atomics/barriers**; **robustBufferAccess/nullDescriptor** guarded scalar/64/128-bit buffer accesses and null buffer/image reads-zero/discard; 10-binding mix tested on RefBackend |
 | API tracing | `AURORA_VK_TRACE=<path.json>` Chrome Trace of host API calls + GPU-timeline spans; `tools/perf/aurora_api_trace.py` summary and self-contained HTML report |
 | Backend | AISA ALU/FP/MEM/CTRL/MISC interpreter plus the class-5 `TEX`/`TLD` texture unit, warp-synchronous scheduling, shared memory, workgroup barriers, bounds-checked device memory; the legacy matrix units are documented in [Legacy](#legacy-out-of-product-scope) |
 | Images | 2D linear `VK_FORMAT_R8G8B8A8_UNORM` colour/sampled/**storage**, storage-only `R32_UINT/SINT/SFLOAT`, `R8G8B8A8_UINT/SINT`, `R16G16B16A16_SFLOAT/UINT/SINT` and `VK_FORMAT_D32_SFLOAT` depth images at 1×, plus 1×/fixed-pattern 4× colour and depth render-pass attachments (sample-contiguous linear storage), memory binding, views, `VK_IMAGE_USAGE_SAMPLED_BIT`, `VK_IMAGE_USAGE_STORAGE_BIT`, `vkCmdClearColorImage`, `vkCmdClearDepthStencilImage`, validated no-op layout transitions (including `SHADER_READ_ONLY_OPTIMAL` and `GENERAL`; storage-only formats limited to `UNDEFINED`/`GENERAL`/transfer layouts and GENERAL storage descriptors with bounded alias rules) |
@@ -538,7 +538,7 @@ C++17 compiler, no external runtime dependency; the AISA encoder is a port of
 | Category | Supported | Rejected (with diagnostic) |
 |---|---|---|
 | Versions | SPIR-V 1.0–1.6, `Logical` memory model | physical addressing, unknown capabilities/extensions |
-| Capabilities/extensions | `Shader`, `Float16`, `Int16`, `Int8`, the 16/8-bit storage capabilities, `DotProduct*`, `VulkanMemoryModel`, `GroupNonUniform`, `GroupNonUniformVote/Arithmetic/Ballot/Shuffle/ShuffleRelative/Quad`, `DenormPreserve`/`RoundingModeRTE`/`SignedZeroInfNanPreserve` (IEEE-default modes); `SPV_KHR_shader_float16_int8`, `SPV_KHR_16bit_storage`, `SPV_KHR_8bit_storage`, `SPV_KHR_storage_buffer_storage_class`, `SPV_KHR_integer_dot_product`, `SPV_KHR_vulkan_memory_model`, `SPV_KHR_non_semantic_info`; `NonSemantic.*` and `OpenCL.DebugInfo.100` `OpExtInstImport` sets (ignored); bounded 8/16-bit subgroup extended result types | everything else (named in the diagnostic), including `GroupNonUniformClustered`/partitioned subgroup capabilities, 64-bit subgroup forms, `DenormFlushToZero`/`RoundingModeRTZ`, non-GLSL semantic extended-instruction sets and semantic use of a dropped non-semantic result |
+| Capabilities/extensions | `Shader`, `Float16`, `Int16`, `Int8`, the 16/8-bit storage capabilities, `DotProduct*`, `VulkanMemoryModel`, `GroupNonUniform`, `GroupNonUniformVote/Arithmetic/Ballot/Shuffle/ShuffleRelative/Quad`, `GroupNonUniformRotateKHR`, `DenormPreserve`/`RoundingModeRTE`/`SignedZeroInfNanPreserve` (IEEE-default modes); `SPV_KHR_shader_float16_int8`, `SPV_KHR_16bit_storage`, `SPV_KHR_8bit_storage`, `SPV_KHR_storage_buffer_storage_class`, `SPV_KHR_integer_dot_product`, `SPV_KHR_vulkan_memory_model`, `SPV_KHR_subgroup_rotate`, `SPV_KHR_non_semantic_info`; `NonSemantic.*` and `OpenCL.DebugInfo.100` `OpExtInstImport` sets (ignored); bounded 8/16-bit and rotate subgroup result types | everything else (named in the diagnostic), including `GroupNonUniformClustered`/partitioned subgroup capabilities, `Float64` subgroup results, non-constant/non-power-of-two rotate `ClusterSize`, `DenormFlushToZero`/`RoundingModeRTZ`, non-GLSL semantic extended-instruction sets and semantic use of a dropped non-semantic result |
 | Types | `void`, `bool`, 8/16/32-bit int, 16/32-bit float, vectors 2–4, arrays, runtime arrays, structs, pointers, `OpTypeImage`/`Sampler`/`SampledImage` (2D, non-array, non-MS, sampled=1 for `sampler2D`/`texture2D`, sampled=2 for `image2D` with RGBA8/R32/RGBA16/R8/R16/RG16 bounded formats) | matrices, 64-bit int/float, other storage-image formats, cube/3D/array/MS images |
 | Storage | StorageBuffer, Uniform (read-only `Block` uniform buffers and std430/std140 offsets including packed 8/16-bit elements), PushConstant (32-bit plus 8/16-bit fields), Workgroup (32-bit), Private/Function locals, compute Input builtins, UniformConstant sampled images/samplers and **storage images** | Output, cross-workgroup, generic pointers; 16-bit workgroup memory, graphics stage records and uniform-block writes |
 | Memory | `OpLoad`, `OpStore`, `OpAccessChain`/`OpInBoundsAccessChain`, dynamic array indices, constant struct/vector indices; `LDG`/`STG` with U8/S8/U16/S16 element widths; `OpImageSampleImplicitLod`/`ExplicitLod` (Lod 0)/`OpImageFetch`/`OpImage` → `TEX`/`TLD`; `OpImageRead`/`OpImageWrite`/`OpImageQuerySize` → guarded `LDG`/`STG`/`LDC` (narrow stores via guarded 32-bit `ATOM` AND/OR RMW) | pointer phi/select, local arrays, `OpArrayLength`, `OpCopyMemory`, `OpImageTexelPointer`; Volatile/MakePointerAvailable memory operands; explicit LOD ≠ 0, bias/gradients/offsets |
@@ -547,7 +547,7 @@ C++17 compiler, no external runtime dependency; the AISA encoder is a port of
 | GLSL.std.450 | `FAbs`, `Sqrt`, `FMax`, `FMin`, `FClamp`, `Floor`, `Ceil`, `Trunc`, `Fract`, `SAbs`, signed/unsigned `Min`/`Max`/`Clamp` | `Fma`, transcendentals, rounding modes, mix/step, pack/unpack |
 | Control flow | structured branches/loops/`OpPhi`, uniform `OpSwitch`, constant folding of branch conditions | lane-varying `OpSwitch`, helper functions, multiple entry functions |
 | Fragment control | `OpKill`/`discard`, `OpDemoteToHelperInvocation` (approximated as kill); `FragCoord`, `FrontFacing`; `dFdx`/`dFdy`/`fwidth` on the first two non-flat inputs (blocks 0/1) at 1× and 4×/8× MSAA (unqualified plane at the pixel-centre/selected-sample anchor; centroid-qualified allowed); up to four non-flat smooth/noperspective locations interpolate in the RTL rasterizer | derivatives of computed expressions, flat inputs, third/fourth non-flat locations (rejected at draw validation), point/line derivatives, early-Z discard interaction |
-| Builtins | `GlobalInvocationId`, `LocalInvocationId`, `WorkgroupId`, `NumWorkGroups`, `WorkgroupSize`, `LocalInvocationIndex`, `SubgroupSize`/`SubgroupMaxSize` (32), `NumSubgroups`, `SubgroupId`, `SubgroupLocalInvocationId`, `SubgroupEq/Ge/Gt/Le/LtMask` | subgroup builtins/operations in graphics stages; subgroup clustered/partitioned and 64-bit extended-type forms; remaining builtins |
+| Builtins | `GlobalInvocationId`, `LocalInvocationId`, `WorkgroupId`, `NumWorkGroups`, `WorkgroupSize`, `LocalInvocationIndex`, `SubgroupSize`/`SubgroupMaxSize` (32), `NumSubgroups`, `SubgroupId`, `SubgroupLocalInvocationId`, `SubgroupEq/Ge/Gt/Le/LtMask` | subgroup builtins/operations in graphics stages; clustered/partitioned subgroup reductions and non-constant/invalid rotate `ClusterSize`; remaining builtins |
 | Composite | construct/extract/shuffle/copy-object (32-bit lanes) | insert, dynamic vector indexing, matrices |
 | Barriers | `OpControlBarrier` / `OpMemoryBarrier` scope/order validated and lowered to `MEMBAR.{CTA,GPU,SYS}.{ACQ,REL,ACQ_REL,RELAXED}` plus `BAR.SYNC` for control barriers; QueueFamily/Volatile/MakeAvailable/MakeVisible and illegal order bits reject loudly | non-constant barrier scopes/semantics, full weak/TSO model |
 
@@ -588,7 +588,8 @@ claim.
 | `VK_KHR_shader_float16_int8` | yes (`shaderFloat16`, `shaderInt8`) | FP16 add/sub/mul/div, negate, compares, F16↔F32 conversion; INT8 storage, arithmetic and conversions | FP16 arithmetic is emulated by widening to FP32 and rounding back (F2F.F16/F2F.F32); INT8 arithmetic runs on 32-bit ALU with truncation; `shaderInt16` is advertised separately with bounded 16-bit arithmetic |
 | `VK_KHR_16bit_storage` | yes (`storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`, `storagePushConstant16`) | packed `f16`/`i16`/`u16` scalars and vectors in storage/uniform buffers (std430 `ArrayStride` honoured) and 16-bit compute push constants (half bit-pattern exact) | `storageInputOutput16` is false; no 16-bit workgroup memory or graphics stage I/O |
 | `VK_KHR_8bit_storage` | yes (`storageBuffer8BitAccess`, `uniformAndStorageBuffer8BitAccess`, `storagePushConstant8`) | packed `i8`/`u8` scalars and vectors in storage/uniform buffers and 8-bit compute push constants | no 8-bit workgroup memory or graphics stage I/O |
-| `VK_KHR_shader_subgroup_extended_types` | yes (bounded 8/16-bit result types; flat and Vulkan 1.2 `shaderSubgroupExtendedTypes`) | wave32 compute subgroup reductions/scans/broadcasts/shuffles/quad forms over signed/unsigned 8/16-bit values | 64-bit subgroup forms, clustered/partitioned ops and non-compute subgroup use reject loudly; variable subgroup size is not advertised (`VK_EXT_subgroup_size_control` absent) |
+| `VK_KHR_shader_subgroup_extended_types` | yes (bounded 8/16-bit result types; flat and Vulkan 1.2 `shaderSubgroupExtendedTypes`) | wave32 compute subgroup reductions/scans/broadcasts/shuffles/quad forms over signed/unsigned 8/16-bit values | clustered/partitioned reductions, `Float64` subgroup forms and non-compute subgroup use reject loudly; variable subgroup size is not advertised (`VK_EXT_subgroup_size_control` absent) |
+| `VK_KHR_shader_subgroup_rotate` | yes (spec version 2; `shaderSubgroupRotate` and `shaderSubgroupRotateClustered`) | wave32 compute `OpGroupNonUniformRotateKHR` / GLSL `subgroupRotate` / `subgroupClusteredRotate` over scalar/vector signed/unsigned 8/16/32/64-bit integers, 16/32-bit floats and bool, lowered to the existing `SHFL.IDX` register form on RefBackend and RTL; unclustered rotation and compile-time-constant non-zero power-of-two `ClusterSize` (values above wave32 are SPIR-V undefined behavior but compile over the full subgroup); `VK_SUBGROUP_FEATURE_ROTATE_BIT_KHR` and `VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR` reported with subgroup size 32 / compute stage only; pipeline creation gates on the enabled rotate/rotate-clustered features | non-constant or non-power-of-two `ClusterSize`, `Float64` rotate results, non-compute stages and non-Subgroup scopes reject loudly; `OpGroupNonUniformClustered` reductions and partitioned subgroup ops remain unsupported; variable subgroup size is not advertised |
 | `VK_KHR_storage_buffer_storage_class` | yes | the StorageBuffer storage class is what the compiler already uses; extension is a compatibility alias | none |
 | `VK_KHR_shader_float_controls` | yes | properties report the host/RTL IEEE-754 defaults: RTE rounding, denormals preserved, signed zero/Inf/NaN preserved, independence `NONE`; `DenormPreserve` and `RoundingModeRTE` SPIR-V execution modes for 16/32-bit floats are accepted because they match that default and need no lowering | no mode switching: `DenormFlushToZero` and `RoundingModeRTZ` capabilities/modes are rejected loudly; `Float64` is unsupported |
 | `VK_KHR_shader_non_semantic_info` | yes (Vulkan 1.3 core and extension alias) | accepts `SPV_KHR_non_semantic_info`; `OpExtInstImport`/`OpExtInst` from `NonSemantic.*` (for example `NonSemantic.Shader.DebugInfo.100`) and `OpenCL.DebugInfo.100` sets are ignored at global and function scope, with results discarded and no emitted code | metadata only: no debug-info fidelity, `DebugPrintf` output or side effects are claimed; using a discarded non-semantic result in a semantic instruction rejects loudly; unknown semantic extended-instruction sets stay rejected |
@@ -612,7 +613,7 @@ extension enablement failing:
 | Feature | Why not | Status / next |
 |---|---|---|
 | `DenormFlushToZero`/`RoundingModeRTZ` float-controls modes, `VK_EXT_shader_atomic_float` | not implemented | not claimed and rejected loudly; only IEEE-default `DenormPreserve`/`RoundingModeRTE` declarations are accepted |
-| `VK_EXT_subgroup_size_control`, clustered/partitioned subgroup ops, 64-bit subgroup forms | not implemented; subgroup size is fixed at 32 and wave32 only | not claimed; 64-bit and clustered/partitioned forms are rejected loudly (8/16-bit result types are advertised via `VK_KHR_shader_subgroup_extended_types`) |
+| `VK_EXT_subgroup_size_control`, `OpGroupNonUniformClustered`/partitioned subgroup ops | not implemented; subgroup size is fixed at 32 and wave32 only | not claimed; clustered/partitioned reductions, `Float64` subgroup forms and non-compute subgroup use reject loudly (`VK_KHR_shader_subgroup_extended_types` and `VK_KHR_shader_subgroup_rotate` cover the bounded compute subgroup forms) |
 
 ### Subgroup operations (wave32 compute)
 
@@ -629,31 +630,45 @@ values with the 32 lane bits in word 0 and zero in words 1..3.
 Lowered SPIR-V operations: `OpGroupNonUniformElect`, `All`, `Any`, `AllEqual`,
 `Broadcast`, `BroadcastFirst`, `Ballot`, `InverseBallot`, `BallotBitExtract`,
 `BallotBitCount`, `BallotFindLSB/MSB`, `Shuffle`, `ShuffleXor`, `ShuffleUp`,
-`ShuffleDown`, `IAdd/FAdd/IMul/FMul/SMin/UMin/FMin/SMax/UMax/FMax/BitwiseAnd/
-Or/Xor/LogicalAnd/Or/Xor` with `Reduce`, `InclusiveScan` or `ExclusiveScan`,
-and `QuadBroadcast`/`QuadSwap`.  Lowering uses AISA `VOTE.ALL/ANY/BALLOT`,
+`ShuffleDown`, `QuadBroadcast`/`QuadSwap`, `OpGroupNonUniformRotateKHR`
+(SPV_KHR_subgroup_rotate), and `IAdd/FAdd/IMul/FMul/SMin/UMin/FMin/SMax/
+UMax/FMax/BitwiseAnd/Or/Xor/LogicalAnd/Or/Xor` with `Reduce`, `InclusiveScan`
+or `ExclusiveScan`.  Lowering uses AISA `VOTE.ALL/ANY/BALLOT`,
 `SHFL.IDX/UP/DOWN/XOR`, `MATCH.ANY`, `REDUX.ADD/MIN/MAX/AND/OR/XOR`, `POPC`,
 `CLZ`/`BREV` and bounded active-mask shuffle walks (no new ISA words).  These
 operations see the current active/path mask (including structured divergent
 branches).  A shuffle of an inactive/out-of-range source returns
-the issuing lane's own value.  Unsupported forms — clustered/partitioned
-reductions, non-Subgroup scopes, 64-bit/8/16-bit subgroup types, and subgroup
-ops/builtins in vertex or fragment stages — fail compile/pipeline creation with
-a diagnostic.
+the issuing lane's own value.  Rotate computes source lane `L` =
+`(L + Delta) mod 32` unclustered, or
+`(L & ~(ClusterSize - 1)) | ((L + Delta) & (ClusterSize - 1))` for a
+compile-time-constant non-zero power-of-two `ClusterSize` (above-wave32 values are SPIR-V undefined behavior but accepted over the full subgroup), using the `SHFL.IDX`
+register form and the same scalar/vector 8/16/32/64-bit integer, 16/32-bit
+float and bool type normalization as shuffle.  Unsupported forms —
+clustered/partitioned reductions, non-Subgroup scopes, non-constant,
+non-power-of-two rotate `ClusterSize`, `Float64` subgroup results, and
+subgroup ops/builtins in vertex or fragment stages — fail compile/pipeline
+creation with a diagnostic.
 
 `vkGetPhysicalDeviceProperties2` (`VkPhysicalDeviceSubgroupProperties`,
 `VkPhysicalDeviceVulkan11Properties`) reports subgroup size 32, compute stage
 only, and `supportedOperations = BASIC | VOTE | ARITHMETIC | BALLOT | SHUFFLE
-| SHUFFLE_RELATIVE | QUAD`, with quad operations not claimed in all stages.
+| SHUFFLE_RELATIVE | QUAD | ROTATE_KHR | ROTATE_CLUSTERED_KHR`, with quad
+operations not claimed in all stages.
 `VkPhysicalDeviceVulkan12Features::subgroupBroadcastDynamicId` is advertised
-because the `SHFL.IDX` register form accepts dynamic per-lane ids.  Evidence:
-`llvm_compiler` (CPU vs RefBackend exact for vote/ballot/shuffle/quad/
-reduction/scan/divergence/block-48/block-128 kernels plus negative compiler
-cases), `sim_backend_unit` (same compiled kernels on the RTL model, output
-words byte-identical to RefBackend; the fast 2-warp RTL model covers block 48
-while block 128 is exercised on RefBackend/CPU), `g3_subgroup_rtl` (raw AISA
-`BALLOT.SYNC`/`MATCH.ANY`/`REDUX`/EXIT vectors), and the ICD extension test
-(`test_extensions`; subgroup properties/feature checks).
+because the `SHFL.IDX` register form accepts dynamic per-lane ids, and
+`VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR` reports
+`shaderSubgroupRotate = TRUE` and
+`shaderSubgroupRotateClustered = TRUE` under the spec-version-2
+`VK_KHR_shader_subgroup_rotate` extension.  Evidence: `llvm_compiler` (CPU vs
+RefBackend exact for vote/ballot/shuffle/quad/reduction/scan/divergence/block-
+48/block-128 kernels plus `subgroup_rotate.comp` unclustered/clustered types
+and negative compiler cases), `sim_backend_unit` (same compiled kernels on the
+RTL model, output words byte-identical to RefBackend including
+`subgroup_rotate.comp`; the fast 2-warp RTL model covers block 48 while block
+128 is exercised on RefBackend/CPU), `g3_subgroup_rtl` (raw AISA
+`BALLOT.SYNC`/`MATCH.ANY`/`REDUX`/EXIT vectors), and the ICD
+extension/conformance tests (`test_extensions`, `test_conformance`,
+`test_info_metadata`; features/properties/gating).
 
 ### Graphics stages (vertex / fragment)
 

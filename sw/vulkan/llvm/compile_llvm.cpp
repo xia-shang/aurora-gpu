@@ -117,6 +117,8 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
     r.uses_vulkan_memory_model = fe.uses_vulkan_memory_model;
 
     r.requires_shader_draw_parameters = fe.requires_shader_draw_parameters;
+    r.uses_subgroup_rotate = fe.uses_subgroup_rotate;
+    r.uses_subgroup_rotate_clustered = fe.uses_subgroup_rotate_clustered;
     r.listing = std::move(be.listing);
     r.warnings.push_back(
         "compiled through the LLVM pipeline (LLVM-18.1.8 opt: " +

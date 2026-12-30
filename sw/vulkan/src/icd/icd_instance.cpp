@@ -618,6 +618,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
         !find_device_extension("VK_KHR_zero_initialize_workgroup_memory");
     const bool sds_hidden =
         !find_device_extension("VK_KHR_separate_depth_stencil_layouts");
+    const bool subgroup_rotate_hidden =
+        !find_device_extension("VK_KHR_shader_subgroup_rotate");
     const bool core13_unavailable = effective_api_version() < VK_API_VERSION_1_3;
     for (VkBaseOutStructure* s = reinterpret_cast<VkBaseOutStructure*>(
              pFeatures->pNext);
@@ -684,8 +686,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 // per-lane source id through the AISA SHFL register form.
                 f->subgroupBroadcastDynamicId = VK_TRUE;
                 // Batch-15 R4: bounded 8/16-bit subgroup result types are
-                // advertised; 64-bit/clustered subgroup operations stay loud
-                // compile rejections.
+                // advertised; clustered/partitioned reductions and Float64
+                // subgroup results stay loud compile rejections.
                 f->shaderSubgroupExtendedTypes = VK_TRUE;
                 // VK_EXT_sampler_filter_minmax promoted feature: bounded
                 // WEIGHTED_AVERAGE/MIN/MAX sampler reduction on the formats
@@ -758,6 +760,17 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
                 f->shaderSubgroupExtendedTypes = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR;
+                f->shaderSubgroupRotate =
+                    subgroup_rotate_hidden ? VK_FALSE : VK_TRUE;
+                f->shaderSubgroupRotateClustered =
+                    subgroup_rotate_hidden ? VK_FALSE : VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {

@@ -81,6 +81,14 @@ semantics. Candidate families:
 - `dEQP-VK.compute.basic.*` — simple compute dispatch with storage buffers,
   including `vkCmdDispatchIndirect` with arguments below the advertised
   `maxComputeWorkGroupCount`;
+- `dEQP-VK.subgroups.shuffle.compute.subgrouprotate_*` and
+  `dEQP-VK.subgroups.shuffle.compute.subgroupclusteredrotate_*` — bounded
+  `VK_KHR_shader_subgroup_rotate` (spec version 2) compute coverage for the
+  advertised `shaderSubgroupRotate`/`shaderSubgroupRotateClustered` features,
+  excluding `double`/`dvec*` (Float64 is not advertised) and
+  `_requiredsubgroupsize` cases (`VK_EXT_subgroup_size_control` is absent).
+  These cases are **not** added to the checked-in tracked list until a pinned
+  dEQP run records their results; no CTS pass is claimed here;
 - indirect draw cases in `dEQP-VK.draw.*` that use
   `vkCmdDrawIndirect`/`vkCmdDrawIndexedIndirect` and stay at or below
   `maxDrawIndirectCount = 65535` with `instanceCount = 1` (instancing is not
@@ -120,6 +128,13 @@ work as the advertised path. Candidate families:
   formats and integer attachments are not advertised);
 - `dEQP-VK.compute.*` — general compute dispatch, shared memory and barriers,
   including the bounded `vkCmdDispatchIndirect` path;
+- `dEQP-VK.subgroups.shuffle.compute.subgrouprotate_*` and
+  `dEQP-VK.subgroups.shuffle.compute.subgroupclusteredrotate_*` — the same
+  bounded rotate subset executed on `AURORA_VK_BACKEND=sim` (8/16/32/64-bit
+  integer, 16/32-bit float, bool scalar/vector; `double`/`dvec*` and
+  `_requiredsubgroupsize` excluded), tracked as candidate cases until a pinned
+  RTL dEQP run records results; 8 `clusteredrotate` `i64vec3`/`i64vec4` and
+  `u64vec3`/`u64vec4` cases remain bounded 23-GPR pressure rejects;
 - `dEQP-VK.ssbo.*` and `dEQP-VK.ubo.*` — storage/uniform buffer paths;
 - `dEQP-VK.binding_model.buffer_device_address.*` — only the bounded G5.xb
   compute `PhysicalStorageBuffer` scalar/vector load/store slice (same

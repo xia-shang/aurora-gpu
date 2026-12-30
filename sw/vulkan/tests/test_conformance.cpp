@@ -214,6 +214,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_robustness2",
         "VK_KHR_buffer_device_address",
         "VK_KHR_shader_subgroup_extended_types",
+        "VK_KHR_shader_subgroup_rotate",
         "VK_KHR_driver_properties",
         "VK_KHR_shader_atomic_int64",
         "VK_KHR_spirv_1_4",
@@ -256,10 +257,14 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures subsg{};
     subsg.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
+    VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR subrot{};
+    subrot.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR;
     f16i8.pNext = &s16;
     s16.pNext = &s8;
     s8.pNext = &subsg;
-    subsg.pNext = &di;
+    subsg.pNext = &subrot;
+    subrot.pNext = &di;
     di.pNext = &r2;
     r2.pNext = &bda;
     bda.pNext = &v12;
@@ -281,6 +286,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         s16.storagePushConstant16, s16.storageInputOutput16,
         s8.storageBuffer8BitAccess, s8.storagePushConstant8,
         subsg.shaderSubgroupExtendedTypes,
+        subrot.shaderSubgroupRotate, subrot.shaderSubgroupRotateClustered,
         di.shaderStorageBufferArrayNonUniformIndexing,
         di.shaderStorageImageArrayNonUniformIndexing,
         di.descriptorBindingStorageBufferUpdateAfterBind,
@@ -314,6 +320,9 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
            "16/8-bit storage and stage I/O features advertised");
     EXPECT(subsg.shaderSubgroupExtendedTypes == VK_TRUE,
            "flat subgroup extended types feature true");
+    EXPECT(subrot.shaderSubgroupRotate == VK_TRUE &&
+               subrot.shaderSubgroupRotateClustered == VK_TRUE,
+           "subgroup rotate and clustered rotate features true");
     EXPECT(r2.nullDescriptor == VK_TRUE &&
                r2.robustBufferAccess2 == VK_TRUE &&
                r2.robustImageAccess2 == VK_TRUE,
@@ -334,6 +343,12 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     EXPECT(sg.subgroupSize == 32 &&
                sg.supportedStages == VK_SHADER_STAGE_COMPUTE_BIT,
            "subgroup query consistency");
+    EXPECT((sg.supportedOperations &
+            (VK_SUBGROUP_FEATURE_ROTATE_BIT_KHR |
+             VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR)) ==
+               (VK_SUBGROUP_FEATURE_ROTATE_BIT_KHR |
+                VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR),
+           "subgroup properties advertise rotate operations");
     dump_word(dump, sg.subgroupSize);
     dump_word(dump, sg.supportedStages);
     dump_word(dump, sg.supportedOperations);

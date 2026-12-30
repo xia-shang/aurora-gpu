@@ -287,6 +287,8 @@ enum SpvOp : uint16_t {
     OpGroupNonUniformLogicalXor = 364,
     OpGroupNonUniformQuadBroadcast = 365,
     OpGroupNonUniformQuadSwap = 366,
+    // SPV_KHR_subgroup_rotate.
+    OpGroupNonUniformRotateKHR = 4431,
     // SPV_KHR_integer_dot_product.
     OpSDot = 4450,
     OpUDot = 4451,
@@ -2030,6 +2032,8 @@ private:
     uint32_t spv_version_ = 0;
     bool has_16bit_storage_extension_ = false;
     bool requires_shader_draw_parameters_ = false;
+    bool uses_subgroup_rotate_ = false;
+    bool uses_subgroup_rotate_clustered_ = false;
     bool declared_vertex_index_ = false;
     bool declared_instance_index_ = false;
     bool declared_base_vertex_ = false;

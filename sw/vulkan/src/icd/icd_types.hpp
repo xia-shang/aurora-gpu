@@ -2240,6 +2240,9 @@ struct VkDevice_T {
     // gated on the matching enabled feature.
     bool shader_buffer_int64_atomics = false;
     bool shader_shared_int64_atomics = false;
+    // VK_KHR_shader_subgroup_rotate features enabled at device creation.
+    bool shader_subgroup_rotate = false;
+    bool shader_subgroup_rotate_clustered = false;
     // Core Vulkan 1.2 vulkanMemoryModel feature.  Not advertised yet; shaders
     // declaring OpMemoryModel Vulkan or SPV_KHR_vulkan_memory_model are
     // rejected loudly until the memory model is claimed.

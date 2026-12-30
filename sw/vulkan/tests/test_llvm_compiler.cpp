@@ -5312,6 +5312,182 @@ void test_subgroup_f16() {
                 static_cast<unsigned long long>(insns));
 }
 
+// VK_KHR_shader_subgroup_rotate compute lowering: unclustered and bounded
+// constant-ClusterSize rotation over scalar/vector 32-bit types, 8/16/64-bit
+// integers and float16, lowered to the existing SHFL.IDX primitive.
+void test_subgroup_rotate() {
+    const std::vector<uint8_t> blob =
+        read_file(shader("subgroup_rotate.spv"));
+    CHECK(!blob.empty(), "subgroup_rotate.spv present");
+    if (blob.empty()) return;
+    aurora::LlvmCompileResult lr =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+    maybe_dump("subgroup_rotate.before.ll", lr.spirv_ir);
+    maybe_dump("subgroup_rotate.after.ll", lr.optimized_ir);
+    CHECK(lr.result.ok, ("subgroup_rotate: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    CHECK(lr.result.uses_subgroup_rotate,
+          "subgroup_rotate records GroupNonUniformRotateKHR use");
+    CHECK(lr.result.uses_subgroup_rotate_clustered,
+          "subgroup_rotate records ClusterSize operand use");
+    CHECK(lr.result.listing.find("SHFL") != std::string::npos,
+          "subgroup_rotate lowers to SHFL.IDX");
+
+    // Buffer layout (verified from SPIR-V member offsets):
+    //   outv[22*32] uint @0, out64[4*32] u64 @2816,
+    //   out_f16[2*32] f16 @3840, in_s64[32] @3968, in_u64[32] @4224,
+    //   in_s16[32] @4480, in_u16[32] @4544, in_s8[32] @4608,
+    //   in_u8[32] @4640, in_f16[32] @4672.
+    constexpr size_t kBytes = 4736;
+    std::vector<uint32_t> in(kBytes / 4, 0), out;
+    uint8_t* raw = reinterpret_cast<uint8_t*>(in.data());
+    int64_t s64[32];
+    uint64_t u64[32];
+    int16_t s16[32];
+    uint16_t u16[32];
+    int8_t s8[32];
+    uint8_t u8[32];
+    uint16_t hb[32];
+    for (int l = 0; l < 32; ++l) {
+        s64[l] = static_cast<int64_t>(l - 16) * 0x100000001ll +
+                 static_cast<int64_t>(l * 3 - 40);
+        u64[l] = 0x8000000000000000ull +
+                 static_cast<uint64_t>(l) * 0x100000003ull +
+                 static_cast<uint64_t>(l * 7);
+        s16[l] = static_cast<int16_t>(l * 37 - 500);
+        u16[l] = static_cast<uint16_t>(l * 100u + 1u);
+        s8[l] = static_cast<int8_t>(l * 7 - 100);
+        u8[l] = static_cast<uint8_t>(l * 5u + 3u);
+        const float fv = 0.5f + 0.0625f * static_cast<float>(l % 4) -
+                         0.25f * static_cast<float>((l >> 2) % 2);
+        hb[l] = test_float_to_half(fv);
+        std::memcpy(raw + 3968 + 8 * l, &s64[l], 8);
+        std::memcpy(raw + 4224 + 8 * l, &u64[l], 8);
+        std::memcpy(raw + 4480 + 2 * l, &s16[l], 2);
+        std::memcpy(raw + 4544 + 2 * l, &u16[l], 2);
+        std::memcpy(raw + 4608 + l, &s8[l], 1);
+        std::memcpy(raw + 4640 + l, &u8[l], 1);
+        std::memcpy(raw + 4672 + 2 * l, &hb[l], 2);
+    }
+    uint64_t insns = 0;
+    CHECK(run_words_kernel(lr.result, in, kBytes / 4, 1, &out, &insns,
+                           "subgroup_rotate"),
+          "subgroup_rotate dispatch");
+    auto src = [](uint32_t l, uint32_t delta, uint32_t cluster) -> uint32_t {
+        if (cluster == 0) return (l + delta) & 31u;
+        return (l & ~(cluster - 1u)) | ((l + delta) & (cluster - 1u));
+    };
+    auto get_half = [&](uint32_t block, uint32_t lane) -> uint16_t {
+        const size_t byte = 3840u + (block * 32u + lane) * 2u;
+        const uint32_t w = out[byte / 4u];
+        return static_cast<uint16_t>((w >> ((byte % 4u) * 8u)) & 0xFFFFu);
+    };
+    auto get64 = [&](uint32_t block, uint32_t lane) -> uint64_t {
+        const size_t w = 2816u / 4u + (block * 32u + lane) * 2u;
+        return static_cast<uint64_t>(out[w]) |
+               (static_cast<uint64_t>(out[w + 1]) << 32);
+    };
+    uint32_t bad = 0;
+    auto expect32 = [&](uint32_t block, uint32_t lane, uint32_t want,
+                        const char* name) {
+        const uint32_t got = out[block * 32u + lane];
+        if (got != want) {
+            if (bad < 8)
+                std::fprintf(stderr,
+                             "subgroup_rotate %s lane %u: got %#x want %#x\n",
+                             name, lane, got, want);
+            ++bad;
+        }
+    };
+    auto expect64 = [&](uint32_t block, uint32_t lane, uint64_t want,
+                        const char* name) {
+        const uint64_t got = get64(block, lane);
+        if (got != want) {
+            if (bad < 8)
+                std::fprintf(stderr,
+                             "subgroup_rotate %s lane %u: got %#llx want "
+                             "%#llx\n",
+                             name, lane,
+                             static_cast<unsigned long long>(got),
+                             static_cast<unsigned long long>(want));
+            ++bad;
+        }
+    };
+    auto expect16 = [&](uint32_t block, uint32_t lane, uint16_t want,
+                        const char* name) {
+        const uint16_t got = get_half(block, lane);
+        if (got != want) {
+            if (bad < 8)
+                std::fprintf(stderr,
+                             "subgroup_rotate %s lane %u: got %#x want %#x\n",
+                             name, lane, got, want);
+            ++bad;
+        }
+    };
+    uint32_t xu[32], xf[32], xb[32], vx[32], vy[32], xi[32];
+    for (uint32_t l = 0; l < 32; ++l) {
+        xu[l] = 0x1000u + l * 131u;
+        xi[l] = static_cast<uint32_t>(static_cast<int32_t>(l) * 37 - 500);
+        xf[l] = 0x3f800000u + l * 0x00010000u;
+        xb[l] = (l % 3u) == 0u ? 1u : 0u;
+        vx[l] = 0x12340000u + l;
+        vy[l] = 0x00aa0000u + l * 3u;
+    }
+    for (uint32_t l = 0; l < 32; ++l) {
+        expect32(0, l, xu[src(l, 5, 0)], "uint_delta5");
+        expect32(1, l, xi[src(l, 5, 0)], "int_delta5");
+        expect32(2, l, xf[src(l, 3, 0)], "float_delta3");
+        expect32(3, l, xb[src(l, 7, 0)], "bool_delta7");
+        expect32(4, l, vx[src(l, 11, 0)], "vec_x_delta11");
+        expect32(5, l, vy[src(l, 11, 0)], "vec_y_delta11");
+        expect32(6, l, xu[src(l, 0, 0)], "delta0_identity");
+        expect32(7, l, xu[src(l, 31, 0)], "delta31_inverse");
+        expect32(8, l, xu[src(l, 37, 0)], "delta37_wrap");
+        expect32(9, l, xu[src(l, 1, 2)], "cluster2");
+        expect32(10, l, xu[src(l, 3, 4)], "cluster4");
+        expect32(11, l, xu[src(l, 5, 8)], "cluster8");
+        expect32(12, l, xu[src(l, 7, 16)], "cluster16");
+        expect32(13, l, xu[src(l, 9, 32)], "cluster32");
+        expect32(14, l, xu[src(l, 13, 1)], "cluster1_identity");
+        expect32(15, l, vy[src(l, 6, 8)], "clustered_vec_y");
+        expect32(16, l, static_cast<uint32_t>(u8[src(l, 5, 0)]),
+                 "uint8_delta5");
+        expect32(17, l,
+                 static_cast<uint32_t>(
+                     static_cast<int32_t>(s8[src(l, 3, 0)])),
+                 "int8_delta3");
+        expect32(18, l, static_cast<uint32_t>(u16[src(l, 7, 0)]),
+                 "uint16_delta7");
+        expect32(19, l,
+                 static_cast<uint32_t>(
+                     static_cast<int32_t>(s16[src(l, 9, 0)])),
+                 "int16_delta9");
+        expect32(20, l, static_cast<uint32_t>(u8[src(l, 1, 4)]),
+                 "uint8_cluster4");
+        expect32(21, l,
+                 static_cast<uint32_t>(
+                     static_cast<int32_t>(s16[src(l, 2, 8)])),
+                 "int16_cluster8");
+        expect64(0, l, u64[src(l, 3, 0)], "uint64_delta3");
+        expect64(1, l,
+                 static_cast<uint64_t>(
+                     s64[src(l, 5, 0)]),
+                 "int64_delta5");
+        expect64(2, l, u64[src(l, 1, 4)], "uint64_cluster4");
+        const uint32_t s = src(l, 7, 0);
+        expect64(3, l, u64[s] ^ (u64[s] ^ 0x100000000ull),
+                 "u64vec2_xor");
+        expect16(0, l, hb[src(l, 5, 0)], "f16_delta5");
+        expect16(1, l, hb[src(l, 2, 8)], "f16_cluster8");
+    }
+    CHECK(bad == 0, ("subgroup_rotate mismatches: " +
+                     std::to_string(bad)).c_str());
+    std::printf("  subgroup_rotate/LLVM: %zu AISA words, %llu instr, "
+                "unclustered/clustered rotate types exact\n",
+                lr.result.code.size(),
+                static_cast<unsigned long long>(insns));
+}
+
 void test_subgroups() {
     // ---- vote / ballot / ballot-bit ops / subgroup builtins --------------
     {
@@ -5784,6 +5960,10 @@ void test_subgroups() {
         for (const auto& c : std::vector<std::pair<const char*, const char*>>{
                  {"subgroup_clustered.spv", "clustered"},
                  {"subgroup_bad_f64.spv", "Float64"},
+                 {"subgroup_rotate_clustered_bad.spv", "ClusterSize"},
+                 {"subgroup_rotate_dynamic_cluster.spv",
+                  "compile-time constant"},
+                 {"subgroup_rotate_bad_f64.spv", "Float64"},
                  {"subgroup_graphics.spv", "compute"}}) {
             const std::vector<uint8_t> blob = read_file(shader(c.first));
             CHECK(!blob.empty(), (std::string(c.first) + " present").c_str());
@@ -10943,6 +11123,7 @@ int main() {
     test_subgroup_extended16();
     test_subgroup_extended64();
     test_subgroup_f16();
+    test_subgroup_rotate();
     test_subgroup_primitive_words();
     test_sparse_layout();
     test_storage_images();

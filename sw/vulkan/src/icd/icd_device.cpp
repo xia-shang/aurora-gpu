@@ -266,6 +266,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool shader_int16_requested = false;
     bool shader_buffer_int64_atomics_requested = false;
     bool shader_shared_int64_atomics_requested = false;
+    bool shader_subgroup_rotate_requested = false;
+    bool shader_subgroup_rotate_clustered_requested = false;
     auto capture_raster_features = [&](VkPhysicalDeviceFeatures& f) {
         if (f.multiDrawIndirect == VK_TRUE) multi_draw_indirect_enabled = true;
         if (f.drawIndirectFirstInstance == VK_TRUE)
@@ -676,6 +678,34 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                         "VK_KHR_shader_subgroup_extended_types",
                         VK_API_VERSION_1_2, "shaderSubgroupExtendedTypes"))
                     return VK_ERROR_FEATURE_NOT_PRESENT;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR*>(s);
+                if ((f->shaderSubgroupRotate != VK_FALSE &&
+                     f->shaderSubgroupRotate != VK_TRUE) ||
+                    (f->shaderSubgroupRotateClustered != VK_FALSE &&
+                     f->shaderSubgroupRotateClustered != VK_TRUE)) {
+                    ICD_ERROR("vkCreateDevice: shaderSubgroupRotate and "
+                              "shaderSubgroupRotateClustered must be boolean "
+                              "values");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->shaderSubgroupRotate || f->shaderSubgroupRotateClustered) {
+                    if (enabled_ext_names.count(
+                            "VK_KHR_shader_subgroup_rotate") == 0) {
+                        ICD_ERROR("vkCreateDevice: shaderSubgroupRotate/"
+                                  "shaderSubgroupRotateClustered require the "
+                                  "VK_KHR_shader_subgroup_rotate extension to "
+                                  "be enabled");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                if (f->shaderSubgroupRotate)
+                    shader_subgroup_rotate_requested = true;
+                if (f->shaderSubgroupRotateClustered)
+                    shader_subgroup_rotate_clustered_requested = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {
@@ -1753,6 +1783,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         shader_buffer_int64_atomics_requested;
     dev->shader_shared_int64_atomics =
         shader_shared_int64_atomics_requested;
+    dev->shader_subgroup_rotate = shader_subgroup_rotate_requested;
+    dev->shader_subgroup_rotate_clustered =
+        shader_subgroup_rotate_clustered_requested;
     dev->shader_output_viewport_index =
         shader_output_viewport_index_requested;
     dev->external_memory =

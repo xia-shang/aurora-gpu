@@ -89,6 +89,7 @@ enum SpirvCapabilityId : uint32_t {
     CapGroupNonUniformShuffleRelative = 66,
     CapGroupNonUniformClustered = 67,
     CapGroupNonUniformQuad = 68,
+    CapGroupNonUniformRotateKHR = 6026,
     CapShaderLayer = 69,
     CapShaderViewportIndex = 70,
     CapUniformDecoration = 71,

@@ -520,6 +520,13 @@ struct CompileResult {
     // builtins).  Pipeline creation requires shaderDrawParameters to be
     // enabled for every stage when this is set.
     bool requires_shader_draw_parameters = false;
+    // VK_KHR_shader_subgroup_rotate feature gating: the module declares
+    // SPIR-V capability GroupNonUniformRotateKHR and/or uses the optional
+    // ClusterSize operand of OpGroupNonUniformRotateKHR.  Pipeline creation
+    // requires the matching enabled shaderSubgroupRotate /
+    // shaderSubgroupRotateClustered features.
+    bool uses_subgroup_rotate = false;
+    bool uses_subgroup_rotate_clustered = false;
     std::string listing;          // address / word / disassembly
 };
 

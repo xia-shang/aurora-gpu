@@ -16,8 +16,10 @@ bool name_is(const char* a, const char* b) { return std::strcmp(a, b) == 0; }
 // Subgroup operations executed by the bounded wave32 compiler/backends:
 // one 32-lane wave is one subgroup (compute stage only).  Batch-15 R4
 // advertises VK_KHR_shader_subgroup_extended_types for bounded 8/16-bit
-// result types; clustered/partitioned forms and 64-bit extended types remain
-// compiler rejections.
+// result types; VK_KHR_shader_subgroup_rotate (spec version 2) advertises
+// shaderSubgroupRotate/shaderSubgroupRotateClustered for unclustered and
+// constant-ClusterSize 1..32 rotate.  Clustered/partitioned reductions and
+// Float64 subgroup results remain compiler rejections.
 
 // Extension enumeration, API-profile filtering and dependency metadata live
 // in extension_metadata.{hpp,cpp}.  This convenience wrapper applies the

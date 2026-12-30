@@ -4275,6 +4275,7 @@ namespace spirv_detail {
             case OpGroupNonUniformLogicalXor:
             case OpGroupNonUniformQuadBroadcast:
             case OpGroupNonUniformQuadSwap:
+            case OpGroupNonUniformRotateKHR:
                 return subgroup_insn(ins, error);
             case OpControlBarrier:
             case OpMemoryBarrier:

@@ -38,6 +38,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_KHR_depth_stencil_resolve", 1},
     {"VK_KHR_imageless_framebuffer", 1},
     {"VK_KHR_shader_subgroup_extended_types", 1},
+    {"VK_KHR_shader_subgroup_rotate", 2},
     {"VK_KHR_draw_indirect_count", 1},
     {"VK_EXT_vertex_attribute_divisor", 3},
     {"VK_KHR_vertex_attribute_divisor", 1},
@@ -1016,6 +1017,9 @@ bool atom_satisfied(const DepAtom& a, uint32_t api_version,
 
 bool extension_hidden_for_api_profile(const char* name, uint32_t api_version) {
     if (!name) return true;
+    if (api_version != 0 && api_version < VK_API_VERSION_1_1 &&
+        std::strcmp(name, "VK_KHR_shader_subgroup_rotate") == 0)
+        return true;  // requires the SPIR-V 1.3 subgroup environment
     if (api_version == 0 || api_version >= VK_API_VERSION_1_2) return false;
     for (const char* hidden : kHiddenBelow12)
         if (std::strcmp(name, hidden) == 0) return true;

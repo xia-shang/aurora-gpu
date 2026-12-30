@@ -869,6 +869,7 @@ namespace spirv_detail {
                  "declare i1 @aurora.subgroup_all_equal(i32, i32)",
                  "declare i32 @aurora.subgroup_ballot(i32)",
                  "declare i32 @aurora.subgroup_shfl(i32, i32, i32)",
+                 "declare i64 @aurora.subgroup_shfl64(i64, i32, i32)",
                  "declare i32 @aurora.subgroup_broadcast_first(i32)",
                  "declare i32 @aurora.subgroup_reduce(i32, i32, i32)",
                  "declare i64 @aurora.subgroup_reduce64(i64, i32, i32)",
@@ -1803,6 +1804,7 @@ namespace spirv_detail {
             case OpGroupNonUniformLogicalXor:
             case OpGroupNonUniformQuadBroadcast:
             case OpGroupNonUniformQuadSwap:
+            case OpGroupNonUniformRotateKHR:
                 return true;
             default:
                 return false;

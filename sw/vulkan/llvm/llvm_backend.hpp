@@ -49,6 +49,11 @@ struct FrontendResult {
     // Shader declares DrawParameters capability or the
     // SPV_KHR_shader_draw_parameters SPIR-V extension.
     bool requires_shader_draw_parameters = false;
+    // VK_KHR_shader_subgroup_rotate feature gating: the module declares
+    // SPIR-V capability GroupNonUniformRotateKHR and/or uses the optional
+    // ClusterSize operand of OpGroupNonUniformRotateKHR.
+    bool uses_subgroup_rotate = false;
+    bool uses_subgroup_rotate_clustered = false;
 };
 
 // SPIR-V reader + LLVM IR emitter for the documented Aurora shader subset.

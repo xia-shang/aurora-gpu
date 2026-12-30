@@ -432,7 +432,9 @@ endforeach()
 foreach(shader subgroup_vote subgroup_arith subgroup_float subgroup_shuffle
         subgroup_divergent subgroup_workgroup48 subgroup_workgroup128
         subgroup_clustered subgroup_ext64 subgroup_f16 subgroup_bad_f64
-        subgroup_ext16)
+        subgroup_ext16 subgroup_rotate subgroup_rotate_basic
+        subgroup_rotate_cluster_basic subgroup_rotate_clustered_bad
+        subgroup_rotate_dynamic_cluster subgroup_rotate_bad_f64)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -1950,6 +1952,8 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_subgroup_arith shader_subgroup_ext16 shader_subgroup_ext64
   shader_subgroup_f16 shader_subgroup_float
   shader_subgroup_shuffle
+  shader_subgroup_rotate shader_subgroup_rotate_clustered_bad
+  shader_subgroup_rotate_dynamic_cluster shader_subgroup_rotate_bad_f64
   shader_subgroup_divergent shader_subgroup_workgroup48
   shader_subgroup_workgroup128 shader_subgroup_clustered
   shader_subgroup_bad_f64 shader_subgroup_graphics
@@ -1998,7 +2002,8 @@ target_link_libraries(test_extensions PRIVATE vulkan_aurora)
 target_compile_definitions(test_extensions PRIVATE
   AURORA_INFO_METADATA_NO_MAIN=1
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
-add_dependencies(test_extensions shader_atomic64)
+add_dependencies(test_extensions shader_atomic64 shader_subgroup_rotate
+  shader_subgroup_rotate_basic shader_subgroup_rotate_cluster_basic)
 add_test(NAME llm_extensions COMMAND test_extensions)
 
 add_executable(test_timeline tests/test_timeline.cpp)
@@ -3453,7 +3458,7 @@ add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_bda shader_bda_breadth shader_bda_atomic shader_bda_graph
   shader_bda_graphs shader_bda_select shader_bda_atomics shader_bda_ptr_ops
   shader_subgroup_vote shader_subgroup_arith shader_subgroup_ext16
-  shader_subgroup_ext64 shader_subgroup_f16
+  shader_subgroup_ext64 shader_subgroup_f16 shader_subgroup_rotate
   shader_subgroup_float shader_subgroup_shuffle shader_subgroup_divergent
   shader_subgroup_workgroup48 shader_subgroup_workgroup128
   shader_scalar_layout shader_ubsl_std430 shader_zero_workgroup

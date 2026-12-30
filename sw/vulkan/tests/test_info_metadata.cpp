@@ -412,6 +412,13 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
                p11.maxPerSetDescriptors == m3.maxPerSetDescriptors &&
                p11.maxMemoryAllocationSize == m3.maxMemoryAllocationSize,
            "Vulkan11 clip/multiview/protected/maintenance3 properties agree");
+    EXPECT((sub.supportedOperations &
+            (VK_SUBGROUP_FEATURE_ROTATE_BIT_KHR |
+             VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR)) ==
+               (VK_SUBGROUP_FEATURE_ROTATE_BIT_KHR |
+                VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR),
+           "subgroup properties advertise rotate and rotate-clustered "
+           "operations");
 
     VkPhysicalDeviceVulkan12Properties p12{};
     p12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
@@ -554,10 +561,27 @@ void test_default_api13() {
              "VK_KHR_buffer_device_address",
              "VK_KHR_shader_non_semantic_info", "VK_KHR_driver_properties",
              "VK_KHR_shader_atomic_int64", "VK_KHR_spirv_1_4",
-             "VK_EXT_pipeline_protected_access"})
+             "VK_EXT_pipeline_protected_access",
+             "VK_KHR_shader_subgroup_rotate"})
         EXPECT(has_ext(dexts, name), name);
+    uint32_t rotate_ver = 0;
+    EXPECT(has_ext(dexts, "VK_KHR_shader_subgroup_rotate", &rotate_ver) &&
+               rotate_ver == 2,
+           "VK_KHR_shader_subgroup_rotate advertised at spec version 2");
     EXPECT(!has_ext(dexts, "VK_KHR_cooperative_matrix"),
            "cooperative matrix is not advertised");
+    {
+        VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR rot{};
+        rot.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &rot;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(rot.shaderSubgroupRotate == VK_TRUE &&
+                   rot.shaderSubgroupRotateClustered == VK_TRUE,
+               "subgroup rotate feature struct reports both bits true");
+    }
 
     // Proc-addr global table cases for a non-NULL instance.
     EXPECT(vkGetInstanceProcAddr(inst, "vkCreateInstance") == nullptr,
@@ -1008,9 +1032,22 @@ void test_profile11() {
                has_ext(dexts, "VK_EXT_descriptor_indexing") &&
                has_ext(dexts, "VK_KHR_driver_properties") &&
                has_ext(dexts, "VK_KHR_shader_atomic_int64") &&
-               has_ext(dexts, "VK_KHR_spirv_1_4"),
+               has_ext(dexts, "VK_KHR_spirv_1_4") &&
+               has_ext(dexts, "VK_KHR_shader_subgroup_rotate"),
            "1.1 profile advertises pre-1.2 EXT extensions and promoted KHR "
-           "extensions");
+           "extensions plus subgroup rotate");
+    {
+        VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR rot{};
+        rot.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &rot;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(rot.shaderSubgroupRotate == VK_TRUE &&
+                   rot.shaderSubgroupRotateClustered == VK_TRUE,
+               "1.1 profile reports subgroup rotate features true");
+    }
     {
         VkDevice d = VK_NULL_HANDLE;
         EXPECT_RESULT(create_device(phys, {"VK_KHR_spirv_1_4"}, nullptr, &d),

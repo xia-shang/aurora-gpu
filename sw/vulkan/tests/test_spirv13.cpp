@@ -208,7 +208,7 @@ void test_environment() {
         MinimalSpec s;
         s.caps = {1,    4427, 4433, 4434, 4435, 4436, 4437, 4439,
                   4441, 4442, 4448, 4449, 4450, 61,   62,   63,
-                  64,   65,   66,   68};
+                  64,   65,   66,   68,   6026};
         s.exts = {"SPV_KHR_storage_buffer_storage_class",
                   "SPV_KHR_variable_pointers",
                   "SPV_KHR_16bit_storage",
@@ -690,6 +690,135 @@ void test_subgroup_and_copy_logical() {
         aurora::CompileResult old = compile_words(m.w);
         CHECK(error_has(old, "SPIR-V 1.3"),
               "GroupNonUniform opcode in SPIR-V 1.0 rejected");
+    }
+    // SPV_KHR_subgroup_rotate / OpGroupNonUniformRotateKHR (SPIR-V 1.3).
+    {
+        Module m;
+        m.ins(17, {1});
+        m.ins(17, {6026});  // GroupNonUniformRotateKHR (implies GroupNonUniform)
+        m.ins(10, Module::str_words("SPV_KHR_subgroup_rotate"));
+        m.ins(14, {0, 1});
+        m.entry_point(5, 7, "main");
+        m.ins(16, {7, 17, 1, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(21, {3, 32, 0});
+        m.ins(43, {3, 4, 3});   // scope Subgroup
+        m.ins(43, {3, 5, 1});   // delta 1
+        m.ins(43, {3, 6, 7});   // value 7
+        m.ins(54, {1, 7, 0, 2});
+        m.ins(248, {8});
+        m.ins(4431, {3, 9, 4, 6, 5});  // OpGroupNonUniformRotateKHR
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(10);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(r.ok, ("GroupNonUniformRotateKHR accepted: " + r.error).c_str());
+        CHECK(r.uses_subgroup_rotate && !r.uses_subgroup_rotate_clustered,
+              "GroupNonUniformRotateKHR metadata recorded");
+
+        // Constant ClusterSize operand (4) sets the clustered flag.
+        Module c;
+        c.ins(17, {1});
+        c.ins(17, {6026});
+        c.ins(10, Module::str_words("SPV_KHR_subgroup_rotate"));
+        c.ins(14, {0, 1});
+        c.entry_point(5, 7, "main");
+        c.ins(16, {7, 17, 1, 1, 1});
+        c.ins(19, {1});
+        c.ins(33, {2, 1});
+        c.ins(21, {3, 32, 0});
+        c.ins(43, {3, 4, 3});
+        c.ins(43, {3, 5, 1});
+        c.ins(43, {3, 6, 7});
+        c.ins(43, {3, 10, 4});
+        c.ins(54, {1, 7, 0, 2});
+        c.ins(248, {8});
+        c.ins(4431, {3, 9, 4, 6, 5, 10});
+        c.ins(253, {});
+        c.ins(56, {});
+        c.set_bound(11);
+        aurora::CompileResult cr = compile_words(c.w);
+        CHECK(cr.ok, ("clustered rotate accepted: " + cr.error).c_str());
+        CHECK(cr.uses_subgroup_rotate && cr.uses_subgroup_rotate_clustered,
+              "clustered rotate metadata recorded");
+
+        // ClusterSize greater than the wave32 subgroup size is SPIR-V
+        // undefined behavior but must still compile (unreachable switch arms
+        // and required-size modules use such constants).
+        Module big;
+        big.ins(17, {1});
+        big.ins(17, {6026});
+        big.ins(10, Module::str_words("SPV_KHR_subgroup_rotate"));
+        big.ins(14, {0, 1});
+        big.entry_point(5, 7, "main");
+        big.ins(16, {7, 17, 1, 1, 1});
+        big.ins(19, {1});
+        big.ins(33, {2, 1});
+        big.ins(21, {3, 32, 0});
+        big.ins(43, {3, 4, 3});
+        big.ins(43, {3, 5, 1});
+        big.ins(43, {3, 6, 7});
+        big.ins(43, {3, 10, 64});
+        big.ins(54, {1, 7, 0, 2});
+        big.ins(248, {8});
+        big.ins(4431, {3, 9, 4, 6, 5, 10});
+        big.ins(253, {});
+        big.ins(56, {});
+        big.set_bound(11);
+        aurora::CompileResult bigr = compile_words(big.w);
+        CHECK(bigr.ok, ("ClusterSize > subgroup size compiles: " +
+                        bigr.error).c_str());
+
+        // Missing GroupNonUniformRotateKHR capability is rejected loudly.
+        Module nocap;
+        nocap.ins(17, {1});
+        nocap.ins(17, {61});  // GroupNonUniform only
+        nocap.ins(10, Module::str_words("SPV_KHR_subgroup_rotate"));
+        nocap.ins(14, {0, 1});
+        nocap.entry_point(5, 7, "main");
+        nocap.ins(16, {7, 17, 1, 1, 1});
+        nocap.ins(19, {1});
+        nocap.ins(33, {2, 1});
+        nocap.ins(21, {3, 32, 0});
+        nocap.ins(43, {3, 4, 3});
+        nocap.ins(43, {3, 5, 1});
+        nocap.ins(43, {3, 6, 7});
+        nocap.ins(54, {1, 7, 0, 2});
+        nocap.ins(248, {8});
+        nocap.ins(4431, {3, 9, 4, 6, 5});
+        nocap.ins(253, {});
+        nocap.ins(56, {});
+        nocap.set_bound(10);
+        aurora::CompileResult nr = compile_words(nocap.w);
+        CHECK(error_has(nr, "GroupNonUniformRotateKHR"),
+              ("missing GroupNonUniformRotateKHR capability rejected: " +
+               nr.error).c_str());
+
+        // Non-power-of-two ClusterSize rejects loudly.
+        Module badc;
+        badc.ins(17, {1});
+        badc.ins(17, {6026});
+        badc.ins(10, Module::str_words("SPV_KHR_subgroup_rotate"));
+        badc.ins(14, {0, 1});
+        badc.entry_point(5, 7, "main");
+        badc.ins(16, {7, 17, 1, 1, 1});
+        badc.ins(19, {1});
+        badc.ins(33, {2, 1});
+        badc.ins(21, {3, 32, 0});
+        badc.ins(43, {3, 4, 3});
+        badc.ins(43, {3, 5, 1});
+        badc.ins(43, {3, 6, 7});
+        badc.ins(43, {3, 10, 3});  // invalid cluster size 3
+        badc.ins(54, {1, 7, 0, 2});
+        badc.ins(248, {8});
+        badc.ins(4431, {3, 9, 4, 6, 5, 10});
+        badc.ins(253, {});
+        badc.ins(56, {});
+        badc.set_bound(11);
+        aurora::CompileResult br = compile_words(badc.w);
+        CHECK(error_has(br, "ClusterSize"),
+              ("non-power-of-two ClusterSize rejected: " + br.error).c_str());
     }
     // OpCopyLogical positive and execution.
     {

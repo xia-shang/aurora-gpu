@@ -132,8 +132,15 @@ operations (Vulkan 1.1 `VkPhysicalDeviceSubgroupProperties`/Vulkan 11
 properties: size 32, compute stage, basic/vote/arithmetic/ballot/shuffle/
 shuffle-relative/quad; `VK_KHR_shader_subgroup_extended_types` is advertised
 and the compiler lowers bounded 8/16-bit signed and unsigned subgroup values
-for the same 12 operations, while 64-bit and clustered/partitioned forms
-remain loud rejections). **Descriptor arrays**
+for the same 12 operations, while clustered/partitioned reductions remain
+loud rejections; `VK_KHR_shader_subgroup_rotate` spec version 2 is advertised
+with `shaderSubgroupRotate`/`shaderSubgroupRotateClustered` for wave32
+compute `OpGroupNonUniformRotateKHR` over scalar/vector 8/16/32/64-bit
+integers, 16/32-bit floats and bool, including compile-time-constant
+non-zero power-of-two `ClusterSize`, lowered to the existing `SHFL.IDX` register
+form on both RefBackend and RTL; `ClusterSize` values above wave32 are SPIR-V
+undefined behavior but compile over the full subgroup so unreachable switch
+arms are accepted). **Descriptor arrays**
 (`VK_EXT_descriptor_indexing`, bounded fixed or variable count) are implemented
 for storage buffers and execute on both the RefBackend and the RTL SimBackend.
 **Buffer device address** (`VK_KHR_buffer_device_address`) is implemented for
@@ -197,7 +204,7 @@ are `geometry_staging_host` and `geometry_staging_rtl`.
 | Textures / samplers | **VK_EXT_sampler_filter_minmax MIN/MAX footprint reduction;** **G6 software + RTL TMU increments 1–12 (G6.6b–s):** sampled 2D images, bounded 2D arrays (up to 256 layers) and bounded cube/cube-array images (6 faces per cube up to 60 face layers) (RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5, bounded ASTC LDR all 14 standard 2D footprints 4x4..12x12 UNORM/sRGB or R8/R16/D16/D32 shadow) in a combined image sampler, nearest/linear filter, CLAMP_TO_EDGE/REPEAT/MIRRORED_REPEAT/CLAMP_TO_BORDER (three border colours), packed mip levels with derivative-based implicit LOD (bias + integer-quantized `minLod`/`maxLod` clamp) and trilinear blending; `OpImageSampleImplicitLod`/`OpImageSampleDrefImplicitLod` lower to class-5 `TEX.GRAD`, constant Lod 0/Grad to `TEX`/`TEX.GRAD` and nonzero/dynamic Lod to `TXL`, and `OpImageFetch` to `TLD`. Integer `usampler2D`/`usampler2DArray`/`usamplerCube[Array]`/`isampler2D[Array]` sampling returns raw `uvec4`/`ivec4` words (nearest-only, one mip, no implicit LOD) with zero/sign extension of 8-bit channels. G6.6j adds `sampler2DArray`/`usampler2DArray`/`isampler2DArray`/`sampler2DArrayShadow`, vec3/ivec3/vec4 coordinates and layer selection; G6.6k adds `samplerCube`/`samplerCubeArray` (+ integer/shadow variants) with vec3/vec4 direction coordinates, exact fixed-point face selection (`+X,-X,+Y,-Y,+Z,-Z`, signed sc/tc, Q16.16 S/T), cube layer `face + cubeIndex*6`, tightly packed layer-major mip layouts, seamless cross-face filtering within a cube (G6.6n) and deterministic code-3 faults for zero directions/out-of-range cube indices. The RefBackend and the RTL path (per-CU TMU + 4 KiB 2-way texture cache) both execute them with perspective-correct UV; the RTL sampler uses the exact Q16.16 contract and exact BC/ASTC decode, the TMU selects the mip, G6.6o forms the derivative covariance for rotated elliptical anisotropy (major-eigenvector taps, minor-axis LOD, bounded 1/2/4/8-tap budget) and supports implicit-LOD cube/cube-array shadow compare through `TEX.CUBE`; G6.6l adds bounded 3D volumes (depth 1..256, z-slice mips, trilinear U/V/W) and G6.6p extends the bounded anisotropy contract to volumes (U/V/W footprint, capped UV×W sub-samples) and shadow-compare anisotropy on 2D/array/cube/cube-array/volume depth formats; G6.6s adds an opt-in 2/4-slice texture requester front-end over the shared sampler/cache (default one-TMU behavior unchanged) and G6.6q.3 adds an opt-in bounded shared read-only L0 texture line cache over shared L1T (`AURORA_SHARED_L0T=1`, `L0T_SHARED_*` window); G6.9g/rptmux adds additive internal ASTC HDR RGBA16F descriptor IDs `64..77` (2D) and `78..91` (2D-slice volumes, nearest-only exact half→float32 TEX/TLD, no Vulkan format token) and an opt-in physical 4-TMU/SM profile (`AURORA_PHYS_TMU=4`, four independent samplers/private caches + round-robin memory arbiter) | R8/RG8 integer formats, anisotropy above 8 taps, 3D/multisample-array images, Vulkan ASTC RGBA16F/HDR `VkFormat` imports, true 3D ASTC block footprints, BC6H/BC7, compressed 3D volumes, MSAA derivatives, sRGB render targets |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
 | Query pools | Timestamp, occlusion and pipeline-statistics pools: create/destroy, host and command-buffer reset, 32/64-bit results with availability, WAIT/PARTIAL bits, `vkCmdCopyQueryPoolResults` into a device buffer; `timestampValidBits=64`, `timestampPeriod=1.0` (host ns / RTL cycles at the nominal 1 GHz model clock). Occlusion counts passed fragments (1x) or passed samples (4x/8x) exactly per draw/multi-draw range, with `occlusionQueryPrecise` advertised; pipeline-statistics pools count IA/VS/FS/ROP invariants on host and through the RTL `PipelineStats` hardware counters; core `inheritedQueries` is advertised and secondary command buffers may record query/timestamp commands, extend inherited primary occlusion/pipeline-statistics coverage over render-pass/dynamic-rendering spans per spec scope, and execute direct `vkCmdDispatch` in non-rendering secondaries; One concurrent active occlusion and one concurrent active pipeline-statistics query from distinct pools are supported in primary/secondary inherited command buffers (same-type concurrency rejects loudly; RTL ROP/PipelineStats keep one destination per type); GPU path is CP `QUERY_BEGIN`/`QUERY_END` + ROP 64-bit device-memory increment; `VK_EXT_conditional_rendering` (32-bit predicate, inverted bit, CP `COND_BEGIN`/`COND_END`, conditional draws and dispatches, occlusion-query-result gating, render-pass/dynamic-rendering/non-rendering secondary-local regions and `inheritedConditionalRendering`) is implemented on host and RTL. See §5.5 and §5.6 | 64-bit/compare-op conditional predicates, indirect compute dispatch in secondaries |
-| SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, **scalar 64-bit integer ops/builtins/conversions and i64<->f32** (`shaderInt64`, including bitfield/reverse/count, carry/borrow/extended multiply, rotates and 64-bit push constants), **read-only uniform buffer blocks** (std140/std430, dynamic offsets, robust guards), **8/16-bit storage push constants**, **wave32 subgroup `GroupNonUniform` vote/ballot/shuffle/quad/reduction/scan + 8/16-bit extended result types and subgroup builtins**, **bounded scalar 32/64-bit integer/boolean `OpSpecConstantOp` default folding**, seventeen bounded storage-image formats (RGBA8_UNORM/UINT/SINT, R32_UINT/SINT/SFLOAT, RGBA16F/UINT/SINT, and R8/R16/RG16 UINT/SINT/SFLOAT) with `OpImageRead`/`OpImageWrite`/`OpImageQuerySize`, R32_UINT and R32_SINT `OpImageTexelPointer` and bounded `ADD/SUB/MIN/MAX/AND/OR/XOR/EXCH/CAS` image atomics, **generic `PhysicalStorageBuffer` pointer graphs (`OpConvertUToPtr`/`OpConvertPtrToU`/`OpBitcast`, `OpPtrAccessChain`/`OpInBoundsPtrAccessChain`, pointer compare/diff/phi, traffic through `PhysicalStorageBuffer` and scalar/vector 16-byte-aligned accesses, plus physical atomics on RefBackend and RTL SimBackend)**, **dynamic storage-buffer and fixed/runtime sampled/storage-image descriptor-array indexing, non-zero dynamic buffer descriptor offsets, robust/null buffer guards, and robustBufferAccess2/robustImageAccess2 scalarised 128-bit/OOB guards**; vertex/fragment staging subset (scalar 64-bit arithmetic with 32-bit stage I/O); `sampler2D` image sampling/fetch plus bounded `Dim=Buffer` uniform/storage texel-buffer fetch/read/write and R32 atomics; GLSL.std.450 full math set (trig/hyperbolic/exp/log/pow/frexp/modf/ldexp), `OpQuantizeToF16`, `OpSourceContinued`, empty aggregates, streaming `OpCopyMemory` with alignment/volatile hints, and dynamic private/function aggregate stores; direct integer-ALU f16 conversions, lazy half matrix×matrix conversion with packed-subword folding, packed aligned 16-bit storage vector/matrix stores, high-pressure scalarized vector stores, and pressure-aware wide-load/GEP/select/phi/scheduling lowerings | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops); 64-bit stage I/O and `Float64` rejected; shader shapes exceeding the 23-GPR scalar live budget reject loudly; graphics pass-through stage inputs are declared pure and sunk to their later use block |
+| SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, **scalar 64-bit integer ops/builtins/conversions and i64<->f32** (`shaderInt64`, including bitfield/reverse/count, carry/borrow/extended multiply, rotates and 64-bit push constants), **read-only uniform buffer blocks** (std140/std430, dynamic offsets, robust guards), **8/16-bit storage push constants**, **wave32 subgroup `GroupNonUniform` vote/ballot/shuffle/quad/reduction/scan + 8/16-bit extended result types and subgroup builtins + `OpGroupNonUniformRotateKHR` unclustered/clustered rotate**, **bounded scalar 32/64-bit integer/boolean `OpSpecConstantOp` default folding**, seventeen bounded storage-image formats (RGBA8_UNORM/UINT/SINT, R32_UINT/SINT/SFLOAT, RGBA16F/UINT/SINT, and R8/R16/RG16 UINT/SINT/SFLOAT) with `OpImageRead`/`OpImageWrite`/`OpImageQuerySize`, R32_UINT and R32_SINT `OpImageTexelPointer` and bounded `ADD/SUB/MIN/MAX/AND/OR/XOR/EXCH/CAS` image atomics, **generic `PhysicalStorageBuffer` pointer graphs (`OpConvertUToPtr`/`OpConvertPtrToU`/`OpBitcast`, `OpPtrAccessChain`/`OpInBoundsPtrAccessChain`, pointer compare/diff/phi, traffic through `PhysicalStorageBuffer` and scalar/vector 16-byte-aligned accesses, plus physical atomics on RefBackend and RTL SimBackend)**, **dynamic storage-buffer and fixed/runtime sampled/storage-image descriptor-array indexing, non-zero dynamic buffer descriptor offsets, robust/null buffer guards, and robustBufferAccess2/robustImageAccess2 scalarised 128-bit/OOB guards**; vertex/fragment staging subset (scalar 64-bit arithmetic with 32-bit stage I/O); `sampler2D` image sampling/fetch plus bounded `Dim=Buffer` uniform/storage texel-buffer fetch/read/write and R32 atomics; GLSL.std.450 full math set (trig/hyperbolic/exp/log/pow/frexp/modf/ldexp), `OpQuantizeToF16`, `OpSourceContinued`, empty aggregates, streaming `OpCopyMemory` with alignment/volatile hints, and dynamic private/function aggregate stores; direct integer-ALU f16 conversions, lazy half matrix×matrix conversion with packed-subword folding, packed aligned 16-bit storage vector/matrix stores, high-pressure scalarized vector stores, and pressure-aware wide-load/GEP/select/phi/scheduling lowerings | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops); 64-bit stage I/O and `Float64` rejected; shader shapes exceeding the 23-GPR scalar live budget reject loudly; graphics pass-through stage inputs are declared pure and sunk to their later use block |
 | CTS | Not started | No conformance claim |
 
 ## 2. Exposed subset
@@ -759,8 +766,12 @@ bit-pattern push constants execute on both backends; `storageInputOutput16`
 and 16-bit graphics stage I/O remain rejected (R3). `VK_KHR_shader_subgroup_extended_types`
 is advertised with flat and Vulkan 1.2 `shaderSubgroupExtendedTypes = TRUE`;
 bounded signed/unsigned 8/16-bit subgroup reductions, broadcasts, shuffles and
-quad operations execute, while 64-bit and clustered/partitioned forms reject
-loudly (R4). Scalar 8/16/32/64-bit integer, boolean and 16/32-bit float
+quad operations execute, while Float64 and clustered/partitioned reductions
+reject loudly (R4); `VK_KHR_shader_subgroup_rotate` (spec version 2) adds
+wave32 `OpGroupNonUniformRotateKHR` over scalar/vector signed/unsigned
+8/16/32/64-bit integers, 16/32-bit floats and bool, unclustered and with
+non-zero power-of-two `ClusterSize` (values above wave32 are SPIR-V undefined
+behavior but accepted over the full subgroup). Scalar 8/16/32/64-bit integer, boolean and 16/32-bit float
 `OpSpecConstantOp` folding supports arithmetic/div/mod/negate/not,
 bitwise/logical, shifts, comparisons, select, UConvert/SConvert/Bitcast and
 FConvert ops with 1/2/4/8-byte typed specialization overrides; zero-divisor,
@@ -1275,31 +1286,47 @@ map each 32-lane wave independently (`SubgroupId = warpgid`,
 ceil(block product / 32)`); a partial last wave keeps active lane mask
 semantics.  Supported SPIR-V operations: `Elect`, `All`, `Any`, `AllEqual`,
 `Ballot` plus inverse/bit-extract/bit-count/find-LSB/MSB, `Broadcast`,
-`BroadcastFirst`, `Shuffle/Xor/Up/Down`, `QuadBroadcast/QuadSwap`, and
+`BroadcastFirst`, `Shuffle/Xor/Up/Down`, `QuadBroadcast/QuadSwap`,
+`OpGroupNonUniformRotateKHR` (SPV_KHR_subgroup_rotate), and
 `IAdd/FAdd/IMul/FMul/Min/Max/BitwiseAnd/Or/Xor/LogicalAnd/Or/Xor` with
 `Reduce`, `InclusiveScan` or `ExclusiveScan`.  Lowering uses the existing
 AISA `VOTE.*`, `SHFL.*`, `MATCH.ANY`, `REDUX.*`, `POPC`/`CLZ`/`BREV` words plus
 bounded active-mask walks; structured divergence (`BSSY`/`BSYNC`) preserves
 the current active/path mask.  The ICD reports subgroup size 32, compute
 stage, `BASIC | VOTE | ARITHMETIC | BALLOT | SHUFFLE | SHUFFLE_RELATIVE |
-QUAD` operations, quad ops not in all stages,
-`subgroupBroadcastDynamicId = TRUE` and `VK_KHR_shader_subgroup_extended_types`
-(Batch-15 R4, bounded to 8/16-bit types; flat feature struct and Vulkan 1.2
-aggregate `shaderSubgroupExtendedTypes = TRUE`); it still does not advertise
-`VK_EXT_subgroup_size_control` or clustered/partitioned operations.  The
-compiler lowers bounded signed/unsigned 8-bit and 16-bit subgroup
+QUAD | ROTATE_KHR | ROTATE_CLUSTERED_KHR` operations, quad ops not in all
+stages, `subgroupBroadcastDynamicId = TRUE`,
+`VK_KHR_shader_subgroup_extended_types` (Batch-15 R4, bounded to 8/16-bit
+types; flat feature struct and Vulkan 1.2 aggregate
+`shaderSubgroupExtendedTypes = TRUE`) and `VK_KHR_shader_subgroup_rotate`
+spec version 2 (`VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR`
+`shaderSubgroupRotate = TRUE`, `shaderSubgroupRotateClustered = TRUE`); it
+still does not advertise `VK_EXT_subgroup_size_control` or
+`OpGroupNonUniformClustered`/partitioned operations.  The compiler lowers
+bounded signed/unsigned 8-bit and 16-bit subgroup
 reduction/shuffle/broadcast/quad result types by truncating or
 sign/zero-extending the 32-bit lane result per the SPIR-V result type
-(`subgroup_ext16.comp`), while 64-bit subgroup forms still fail pipeline
-creation with a diagnostic naming the 32-bit limit.  Subgroup use in vertex/fragment stages,
-non-Subgroup scopes and clustered/partitioned operations fail pipeline
-creation with a diagnostic.  Evidence:
+(`subgroup_ext16.comp`).  Rotate semantics follow the SPV_KHR_subgroup_rotate
+definition: result lane `L` reads source lane `(L + Delta) mod 32`; with a
+`ClusterSize` operand `C` (compile-time constant, non-zero power of two) the
+source is `(L & ~(C-1)) | ((L + Delta) & (C-1))`; values above wave32 are
+SPIR-V undefined behavior and are accepted as full-subgroup rotation so
+unreachable switch arms compile.  Both forms lower to the
+existing `SHFL.IDX` register form and preserve scalar/vector signed/unsigned
+8/16/32/64-bit integer, 16/32-bit float and bool result types (`subgroup_rotate.comp`);
+non-constant/non-power-of-two `ClusterSize`, `Float64` rotate results, missing
+`GroupNonUniformRotateKHR` capability, subgroup use in vertex/fragment stages
+and non-Subgroup scopes reject loudly at compile/pipeline creation, and
+pipeline creation gates on the enabled `shaderSubgroupRotate` and
+`shaderSubgroupRotateClustered` features.  Evidence:
 `llvm_compiler` (CPU vs RefBackend word-exact for all positive kernels,
-including `subgroup_ext16.comp` at 248 AISA words / 248 instructions),
-`sim_backend_unit` (RTL SimBackend output byte-identical to RefBackend; block
-48 covers two waves with a partial second wave on the fast 2-warp model),
-`g3_subgroup_rtl`, and the ICD extension test (`test_extensions`)
-(properties/features).
+including `subgroup_ext16.comp` at 248 AISA words / 248 instructions and
+`subgroup_rotate.comp` for unclustered/clustered scalar/vector types),
+`sim_backend_unit` (RTL SimBackend output byte-identical to RefBackend,
+including `subgroup_rotate.comp`; block 48 covers two waves with a partial
+second wave on the fast 2-warp model), `g3_subgroup_rtl`, and the ICD
+extension/conformance tests (`test_extensions`, `test_conformance`,
+`test_info_metadata`, `spirv13_frontend`) (properties/features/gating).
 
 ### 5.8 Copy, blit and resolve commands (Vulkan 1.3 copy_commands2)
 
@@ -1900,7 +1927,8 @@ RefBackend + RTL SimBackend paths:
   bounded descriptor-indexing rules (`descriptor_rules.cpp`).
 - **Compiler/SPIR-V:** SPIR-V 1.3 validation and `OpCopyLogical`/DeviceIndex,
   variable-pointer compute graphs, 16-bit storage semantics, shader draw
-  parameters, wave32 subgroup operations (with 8/16/64-bit extended types),
+  parameters, wave32 subgroup operations (with 8/16/64-bit extended types and
+  `VK_KHR_shader_subgroup_rotate` unclustered/clustered rotate),
   `Exp2`/reciprocal/FDIV lowering, draw-time `OpSwitch` lowering and the
   bounded render-pass input-attachment/colour/shadow format fetch paths.
 - **Graphics/render-pass:** arbitrary attachment ordering, unused/input/
