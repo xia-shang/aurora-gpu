@@ -549,7 +549,13 @@ vector stores keep `STG.128`.  Dying 64-bit register pairs are coalesced into
 i64 results (`try_borrow_dying_pair`), and straight-line blocks with at least
 four i64 loads and an i64 shift run the pressure scheduler using width-aware
 result weights and i32-only pack-chain weights; this closes the vec4
-i16-modulo and signed/unsigned vec4 i64 shift pressure cases.  The 1,279-case
+i16-modulo and signed/unsigned vec4 i64 shift pressure cases.  Graphics
+`@aurora.stage_in`/`@aurora.stage_out` calls are declared `readnone nounwind
+willreturn`, and private scalar `@aurora.stage_in` load chains are sunk to their
+single later use block so pass-through varyings do not occupy GPRs across long
+loop/matrix regions; this closes the remaining 26-case graphics float16/struct
+and i16-modulo/i64-shift pressure subset without changing values or fixed
+memory order.  The 1,279-case
 compute probe and 2,431-case
 graphics 16-bit-storage probe now have zero supported-case failures after
 these reductions (1,166 Pass / 113 NotSupported and 706 Pass / 1,725

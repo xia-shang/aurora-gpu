@@ -5441,6 +5441,269 @@ std::string scalarize_pressure_vector_stores(const std::string& ir) {
     return os.str();
 }
 
+// Sink read-only graphics stage-input load chains into the block that consumes
+// them.  A vertex/fragment shader commonly loads a pass-through varying in the
+// entry block and only stores it again after a long compute loop.  Those four
+// float values then occupy GPRs for the entire loop and push otherwise
+// self-contained kernels over the 23-GPR SSA budget.  @aurora.stage_in is a
+// read-only staging address (a base register plus invocation*stride); a plain
+// scalar load from a constant offset of it cannot alias storage-buffer stores,
+// so moving the private address chain + load to the first dominating use block
+// preserves exact values and memory semantics while shortening the live range.
+// Conservative: only private constant-GEP chains anchored at @aurora.stage_in
+// with a plain scalar load, all uses in one later block, no phi/terminator use.
+std::string sink_stage_in_loads(const std::string& ir) {
+    std::istringstream is(ir);
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(is, line)) lines.push_back(line);
+
+    auto strip_code = [](const std::string& raw) {
+        std::string s = raw;
+        const size_t semi = s.find(';');
+        if (semi != std::string::npos) s = s.substr(0, semi);
+        return trim(s);
+    };
+    auto is_scalar_ty = [](const std::string& ty) {
+        return ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" ||
+               ty == "float" || ty == "double";
+    };
+    struct Def {
+        int line = -1;
+        std::string block;
+        std::string rhs;
+    };
+
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < lines.size()) {
+        if (strip_code(lines[i]).rfind("define ", 0) != 0) {
+            out.push_back(lines[i++]);
+            continue;
+        }
+        const std::string header = lines[i++];
+        std::vector<std::string> body;
+        std::string close;
+        while (i < lines.size()) {
+            if (strip_code(lines[i]) == "}") {
+                close = lines[i++];
+                break;
+            }
+            body.push_back(lines[i++]);
+        }
+
+        std::vector<std::string> block_of(body.size());
+        std::vector<std::string> block_order;
+        std::string cur_block;
+        std::map<std::string, int> block_ix;
+        std::map<std::string, Def> defs;
+        std::map<int, std::string> line_lhs;
+        std::map<std::string, std::vector<int>> uses;
+        bool bad = false;
+        for (size_t j = 0; j < body.size(); ++j) {
+            const std::string code = strip_code(body[j]);
+            if (code.empty()) {
+                block_of[j] = cur_block;
+                continue;
+            }
+            if (code.size() > 1 && code.back() == ':' &&
+                code.find('=') == std::string::npos) {
+                cur_block = trim(code.substr(0, code.size() - 1));
+                if (!cur_block.empty() && cur_block[0] == '%')
+                    cur_block = cur_block.substr(1);
+                if (!block_ix.count(cur_block)) {
+                    block_ix[cur_block] = static_cast<int>(block_order.size());
+                    block_order.push_back(cur_block);
+                }
+                block_of[j] = cur_block;
+                continue;
+            }
+            block_of[j] = cur_block;
+            std::string lhs, rhs = code;
+            const size_t eq = code.find(" = ");
+            if (eq != std::string::npos) {
+                lhs = trim(code.substr(0, eq));
+                rhs = trim(code.substr(eq + 3));
+                if (lhs.empty() || lhs[0] != '%') {
+                    bad = true;
+                    break;
+                }
+                if (defs.count(lhs)) {
+                    bad = true;
+                    break;
+                }
+                defs[lhs] = Def{static_cast<int>(j), cur_block, rhs};
+                line_lhs[static_cast<int>(j)] = lhs;
+            }
+            for (const std::string& op : ssa_operands(rhs))
+                uses[op].push_back(static_cast<int>(j));
+        }
+        if (bad) {
+            out.push_back(header);
+            for (const std::string& b : body) out.push_back(b);
+            if (!close.empty()) out.push_back(close);
+            continue;
+        }
+
+        struct Move {
+            std::vector<int> src_lines;
+            int insert_before = -1;
+        };
+        std::vector<Move> moves;
+        std::set<int> removed;
+
+        for (const auto& kv : defs) {
+            const std::string& load_name = kv.first;
+            const Def& ld = kv.second;
+            if (ld.rhs.rfind("load ", 0) != 0 ||
+                ld.rhs.find("volatile") != std::string::npos ||
+                ld.rhs.find("atomic") != std::string::npos)
+                continue;
+            std::string lty = trim(ld.rhs.substr(5));
+            const size_t lty_end = lty.find_first_of(", ");
+            if (lty_end != std::string::npos)
+                lty = trim(lty.substr(0, lty_end));
+            if (!is_scalar_ty(lty)) continue;
+            const size_t ptr_pos = ld.rhs.find(" ptr ");
+            if (ptr_pos == std::string::npos) continue;
+            std::string start = trim(ld.rhs.substr(ptr_pos + 5));
+            const size_t comma = start.find(',');
+            if (comma != std::string::npos) start = trim(start.substr(0, comma));
+            if (start.empty() || start[0] != '%' ||
+                start.find(' ') != std::string::npos)
+                continue;
+            std::string p = start;
+            std::vector<int> chain_lines;
+            std::set<std::string> chain_names;
+            bool ok = true;
+            bool anchored = false;
+            while (ok) {
+                if (p.empty() || p[0] != '%' || chain_names.count(p)) {
+                    ok = false;
+                    break;
+                }
+                auto dit = defs.find(p);
+                if (dit == defs.end() || dit->second.block != ld.block ||
+                    dit->second.line >= ld.line) {
+                    ok = false;
+                    break;
+                }
+                chain_names.insert(p);
+                chain_lines.push_back(dit->second.line);
+                const std::string& prhs = dit->second.rhs;
+                if (prhs.rfind("call ptr @aurora.stage_in(", 0) == 0) {
+                    if (!ssa_operands(prhs).empty()) ok = false;
+                    anchored = true;
+                    break;
+                }
+                if (prhs.rfind("getelementptr", 0) == 0) {
+                    const size_t pp = prhs.find(" ptr ");
+                    if (pp == std::string::npos) {
+                        ok = false;
+                        break;
+                    }
+                    std::string base = trim(prhs.substr(pp + 5));
+                    const size_t bc = base.find(',');
+                    if (bc != std::string::npos)
+                        base = trim(base.substr(0, bc));
+                    if (base.empty() || base[0] != '%') {
+                        ok = false;
+                        break;
+                    }
+                    const std::vector<std::string> pops = ssa_operands(prhs);
+                    if (pops.size() != 1 || pops[0] != base) {
+                        ok = false;
+                        break;
+                    }
+                    p = base;
+                    continue;
+                }
+                ok = false;
+            }
+            if (!ok || !anchored) continue;
+
+            std::set<int> move_set(chain_lines.begin(), chain_lines.end());
+            move_set.insert(ld.line);
+            bool private_chain = true;
+            for (const std::string& n : chain_names) {
+                auto uit = uses.find(n);
+                if (uit == uses.end()) {
+                    private_chain = false;
+                    break;
+                }
+                for (int ul : uit->second)
+                    if (!move_set.count(ul)) {
+                        private_chain = false;
+                        break;
+                    }
+                if (!private_chain) break;
+            }
+            if (!private_chain) continue;
+
+            auto luit = uses.find(load_name);
+            if (luit == uses.end() || luit->second.empty()) continue;
+            std::set<std::string> use_blocks;
+            bool use_ok = true;
+            for (int ul : luit->second) {
+                if (ul < 0 || ul >= static_cast<int>(body.size())) {
+                    use_ok = false;
+                    break;
+                }
+                const std::string uc = strip_code(body[ul]);
+                if (uc.find(" = phi ") != std::string::npos ||
+                    uc.rfind("phi ", 0) == 0 ||
+                    uc.rfind("br ", 0) == 0 || uc.rfind("switch ", 0) == 0 ||
+                    uc.rfind("ret", 0) == 0) {
+                    use_ok = false;
+                    break;
+                }
+                use_blocks.insert(block_of[ul]);
+            }
+            if (!use_ok || use_blocks.size() != 1) continue;
+            const std::string ublk = *use_blocks.begin();
+            if (ublk == ld.block || !block_ix.count(ublk) ||
+                !block_ix.count(ld.block) ||
+                block_ix[ublk] <= block_ix[ld.block])
+                continue;
+            // Check the moved chain is still private/removal-compatible with
+            // earlier candidate moves (avoid overlapping chains).
+            bool disjoint = true;
+            for (int sl : move_set)
+                if (removed.count(sl)) {
+                    disjoint = false;
+                    break;
+                }
+            if (!disjoint) continue;
+            int insert_before = -1;
+            for (int ul : luit->second)
+                if (insert_before < 0 || ul < insert_before)
+                    insert_before = ul;
+            if (insert_before < 0) continue;
+            Move mv;
+            mv.src_lines.assign(move_set.begin(), move_set.end());
+            mv.insert_before = insert_before;
+            for (int sl : mv.src_lines) removed.insert(sl);
+            moves.push_back(std::move(mv));
+        }
+
+        std::vector<std::string> new_body;
+        for (size_t j = 0; j < body.size(); ++j) {
+            for (const Move& mv : moves) {
+                if (mv.insert_before != static_cast<int>(j)) continue;
+                for (int sl : mv.src_lines) new_body.push_back(body[sl]);
+            }
+            if (removed.count(static_cast<int>(j))) continue;
+            new_body.push_back(body[j]);
+        }
+        out.push_back(header);
+        for (const std::string& b : new_body) out.push_back(b);
+        if (!close.empty()) out.push_back(close);
+    }
+    std::ostringstream os;
+    for (const std::string& l : out) os << l << "\n";
+    return os.str();
+}
+
 }  // namespace
 
 bool Backend::run(const std::string& ir, std::vector<uint64_t>* code,
@@ -5504,6 +5767,7 @@ bool Backend::run(const std::string& ir, std::vector<uint64_t>* code,
     }
     joined = reorder_terminal_blocks(joined);
     if (value_limit_ == kNormalValueEnd) {
+        joined = sink_stage_in_loads(joined);
         joined = fold_packed_half_extracts(joined);
         joined = schedule_straight_line_blocks(joined);
         joined = scalarize_pressure_vector_stores(joined);

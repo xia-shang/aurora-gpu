@@ -2511,6 +2511,52 @@ void test_pressure_vector_store_scalarize() {
     CHECK(stg32 == 16, "pressure block emits 16 scalar STG.U32 stores");
 }
 
+void test_stage_input_load_sink() {
+    // Graphics pass-through varyings are loaded in the entry block and stored
+    // after a compute region.  With twenty live values crossing the branch the
+    // four early stage-input loads exceed the 23-GPR budget unless the backend
+    // sinks their private address chains/loads to the later use block.
+    std::string ir =
+        "declare ptr @aurora.stage_in(i32)\n"
+        "declare ptr @aurora.stage_out(i32)\n"
+        "define void @main() {\nentry:\n";
+    for (int k = 0; k < 4; ++k) {
+        ir += "  %sp" + std::to_string(k) + " = call ptr @aurora.stage_in(i32 " +
+              std::to_string(4 * k) + ")\n";
+        ir += "  %sv" + std::to_string(k) + " = load float, ptr %sp" +
+              std::to_string(k) + ", align 4\n";
+    }
+    ir += "  %in = call ptr @aurora.buffer(i32 0)\n";
+    for (int k = 0; k < 20; ++k) {
+        if (k == 0) {
+            ir += "  %x0 = load i32, ptr %in, align 4\n";
+        } else {
+            ir += "  %ip" + std::to_string(k) +
+                  " = getelementptr i8, ptr %in, i64 " +
+                  std::to_string(4 * k) + "\n";
+            ir += "  %x" + std::to_string(k) + " = load i32, ptr %ip" +
+                  std::to_string(k) + ", align 4\n";
+        }
+    }
+    ir += "  br label %body\nbody:\n";
+    ir += "  %a1 = add i32 %x0, %x1\n";
+    for (int k = 2; k < 20; ++k)
+        ir += "  %a" + std::to_string(k) + " = add i32 %a" +
+              std::to_string(k - 1) + ", %x" + std::to_string(k) + "\n";
+    ir += "  %out = call ptr @aurora.buffer(i32 1)\n";
+    ir += "  store i32 %a19, ptr %out, align 4\n";
+    for (int k = 0; k < 4; ++k) {
+        ir += "  %op" + std::to_string(k) + " = call ptr @aurora.stage_out(i32 " +
+              std::to_string(4 * k) + ")\n";
+        ir += "  store float %sv" + std::to_string(k) + ", ptr %op" +
+              std::to_string(k) + ", align 4\n";
+    }
+    ir += "  ret void\n}\n";
+    aurora::llvm_backend::BackendResult be =
+        aurora::llvm_backend::llvm_ir_to_aisa(ir, {}, {}, 0);
+    CHECK(be.ok, ("stage input load sink pressure: " + be.error).c_str());
+}
+
 void test_i64_shift_pressure() {
     // Four 64-bit vector shifts with all eight i64 loads ahead of the stores
     // exercise pair-borrow coalescing and the wide-shift pressure scheduler
@@ -10920,6 +10966,7 @@ int main() {
     test_fragment_outputs();
     test_half_matrix_pack_pressure();
     test_pressure_vector_store_scalarize();
+    test_stage_input_load_sink();
     test_i64_shift_pressure();
     if (g_failures) {
         std::fprintf(stderr, "test_llvm_compiler: %d failure(s)\n", g_failures);

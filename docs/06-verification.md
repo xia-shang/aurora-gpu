@@ -2652,3 +2652,15 @@ Status: **PASS on host tests/CTest rows and RefBackend-vs-RTL multiview differen
 | RTL differential | `AURORA_SIM=$PWD/build/obj_dir/aurora_sim python3 sw/vulkan/tests/run_multiview_rtl.py build/vulkan/test_multiview build/vulkan/aurora_icd.x86_64.json /tmp/opencode/mv_layers_rtl`: **PASS (9 dumps, 0 differences)** including `layered_dynamic_clear.bin`, `layered_dynamic_load.bin` and `layered_renderpass.bin` byte-identical between RefBackend and RTL SimBackend. |
 | Contracts | No Chisel RTL, ISA, MMIO, CP DRAW descriptor or ROP ABI source changed; default smoke/G3/L1D/L1I/L2 contracts remain as documented in §81. |
 | Honest gaps | `shaderOutputLayer` remains false and `VK_EXT_shader_viewport_index_layer` remains unadvertised; vertex/geometry `Layer` outputs reject loudly, so per-primitive layer selection is not claimed. Layered non-multiview draws select relative layer 0 only. Layered dynamic rendering with secondary command buffers rejects loudly. Full RTL graphics-draw CTS throughput and full conformance remain open. |
+
+## 83. Graphics stage-input load sinking and pressure-family closure
+
+Status: **PASS on compiler/ICD tests, targeted official Vulkan 16list pressure cases, compute/graphics16 probes, default RTL contracts and clean-tree checks; no RTL/ISA/MMIO/ABI source change; no conformance claim.**
+
+| Check | Result |
+|---|---|
+| Backend/front-end change | `@aurora.stage_in` and `@aurora.stage_out` are declared `readnone nounwind willreturn` so unused staging-address calls can be removed and pure address results CSE'd. The AISA backend now sinks private constant-GEP `@aurora.stage_in` scalar load chains into the single later use block when their uses do not include phis/terminators, shortening graphics pass-through varying live ranges without changing values or fixed memory order. |
+| Official pressure cases | The 26-case remaining 16list pressure file (2 `struct16arr3` composite-insert, 10 float16 matrix/vector/determinant, `vec4.i16.mod_vert/frag`, and 12 signed/unsigned `vec4.i64` shift cases) now runs **26 Pass / 0 Fail / 0 NotSupported**; previously 14 passed and 12 rejected at the 23-GPR budget. |
+| Regression tests/probes | New `test_stage_input_load_sink` direct-IR pressure regression in `test_llvm_compiler`; `test_llvm_compiler`, `test_compiler`, `test_storage16`, `test_io16` and `test_graphics` PASS. 1,279-case compute probe **1,166 Pass / 0 Fail / 113 NotSupported** and 2,431-case graphics 16-bit-storage probe **706 Pass / 0 Fail / 1,725 NotSupported** unchanged (the NotSupported cases remain Float64 or unadvertised optional extension/format gates). |
+| Contracts | No Chisel RTL, ISA, MMIO or ROP ABI source changed; default smoke/G3/L1D/L1I/L2 contracts and block ABI remain unchanged. |
+| Honest gaps | The 23-GPR hard compile-time bound still rejects larger non-graphics live sets rather than spilling; the long `opisnan_vector_frag` host-reference workload remains throughput-bound on the cumulative 100M-instruction budget (diagnosed as a finite 38,416-iteration per-fragment loop, not an infinite compiler loop). No full conformance claim. |
