@@ -842,6 +842,8 @@ void test_default_api13() {
                        l.subPixelInterpolationOffsetBits >= 4 &&
                        l.maxFramebufferWidth >= 4096 &&
                        l.maxFramebufferHeight >= 4096 &&
+                       l.maxFramebufferLayers >= 256 &&
+                       l.maxFramebufferLayers == 256 &&
                        l.maxViewports >= 16 &&
                        l.discreteQueuePriorities >= 2,
                    "sampling/interpolation/framebuffer minimum limits "

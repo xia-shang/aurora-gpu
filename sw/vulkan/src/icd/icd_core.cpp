@@ -116,7 +116,11 @@ VkPhysicalDevice_T* physical_device() {
         l.subPixelInterpolationOffsetBits = 4;
         l.maxFramebufferWidth = 4096;
         l.maxFramebufferHeight = 4096;
-        l.maxFramebufferLayers = 1;
+        // Vulkan 1.2 minimum (256): 2D/2D_ARRAY colour/depth/input/resolve
+        // attachments with 1..256 layers are supported per layer for loads,
+        // stores, clears and resolves.  Pre-rasterization Layer output
+        // (shaderOutputLayer) is not supported, so draws select layer 0.
+        l.maxFramebufferLayers = kMaxImageArrayLayers;
         l.framebufferColorSampleCounts =
             VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT |
             VK_SAMPLE_COUNT_8_BIT;

@@ -2400,6 +2400,27 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::BeginRendering: {
+                auto for_each_render_layer = [&](auto&& fn) -> VkResult {
+                    if (c.view_mask) {
+                        uint32_t bits = c.view_mask;
+                        while (bits) {
+                            const uint32_t layer_off =
+                                static_cast<uint32_t>(__builtin_ctz(bits));
+                            bits &= bits - 1;
+                            VkResult r = fn(layer_off);
+                            if (r != VK_SUCCESS) return r;
+                        }
+                        return VK_SUCCESS;
+                    }
+                    const uint32_t layers =
+                        c.layer_count ? c.layer_count : 1u;
+                    for (uint32_t layer_off = 0; layer_off < layers;
+                         ++layer_off) {
+                        VkResult r = fn(layer_off);
+                        if (r != VK_SUCCESS) return r;
+                    }
+                    return VK_SUCCESS;
+                };
                 for (size_t i = 0; i < c.color_views.size(); ++i) {
                     VkImageView_T* view = c.color_views[i];
                     if (!view ||
@@ -2424,30 +2445,23 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                 : c.clear_value.color;
                         const bool full_area =
                             rect_is_full_image(img, c.render_area);
-                        // Dynamic-rendering multiview broadcasts the clear to
-                        // every view bit's attachment layer.
-                        uint32_t bits = c.view_mask ? c.view_mask : 1u;
-                        while (bits) {
-                            const uint32_t view_index =
-                                c.view_mask
-                                    ? static_cast<uint32_t>(
-                                          __builtin_ctz(bits))
-                                    : 0u;
-                            bits &= bits - 1;
-                            const uint32_t layer =
-                                view->base_array_layer + view_index;
-                            VkResult r;
-                            if (device->backend->rtl_graphics() && full_area) {
-                                r = execute_rtl_clear_color(
-                                    device, img, clear, error, layer,
-                                    view->format, view);
-                            } else {
-                                r = execute_clear_color_rect(
+                        // Dynamic-rendering clears cover every view-mask
+                        // bit (multiview) or every framebuffer layer.
+                        VkResult lr = for_each_render_layer(
+                            [&](uint32_t layer_off) -> VkResult {
+                                const uint32_t layer =
+                                    view->base_array_layer + layer_off;
+                                if (device->backend->rtl_graphics() &&
+                                    full_area) {
+                                    return execute_rtl_clear_color(
+                                        device, img, clear, error, layer,
+                                        view->format, view);
+                                }
+                                return execute_clear_color_rect(
                                     device, img, clear, c.render_area, error,
                                     layer, view->format, view);
-                            }
-                            if (r != VK_SUCCESS) return r;
-                        }
+                            });
+                        if (lr != VK_SUCCESS) return lr;
                     }
                     img->layout =
                         i < c.color_layouts.size()
@@ -2491,31 +2505,25 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                             c.stencil_clear.depthStencil.stencil);
                         const bool full_area =
                             rect_is_full_image(depth_img, c.render_area);
-                        uint32_t bits = c.view_mask ? c.view_mask : 1u;
-                        while (bits) {
-                            const uint32_t view_index =
-                                c.view_mask
-                                    ? static_cast<uint32_t>(
-                                          __builtin_ctz(bits))
-                                    : 0u;
-                            bits &= bits - 1;
-                            const uint32_t layer =
-                                c.depth_view->base_array_layer + view_index;
-                            VkResult r;
-                            if (device->backend->rtl_graphics() && full_area) {
-                                r = execute_rtl_clear_depth(
-                                    device, depth_img, depth, stencil,
-                                    clear_depth, clear_stencil, error, layer,
-                                    c.depth_view->format, c.depth_view);
-                            } else {
-                                r = execute_clear_depth_rect(
+                        VkResult lr = for_each_render_layer(
+                            [&](uint32_t layer_off) -> VkResult {
+                                const uint32_t layer =
+                                    c.depth_view->base_array_layer + layer_off;
+                                if (device->backend->rtl_graphics() &&
+                                    full_area) {
+                                    return execute_rtl_clear_depth(
+                                        device, depth_img, depth, stencil,
+                                        clear_depth, clear_stencil, error,
+                                        layer, c.depth_view->format,
+                                        c.depth_view);
+                                }
+                                return execute_clear_depth_rect(
                                     device, depth_img, depth, stencil,
                                     clear_depth, clear_stencil, c.render_area,
                                     error, layer, c.depth_view->format,
                                     c.depth_view);
-                            }
-                            if (r != VK_SUCCESS) return r;
-                        }
+                            });
+                        if (lr != VK_SUCCESS) return lr;
                     }
                     depth_img->layout = c.depth_layout;
                 } else if (c.has_stencil) {
@@ -2545,30 +2553,25 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                             c.stencil_clear.depthStencil.stencil);
                         const bool full_area =
                             rect_is_full_image(stencil_img, c.render_area);
-                        uint32_t bits = c.view_mask ? c.view_mask : 1u;
-                        while (bits) {
-                            const uint32_t view_index =
-                                c.view_mask
-                                    ? static_cast<uint32_t>(
-                                          __builtin_ctz(bits))
-                                    : 0u;
-                            bits &= bits - 1;
-                            const uint32_t layer =
-                                c.stencil_view->base_array_layer + view_index;
-                            VkResult r;
-                            if (device->backend->rtl_graphics() && full_area) {
-                                r = execute_rtl_clear_depth(
-                                    device, stencil_img, depth, stencil, false,
-                                    true, error, layer, c.stencil_view->format,
-                                    c.stencil_view);
-                            } else {
-                                r = execute_clear_depth_rect(
+                        VkResult lr = for_each_render_layer(
+                            [&](uint32_t layer_off) -> VkResult {
+                                const uint32_t layer =
+                                    c.stencil_view->base_array_layer +
+                                    layer_off;
+                                if (device->backend->rtl_graphics() &&
+                                    full_area) {
+                                    return execute_rtl_clear_depth(
+                                        device, stencil_img, depth, stencil,
+                                        false, true, error, layer,
+                                        c.stencil_view->format,
+                                        c.stencil_view);
+                                }
+                                return execute_clear_depth_rect(
                                     device, stencil_img, depth, stencil, false,
                                     true, c.render_area, error, layer,
                                     c.stencil_view->format, c.stencil_view);
-                            }
-                            if (r != VK_SUCCESS) return r;
-                        }
+                            });
+                        if (lr != VK_SUCCESS) return lr;
                     }
                     stencil_img->layout = c.stencil_layout;
                 }
@@ -2576,6 +2579,27 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::EndRendering: {
+                auto for_each_render_layer = [&](auto&& fn) -> VkResult {
+                    if (c.view_mask) {
+                        uint32_t bits = c.view_mask;
+                        while (bits) {
+                            const uint32_t layer_off =
+                                static_cast<uint32_t>(__builtin_ctz(bits));
+                            bits &= bits - 1;
+                            VkResult r = fn(layer_off);
+                            if (r != VK_SUCCESS) return r;
+                        }
+                        return VK_SUCCESS;
+                    }
+                    const uint32_t layers =
+                        c.layer_count ? c.layer_count : 1u;
+                    for (uint32_t layer_off = 0; layer_off < layers;
+                         ++layer_off) {
+                        VkResult r = fn(layer_off);
+                        if (r != VK_SUCCESS) return r;
+                    }
+                    return VK_SUCCESS;
+                };
                 if (!c.color_resolve_views.empty()) {
                     if (c.color_resolve_views.size() != c.color_views.size() ||
                         c.color_resolve_layouts.size() !=
@@ -2621,52 +2645,45 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     if (!srcs.empty()) {
                         const bool full_area =
                             rect_is_full_image(srcs[0], c.render_area);
-                        const uint32_t resolve_mask =
-                            c.view_mask ? c.view_mask : 1u;
                         if (device->backend->rtl_graphics() && full_area) {
                             const uint32_t msaa_samples =
                                 image_sample_count(srcs[0]);
-                            const uint32_t rmask = resolve_mask;
-                            uint32_t bits = rmask;
-                            while (bits) {
-                                const uint32_t v =
-                                    static_cast<uint32_t>(
-                                        __builtin_ctz(bits));
-                                bits &= bits - 1;
-                                std::vector<uint32_t> sl(srcs.size()),
-                                    dl(dsts.size());
-                                for (size_t k = 0; k < srcs.size(); ++k) {
-                                    sl[k] = src_views[k]->base_array_layer +
-                                            (c.view_mask ? v : 0u);
-                                    dl[k] = dst_views[k]->base_array_layer +
-                                            (c.view_mask ? v : 0u);
-                                }
-                                VkResult r = execute_rtl_resolve_color_job(
-                                    device, srcs, dsts, msaa_samples, error,
-                                    &src_formats, &dst_formats, sl, dl);
-                                if (r != VK_SUCCESS) return r;
-                            }
+                            VkResult lr = for_each_render_layer(
+                                [&](uint32_t layer_off) -> VkResult {
+                                    std::vector<uint32_t> sl(srcs.size()),
+                                        dl(dsts.size());
+                                    for (size_t k = 0; k < srcs.size(); ++k) {
+                                        sl[k] = src_views[k]->base_array_layer +
+                                                layer_off;
+                                        dl[k] = dst_views[k]->base_array_layer +
+                                                layer_off;
+                                    }
+                                    return execute_rtl_resolve_color_job(
+                                        device, srcs, dsts, msaa_samples,
+                                        error, &src_formats, &dst_formats, sl,
+                                        dl);
+                                });
+                            if (lr != VK_SUCCESS) return lr;
                         } else {
-                            uint32_t bits = resolve_mask;
-                            while (bits) {
-                                const uint32_t v =
-                                    static_cast<uint32_t>(
-                                        __builtin_ctz(bits));
-                                bits &= bits - 1;
-                                for (size_t k = 0; k < srcs.size(); ++k) {
-                                    const uint32_t sl =
-                                        src_views[k]->base_array_layer +
-                                        (c.view_mask ? v : 0u);
-                                    const uint32_t dl =
-                                        dst_views[k]->base_array_layer +
-                                        (c.view_mask ? v : 0u);
-                                    VkResult r = execute_resolve_color_rect(
-                                        device, srcs[k], dsts[k],
-                                        c.render_area, error,
-                                        src_formats[k], dst_formats[k], sl, dl);
-                                    if (r != VK_SUCCESS) return r;
-                                }
-                            }
+                            VkResult lr = for_each_render_layer(
+                                [&](uint32_t layer_off) -> VkResult {
+                                    for (size_t k = 0; k < srcs.size(); ++k) {
+                                        const uint32_t sl =
+                                            src_views[k]->base_array_layer +
+                                            layer_off;
+                                        const uint32_t dl =
+                                            dst_views[k]->base_array_layer +
+                                            layer_off;
+                                        VkResult r = execute_resolve_color_rect(
+                                            device, srcs[k], dsts[k],
+                                            c.render_area, error,
+                                            src_formats[k], dst_formats[k], sl,
+                                            dl);
+                                        if (r != VK_SUCCESS) return r;
+                                    }
+                                    return VK_SUCCESS;
+                                });
+                            if (lr != VK_SUCCESS) return lr;
                         }
                     }
                     for (size_t i = 0; i < c.color_resolve_views.size(); ++i)
@@ -2703,9 +2720,18 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                  "depth/stencil resolve attachment";
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
-                    VkResult r = execute_resolve_depth_stencil(
-                        device, dsrc, ddst, c.depth_resolve_mode,
-                        c.stencil_resolve_mode, c.render_area, error);
+                    const uint32_t src_base_layer =
+                        c.depth_view ? c.depth_view->base_array_layer : 0u;
+                    const uint32_t dst_base_layer =
+                        rview ? rview->base_array_layer : 0u;
+                    VkResult r = for_each_render_layer(
+                        [&](uint32_t layer_off) -> VkResult {
+                            return execute_resolve_depth_stencil(
+                                device, dsrc, ddst, c.depth_resolve_mode,
+                                c.stencil_resolve_mode, c.render_area, error,
+                                src_base_layer + layer_off,
+                                dst_base_layer + layer_off);
+                        });
                     if (r != VK_SUCCESS) return r;
                     ddst->layout = rlayout;
                 }

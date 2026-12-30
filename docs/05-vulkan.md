@@ -216,6 +216,7 @@ ray tracing, video, or display engine.
 | `maxComputeSharedMemorySize` | 32768 | `smemBytes` |
 | `maxImageDimension2D` | 4096 | linear images, no tiling |
 | `maxFramebufferWidth/Height` | 4096 | rasterizer target |
+| `maxFramebufferLayers` | 256 | non-multiview 2D/2D_ARRAY layered framebuffers/dynamic rendering: multi-layer loads/stores/clears/resolves with per-view base layer; draws without shader Layer output target relative layer 0 (shaderOutputLayer remains unadvertised) |
 | `maxDrawIndirectCount` | 65535 | Vulkan 1.2 minimum; loop over the existing direct-draw path |
 | `maxMultiDrawCount` (`VK_EXT_multi_draw`) | 64 | bounded host-array loop over the existing direct-draw path; `drawCount > 64` and malformed stride/pointer rejected loudly |
 | `maxVertexAttribDivisor` (`VK_EXT_vertex_attribute_divisor`) | 65535 | Vulkan 1.2 minimum; per-instance step rate implemented by the input assembler |
@@ -1941,8 +1942,14 @@ Vulkan 1.2 minimum `65535` with host positive/negative coverage
 `conformance_host`, `indirect_*`, `graphics_pipeline`, plus `atomic64` CTS
 probes). Remaining 1.2 gaps include the full Vulkan memory model, larger
 update-after-bind descriptor limits/remaining descriptor-indexing feature
-bits, layered framebuffer `maxFramebufferLayers=256`, and several optional
-features (`bufferDeviceAddressCaptureReplay`, `shaderOutputLayer`, and the remaining descriptor-indexing/Vulkan memory-model 1.2 feature bits).
+bits, and several optional features (`bufferDeviceAddressCaptureReplay`,
+`shaderOutputLayer`, and the remaining descriptor-indexing/Vulkan memory-model
+1.2 feature bits). Non-multiview layered framebuffers (`maxFramebufferLayers =
+256`) are supported for 2D/2D_ARRAY attachments with per-layer clears,
+`vkCmdClearAttachments`, colour and depth/stencil resolve loops,
+`baseArrayLayer`-offset attachments and default relative-layer-0 draws;
+dynamic-rendering `layerCount` 1..256 is supported inline (layered dynamic
+secondaries and shader-authored `Layer` output remain loud rejections).
 
 
 ## 8.102 Vulkan 1.1 feature-completion swarm
@@ -1995,6 +2002,21 @@ probes, not a full conformance claim: geometry/tessellation, sparse bindings,
 multi-device groups, protected swapchain/WSI, full YCbCr format coverage,
 descriptor-indexing/variable-pointer subsets, 23-GPR SSA pressure limits and
 some RTL-format/role restrictions remain documented gaps.
+
+## 8.103 Non-multiview layered framebuffers
+
+`maxFramebufferLayers` is advertised as **256** for non-multiview 2D/2D_ARRAY
+colour, depth/stencil and resolve attachments. Render-pass and inline dynamic
+rendering (`layerCount` 1..256) clear, load, store and resolve every relative
+layer from each view's `baseArrayLayer`; draws without a shader-authored
+`Layer` output use the Vulkan default relative layer 0. Depth/stencil resolve
+loops cover all layers (and reach every multiview view-mask layer with the
+correct per-layer offsets). Framebuffers with `layers > 256`, dynamic
+`layerCount` 0/over-limit/underlying-view-shortfall and layered dynamic
+rendering with secondary command buffers reject loudly. `shaderOutputLayer`
+remains false, `VK_EXT_shader_viewport_index_layer` stays unadvertised, and
+pre-rasterization vertex/geometry `Layer` output rejects loudly; per-primitive
+layer selection is not claimed. See `docs/06-verification.md` §82.
 
 ## 9. Conformance roadmap
 0. ICD enumerates; `vkCreateDevice` succeeds; validation layers clean.

@@ -903,11 +903,28 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
     }
     // Vulkan 1.3 dynamic rendering: layerCount defines non-multiview layered
     // rendering and is ignored when viewMask is non-zero.  The bounded subset
-    // supports layerCount=1 without multisampled arrays; multiview broadcasts
-    // through the view mask.
-    if (dynamic_view_mask == 0 && pRenderingInfo->layerCount != 1) {
-        ICD_ERROR("vkCmdBeginRendering: layerCount must be 1 (got %u)",
-                  pRenderingInfo->layerCount);
+    // supports layerCount 1..maxImageArrayLayers on 2D/2D_ARRAY views; every
+    // attachment view must provide at least layerCount layers from its
+    // baseArrayLayer.  Multiview broadcasts through the view mask.
+    const uint32_t requested_layer_count = pRenderingInfo->layerCount;
+    if (requested_layer_count > kMaxImageArrayLayers) {
+        ICD_ERROR("vkCmdBeginRendering: layerCount %u exceeds "
+                  "maxFramebufferLayers %u", requested_layer_count,
+                  kMaxImageArrayLayers);
+        return;
+    }
+    if (dynamic_view_mask == 0 && requested_layer_count == 0) {
+        ICD_ERROR("vkCmdBeginRendering: layerCount must not be 0");
+        return;
+    }
+    // Dynamic-rendering secondaries inherit no layerCount, so the bounded
+    // subset keeps layerCount>1 inline-only and rejects it loudly here.
+    if (dynamic_view_mask == 0 && requested_layer_count > 1 &&
+        (pRenderingInfo->flags &
+         VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) != 0) {
+        ICD_ERROR("vkCmdBeginRendering: layered non-multiview layerCount %u "
+                  "with secondary command buffers is not supported (inline "
+                  "layered dynamic rendering only)", requested_layer_count);
         return;
     }
     auto dynamic_view_mask_layers = [](uint32_t mask) -> uint32_t {
@@ -925,6 +942,23 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                                           const char* role,
                                           uint32_t index) -> bool {
         if (dynamic_view_mask == 0) {
+            if (requested_layer_count > 1) {
+                if (iv->view_type != VK_IMAGE_VIEW_TYPE_2D &&
+                    iv->view_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY) {
+                    ICD_ERROR("vkCmdBeginRendering: layered %s attachment %u "
+                              "must be a 2D or 2D_ARRAY view", role, index);
+                    return false;
+                }
+                if (iv->layer_count < requested_layer_count) {
+                    ICD_ERROR("vkCmdBeginRendering: layered %s attachment %u "
+                              "view layerCount %u is smaller than the %u "
+                              "layer(s) required by layerCount %u", role,
+                              index, iv->layer_count, requested_layer_count,
+                              requested_layer_count);
+                    return false;
+                }
+                return true;
+            }
             if ((iv->view_type != VK_IMAGE_VIEW_TYPE_2D &&
                  iv->view_type != VK_IMAGE_VIEW_TYPE_1D &&
                  iv->view_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY &&
@@ -1887,6 +1921,7 @@ vkCmdEndRendering(VkCommandBuffer commandBuffer) {
     c.kind = Cmd::Kind::EndRendering;
     c.dynamic_rendering = true;
     c.view_mask = commandBuffer->active_view_mask;
+    c.layer_count = commandBuffer->active_layer_count;
     c.render_area = commandBuffer->active_render_area;
     c.color_views = commandBuffer->active_color_views;
     c.color_formats = commandBuffer->active_color_formats;

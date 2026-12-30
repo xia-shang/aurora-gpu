@@ -1680,18 +1680,15 @@ void write_resolved_depth_stencil(const VkImage_T* dst, uint8_t* dp,
                                   uint8_t st, bool apply_depth,
                                   bool apply_stencil);
 
-VkResult execute_resolve_depth_stencil_host(VkDevice_T* device,
-                                            VkImage_T* src, VkImage_T* dst,
-                                            uint32_t depth_mode,
-                                            uint32_t stencil_mode,
-                                            const VkRect2D& rect,
-                                            std::string* error);
+VkResult execute_resolve_depth_stencil_host(
+    VkDevice_T* device, VkImage_T* src, VkImage_T* dst, uint32_t depth_mode,
+    uint32_t stencil_mode, const VkRect2D& rect, std::string* error,
+    uint32_t src_layer = 0, uint32_t dst_layer = 0);
 
-VkResult execute_resolve_depth_stencil_rtl(VkDevice_T* device, VkImage_T* src,
-                                           VkImage_T* dst,
-                                           uint32_t depth_mode,
-                                           uint32_t stencil_mode,
-                                           std::string* error);
+VkResult execute_resolve_depth_stencil_rtl(
+    VkDevice_T* device, VkImage_T* src, VkImage_T* dst, uint32_t depth_mode,
+    uint32_t stencil_mode, std::string* error, uint32_t src_layer = 0,
+    uint32_t dst_layer = 0);
 
 VkResult execute_rtl_resolve_color_job(
     VkDevice_T* device, const std::vector<VkImage_T*>& colors,
@@ -1706,11 +1703,10 @@ VkResult execute_rtl_resolve_color_regions(
     VkDevice_T* device, VkImage_T* src, VkImage_T* dst,
     const std::vector<ImageResolveRegion>& regions, std::string* error);
 
-VkResult execute_resolve_depth_stencil(VkDevice_T* device, VkImage_T* src,
-                                       VkImage_T* dst, uint32_t depth_mode,
-                                       uint32_t stencil_mode,
-                                       const VkRect2D& rect,
-                                       std::string* error);
+VkResult execute_resolve_depth_stencil(
+    VkDevice_T* device, VkImage_T* src, VkImage_T* dst, uint32_t depth_mode,
+    uint32_t stencil_mode, const VkRect2D& rect, std::string* error,
+    uint32_t src_layer = 0, uint32_t dst_layer = 0);
 
 bool depth_compare(VkCompareOp op, float src, float dst);
 

@@ -2375,11 +2375,27 @@ VkResult resolve_subpass_attachments(
                      "views";
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        VkResult r = execute_resolve_depth_stencil(
-            device, views.attachments[sa]->image,
-            views.attachments[da]->image, sub.ds_resolve.depth_mode,
-            sub.ds_resolve.stencil_mode, area, error);
-        if (r != VK_SUCCESS) return r;
+        const uint32_t ds_resolve_layers =
+            rp->multiview ? 1u : (fb_layers ? fb_layers : 1u);
+        const uint32_t ds_resolve_mask =
+            rp->multiview ? (sub.view_mask ? sub.view_mask : 1u) : 1u;
+        for (uint32_t li = 0; li < ds_resolve_layers; ++li) {
+            uint32_t bits = ds_resolve_mask;
+            while (bits) {
+                const uint32_t v =
+                    static_cast<uint32_t>(__builtin_ctz(bits));
+                bits &= bits - 1;
+                const uint32_t layer_off = rp->multiview ? v : li;
+                VkResult r = execute_resolve_depth_stencil(
+                    device, views.attachments[sa]->image,
+                    views.attachments[da]->image,
+                    sub.ds_resolve.depth_mode,
+                    sub.ds_resolve.stencil_mode, area, error,
+                    views.attachments[sa]->base_array_layer + layer_off,
+                    views.attachments[da]->base_array_layer + layer_off);
+                if (r != VK_SUCCESS) return r;
+            }
+        }
     }
     return VK_SUCCESS;
 }

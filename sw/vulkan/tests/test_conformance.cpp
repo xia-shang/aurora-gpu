@@ -990,6 +990,7 @@ bool test_limits_and_features(Ctx& ctx) {
                p.limits.pointSizeRange[1] == 64.0f &&
                p.limits.pointSizeGranularity == 1.0f / 16.0f &&
                p.limits.maxViewports == 16 &&
+               p.limits.maxFramebufferLayers == 256 &&
                p.limits.maxFragmentDualSrcAttachments == 1 &&
                p.limits.maxPushConstantsSize == 256,
            "documented physical device limits exact");

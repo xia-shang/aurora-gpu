@@ -366,15 +366,6 @@ bool check_pipeline_matches_target(VkCommandBuffer_T* cb, VkPipeline_T* p,
                   what);
         return false;
     }
-    if (cb->active_render_pass && cb->active_framebuffer &&
-        cb->active_framebuffer->layers > 1 &&
-        !cb->active_render_pass->multiview) {
-        ICD_ERROR("%s: drawing into a layered non-multiview framebuffer is "
-                  "not supported (layered framebuffers are clear-only; "
-                  "framebuffer layers=%u)", what,
-                  cb->active_framebuffer->layers);
-        return false;
-    }
     if (cb->active_dynamic_rendering) {
         if (!p->dynamic_rendering) {
             ICD_ERROR("%s: the bound pipeline was created with a render pass, "

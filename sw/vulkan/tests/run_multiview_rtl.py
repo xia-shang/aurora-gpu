@@ -83,8 +83,8 @@ def main() -> int:
 
     ref_files = sorted(os.path.basename(p) for p in glob.glob(ref_dir + "/*.bin"))
     rtl_files = sorted(os.path.basename(p) for p in glob.glob(rtl_dir + "/*.bin"))
-    if len(ref_files) != 6:
-        failures.append(f"ref run wrote {len(ref_files)} dumps, expected 6")
+    if len(ref_files) != 9:
+        failures.append(f"ref run wrote {len(ref_files)} dumps, expected 9")
     if ref_files != rtl_files:
         failures.append(f"dump sets differ: {ref_files} vs {rtl_files}")
     total = 0

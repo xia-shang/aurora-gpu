@@ -1392,6 +1392,243 @@ bool run_input_attachment_case(Ctx& ctx, VkShaderModule vs,
     return ok;
 }
 
+bool make_base_layer_view(Ctx& ctx, const Image& img, uint32_t base_layer,
+                          uint32_t layer_count, VkImageView* out) {
+    VkImageViewCreateInfo vi{};
+    vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vi.image = img.image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    vi.format = img.format;
+    vi.subresourceRange = {img.format == VK_FORMAT_D32_SFLOAT
+                               ? VK_IMAGE_ASPECT_DEPTH_BIT
+                               : VK_IMAGE_ASPECT_COLOR_BIT,
+                           0, 1, base_layer, layer_count};
+    if (vkCreateImageView(ctx.device, &vi, nullptr, out) != VK_SUCCESS)
+        return false;
+    return true;
+}
+
+bool check_layered_color(const std::vector<uint8_t>& data,
+                         uint32_t base_layer, bool clear_other_layers,
+                         uint8_t seed_byte) {
+    const uint8_t clear_px[4] = {64, 128, 191, 255};
+    const uint8_t draw_px[4] = {0, 128, 0, 255};
+    for (uint32_t l = 0; l < kLayers; ++l) {
+        const uint8_t* want = nullptr;
+        uint8_t seed_px[4] = {seed_byte, seed_byte, seed_byte, seed_byte};
+        if (l < base_layer || l >= base_layer + 3)
+            want = seed_px;
+        else if (l == base_layer)
+            want = draw_px;
+        else
+            want = clear_other_layers ? clear_px : seed_px;
+        for (uint32_t i = 0; i < kW * kH; ++i) {
+            const uint8_t* p = data.data() + l * kLayerBytes + i * 4;
+            if (std::abs(int(p[0]) - int(want[0])) > 1 ||
+                std::abs(int(p[1]) - int(want[1])) > 1 ||
+                std::abs(int(p[2]) - int(want[2])) > 1 ||
+                std::abs(int(p[3]) - int(want[3])) > 1) {
+                std::fprintf(stderr,
+                             "FAIL: layered color layer %u px %u = "
+                             "%u,%u,%u,%u expected %u,%u,%u,%u\n",
+                             l, i, p[0], p[1], p[2], p[3], want[0], want[1],
+                             want[2], want[3]);
+                ++g_failures;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool run_layered_non_multiview_cases(Ctx& ctx, VkShaderModule vs,
+                                     VkShaderModule fs) {
+    Image color{}, depth{};
+    if (!make_color_image(ctx, &color) || !make_depth_image(ctx, &depth))
+        return false;
+    const uint32_t base_layer = 1;
+    const uint32_t layer_count = 3;
+    VkImageView color_base = VK_NULL_HANDLE, depth_base = VK_NULL_HANDLE;
+    if (!make_base_layer_view(ctx, color, base_layer, layer_count,
+                              &color_base) ||
+        !make_base_layer_view(ctx, depth, base_layer, layer_count,
+                              &depth_base)) {
+        if (color_base) vkDestroyImageView(ctx.device, color_base, nullptr);
+        if (depth_base) vkDestroyImageView(ctx.device, depth_base, nullptr);
+        destroy_image(ctx, &color);
+        destroy_image(ctx, &depth);
+        return false;
+    }
+
+    PipelineBundle b;
+    CHECK_BOOL(make_layout(ctx, &b.layout));
+    CHECK_BOOL(make_pipeline(ctx, b.layout, vs, fs, VK_NULL_HANDLE, 0, 0,
+                             &b.pipelines.emplace_back(), VK_SAMPLE_COUNT_1_BIT,
+                             VK_FORMAT_R8G8B8A8_UNORM, true));
+
+    auto dynamic_run = [&](VkAttachmentLoadOp color_load, uint8_t seed,
+                           const char* dump_name) -> bool {
+        CHECK_BOOL(fill_image(ctx, color, seed));
+        CHECK_BOOL(fill_image(ctx, depth, 0xE7));
+        CHECK_BOOL(begin_cb(ctx));
+        VkRenderingAttachmentInfo ca{};
+        ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        ca.imageView = color_base;
+        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = color_load;
+        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ca.clearValue.color.float32[0] = 0.25f;
+        ca.clearValue.color.float32[1] = 0.5f;
+        ca.clearValue.color.float32[2] = 0.75f;
+        ca.clearValue.color.float32[3] = 1.0f;
+        VkRenderingAttachmentInfo da{};
+        da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        da.imageView = depth_base;
+        da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.clearValue.depthStencil.depth = 1.0f;
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = {{0, 0}, {kW, kH}};
+        ri.layerCount = layer_count;
+        ri.viewMask = 0;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca;
+        ri.pDepthAttachment = &da;
+        vkCmdBeginRendering(ctx.cb, &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          b.pipelines[0]);
+        vkCmdDraw(ctx.cb, 3, 1, 0, 0);
+        vkCmdEndRendering(ctx.cb);
+        if (!submit(ctx)) return false;
+        std::vector<uint8_t> data;
+        if (!read_layers(ctx, color, &data)) return false;
+        if (!check_layered_color(
+                data, base_layer,
+                color_load == VK_ATTACHMENT_LOAD_OP_CLEAR, seed))
+            return false;
+        return dump_file("AURORA_VK_MULTIVIEW_OUT", dump_name, data);
+    };
+    if (!dynamic_run(VK_ATTACHMENT_LOAD_OP_CLEAR, 0xEE,
+                     "layered_dynamic_clear.bin") ||
+        !dynamic_run(VK_ATTACHMENT_LOAD_OP_LOAD, 0x77,
+                     "layered_dynamic_load.bin"))
+        return false;
+
+    // Render-pass layered non-multiview clear + default layer-0 draw.
+    {
+        VkRenderPass rp = VK_NULL_HANDLE;
+        if (!create_renderpass(ctx, {0}, false, true, false, nullptr, 0, 0,
+                               &rp))
+            return false;
+        VkImageView views[2] = {color_base, depth_base};
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        VkFramebufferCreateInfo fbi{};
+        fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbi.renderPass = rp;
+        fbi.attachmentCount = 2;
+        fbi.pAttachments = views;
+        fbi.width = kW;
+        fbi.height = kH;
+        fbi.layers = layer_count;
+        const VkResult fbr = vkCreateFramebuffer(ctx.device, &fbi, nullptr,
+                                                 &fb);
+        EXPECT(fbr == VK_SUCCESS,
+               "layered framebuffer layers=3 created");
+        // layers > 256 rejected loudly.
+        VkFramebuffer too_many = VK_NULL_HANDLE;
+        VkFramebufferCreateInfo bad_fbi = fbi;
+        bad_fbi.layers = 257;
+        EXPECT(vkCreateFramebuffer(ctx.device, &bad_fbi, nullptr, &too_many) !=
+                   VK_SUCCESS,
+               "framebuffer layers=257 rejected");
+        if (too_many) vkDestroyFramebuffer(ctx.device, too_many, nullptr);
+        if (fb) {
+            PipelineBundle rb;
+            CHECK_BOOL(make_layout(ctx, &rb.layout));
+            CHECK_BOOL(make_pipeline(
+                ctx, rb.layout, vs, fs, rp, 0, 0,
+                &rb.pipelines.emplace_back(), VK_SAMPLE_COUNT_1_BIT,
+                VK_FORMAT_R8G8B8A8_UNORM, true));
+            CHECK_BOOL(fill_image(ctx, color, 0xEE));
+            CHECK_BOOL(fill_image(ctx, depth, 0xE7));
+            CHECK_BOOL(begin_cb(ctx));
+            VkClearValue cvs[2]{};
+            cvs[0].color.float32[0] = 0.25f;
+            cvs[0].color.float32[1] = 0.5f;
+            cvs[0].color.float32[2] = 0.75f;
+            cvs[0].color.float32[3] = 1.0f;
+            cvs[1].depthStencil.depth = 1.0f;
+            VkRenderPassBeginInfo rbi{};
+            rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            rbi.renderPass = rp;
+            rbi.framebuffer = fb;
+            rbi.renderArea = {{0, 0}, {kW, kH}};
+            rbi.clearValueCount = 2;
+            rbi.pClearValues = cvs;
+            vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              rb.pipelines[0]);
+            vkCmdDraw(ctx.cb, 3, 1, 0, 0);
+            vkCmdEndRenderPass(ctx.cb);
+            if (!submit(ctx)) return false;
+            std::vector<uint8_t> data;
+            if (!read_layers(ctx, color, &data)) return false;
+            if (!check_layered_color(data, base_layer, true, 0xEE))
+                return false;
+            if (!dump_file("AURORA_VK_MULTIVIEW_OUT",
+                           "layered_renderpass.bin", data))
+                return false;
+            destroy_pipeline_bundle(ctx, &rb);
+        }
+        if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+    }
+
+    // Layered dynamic rendering negative: too few view layers and zero
+    // layerCount are rejected without touching seeded memory.
+    {
+        CHECK_BOOL(fill_image(ctx, color, 0x5A));
+        CHECK_BOOL(begin_cb(ctx));
+        VkRenderingAttachmentInfo ca{};
+        ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        ca.imageView = color_base;
+        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ca.clearValue.color.float32[0] = 1.0f;
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = {{0, 0}, {kW, kH}};
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca;
+        for (uint32_t bad_layers :
+             {0u, layer_count + 1, 257u}) {
+            ri.layerCount = bad_layers;
+            vkCmdBeginRendering(ctx.cb, &ri);
+            vkCmdEndRendering(ctx.cb);
+        }
+        if (!submit(ctx)) return false;
+        std::vector<uint8_t> data;
+        if (!read_layers(ctx, color, &data)) return false;
+        for (uint8_t b : data)
+            if (b != 0x5A) {
+                ++g_failures;
+                std::fprintf(stderr,
+                             "FAIL: rejected layered rendering modified image\n");
+                return false;
+            }
+    }
+
+    destroy_pipeline_bundle(ctx, &b);
+    if (color_base) vkDestroyImageView(ctx.device, color_base, nullptr);
+    if (depth_base) vkDestroyImageView(ctx.device, depth_base, nullptr);
+    destroy_image(ctx, &color);
+    destroy_image(ctx, &depth);
+    return true;
+}
+
 bool test_features(Ctx& ctx) {
     VkPhysicalDeviceMultiviewFeatures mv{};
     mv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
@@ -1930,6 +2167,8 @@ int main() {
            "multiview 4x RGBA32F MSAA render-pass and explicit array resolve");
     EXPECT(run_input_attachment_case(ctx, vs, input_fs, quick),
            "multiview input attachments read per-view array layers");
+    EXPECT(run_layered_non_multiview_cases(ctx, vs, fs),
+           "layered non-multiview render-pass/dynamic draw/clear and negatives");
 
     Ctx no_mv;
     if (!no_mv.init(false)) return 1;

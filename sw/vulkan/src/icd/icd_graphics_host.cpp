@@ -1074,12 +1074,10 @@ void write_resolved_depth_stencil(const VkImage_T* dst, uint8_t* dp,
     }
 }
 
-VkResult execute_resolve_depth_stencil_host(VkDevice_T* device,
-                                            VkImage_T* src, VkImage_T* dst,
-                                            uint32_t depth_mode,
-                                            uint32_t stencil_mode,
-                                            const VkRect2D& rect,
-                                            std::string* error) {
+VkResult execute_resolve_depth_stencil_host(
+    VkDevice_T* device, VkImage_T* src, VkImage_T* dst, uint32_t depth_mode,
+    uint32_t stencil_mode, const VkRect2D& rect, std::string* error,
+    uint32_t src_layer, uint32_t dst_layer) {
     std::string err;
     uint8_t* sp = image_pixels(device, src, &err);
     if (!sp) {
@@ -1091,6 +1089,8 @@ VkResult execute_resolve_depth_stencil_host(VkDevice_T* device,
         *error = "depth/stencil resolve destination: " + err;
         return VK_ERROR_DEVICE_LOST;
     }
+    sp += image_subresource_offset(src, src_layer, 0);
+    dp += image_subresource_offset(dst, dst_layer, 0);
     uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     if (!clamp_render_rect(src, rect, &x0, &y0, &x1, &y1)) return VK_SUCCESS;
     const uint32_t samples = image_sample_count(src);
@@ -1113,11 +1113,10 @@ VkResult execute_resolve_depth_stencil_host(VkDevice_T* device,
 // fragments) with the bounded depth/stencil resolve modes, then write the 1x
 // resolved outputs into the destination image. The ROP job itself performs
 // the bounded per-sample min/max/average/sample-zero loop.
-VkResult execute_resolve_depth_stencil_rtl(VkDevice_T* device, VkImage_T* src,
-                                           VkImage_T* dst,
-                                           uint32_t depth_mode,
-                                           uint32_t stencil_mode,
-                                           std::string* error) {
+VkResult execute_resolve_depth_stencil_rtl(
+    VkDevice_T* device, VkImage_T* src, VkImage_T* dst, uint32_t depth_mode,
+    uint32_t stencil_mode, std::string* error, uint32_t src_layer,
+    uint32_t dst_layer) {
     const uint32_t width = src->info.extent.width;
     const uint32_t height = src->info.extent.height;
     const uint32_t samples = image_sample_count(src);
@@ -1129,6 +1128,7 @@ VkResult execute_resolve_depth_stencil_rtl(VkDevice_T* device, VkImage_T* src,
         *error = "RTL depth/stencil resolve source: " + err;
         return VK_ERROR_DEVICE_LOST;
     }
+    sp += image_subresource_offset(src, src_layer, 0);
     // Pack every sample as low24 depth quantization + top8 stencil.
     std::vector<uint32_t> packed(static_cast<size_t>(values));
     const VkFormat fmt = src->info.format;
@@ -1217,6 +1217,7 @@ VkResult execute_resolve_depth_stencil_rtl(VkDevice_T* device, VkImage_T* src,
         *error = "RTL depth/stencil resolve destination: " + err;
         return VK_ERROR_DEVICE_LOST;
     }
+    dp += image_subresource_offset(dst, dst_layer, 0);
     for (uint32_t y = 0; y < height; ++y)
         for (uint32_t x = 0; x < width; ++x)
             write_resolved_depth_stencil(dst, dp, x, y,
@@ -1526,11 +1527,10 @@ VkResult execute_rtl_resolve_color_regions(
     return VK_SUCCESS;
 }
 
-VkResult execute_resolve_depth_stencil(VkDevice_T* device, VkImage_T* src,
-                                       VkImage_T* dst, uint32_t depth_mode,
-                                       uint32_t stencil_mode,
-                                       const VkRect2D& rect,
-                                       std::string* error) {
+VkResult execute_resolve_depth_stencil(
+    VkDevice_T* device, VkImage_T* src, VkImage_T* dst, uint32_t depth_mode,
+    uint32_t stencil_mode, const VkRect2D& rect, std::string* error,
+    uint32_t src_layer, uint32_t dst_layer) {
     if (!src || !dst || !is_obj(&src->h, ObjType::Image) ||
         !is_obj(&dst->h, ObjType::Image)) {
         *error = "depth/stencil resolve: invalid source/destination image";
@@ -1538,6 +1538,12 @@ VkResult execute_resolve_depth_stencil(VkDevice_T* device, VkImage_T* src,
     }
     if (!src->bound || !dst->bound) {
         *error = "depth/stencil resolve: source/destination image is not bound";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (src_layer >= image_array_layers(src) ||
+        dst_layer >= image_array_layers(dst)) {
+        *error = "depth/stencil resolve: layer is outside the source/"
+                 "destination image array";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     const uint32_t samples = image_sample_count(src);
@@ -1587,9 +1593,11 @@ VkResult execute_resolve_depth_stencil(VkDevice_T* device, VkImage_T* src,
         static_cast<uint32_t>(rect.extent.height) == src->info.extent.height;
     if (device->backend->rtl_graphics() && full_rect)
         return execute_resolve_depth_stencil_rtl(device, src, dst, depth_mode,
-                                                 stencil_mode, error);
-    return execute_resolve_depth_stencil_host(device, src, dst, depth_mode,
-                                              stencil_mode, rect, error);
+                                                 stencil_mode, error,
+                                                 src_layer, dst_layer);
+    return execute_resolve_depth_stencil_host(
+        device, src, dst, depth_mode, stencil_mode, rect, error, src_layer,
+        dst_layer);
 }
 
 bool depth_compare(VkCompareOp op, float src, float dst) {
