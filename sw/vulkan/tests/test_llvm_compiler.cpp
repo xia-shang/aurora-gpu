@@ -2611,6 +2611,114 @@ void test_i64_shift_pressure() {
     CHECK(shl64 == 4, "i64 shift pressure emits four SHL64 words");
 }
 
+void test_subgroup_rotate_pressure() {
+    // Loop-carried i64vec4 merged through a branch tree whose leaf issues four
+    // clustered SHFL64 calls.  The headered 64-bit phis plus ballot stay live
+    // across the loop, the dominating block holds four i64 input loads, and
+    // the merge block feeds a latch before returning to the header (the shape
+    // of the CTS subgroupclusteredrotate i64vec4/uniform cases).  Without
+    // pressure-relief load rematerialization and loop-header/merge phi
+    // aliasing this exceeds the 23-GPR SSA budget at the second shuffle.
+    const std::string ir =
+        "declare i32 @aurora.subgroup_ballot(i32)\n"
+        "declare i32 @aurora.subgroup_local_id()\n"
+        "declare ptr @aurora.buffer(i32)\n"
+        "declare i64 @aurora.subgroup_shfl64(i64, i32, i32)\n"
+        "define void @main() {\n"
+        "entry:\n"
+        "  %ballot = call i32 @aurora.subgroup_ballot(i32 1)\n"
+        "  br label %loop\n"
+        "loop:\n"
+        "  %acc = phi i32 [ 1, %entry ], [ %next_acc, %latch ]\n"
+        "  %it = phi i32 [ 1, %entry ], [ %next_it, %latch ]\n"
+        "  %a0 = phi i64 [ 0, %entry ], [ %m0, %latch ]\n"
+        "  %a1 = phi i64 [ 0, %entry ], [ %m1, %latch ]\n"
+        "  %a2 = phi i64 [ 0, %entry ], [ %m2, %latch ]\n"
+        "  %a3 = phi i64 [ 0, %entry ], [ %m3, %latch ]\n"
+        "  %cond = icmp ult i32 %it, 33\n"
+        "  br i1 %cond, label %tree, label %done\n"
+        "tree:\n"
+        "  %lid = call i32 @aurora.subgroup_local_id()\n"
+        "  %base = call ptr @aurora.buffer(i32 272)\n"
+        "  %off = shl i32 %lid, 5\n"
+        "  %mask = and i32 %off, 992\n"
+        "  %off64 = zext i32 %mask to i64\n"
+        "  %p0 = getelementptr i8, ptr %base, i64 %off64\n"
+        "  %in0 = load i64, ptr %p0, align 8\n"
+        "  %p1 = getelementptr i8, ptr %p0, i64 8\n"
+        "  %in1 = load i64, ptr %p1, align 8\n"
+        "  %p2 = getelementptr i8, ptr %p0, i64 16\n"
+        "  %in2 = load i64, ptr %p2, align 8\n"
+        "  %p3 = getelementptr i8, ptr %p0, i64 24\n"
+        "  %in3 = load i64, ptr %p3, align 8\n"
+        "  %pivot = icmp ult i32 %it, 8\n"
+        "  br i1 %pivot, label %leaf, label %merge\n"
+        "leaf:\n"
+        "  %l2 = call i32 @aurora.subgroup_local_id()\n"
+        "  %idx = and i32 %l2, 31\n"
+        "  %r0 = call i64 @aurora.subgroup_shfl64(i64 %in0, i32 %idx, i32 0)\n"
+        "  %r1 = call i64 @aurora.subgroup_shfl64(i64 %in1, i32 %idx, i32 0)\n"
+        "  %r2 = call i64 @aurora.subgroup_shfl64(i64 %in2, i32 %idx, i32 0)\n"
+        "  %r3 = call i64 @aurora.subgroup_shfl64(i64 %in3, i32 %idx, i32 0)\n"
+        "  br label %merge\n"
+        "merge:\n"
+        "  %m0 = phi i64 [ %r0, %leaf ], [ %a0, %tree ]\n"
+        "  %m1 = phi i64 [ %r1, %leaf ], [ %a1, %tree ]\n"
+        "  %m2 = phi i64 [ %r2, %leaf ], [ %a2, %tree ]\n"
+        "  %m3 = phi i64 [ %r3, %leaf ], [ %a3, %tree ]\n"
+        "  %x0 = xor i64 %m0, %m1\n"
+        "  %x1 = xor i64 %m2, %m3\n"
+        "  %x2 = xor i64 %x0, %x1\n"
+        "  %low = trunc i64 %x2 to i32\n"
+        "  br label %latch\n"
+        "latch:\n"
+        "  %next_acc = and i32 %ballot, %low\n"
+        "  %next_it = shl i32 %it, 1\n"
+        "  br label %loop\n"
+        "done:\n"
+        "  ret void\n"
+        "}\n";
+    aurora::llvm_backend::BackendResult be =
+        aurora::llvm_backend::llvm_ir_to_aisa(ir, {}, {}, 0);
+    CHECK(be.ok, ("subgroup rotate i64vec4 pressure: " + be.error).c_str());
+    if (be.ok) {
+        uint32_t shfl = 0;
+        for (uint64_t word : be.code) {
+            const aurora::aisa::Instr in = aurora::aisa::Instr::decode(word);
+            if (in.cls == aurora::aisa::CLS_MISC &&
+                in.op_base() == aurora::aisa::misc::SHFL_IDX)
+                ++shfl;
+        }
+        CHECK(shfl == 8,
+              "subgroup rotate i64vec4 pressure emits eight SHFL words");
+    }
+
+    // Genuine same-block pressure still rejects loudly; the pressure-relief
+    // retry must not silently spill or accept over-budget shaders.
+    std::string neg = "declare ptr @aurora.buffer(i32)\n"
+                      "define void @main() {\nentry:\n"
+                      "  %base = call ptr @aurora.buffer(i32 0)\n";
+    for (int k = 0; k < 24; ++k) {
+        neg += "  %p" + std::to_string(k) +
+               " = getelementptr i8, ptr %base, i64 " +
+               std::to_string(4 * k) + "\n";
+        neg += "  %v" + std::to_string(k) + " = load i32, ptr %p" +
+               std::to_string(k) + ", align 4\n";
+    }
+    neg += "  %s0 = add i32 %v0, %v1\n";
+    for (int k = 2; k < 24; ++k)
+        neg += "  %s" + std::to_string(k - 1) + " = add i32 %s" +
+               std::to_string(k - 2) + ", %v" + std::to_string(k) + "\n";
+    neg += "  %out = call ptr @aurora.buffer(i32 1)\n"
+           "  store i32 %s22, ptr %out, align 4\n"
+           "  ret void\n}\n";
+    aurora::llvm_backend::BackendResult over =
+        aurora::llvm_backend::llvm_ir_to_aisa(neg, {}, {}, 0);
+    CHECK(!over.ok, "genuine 24-value pressure rejected");
+    CHECK(over.error.find("23 GPR SSA budget") != std::string::npos,
+          "genuine pressure diagnostic names the 23-GPR budget");
+}
+
 void test_diagnostics() {
     std::vector<uint8_t> garbage(64, 0xAB);
     aurora::LlvmCompileResult bad =
@@ -12559,6 +12667,7 @@ int main() {
     test_pressure_vector_store_scalarize();
     test_stage_input_load_sink();
     test_i64_shift_pressure();
+    test_subgroup_rotate_pressure();
     if (g_failures) {
         std::fprintf(stderr, "test_llvm_compiler: %d failure(s)\n", g_failures);
         return 1;

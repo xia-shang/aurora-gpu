@@ -160,9 +160,10 @@ struct Val {
 class Backend {
 public:
     Backend(const CompileOptions& options, const GraphicsInfo& graphics,
-            uint32_t smem_bytes, std::string* error)
+            uint32_t smem_bytes, std::string* error,
+            bool pressure_relief = false)
         : opts_(options), graphics_(graphics), smem_bytes_(smem_bytes),
-          error_(error) {
+          error_(error), pressure_relief_(pressure_relief) {
         graphics_enabled_ = graphics.stage != GraphicsInfo::None;
     }
 
@@ -323,6 +324,7 @@ private:
     bool graphics_enabled_ = false;
     uint32_t smem_bytes_ = 0;
     std::string* error_ = nullptr;
+    bool pressure_relief_ = false;
     std::map<std::string, Val> vals_;
     std::map<std::string, Phi> phis_by_result_;
     std::map<std::string, std::vector<std::string>> block_phis_;

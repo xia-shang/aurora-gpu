@@ -925,8 +925,6 @@ bool Backend::collect_phis(const std::string& ir) {
     for (const auto& jkv : phis_by_result_) {
         const std::string& jname = jkv.first;
         const Phi& jphi = jkv.second;
-        auto uit = uses_left_.find(jname);
-        if (uit == uses_left_.end() || uit->second != 1) continue;
         auto jbit = phi_block_.find(jname);
         if (jbit == phi_block_.end()) continue;
         const std::string& jblock = jbit->second;
@@ -944,10 +942,20 @@ bool Backend::collect_phis(const std::string& ir) {
             auto hix = block_ix_.find(hblock);
             if (hix == block_ix_.end() || hix->second >= jix->second)
                 continue;
+            // The loop header phi must not observe its old iteration value
+            // after the merge phi overwrites the shared register: all of its
+            // uses must be incoming operands of this merge phi itself.  The
+            // merge phi may have extra loop-body uses and may feed the header
+            // through an intermediate latch block.
+            auto huit = phi_operand_users_.find(hname);
+            if (huit == phi_operand_users_.end() ||
+                huit->second.size() != 1 || !huit->second.count(jname))
+                continue;
+            auto hnit = nonphi_uses_.find(hname);
+            if (hnit != nonphi_uses_.end() && hnit->second != 0) continue;
             bool h_from_j = false;
             for (const auto& e : hphi.incoming)
-                if (e.first == jname && e.second == jblock)
-                    h_from_j = true;
+                if (e.first == jname) h_from_j = true;
             bool j_from_h = false;
             for (const auto& e : jphi.incoming)
                 if (e.first == hname) j_from_h = true;
