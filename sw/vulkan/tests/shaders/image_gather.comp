@@ -1,0 +1,12 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D tex;
+layout(std430, set = 0, binding = 1) writeonly buffer Out { vec4 v[]; };
+layout(push_constant) uniform PC { vec2 uv; ivec2 off; } pc;
+void main() {
+    vec4 g0 = textureGatherOffset(tex, pc.uv, pc.off, 2);
+    vec4 g1 = textureGatherOffsets(tex, pc.uv,
+        ivec2[4](ivec2(1, 0), ivec2(0, 1), ivec2(0, 0), ivec2(1, 1)), 3);
+    v[0] = g0;
+    v[1] = g1;
+}

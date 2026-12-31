@@ -94,6 +94,8 @@ enum SpvOp : uint16_t {
     OpImageSampleProjDrefImplicitLod = 93,
     OpImageSampleProjDrefExplicitLod = 94,
     OpImageFetch = 95,
+    OpImageGather = 96,
+    OpImageDrefGather = 97,
     OpImageRead = 98,
     OpImageWrite = 99,
     OpImage = 100,
@@ -513,6 +515,7 @@ enum ExecutionModel : uint32_t {
 // SPV_KHR_variable_pointers capabilities (SPIR-V 1.3 Capability operands).
 constexpr uint32_t kCapVariablePointersStorageBuffer = 4441;
 constexpr uint32_t kCapVariablePointers = 4442;
+constexpr uint32_t kCapImageGatherExtended = 25;
 
 struct Type {
     enum Kind {
@@ -682,6 +685,12 @@ struct Emitted {
     bool sampled_cube = false;
     bool sampled_volume = false;
     bool sampled_1d = false;
+    // Depth/shadow sampled image (OpTypeImage Depth=1) and rectangular
+    // sampled image (Dim=Rect).  Gather rejects depth for OpImageGather and
+    // requires it for OpImageDrefGather; Rect is outside the bounded 2D/2D-
+    // array gather subset.
+    bool sampled_depth = false;
+    bool sampled_rect = false;
     // Multisampled 2D sampled image (sampler2DMS/isampler2DMS/usampler2DMS;
     // OpTypeImage MS=1, non-arrayed 2D).  OpImageFetch carries an explicit
     // Sample operand lowered to the TLD ra+7 sample-index slot.
@@ -1745,6 +1754,12 @@ private:
     bool image_sample_dref(const Insn& ins, bool explicit_lod,
                            std::string* error);
 
+    // Bounded OpImageGather / OpImageDrefGather lowering.  Four TLD fetches
+    // with compiler-side linear-footprint coordinate math, address wrapping,
+    // border synthesis, view swizzle and (for DrefGather) descriptor compare
+    // op selection.  Supports 2D and 2D-array sampled images only.
+    bool image_gather(const Insn& ins, bool dref, std::string* error);
+
     // Offset/projection helpers shared by the sampled-image lowering.  The
     // front-end emits only portable LLVM IR / existing @aurora.texture_*
     // intrinsics: the reciprocal keeps projected coordinates and offset
@@ -2094,6 +2109,7 @@ private:
     bool requires_shader_draw_parameters_ = false;
     bool uses_subgroup_rotate_ = false;
     bool uses_subgroup_rotate_clustered_ = false;
+    bool uses_image_gather_extended_ = false;
     bool declared_vertex_index_ = false;
     bool declared_instance_index_ = false;
     bool declared_base_vertex_ = false;

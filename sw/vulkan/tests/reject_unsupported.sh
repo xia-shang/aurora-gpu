@@ -13,15 +13,15 @@ mkdir -p "$WORKDIR"
 
 fail() { printf 'reject_unsupported: FAIL: %s\n' "$*" >&2; exit 1; }
 
-# 1. Explicit offset/projection sampling is supported, but image gather
-#    (OpImageGather) remains outside the bounded subset.
+# 1. Bounded 2D/2D-array gather is supported, but cube gather
+#    (OpImageGather on a Cube sampled image) remains outside the subset.
 cat > "$WORKDIR/bad_image.frag" <<'GLSL'
 #version 450
-layout(location = 0) in vec2 vUV;
+layout(location = 0) in vec3 vDir;
 layout(location = 0) out vec4 oColor;
-layout(binding = 0) uniform sampler2D tex;
+layout(binding = 0) uniform samplerCube tex;
 void main() {
-    oColor = textureGather(tex, vUV);
+    oColor = textureGather(tex, vDir, 0);
 }
 GLSL
 "$GLSLANG" -V --target-env vulkan1.1 "$WORKDIR/bad_image.frag" \

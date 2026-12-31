@@ -116,6 +116,73 @@ VkResult create_atomic_compute_pipeline(VkDevice dev,
     return r;
 }
 
+// Creates a compute pipeline for the bounded gather shaders: one combined
+// image sampler + one storage buffer, with a 16-byte push-constant range for
+// the dynamic-offset shader.
+VkResult create_gather_compute_pipeline(VkDevice dev,
+                                        const std::vector<uint32_t>& spv,
+                                        bool with_push, VkPipeline* out) {
+    *out = VK_NULL_HANDLE;
+    if (spv.empty()) return VK_ERROR_INITIALIZATION_FAILED;
+    VkShaderModuleCreateInfo smi{};
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi.codeSize = spv.size() * sizeof(uint32_t);
+    smi.pCode = spv.data();
+    VkShaderModule mod = VK_NULL_HANDLE;
+    VkResult r = vkCreateShaderModule(dev, &smi, nullptr, &mod);
+    if (r != VK_SUCCESS) return r;
+    VkDescriptorSetLayoutBinding bindings[2]{};
+    bindings[0].binding = 0;
+    bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[0].descriptorCount = 1;
+    bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[1].binding = 1;
+    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[1].descriptorCount = 1;
+    bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo dli{};
+    dli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dli.bindingCount = 2;
+    dli.pBindings = bindings;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    r = vkCreateDescriptorSetLayout(dev, &dli, nullptr, &dsl);
+    if (r != VK_SUCCESS) {
+        vkDestroyShaderModule(dev, mod, nullptr);
+        return r;
+    }
+    VkPushConstantRange pcr{};
+    pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    pcr.offset = 0;
+    pcr.size = 16u;
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &dsl;
+    if (with_push) {
+        pli.pushConstantRangeCount = 1;
+        pli.pPushConstantRanges = &pcr;
+    }
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    r = vkCreatePipelineLayout(dev, &pli, nullptr, &pl);
+    if (r != VK_SUCCESS) {
+        vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
+        vkDestroyShaderModule(dev, mod, nullptr);
+        return r;
+    }
+    VkComputePipelineCreateInfo cpi{};
+    cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = mod;
+    cpi.stage.pName = "main";
+    cpi.layout = pl;
+    r = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, nullptr, out);
+    vkDestroyPipelineLayout(dev, pl, nullptr);
+    vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
+    vkDestroyShaderModule(dev, mod, nullptr);
+    return r;
+}
+
 const char* kEnabledExtensions[] = {
     "VK_KHR_shader_float16_int8",
     "VK_KHR_16bit_storage",
@@ -286,6 +353,8 @@ int main(int argc, char** argv) {
         EXPECT(sync2.synchronization2 == VK_TRUE, "synchronization2 advertised");
         EXPECT(f2.features.shaderInt64 == VK_TRUE,
                "shaderInt64 advertised");
+        EXPECT(f2.features.shaderImageGatherExtended == VK_TRUE,
+               "shaderImageGatherExtended advertised");
         EXPECT(coop.cooperativeMatrix == VK_FALSE,
                "cooperativeMatrix is not advertised");
         EXPECT(coop.cooperativeMatrixRobustBufferAccess == VK_FALSE,
@@ -640,6 +709,7 @@ int main(int argc, char** argv) {
     base.features.shaderStorageImageArrayDynamicIndexing = VK_TRUE;
     base.features.shaderInt64 = VK_TRUE;
     base.features.shaderInt16 = VK_TRUE;
+    base.features.shaderImageGatherExtended = VK_TRUE;
     base.features.fragmentStoresAndAtomics = VK_TRUE;
     VkPhysicalDeviceScalarBlockLayoutFeatures sbl{};
     sbl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES;
@@ -826,6 +896,79 @@ int main(int argc, char** argv) {
                    VK_ERROR_FEATURE_NOT_PRESENT,
                "shaderSubgroupRotate feature requires the extension");
         if (bad_dev) vkDestroyDevice(bad_dev, nullptr);
+    }
+
+    // Core shaderImageGatherExtended feature gating: the enabled device
+    // accepts basic gather/ConstOffset and extended Offset/ConstOffsets; a
+    // device without the feature rejects the extended gather module loudly
+    // while basic gather/ConstOffset still obeys SPIR-V feature rules.
+    {
+        const std::vector<uint32_t> basic =
+            read_spv("image_gather_basic.spv");
+        const std::vector<uint32_t> gather = read_spv("image_gather.spv");
+        EXPECT(!basic.empty() && !gather.empty(),
+               "image gather SPIR-V modules available");
+        VkPipeline p_ok = VK_NULL_HANDLE;
+        VkResult rr =
+            create_gather_compute_pipeline(dev, basic, false, &p_ok);
+        EXPECT(rr == VK_SUCCESS && p_ok != VK_NULL_HANDLE,
+               "basic gather/ConstOffset pipeline accepted with feature");
+        if (p_ok) vkDestroyPipeline(dev, p_ok, nullptr);
+        p_ok = VK_NULL_HANDLE;
+        rr = create_gather_compute_pipeline(dev, gather, true, &p_ok);
+        EXPECT(rr == VK_SUCCESS && p_ok != VK_NULL_HANDLE,
+               "extended gather Offset/ConstOffsets pipeline accepted with "
+               "feature");
+        if (p_ok) vkDestroyPipeline(dev, p_ok, nullptr);
+
+        VkDevice no_feature = VK_NULL_HANDLE;
+        VkDeviceCreateInfo d_no = dci;
+        d_no.pNext = nullptr;
+        d_no.enabledExtensionCount = 0;
+        d_no.ppEnabledExtensionNames = nullptr;
+        EXPECT(vkCreateDevice(phys, &d_no, nullptr, &no_feature) ==
+                   VK_SUCCESS,
+               "device with shaderImageGatherExtended disabled created");
+        if (no_feature) {
+            VkPipeline p_basic = VK_NULL_HANDLE;
+            rr = create_gather_compute_pipeline(no_feature, basic, false,
+                                                &p_basic);
+            EXPECT(rr == VK_SUCCESS && p_basic != VK_NULL_HANDLE,
+                   "basic gather/ConstOffset accepted without "
+                   "shaderImageGatherExtended");
+            if (p_basic) vkDestroyPipeline(no_feature, p_basic, nullptr);
+            VkPipeline p_bad = VK_NULL_HANDLE;
+            rr = create_gather_compute_pipeline(no_feature, gather, true,
+                                                &p_bad);
+            EXPECT(rr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p_bad == VK_NULL_HANDLE,
+                   "extended gather pipeline rejected without "
+                   "shaderImageGatherExtended");
+            vkDestroyDevice(no_feature, nullptr);
+        }
+
+        // Legacy VkDeviceCreateInfo::pEnabledFeatures path accepts the
+        // advertised feature bit and enables extended gather.
+        VkPhysicalDeviceFeatures legacy{};
+        legacy.shaderImageGatherExtended = VK_TRUE;
+        VkDeviceCreateInfo d_legacy = dci;
+        d_legacy.pNext = nullptr;
+        d_legacy.pEnabledFeatures = &legacy;
+        d_legacy.enabledExtensionCount = 0;
+        d_legacy.ppEnabledExtensionNames = nullptr;
+        VkDevice legacy_dev = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &d_legacy, nullptr, &legacy_dev) ==
+                   VK_SUCCESS,
+               "legacy pEnabledFeatures shaderImageGatherExtended accepted");
+        if (legacy_dev) {
+            VkPipeline p_legacy = VK_NULL_HANDLE;
+            rr = create_gather_compute_pipeline(legacy_dev, gather, true,
+                                                &p_legacy);
+            EXPECT(rr == VK_SUCCESS && p_legacy != VK_NULL_HANDLE,
+                   "extended gather accepted with legacy feature enable");
+            if (p_legacy) vkDestroyPipeline(legacy_dev, p_legacy, nullptr);
+            vkDestroyDevice(legacy_dev, nullptr);
+        }
     }
 
     // Unsupported extension is refused loudly.

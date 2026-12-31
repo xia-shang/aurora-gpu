@@ -3487,7 +3487,9 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         name == "@aurora.texture_mip_count" ||
         name == "@aurora.texture_layers" ||
         name == "@aurora.texture_depth" ||
-        name == "@aurora.texture_flags") {
+        name == "@aurora.texture_flags" ||
+        name == "@aurora.texture_address_u" ||
+        name == "@aurora.texture_address_v") {
         int64_t desc = 0;
         if (!int_arg(0, &desc)) return false;
         if (desc < 0 ||
@@ -3502,7 +3504,11 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                       ? abi::TEXTURE_HEIGHT
                       : name == "@aurora.texture_flags"
                             ? abi::TEXTURE_FLAGS
-                            : abi::TEXTURE_MIP_COUNT;
+                            : name == "@aurora.texture_address_u"
+                                  ? abi::TEXTURE_ADDRESS_U
+                                  : name == "@aurora.texture_address_v"
+                                        ? abi::TEXTURE_ADDRESS_V
+                                        : abi::TEXTURE_MIP_COUNT;
         const int rd = alloc_regs(1);
         if (rd < 0) return false;
         b_.emit(aisa::make_ldc(rd, static_cast<int32_t>(desc + field),

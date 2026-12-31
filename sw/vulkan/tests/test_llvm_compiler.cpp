@@ -9200,6 +9200,201 @@ std::vector<uint8_t> make_image_sample_fixture(const ImageFixtureOpts& o) {
     return m.bytes();
 }
 
+struct GatherFixtureOpts {
+    uint32_t opcode = 96;  // OpImageGather; 97 = OpImageDrefGather
+    uint32_t dim = 1;      // 0=1D, 1=2D, 2=3D, 3=Cube, 4=Rect, 6=Subpass
+    bool arrayed = false;
+    bool ms = false;
+    bool depth = false;
+    bool int_image = false;
+    bool signed_image = false;
+    uint32_t coord_comps = 2;
+    bool coord_int = false;
+    uint32_t result_comps = 4;
+    bool result_int = false;
+    bool include_cap = false;
+    uint32_t mask = 0;
+    bool include_mask_word = false;
+    uint32_t component = 0;
+    bool dynamic_component = false;
+    int32_t offset_x = 1;
+    int32_t offset_y = 0;
+    bool dynamic_offset = false;
+    bool offsets_nonconst = false;
+    uint32_t offsets_len = 4;
+    bool offsets_oob = false;
+    bool offsets_wrong_elem = false;
+};
+
+// Direct fragment SPIR-V fixture for OpImageGather / OpImageDrefGather.
+std::vector<uint8_t> make_image_gather_fixture(const GatherFixtureOpts& o) {
+    using aurora_spirv13_test::Module;
+    Module m(aurora_spirv13_test::kVersion13);
+    uint32_t id = 1;
+    auto nid = [&]() { return id++; };
+    const uint32_t void_t = nid();
+    const uint32_t fn_t = nid();
+    const uint32_t float_t = nid();
+    const uint32_t int_t = nid();
+    const uint32_t uint_t = nid();
+    const uint32_t scalar_t = o.int_image
+                                  ? (o.signed_image ? int_t : uint_t)
+                                  : float_t;
+    const uint32_t coord_t = nid();
+    const uint32_t result_t = nid();
+    const uint32_t img_t = nid();
+    const uint32_t samp_t = nid();
+    const uint32_t ptr_samp_t = nid();
+    const uint32_t ptr_in_t = nid();
+    const uint32_t ptr_out_t = nid();
+    const uint32_t tex_var = nid();
+    const uint32_t in_var = nid();
+    const uint32_t out_var = nid();
+    const uint32_t c_float0 = nid();
+    const uint32_t c_float05 = nid();
+    const uint32_t c_int0 = nid();
+    const uint32_t c_int1 = nid();
+    const uint32_t c_component = nid();
+    const uint32_t c_off0 = nid();
+    const uint32_t c_off1 = nid();
+    const uint32_t off_t = nid();
+    const uint32_t off_val = nid();
+    uint32_t off_arr_t = 0, off_arr_val = 0;
+    if (o.mask & 0x20u) {
+        off_arr_t = nid();
+        off_arr_val = nid();
+    }
+    const uint32_t mainf = nid();
+    const uint32_t label = nid();
+    const uint32_t sampv = nid();
+    const uint32_t coordv = nid();
+    const uint32_t res = nid();
+
+    m.ins(17, {1});
+    if (o.include_cap) m.ins(17, {25});
+    m.ins(14, {0, 1});
+    m.entry_point(4, mainf, "main", {out_var, in_var});
+    m.ins(16, {mainf, 7});  // OriginUpperLeft
+    m.ins(71, {out_var, 30, 0});
+    m.ins(71, {in_var, 30, 0});
+    if (o.coord_int) m.ins(71, {in_var, 14});  // Flat
+    m.ins(71, {tex_var, 34, 0});
+    m.ins(71, {tex_var, 33, 0});
+
+    m.ins(19, {void_t});
+    m.ins(33, {fn_t, void_t});
+    m.ins(22, {float_t, 32});
+    m.ins(21, {int_t, 32, 1});
+    m.ins(21, {uint_t, 32, 0});
+    auto vec_type = [&](uint32_t tid, uint32_t comp, uint32_t n) {
+        if (n == 1) {
+            m.ins(22, {tid, 32});
+        } else {
+            m.ins(23, {tid, comp, n});
+        }
+    };
+    vec_type(coord_t, o.coord_int ? int_t : float_t, o.coord_comps);
+    vec_type(result_t, o.result_int ? (o.signed_image ? int_t : uint_t)
+                                    : float_t,
+             o.result_comps);
+    m.ins(25, {img_t, scalar_t, o.dim, o.depth ? 1u : 0u,
+               o.arrayed ? 1u : 0u, o.ms ? 1u : 0u, 1u, 0u});
+    m.ins(27, {samp_t, img_t});
+    m.ins(32, {ptr_samp_t, 0, samp_t});
+    m.ins(32, {ptr_in_t, 1, coord_t});
+    m.ins(32, {ptr_out_t, 3, result_t});
+    m.ins(43, {float_t, c_float0, 0u});
+    m.ins(43, {float_t, c_float05, 0x3f000000u});
+    m.ins(43, {int_t, c_int0, 0});
+    m.ins(43, {int_t, c_int1, 1});
+    m.ins(43, {int_t, c_component,
+               o.component == 4 ? 4u : o.component});
+    m.ins(23, {off_t, int_t, 2});
+    m.ins(43, {int_t, c_off0,
+               static_cast<uint32_t>(o.offset_x)});
+    m.ins(43, {int_t, c_off1,
+               static_cast<uint32_t>(o.offset_y)});
+    m.ins(44, {off_t, off_val, c_off0, c_off1});
+    if (o.mask & 0x20u) {
+        const uint32_t len_c = nid();
+        m.ins(43, {int_t, len_c, o.offsets_len});
+        if (o.offsets_wrong_elem) {
+            m.ins(28, {off_arr_t, int_t, len_c});
+            std::vector<uint32_t> elems;
+            for (uint32_t k = 0; k < o.offsets_len; ++k)
+                elems.push_back(c_int0);
+            std::vector<uint32_t> a = {off_arr_t, off_arr_val};
+            a.insert(a.end(), elems.begin(), elems.end());
+            m.ins(44, a);
+        } else {
+            m.ins(28, {off_arr_t, off_t, len_c});
+            std::vector<uint32_t> elems;
+            for (uint32_t k = 0; k < o.offsets_len; ++k) {
+                const uint32_t e = nid();
+                const uint32_t dx = (k == 0 && o.offsets_oob)
+                                        ? c_int1
+                                        : ((k & 1u) ? c_int1 : c_int0);
+                const uint32_t dy = (k == 0 && o.offsets_oob)
+                                        ? c_int1
+                                        : ((k & 2u) ? c_int1 : c_int0);
+                const uint32_t xc = nid();
+                const uint32_t yc = nid();
+                m.ins(43, {int_t, xc,
+                           (k == 0 && o.offsets_oob) ? 8u : 0u});
+                m.ins(43, {int_t, yc, 0u});
+                m.ins(44, {off_t, e, xc, yc});
+                (void)dx;
+                (void)dy;
+                elems.push_back(e);
+            }
+            std::vector<uint32_t> a = {off_arr_t, off_arr_val};
+            a.insert(a.end(), elems.begin(), elems.end());
+            m.ins(44, a);
+        }
+    }
+    m.ins(59, {ptr_samp_t, tex_var, 0});
+    m.ins(59, {ptr_in_t, in_var, 1});
+    m.ins(59, {ptr_out_t, out_var, 3});
+    m.ins(54, {void_t, mainf, 0, fn_t});
+    m.ins(248, {label});
+    m.ins(61, {samp_t, sampv, tex_var});
+    m.ins(61, {coord_t, coordv, in_var});
+    uint32_t comp_id = c_component;
+    if (o.dynamic_component) {
+        const uint32_t und = nid();
+        m.ins(1, {int_t, und});  // OpUndef int (non-constant)
+        comp_id = und;
+    }
+    uint32_t offset_id = off_val;
+    if ((o.mask & (0x8u | 0x10u)) && o.dynamic_offset) {
+        const uint32_t und = nid();
+        m.ins(1, {off_t, und});  // OpUndef ivec2 (non-constant)
+        offset_id = und;
+    }
+    uint32_t offsets_id = off_arr_val;
+    if ((o.mask & 0x20u) && o.offsets_nonconst) {
+        const uint32_t und = nid();
+        m.ins(1, {off_arr_t, und});
+        offsets_id = und;
+    }
+    std::vector<uint32_t> a = {result_t, res, sampv, coordv};
+    if (o.opcode == 97)
+        a.push_back(c_float05);
+    else
+        a.push_back(comp_id);
+    if (o.mask != 0 || o.include_mask_word) {
+        a.push_back(o.mask);
+        if (o.mask & (0x8u | 0x10u)) a.push_back(offset_id);
+        if (o.mask & 0x20u) a.push_back(offsets_id);
+    }
+    m.ins(o.opcode, a);
+    m.ins(62, {out_var, res});
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(id);
+    return m.bytes();
+}
+
 // Direct compute fixture for OpImageFetch with image operands.
 std::vector<uint8_t> make_image_fetch_offset_fixture(uint32_t mask,
                                                      bool include_lod) {
@@ -11259,6 +11454,852 @@ void test_spirv_ops_breadth() {
 }
 
 
+void test_image_gather() {
+    // Positive compile matrix (2D/2D-array color, depth Dref, integer,
+    // ConstOffset/Offset/ConstOffsets).
+    {
+        aurora::LlvmCompileResult lr = llvm_compile(shader("image_gather.spv"));
+        CHECK(lr.result.ok, ("image_gather.spv: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.result.uses_image_gather_extended,
+                  "image_gather records shaderImageGatherExtended gating");
+            CHECK(lr.spirv_ir.find("@aurora.texture_fetch") !=
+                      std::string::npos,
+                  "image_gather lowers to TLD fetches");
+            CHECK(lr.spirv_ir.find("@aurora.texture_address_u") !=
+                      std::string::npos,
+                  "gather queries descriptor address modes via LDC");
+            CHECK(lr.result.listing.find("TLD") != std::string::npos,
+                  "gather listing contains TLD");
+            CHECK(lr.result.listing.find("TEX") == std::string::npos,
+                  "gather does not emit filtered TEX");
+        }
+    }
+    {
+        aurora::LlvmCompileResult lr =
+            llvm_compile(shader("image_gather_basic.spv"));
+        CHECK(lr.result.ok, ("image_gather_basic.spv: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(!lr.result.uses_image_gather_extended,
+                  "basic/ConstOffset gather does not require "
+                  "ImageGatherExtended gating");
+        }
+    }
+    {
+        aurora::LlvmCompileResult lr =
+            llvm_compile(shader("image_gather_array.spv"));
+        CHECK(lr.result.ok, ("image_gather_array.spv: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.spirv_ir.find("@aurora.texture_fetch_array") !=
+                      std::string::npos,
+                  "2D-array gather lowers to array TLD fetches");
+        }
+    }
+    {
+        aurora::LlvmCompileResult lr =
+            llvm_compile(shader("image_gather_dref.spv"));
+        CHECK(lr.result.ok, ("image_gather_dref.spv: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.result.uses_image_gather_extended,
+                  "dref gather records ImageGatherExtended gating");
+            CHECK(lr.spirv_ir.find("@aurora.texture_fetch") !=
+                      std::string::npos,
+                  "dref gather lowers to raw-depth TLD fetches");
+            CHECK(lr.result.listing.find("TLD") != std::string::npos,
+                  "dref gather listing contains TLD");
+        }
+    }
+    {
+        aurora::LlvmCompileResult lr =
+            llvm_compile(shader("image_gather_int.spv"));
+        CHECK(lr.result.ok, ("image_gather_int.spv: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.spirv_ir.find("@aurora.texture_fetch_i32") !=
+                      std::string::npos,
+                  "integer gather uses texture_fetch_i32");
+            CHECK(lr.result.listing.find("TLD") != std::string::npos,
+                  "integer gather lowers to TLD");
+        }
+    }
+
+    // RefBackend execution: color gather component/order, offsets, wrap,
+    // swizzle, border synthesis, 2D array.
+    {
+        aurora::Memory mem;
+        std::string err;
+        const uint64_t img = mem.allocate(256, 16, &err);
+        const uint64_t out = mem.allocate(256, 16, &err);
+        CHECK(img && out, "image gather allocations");
+        std::vector<uint8_t> texels(128, 0);
+        for (uint32_t y = 0; y < 4; ++y)
+            for (uint32_t x = 0; x < 4; ++x) {
+                const uint32_t idx = x + 4 * y;
+                texels[idx * 4 + 0] = static_cast<uint8_t>(idx);
+                texels[idx * 4 + 1] = static_cast<uint8_t>(16 + idx);
+                texels[idx * 4 + 2] = static_cast<uint8_t>(32 + idx);
+                texels[idx * 4 + 3] = static_cast<uint8_t>(48 + idx);
+                const uint32_t off = 64 + idx * 4;
+                texels[off + 0] = static_cast<uint8_t>(64 + idx);
+                texels[off + 1] = static_cast<uint8_t>(80 + idx);
+                texels[off + 2] = static_cast<uint8_t>(96 + idx);
+                texels[off + 3] = static_cast<uint8_t>(112 + idx);
+            }
+        CHECK(mem.write(img, texels.data(), texels.size(), &err),
+              "image gather upload");
+        std::vector<uint8_t> zero(256, 0);
+        CHECK(mem.write(out, zero.data(), zero.size(), &err),
+              "image gather out clear");
+        auto near = [](float a, float b) {
+            return std::fabs(a - b) < 1e-6f;
+        };
+        auto f255 = [](int v) { return static_cast<float>(v) / 255.0f; };
+        auto set_color_desc = [&](aurora::Kernel& k,
+                                  const aurora::BindingSlot& b,
+                                  uint32_t wrap_u, uint32_t wrap_v,
+                                  uint32_t swz, uint32_t border_mode,
+                                  uint32_t layer_count) {
+            const uint32_t td =
+                aurora::abi::texture_descriptor_offset(b.const_bank_offset);
+            put_u64(k.constants, b.const_bank_offset, img);
+            put_u64(k.constants, b.const_bank_offset + 8, 128);
+            put_u64(k.constants, td + aurora::abi::TEXTURE_TEXEL_BASE, img);
+            put_u32(k.constants, td + aurora::abi::TEXTURE_WIDTH, 4);
+            put_u32(k.constants, td + aurora::abi::TEXTURE_HEIGHT, 4);
+            put_u32(k.constants, td + aurora::abi::TEXTURE_ROW_PITCH, 16);
+            put_u32(k.constants, td + aurora::abi::TEXTURE_FILTER, 1);
+            const uint32_t addr_u =
+                wrap_u | (swz << aurora::abi::TEXTURE_SWIZZLE_SHIFT);
+            put_u32(k.constants, td + aurora::abi::TEXTURE_ADDRESS_U, addr_u);
+            put_u32(k.constants, td + aurora::abi::TEXTURE_ADDRESS_V, wrap_v);
+            put_u32(k.constants, td + aurora::abi::TEXTURE_FORMAT,
+                    aurora::abi::TEXTURE_FORMAT_RGBA8_UNORM);
+            const uint32_t mip_word = 1u | (layer_count << 16);
+            put_u32(k.constants, td + aurora::abi::TEXTURE_MIP_COUNT,
+                    mip_word);
+            put_u32(k.constants, td + aurora::abi::TEXTURE_MIP_STRIDE, 0);
+            const uint32_t flags =
+                (layer_count > 0 ? aurora::abi::TEXTURE_FLAG_ARRAYED : 0) |
+                (border_mode << aurora::abi::TEXTURE_BORDER_SHIFT);
+            put_u32(k.constants, td + aurora::abi::TEXTURE_FLAGS, flags);
+        };
+        auto make_kernel = [&](const aurora::CompileResult& cr) {
+            aurora::Kernel k;
+            k.code = cr.code;
+            k.entry_pc = cr.entry_pc[0];
+            k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+            k.smem_bytes = cr.smem_bytes;
+            k.num_gprs = cr.num_gprs;
+            k.launch.grid[0] = 1;
+            k.launch.grid[1] = 1;
+            k.launch.grid[2] = 1;
+            k.launch.block[0] = 1;
+            k.launch.block[1] = 1;
+            k.launch.block[2] = 1;
+            return k;
+        };
+        auto dispatch_and_read = [&](aurora::Kernel& k, int nvec,
+                                     float got[2][4]) -> bool {
+            auto backend = aurora::make_ref_backend();
+            const aurora::DispatchResult r = backend->dispatch(k, mem);
+            if (!r.ok) {
+                std::fprintf(stderr, "image gather dispatch: %s\n",
+                             r.fault.message.c_str());
+                return false;
+            }
+            std::vector<uint8_t> buf(256, 0);
+            if (!mem.read(out, buf.data(), buf.size(), &err)) return false;
+            for (int i = 0; i < nvec; ++i)
+                for (int c = 0; c < 4; ++c)
+                    std::memcpy(&got[i][c], buf.data() + i * 16 + c * 4, 4);
+            return true;
+        };
+        auto check_pair = [&](const char* name, const float got[2][4],
+                              const float want[2][4]) {
+            bool ok = true;
+            for (int i = 0; i < 2; ++i)
+                for (int c = 0; c < 4; ++c)
+                    if (!near(got[i][c], want[i][c])) {
+                        std::fprintf(stderr,
+                                     "FAIL gather %s v%d[%d]: %f != %f\n",
+                                     name, i, c, got[i][c], want[i][c]);
+                        ok = false;
+                    }
+            CHECK(ok, (std::string("image gather ") + name + " exact").c_str());
+        };
+
+        // image_gather.spv: dynamic Offset component 2 + ConstOffsets
+        // component 3, varying wrap/swizzle/border through the descriptor.
+        aurora::LlvmCompileResult lr = llvm_compile(shader("image_gather.spv"));
+        CHECK(lr.result.ok, "image_gather exec compile");
+        if (lr.result.ok) {
+            auto run_color = [&](uint32_t wrap_u, uint32_t wrap_v,
+                                 uint32_t swz, uint32_t border_mode,
+                                 float u, float v, int32_t ox, int32_t oy,
+                                 float got[2][4]) -> bool {
+                aurora::Kernel k = make_kernel(lr.result);
+                for (const auto& b : lr.result.bindings) {
+                    if (b.binding == 0)
+                        set_color_desc(k, b, wrap_u, wrap_v, swz,
+                                       border_mode, 0);
+                    else if (b.binding == 1) {
+                        put_u64(k.constants, b.const_bank_offset, out);
+                        put_u64(k.constants, b.const_bank_offset + 8, 256);
+                    }
+                }
+                put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 0, u);
+                put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 4, v);
+                put_u32(k.constants, aurora::abi::PUSH_CONSTANT + 8,
+                        static_cast<uint32_t>(ox));
+                put_u32(k.constants, aurora::abi::PUSH_CONSTANT + 12,
+                        static_cast<uint32_t>(oy));
+                return dispatch_and_read(k, 2, got);
+            };
+            float got[2][4]{}, want[2][4]{};
+            CHECK(run_color(0, 0, 0, 0, 0.5f, 0.5f, 1, -1, got),
+                  "image gather clamp dispatch");
+            {
+                const float v[2][4] = {
+                    {f255(38), f255(39), f255(35), f255(34)},
+                    {f255(54), f255(57), f255(53), f255(58)}};
+                std::memcpy(want, v, sizeof v);
+                check_pair("clamp", got, want);
+            }
+            const uint32_t swz =
+                aurora::abi::texture_swizzle_pack(4, 5, 3, 6);
+            CHECK(run_color(0, 0, swz, 0, 0.5f, 0.5f, 1, -1, got),
+                  "image gather swizzle dispatch");
+            {
+                const float v[2][4] = {
+                    {f255(6), f255(7), f255(3), f255(2)},
+                    {f255(54), f255(57), f255(53), f255(58)}};
+                std::memcpy(want, v, sizeof v);
+                check_pair("swizzle", got, want);
+            }
+            CHECK(run_color(3, 3, 0, 2, 0.0f, 0.0f, 0, 0, got),
+                  "image gather border dispatch");
+            {
+                const float v[2][4] = {
+                    {1.0f, f255(32), 1.0f, 1.0f},
+                    {1.0f, 1.0f, 1.0f, f255(48)}};
+                std::memcpy(want, v, sizeof v);
+                check_pair("border", got, want);
+            }
+            CHECK(run_color(1, 1, 0, 0, 0.0f, 0.0f, 1, -1, got),
+                  "image gather repeat dispatch");
+            {
+                const float v[2][4] = {
+                    {f255(44), f255(45), f255(41), f255(40)},
+                    {f255(60), f255(51), f255(63), f255(48)}};
+                std::memcpy(want, v, sizeof v);
+                check_pair("repeat", got, want);
+            }
+            CHECK(run_color(2, 2, 0, 0, -0.25f, -0.25f, 1, -1, got),
+                  "image gather mirror dispatch");
+            {
+                const float v[2][4] = {
+                    {f255(36), f255(36), f255(40), f255(40)},
+                    {f255(52), f255(49), f255(53), f255(48)}};
+                std::memcpy(want, v, sizeof v);
+                check_pair("mirror", got, want);
+            }
+            CHECK(run_color(4, 4, 0, 0, -0.25f, -0.25f, 1, -1, got),
+                  "image gather mirror-clamp dispatch");
+            {
+                const float v[2][4] = {
+                    {f255(36), f255(36), f255(40), f255(40)},
+                    {f255(52), f255(49), f255(53), f255(48)}};
+                std::memcpy(want, v, sizeof v);
+                check_pair("mirror-clamp", got, want);
+            }
+        }
+
+        // image_gather_basic.spv: basic gather (component 0) and ConstOffset
+        // (component 1), fixed uv=(0.5,0.5).
+        aurora::LlvmCompileResult lb =
+            llvm_compile(shader("image_gather_basic.spv"));
+        CHECK(lb.result.ok, "image_gather_basic exec compile");
+        if (lb.result.ok) {
+            auto run_basic = [&](uint32_t swz, float got[2][4]) -> bool {
+                aurora::Kernel k = make_kernel(lb.result);
+                for (const auto& b : lb.result.bindings) {
+                    if (b.binding == 0)
+                        set_color_desc(k, b, 0, 0, swz, 0, 0);
+                    else if (b.binding == 1) {
+                        put_u64(k.constants, b.const_bank_offset, out);
+                        put_u64(k.constants, b.const_bank_offset + 8, 256);
+                    }
+                }
+                return dispatch_and_read(k, 2, got);
+            };
+            float got[2][4]{}, want[2][4]{};
+            CHECK(run_basic(0, got), "basic gather dispatch");
+            {
+                const float v[2][4] = {
+                    {f255(9), f255(10), f255(6), f255(5)},
+                    {f255(26), f255(27), f255(23), f255(22)}};
+                std::memcpy(want, v, sizeof v);
+                check_pair("basic", got, want);
+            }
+            const uint32_t swz =
+                aurora::abi::texture_swizzle_pack(4, 5, 3, 6);
+            CHECK(run_basic(swz, got), "basic swizzle dispatch");
+            {
+                const float v[2][4] = {
+                    {f255(25), f255(26), f255(22), f255(21)},
+                    {f255(42), f255(43), f255(39), f255(38)}};
+                std::memcpy(want, v, sizeof v);
+                check_pair("basic-swizzle", got, want);
+            }
+        }
+
+        // image_gather_array.spv: 2D-array gather component 1 in layer 1,
+        // with the layer coordinate clamped to [0, layers-1].
+        aurora::LlvmCompileResult la =
+            llvm_compile(shader("image_gather_array.spv"));
+        CHECK(la.result.ok, "image_gather_array exec compile");
+        if (la.result.ok) {
+            for (float layer : {1.0f, 5.0f}) {
+                aurora::Kernel k = make_kernel(la.result);
+                for (const auto& b : la.result.bindings) {
+                    if (b.binding == 0)
+                        set_color_desc(k, b, 0, 0, 0, 0, 2);
+                    else if (b.binding == 1) {
+                        put_u64(k.constants, b.const_bank_offset, out);
+                        put_u64(k.constants, b.const_bank_offset + 8, 256);
+                    }
+                }
+                put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 0, 0.5f);
+                put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 4, 0.5f);
+                put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 8, layer);
+                float got[2][4]{};
+                CHECK(dispatch_and_read(k, 1, got),
+                      "image gather array dispatch");
+                const float w[4] = {f255(89), f255(90), f255(86), f255(85)};
+                bool ok = true;
+                for (int c = 0; c < 4; ++c)
+                    if (!near(got[0][c], w[c])) ok = false;
+                CHECK(ok, "image gather array layer clamp exact");
+            }
+        }
+    }
+
+    // RefBackend execution: DrefGather on D32 shadow descriptor.
+    {
+        aurora::LlvmCompileResult lr =
+            llvm_compile(shader("image_gather_dref.spv"));
+        CHECK(lr.result.ok, "image_gather_dref exec compile");
+        if (lr.result.ok) {
+            aurora::Memory mem;
+            std::string err;
+            const uint64_t depth = mem.allocate(256, 16, &err);
+            const uint64_t out = mem.allocate(256, 16, &err);
+            CHECK(depth && out, "dref gather allocations");
+            std::vector<uint8_t> dimg(64, 0);
+            for (uint32_t y = 0; y < 4; ++y)
+                for (uint32_t x = 0; x < 4; ++x) {
+                    const float d = 0.05f + 0.10f * x + 0.20f * y;
+                    std::memcpy(dimg.data() + (y * 4 + x) * 4, &d, 4);
+                }
+            CHECK(mem.write(depth, dimg.data(), dimg.size(), &err),
+                  "dref gather upload");
+            std::vector<uint8_t> zero(256, 0);
+            CHECK(mem.write(out, zero.data(), zero.size(), &err),
+                  "dref gather out clear");
+            auto run_dref = [&](uint32_t wrap, uint32_t border_mode,
+                                uint32_t cmp_op, float u, float v,
+                                float ref, int32_t ox, int32_t oy,
+                                float got[2][4]) -> bool {
+                aurora::Kernel k;
+                k.code = lr.result.code;
+                k.entry_pc = lr.result.entry_pc[0];
+                k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                k.smem_bytes = lr.result.smem_bytes;
+                k.num_gprs = lr.result.num_gprs;
+                k.launch.grid[0] = 1;
+                k.launch.grid[1] = 1;
+                k.launch.grid[2] = 1;
+                k.launch.block[0] = 1;
+                k.launch.block[1] = 1;
+                k.launch.block[2] = 1;
+                for (const auto& b : lr.result.bindings) {
+                    if (b.binding == 0) {
+                        const uint32_t td =
+                            aurora::abi::texture_descriptor_offset(
+                                b.const_bank_offset);
+                        put_u64(k.constants, b.const_bank_offset, depth);
+                        put_u64(k.constants, b.const_bank_offset + 8, 64);
+                        put_u64(k.constants,
+                                td + aurora::abi::TEXTURE_TEXEL_BASE, depth);
+                        put_u32(k.constants, td + aurora::abi::TEXTURE_WIDTH,
+                                4);
+                        put_u32(k.constants, td + aurora::abi::TEXTURE_HEIGHT,
+                                4);
+                        put_u32(k.constants,
+                                td + aurora::abi::TEXTURE_ROW_PITCH, 16);
+                        put_u32(k.constants, td + aurora::abi::TEXTURE_FILTER,
+                                1);
+                        put_u32(k.constants,
+                                td + aurora::abi::TEXTURE_ADDRESS_U, wrap);
+                        put_u32(k.constants,
+                                td + aurora::abi::TEXTURE_ADDRESS_V, wrap);
+                        put_u32(k.constants, td + aurora::abi::TEXTURE_FORMAT,
+                                aurora::abi::TEXTURE_FORMAT_D32_SFLOAT);
+                        put_u32(k.constants,
+                                td + aurora::abi::TEXTURE_MIP_COUNT, 1);
+                        put_u32(k.constants,
+                                td + aurora::abi::TEXTURE_MIP_STRIDE, 0);
+                        const uint32_t flags =
+                            aurora::abi::TEXTURE_FLAG_COMPARE |
+                            (border_mode
+                             << aurora::abi::TEXTURE_BORDER_SHIFT) |
+                            (cmp_op
+                             << aurora::abi::TEXTURE_COMPARE_OP_SHIFT);
+                        put_u32(k.constants, td + aurora::abi::TEXTURE_FLAGS,
+                                flags);
+                    } else if (b.binding == 1) {
+                        put_u64(k.constants, b.const_bank_offset, out);
+                        put_u64(k.constants, b.const_bank_offset + 8, 256);
+                    }
+                }
+                put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 0, u);
+                put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 4, v);
+                put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 8, ref);
+                put_u32(k.constants, aurora::abi::PUSH_CONSTANT + 16,
+                        static_cast<uint32_t>(ox));
+                put_u32(k.constants, aurora::abi::PUSH_CONSTANT + 20,
+                        static_cast<uint32_t>(oy));
+                auto backend = aurora::make_ref_backend();
+                const aurora::DispatchResult r = backend->dispatch(k, mem);
+                if (!r.ok) {
+                    std::fprintf(stderr, "dref gather dispatch: %s\n",
+                                 r.fault.message.c_str());
+                    return false;
+                }
+                std::vector<uint8_t> buf(256, 0);
+                if (!mem.read(out, buf.data(), buf.size(), &err))
+                    return false;
+                for (int i = 0; i < 2; ++i)
+                    for (int c = 0; c < 4; ++c)
+                        std::memcpy(&got[i][c],
+                                    buf.data() + i * 16 + c * 4, 4);
+                return true;
+            };
+            float got[2][4]{}, want[2][4]{};
+            // LEQUAL: v[0] dynamic offset, v[1] ConstOffsets.
+            CHECK(run_dref(0, 0, 3, 0.5f, 0.5f, 0.5f, 1, -1, got),
+                  "dref gather LEQUAL dispatch");
+            {
+                const float v[2][4] = {
+                    {0.0f, 1.0f, 0.0f, 0.0f},
+                    {0.0f, 1.0f, 0.0f, 1.0f}};
+                std::memcpy(want, v, sizeof v);
+                bool ok = true;
+                for (int i = 0; i < 2; ++i)
+                    for (int c = 0; c < 4; ++c)
+                        if (std::fabs(got[i][c] - want[i][c]) > 1e-6f)
+                            ok = false;
+                CHECK(ok, "dref gather LEQUAL exact compare results");
+            }
+            // LESS against CLAMP_TO_BORDER opaque white (depth 1.0).
+            CHECK(run_dref(3, 2, 1, 0.0f, 0.0f, 0.5f, 0, 0, got),
+                  "dref gather border dispatch");
+            {
+                const float v[2][4] = {
+                    {1.0f, 0.0f, 1.0f, 1.0f},
+                    {1.0f, 1.0f, 1.0f, 0.0f}};
+                std::memcpy(want, v, sizeof v);
+                bool ok = true;
+                for (int i = 0; i < 2; ++i)
+                    for (int c = 0; c < 4; ++c)
+                        if (std::fabs(got[i][c] - want[i][c]) > 1e-6f)
+                            ok = false;
+                CHECK(ok, "dref gather border exact compare results");
+            }
+            // Non-D32 compare+TLD stays a loud RefBackend fault (D16 here).
+            {
+                aurora::Kernel k;
+                k.code = lr.result.code;
+                k.entry_pc = lr.result.entry_pc[0];
+                k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                k.smem_bytes = lr.result.smem_bytes;
+                k.num_gprs = lr.result.num_gprs;
+                k.launch.grid[0] = 1;
+                k.launch.grid[1] = 1;
+                k.launch.grid[2] = 1;
+                k.launch.block[0] = 1;
+                k.launch.block[1] = 1;
+                k.launch.block[2] = 1;
+                for (const auto& b : lr.result.bindings) {
+                    if (b.binding == 0) {
+                        const uint32_t td =
+                            aurora::abi::texture_descriptor_offset(
+                                b.const_bank_offset);
+                        put_u64(k.constants, b.const_bank_offset, depth);
+                        put_u64(k.constants, b.const_bank_offset + 8, 64);
+                        put_u64(k.constants,
+                                td + aurora::abi::TEXTURE_TEXEL_BASE, depth);
+                        put_u32(k.constants, td + aurora::abi::TEXTURE_WIDTH,
+                                4);
+                        put_u32(k.constants, td + aurora::abi::TEXTURE_HEIGHT,
+                                4);
+                        put_u32(k.constants,
+                                td + aurora::abi::TEXTURE_ROW_PITCH, 8);
+                        put_u32(k.constants, td + aurora::abi::TEXTURE_FILTER,
+                                1);
+                        put_u32(k.constants, td + aurora::abi::TEXTURE_FORMAT,
+                                aurora::abi::TEXTURE_FORMAT_D16_UNORM);
+                        put_u32(k.constants,
+                                td + aurora::abi::TEXTURE_MIP_COUNT, 1);
+                        put_u32(k.constants, td + aurora::abi::TEXTURE_FLAGS,
+                                aurora::abi::TEXTURE_FLAG_COMPARE |
+                                    (3u << aurora::abi::
+                                               TEXTURE_COMPARE_OP_SHIFT));
+                    } else if (b.binding == 1) {
+                        put_u64(k.constants, b.const_bank_offset, out);
+                        put_u64(k.constants, b.const_bank_offset + 8, 256);
+                    }
+                }
+                auto backend = aurora::make_ref_backend();
+                const aurora::DispatchResult r = backend->dispatch(k, mem);
+                CHECK(!r.ok &&
+                          r.fault.code ==
+                              aurora::FaultCode::IllegalInstruction,
+                      "RefBackend D16 compare+TLD rejected loudly");
+            }
+        }
+    }
+
+    // RefBackend execution: integer gather (usampler/isampler, TLD i32).
+    {
+        aurora::LlvmCompileResult lr =
+            llvm_compile(shader("image_gather_int.spv"));
+        CHECK(lr.result.ok, "image_gather_int exec compile");
+        if (lr.result.ok) {
+            aurora::Memory mem;
+            std::string err;
+            const uint64_t img = mem.allocate(256, 16, &err);
+            const uint64_t outu = mem.allocate(256, 16, &err);
+            const uint64_t outi = mem.allocate(256, 16, &err);
+            CHECK(img && outu && outi, "int gather allocations");
+            std::vector<uint8_t> texels(64, 0);
+            for (uint32_t y = 0; y < 4; ++y)
+                for (uint32_t x = 0; x < 4; ++x) {
+                    const uint32_t idx = x + 4 * y;
+                    texels[idx * 4 + 0] = static_cast<uint8_t>(idx);
+                    texels[idx * 4 + 1] = static_cast<uint8_t>(200 + idx);
+                    texels[idx * 4 + 2] = static_cast<uint8_t>(100 + idx);
+                    texels[idx * 4 + 3] = static_cast<uint8_t>(250 - idx);
+                }
+            CHECK(mem.write(img, texels.data(), texels.size(), &err),
+                  "int gather upload");
+            std::vector<uint8_t> zero(256, 0);
+            CHECK(mem.write(outu, zero.data(), zero.size(), &err),
+                  "int gather outu clear");
+            CHECK(mem.write(outi, zero.data(), zero.size(), &err),
+                  "int gather outi clear");
+            aurora::Kernel k;
+            k.code = lr.result.code;
+            k.entry_pc = lr.result.entry_pc[0];
+            k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+            k.smem_bytes = lr.result.smem_bytes;
+            k.num_gprs = lr.result.num_gprs;
+            k.launch.grid[0] = 1;
+            k.launch.grid[1] = 1;
+            k.launch.grid[2] = 1;
+            k.launch.block[0] = 1;
+            k.launch.block[1] = 1;
+            k.launch.block[2] = 1;
+            for (const auto& b : lr.result.bindings) {
+                if (b.binding == 0 || b.binding == 1) {
+                    const uint32_t td =
+                        aurora::abi::texture_descriptor_offset(
+                            b.const_bank_offset);
+                    put_u64(k.constants, b.const_bank_offset, img);
+                    put_u64(k.constants, b.const_bank_offset + 8, 64);
+                    put_u64(k.constants, td + aurora::abi::TEXTURE_TEXEL_BASE,
+                            img);
+                    put_u32(k.constants, td + aurora::abi::TEXTURE_WIDTH, 4);
+                    put_u32(k.constants, td + aurora::abi::TEXTURE_HEIGHT, 4);
+                    put_u32(k.constants, td + aurora::abi::TEXTURE_ROW_PITCH,
+                            16);
+                    put_u32(k.constants, td + aurora::abi::TEXTURE_FILTER, 0);
+                    put_u32(k.constants, td + aurora::abi::TEXTURE_ADDRESS_U,
+                            0);
+                    put_u32(k.constants, td + aurora::abi::TEXTURE_ADDRESS_V,
+                            0);
+                    put_u32(k.constants, td + aurora::abi::TEXTURE_FORMAT,
+                            b.binding == 0
+                                ? aurora::abi::TEXTURE_FORMAT_RGBA8_UINT
+                                : aurora::abi::TEXTURE_FORMAT_RGBA8_SINT);
+                    put_u32(k.constants, td + aurora::abi::TEXTURE_MIP_COUNT,
+                            1);
+                    put_u32(k.constants,
+                            td + aurora::abi::TEXTURE_MIP_STRIDE, 0);
+                    put_u32(k.constants, td + aurora::abi::TEXTURE_FLAGS, 0);
+                } else if (b.binding == 2) {
+                    put_u64(k.constants, b.const_bank_offset, outu);
+                    put_u64(k.constants, b.const_bank_offset + 8, 256);
+                } else if (b.binding == 3) {
+                    put_u64(k.constants, b.const_bank_offset, outi);
+                    put_u64(k.constants, b.const_bank_offset + 8, 256);
+                }
+            }
+            put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 0, 0.5f);
+            put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 4, 0.5f);
+            auto backend = aurora::make_ref_backend();
+            const aurora::DispatchResult r = backend->dispatch(k, mem);
+            CHECK(r.ok, ("int gather dispatch: " + r.fault.message).c_str());
+            if (r.ok) {
+                std::vector<uint8_t> bu(256, 0), bi(256, 0);
+                CHECK(mem.read(outu, bu.data(), bu.size(), &err),
+                      "int gather outu readback");
+                CHECK(mem.read(outi, bi.data(), bi.size(), &err),
+                      "int gather outi readback");
+                const uint32_t wantu[4] = {209, 210, 206, 205};
+                const int32_t wanti[4] = {-12, -13, -9, -8};
+                bool ok = true;
+                for (int c = 0; c < 4; ++c) {
+                    uint32_t gu = 0;
+                    int32_t gi = 0;
+                    std::memcpy(&gu, bu.data() + c * 4, 4);
+                    std::memcpy(&gi, bi.data() + c * 4, 4);
+                    if (gu != wantu[c] || gi != wanti[c]) ok = false;
+                }
+                CHECK(ok, "int gather raw uvec4/ivec4 words exact");
+            }
+        }
+    }
+
+    // Compiler negative matrix: loud rejects with clear diagnostics.
+    {
+        aurora::LlvmCompileResult cube =
+            llvm_compile(shader("image_gather_cube_bad.frag.spv"));
+        CHECK(!cube.result.ok &&
+                  cube.result.error.find("cube") != std::string::npos,
+              "cube gather rejected loudly");
+        aurora::LlvmCompileResult dyn =
+            llvm_compile(shader("image_gather_dynarray_bad.spv"));
+        CHECK(!dyn.result.ok &&
+                  dyn.result.error.find("statically bound") !=
+                      std::string::npos,
+              "dynamic sampled-image-array gather rejected loudly");
+    }
+    {
+        GatherFixtureOpts o;
+        o.opcode = 96;
+        o.dim = 2;  // 3D
+        o.coord_comps = 3;
+        auto lr = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(!lr.result.ok && lr.result.error.find("3D") != std::string::npos,
+              "3D gather rejected loudly");
+    }
+    {
+        GatherFixtureOpts o;
+        o.opcode = 96;
+        o.dim = 0;  // 1D
+        o.coord_comps = 1;
+        auto lr = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(!lr.result.ok && lr.result.error.find("1D") != std::string::npos,
+              "1D gather rejected loudly");
+    }
+    {
+        GatherFixtureOpts o;
+        o.opcode = 96;
+        o.dim = 1;
+        o.ms = true;
+        auto lr = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("multisampled") != std::string::npos,
+              "multisampled gather rejected loudly");
+    }
+    {
+        GatherFixtureOpts o;
+        o.opcode = 96;
+        o.dim = 1;
+        o.depth = true;
+        auto lr = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("depth/shadow") != std::string::npos,
+              "OpImageGather on depth image rejected loudly");
+    }
+    {
+        GatherFixtureOpts o;
+        o.opcode = 97;
+        o.dim = 1;
+        o.depth = false;
+        auto lr = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("depth/shadow") != std::string::npos,
+              "OpImageDrefGather on non-depth image rejected loudly");
+    }
+    {
+        GatherFixtureOpts o;
+        o.opcode = 96;
+        o.dim = 1;
+        o.dynamic_component = true;
+        auto lr = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("constant instruction") !=
+                      std::string::npos,
+              "non-constant Component rejected loudly");
+    }
+    {
+        GatherFixtureOpts o;
+        o.opcode = 96;
+        o.dim = 1;
+        o.component = 4;
+        auto lr = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("0..3") != std::string::npos,
+              "out-of-range Component rejected loudly");
+    }
+    {
+        GatherFixtureOpts o;
+        o.opcode = 96;
+        o.dim = 1;
+        o.result_comps = 3;
+        auto lr = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("4-component") != std::string::npos,
+              "non-vec4 gather result rejected loudly");
+    }
+    {
+        GatherFixtureOpts o;
+        o.opcode = 96;
+        o.dim = 1;
+        o.coord_int = true;
+        auto lr = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("32-bit float") != std::string::npos,
+              "integer coordinate gather rejected loudly");
+    }
+    {
+        GatherFixtureOpts o;
+        o.opcode = 96;
+        o.dim = 1;
+        o.mask = 0x8u;
+        o.offset_x = 8;
+        auto lr = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("[-8, 7]") != std::string::npos,
+              "out-of-range ConstOffset rejected loudly");
+    }
+    {
+        GatherFixtureOpts o;
+        o.opcode = 96;
+        o.dim = 1;
+        o.mask = 0x8u;
+        o.dynamic_offset = true;
+        auto lr = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("constant ivec2") != std::string::npos,
+              "non-constant ConstOffset rejected loudly");
+    }
+    {
+        GatherFixtureOpts o;
+        o.opcode = 96;
+        o.dim = 1;
+        o.mask = 0x10u;
+        o.dynamic_offset = true;
+        o.include_cap = false;
+        auto lr = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("ImageGatherExtended") !=
+                      std::string::npos,
+              "Offset without ImageGatherExtended capability rejected");
+    }
+    {
+        GatherFixtureOpts o;
+        o.opcode = 96;
+        o.dim = 1;
+        o.mask = 0x20u;
+        o.include_cap = true;
+        o.offsets_len = 3;
+        auto lr = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("four elements") != std::string::npos,
+              "ConstOffsets length 3 rejected loudly");
+    }
+    {
+        GatherFixtureOpts o;
+        o.opcode = 96;
+        o.dim = 1;
+        o.mask = 0x20u;
+        o.include_cap = true;
+        o.offsets_wrong_elem = true;
+        auto lr = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("array<4 x ivec2>") !=
+                      std::string::npos,
+              "ConstOffsets non-ivec2 element rejected loudly");
+    }
+    {
+        GatherFixtureOpts o;
+        o.opcode = 96;
+        o.dim = 1;
+        o.mask = 0x20u;
+        o.include_cap = true;
+        o.offsets_oob = true;
+        auto lr = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("[-8, 7]") != std::string::npos,
+              "ConstOffsets out-of-range offset rejected loudly");
+    }
+    {
+        GatherFixtureOpts o;
+        o.opcode = 96;
+        o.dim = 1;
+        o.mask = 0x20u;
+        o.include_cap = true;
+        o.offsets_nonconst = true;
+        auto lr = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("constant") != std::string::npos,
+              "non-constant ConstOffsets rejected loudly");
+    }
+    {
+        GatherFixtureOpts o;
+        o.opcode = 96;
+        o.dim = 1;
+        o.mask = 0x1u;  // Bias is invalid on gather
+        auto lr = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("not supported on gather") !=
+                      std::string::npos,
+              "Bias operand on gather rejected loudly");
+    }
+    {
+        GatherFixtureOpts o;
+        o.opcode = 96;
+        o.dim = 1;
+        o.mask = 0x8u | 0x10u;
+        o.include_cap = true;
+        auto lr = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("at most one") != std::string::npos,
+              "ConstOffset+Offset rejected loudly");
+    }
+    {
+        GatherFixtureOpts o;
+        o.opcode = 96;
+        o.dim = 1;
+        o.include_cap = true;
+        o.mask = 0x0u;
+        o.include_mask_word = true;
+        auto lr = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(lr.result.ok,
+              ("basic gather with ImageGatherExtended cap compiles: " +
+               lr.result.error).c_str());
+    }
+    std::printf("  image gather: color/dref/integer + offsets/wrap/swizzle/"
+                "border execution and negative matrix ok\n");
+}
+
 void test_image_offsets_and_projection() {
     // Projected sampling opcode family (color implicit/explicit Lod and Dref
     // implicit) compiles through the existing TEX/TXL/TEX.GRAD path.
@@ -11468,6 +12509,7 @@ int main() {
     test_1d_textures();
     test_1d_storage_images();
     test_integer_textures();
+    test_image_gather();
     test_coopmat();
     test_diagnostics();
     test_atomics();

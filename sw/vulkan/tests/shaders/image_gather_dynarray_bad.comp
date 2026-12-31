@@ -1,0 +1,6 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D tex[2];
+layout(std430, set = 0, binding = 1) writeonly buffer Out { vec4 v[]; };
+layout(push_constant) uniform PC { vec2 uv; int idx; } pc;
+void main() { v[0] = textureGather(tex[pc.idx], pc.uv, 0); }

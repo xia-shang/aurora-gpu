@@ -221,6 +221,12 @@ VkPhysicalDevice_T* physical_device() {
         // honest for this bounded integer slice (RGBA8_UNORM remains the
         // default float storage format).
         f.shaderStorageImageExtendedFormats = VK_TRUE;
+        // Bounded OpImageGather/OpImageDrefGather: 2D/2D-array sampled gather
+        // with ConstOffset/Offset/ConstOffsets lowers to four TLD fetches on
+        // both RefBackend and RTL; DrefGather uses the bounded raw-depth D32
+        // TLD path and the descriptor compare op.  min/maxTexelGatherOffset
+        // are -8/7 as required by the extended gather feature.
+        f.shaderImageGatherExtended = VK_TRUE;
         // Graphics-stage storage writes/atomics execute through the same AISA
         // global STG/ATOM path as compute on RefBackend and the RTL SIMT
         // core, with descriptors populated for both vertex and fragment

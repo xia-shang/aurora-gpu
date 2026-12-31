@@ -64,6 +64,7 @@ enum SpirvCapabilityId : uint32_t {
     CapInt64 = 11,
     CapInt64Atomics = 12,
     CapInt16 = 22,
+    CapImageGatherExtended = 25,
     CapClipDistance = 32,
     CapCullDistance = 33,
     CapImageCubeArray = 34,

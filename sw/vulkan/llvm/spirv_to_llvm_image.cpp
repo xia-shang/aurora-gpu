@@ -1649,6 +1649,619 @@ namespace spirv_detail {
         return true;
     }
 
+    // Bounded OpImageGather / OpImageDrefGather lowering.  Four TLD fetches
+    // with compiler-side linear-footprint coordinate math, address wrapping,
+    // border synthesis, view component swizzle and (for DrefGather) the
+    // descriptor compare op.  The 48-byte TEX descriptor and AISA TEX/TLD
+    // encoding are unchanged; DrefGather relies on the bounded B1 raw-depth
+    // TLD path for compare-enabled D32_SFLOAT descriptors.
+    bool Frontend::image_gather(const Insn& ins, bool dref, std::string* error) {
+        const char* what = dref ? "OpImageDrefGather" : "OpImageGather";
+        if (ins.args.size() < 5)
+            return fail(error, std::string("malformed ") + what);
+        const uint32_t result_id = ins.args[1];
+        Emitted image, coord;
+        if (!operand(ins.args[2], &image, error) ||
+            !operand(ins.args[3], &coord, error))
+            return false;
+        if (!image.sampled_image || image.image_only || image.texel_buffer ||
+            image.storage_image || image.sampled_subpass)
+            return fail(error, std::string(what) +
+                                   " requires a loaded combined sampled image "
+                                   "(OpTypeSampledImage, Sampled=1)");
+        if (image.sampled_cube)
+            return fail(error, std::string(what) +
+                                   " cube/cube-array gather is not supported "
+                                   "by the bounded subset");
+        if (image.sampled_volume)
+            return fail(error, std::string(what) +
+                                   " 3D image gather is not supported by the "
+                                   "bounded subset");
+        if (image.sampled_1d)
+            return fail(error, std::string(what) +
+                                   " 1D/1D-array image gather is not supported "
+                                   "by the bounded subset");
+        if (image.sampled_rect)
+            return fail(error, std::string(what) +
+                                   " rectangular (Dim=Rect) image gather is "
+                                   "not supported by the bounded subset");
+        if (image.sampled_ms)
+            return fail(error, std::string(what) +
+                                   " multisampled image gather is not "
+                                   "supported by the bounded subset");
+        if (dref) {
+            if (!image.sampled_depth)
+                return fail(error,
+                            "OpImageDrefGather requires a depth/shadow sampled "
+                            "image (OpTypeImage Depth=1)");
+            if (image.sampled_int)
+                return fail(error,
+                            "OpImageDrefGather requires a float shadow "
+                            "sampled image");
+            if (!sampled_result_type(ins.args[0], false, false, what, error))
+                return false;
+        } else {
+            if (image.sampled_depth)
+                return fail(error,
+                            "OpImageGather cannot sample a depth/shadow image "
+                            "(use OpImageDrefGather)");
+            if (!sampled_result_type(ins.args[0], image.sampled_int,
+                                     image.sampled_signed, what, error))
+                return false;
+        }
+        if (image.tex_desc.empty())
+            return fail(error, std::string(what) +
+                                   " sampled image has no descriptor slot");
+        const bool immediate_desc = [](const std::string& d) {
+            if (d.empty()) return false;
+            for (char c : d)
+                if (c < '0' || c > '9') return false;
+            return true;
+        }(image.tex_desc);
+        if (!immediate_desc)
+            return fail(error, std::string(what) +
+                                   " requires a statically bound sampled-image "
+                                   "descriptor slot (dynamic sampled-image "
+                                   "arrays are not supported)");
+
+        const bool arrayed = image.sampled_arrayed;
+        const uint32_t coord_need = arrayed ? 3u : 2u;
+        if (!coord.is_vector() || coord.count() < coord_need)
+            return fail(error,
+                        std::string(what) + " coordinate must be " +
+                            (arrayed ? "vec3 (u, v, layer)"
+                                     : "vec2 (u, v)"));
+        for (uint32_t k = 0; k < coord_need; ++k)
+            if (coord.comp(k).ty != "float")
+                return fail(error, std::string(what) +
+                                       " coordinate components must be "
+                                       "32-bit float");
+
+        uint32_t component = 0;
+        Emitted dref_val;
+        if (dref) {
+            if (!operand(ins.args[4], &dref_val, error)) return false;
+            if (dref_val.is_vector() || dref_val.ty != "float")
+                return fail(error,
+                            "OpImageDrefGather Dref operand must be a 32-bit "
+                            "float scalar");
+        } else {
+            const uint32_t comp_id = ins.args[4];
+            const Type* ct = type_of(value_type_id(comp_id));
+            if (!ct || ct->kind != Type::Int || ct->width != 32)
+                return fail(error,
+                            "OpImageGather Component operand must be a 32-bit "
+                            "integer scalar");
+            uint32_t raw = 0;
+            if (!constant_u32(comp_id, &raw))
+                return fail(error,
+                            "OpImageGather Component operand must be a "
+                            "constant instruction in 0..3 (VUID-04664)");
+            if (raw > 3)
+                return fail(error,
+                            "OpImageGather Component operand must be in 0..3");
+            component = raw;
+        }
+
+        // ImageOperands mask: gather supports only ConstOffset (0x8),
+        // Offset (0x10) and ConstOffsets (0x20), mutually exclusive.
+        enum class OffsetKind { None, ConstOffset, Offset, ConstOffsets };
+        OffsetKind off_kind = OffsetKind::None;
+        uint32_t off_id = 0;
+        if (ins.args.size() > 5) {
+            const uint32_t mask = ins.args[5];
+            size_t idx = 6;
+            if (mask == 0) {
+                if (idx != ins.args.size())
+                    return fail(error, std::string(what) +
+                                           " has trailing operands after a "
+                                           "zero image-operands mask");
+            } else {
+                constexpr uint32_t kOffsetBits = 0x8u | 0x10u | 0x20u;
+                if (mask & ~kOffsetBits)
+                    return fail(error,
+                                std::string(what) +
+                                    " image operands mask 0x" +
+                                    [&] {
+                                        char buf[16];
+                                        std::snprintf(buf, sizeof buf, "%x",
+                                                      mask & ~kOffsetBits);
+                                        return std::string(buf);
+                                    }() +
+                                    " is not supported on gather (only "
+                                    "ConstOffset/Offset/ConstOffsets are "
+                                    "accepted; Bias/Lod/Grad/Sample/MinLod "
+                                    "and memory-model operands are rejected)");
+                const uint32_t bits = mask & kOffsetBits;
+                if (bits != 0x8u && bits != 0x10u && bits != 0x20u)
+                    return fail(error,
+                                std::string(what) +
+                                    " must specify at most one of ConstOffset, "
+                                    "Offset and ConstOffsets");
+                if (idx >= ins.args.size())
+                    return fail(error,
+                                std::string(what) +
+                                    " offset image operand is missing");
+                off_id = ins.args[idx++];
+                if (idx != ins.args.size())
+                    return fail(error, std::string(what) +
+                                           " has trailing operands after the "
+                                           "offset operand");
+                off_kind = bits == 0x8u   ? OffsetKind::ConstOffset
+                           : bits == 0x10u ? OffsetKind::Offset
+                                           : OffsetKind::ConstOffsets;
+            }
+        }
+        if (off_kind == OffsetKind::Offset ||
+            off_kind == OffsetKind::ConstOffsets) {
+            if (!env_.has_capability(kCapImageGatherExtended))
+                return fail(error,
+                            std::string(what) +
+                                " Offset/ConstOffsets requires SPIR-V "
+                                "capability ImageGatherExtended");
+            uses_image_gather_extended_ = true;
+        }
+
+        auto check_range = [&](int64_t v) -> bool {
+            if (v < -8 || v > 7)
+                return fail(error,
+                            std::string(what) + " offset " +
+                                std::to_string(v) +
+                                " is outside the device texel gather offset "
+                                "range [-8, 7] (minTexelGatherOffset/"
+                                "maxTexelGatherOffset)");
+            return true;
+        };
+        auto is_zero_comp = [](const Emitted& c) {
+            return (c.integer_constant && c.integer == 0) || c.text == "0";
+        };
+
+        int32_t tap_dx[4] = {0, 1, 1, 0};
+        int32_t tap_dy[4] = {1, 1, 0, 0};
+        std::string base_dx, base_dy;  // single-offset delta (literal or SSA)
+        if (off_kind == OffsetKind::ConstOffset) {
+            if (constants_.find(off_id) == constants_.end())
+                return fail(error,
+                            std::string(what) +
+                                " ConstOffset must be a constant ivec2");
+            if (!constant_is_null(off_id)) {
+                std::vector<Emitted> oc;
+                bool osigned = false, ozero = true;
+                if (!validate_image_offset_operand(off_id, 2, what, &oc,
+                                                   &osigned, &ozero, error))
+                    return false;
+                for (uint32_t k = 0; k < 2; ++k) {
+                    if (!oc[k].integer_constant)
+                        return fail(error,
+                                    std::string(what) +
+                                        " ConstOffset must be a constant "
+                                        "ivec2");
+                    const int64_t v =
+                        osigned ? static_cast<int32_t>(oc[k].integer)
+                                : static_cast<int64_t>(
+                                      static_cast<uint32_t>(oc[k].integer));
+                    if (!check_range(v)) return false;
+                    if (k == 0 && v != 0) base_dx = std::to_string(v);
+                    if (k == 1 && v != 0) base_dy = std::to_string(v);
+                }
+            }
+        } else if (off_kind == OffsetKind::Offset) {
+            std::vector<Emitted> oc;
+            bool osigned = false, ozero = true;
+            if (!validate_image_offset_operand(off_id, 2, what, &oc, &osigned,
+                                               &ozero, error))
+                return false;
+            if (!ozero) {
+                for (uint32_t k = 0; k < 2; ++k) {
+                    if (oc[k].integer_constant) {
+                        const int64_t v =
+                            osigned ? static_cast<int32_t>(oc[k].integer)
+                                    : static_cast<int64_t>(
+                                          static_cast<uint32_t>(
+                                              oc[k].integer));
+                        if (!check_range(v)) return false;
+                        if (k == 0 && v != 0) base_dx = std::to_string(v);
+                        if (k == 1 && v != 0) base_dy = std::to_string(v);
+                    } else if (k == 0 && !is_zero_comp(oc[k])) {
+                        base_dx = oc[k].text;
+                    } else if (k == 1 && !is_zero_comp(oc[k])) {
+                        base_dy = oc[k].text;
+                    }
+                }
+            }
+        } else if (off_kind == OffsetKind::ConstOffsets) {
+            for (uint32_t k = 0; k < 4; ++k) {
+                tap_dx[k] = 0;
+                tap_dy[k] = 0;
+            }
+            const Type* ot = type_of(value_type_id(off_id));
+            if (!ot || ot->kind != Type::Array)
+                return fail(error,
+                            std::string(what) +
+                                " ConstOffsets must be a constant array of "
+                                "four ivec2 values");
+            uint32_t alen = 0;
+            if (!constant_u32(ot->length_id, &alen) || alen != 4)
+                return fail(error,
+                            std::string(what) +
+                                " ConstOffsets array must have four elements");
+            const Type* oe = type_of(ot->elem);
+            const Type* os = oe && oe->kind == Type::Vector
+                                 ? type_of(oe->elem)
+                                 : nullptr;
+            if (!oe || oe->kind != Type::Vector || oe->count != 2 || !os ||
+                os->kind != Type::Int || os->width != 32)
+                return fail(error,
+                            std::string(what) +
+                                " ConstOffsets must be array<4 x ivec2>");
+            if (constants_.find(off_id) == constants_.end())
+                return fail(error,
+                            std::string(what) +
+                                " ConstOffsets must be a constant array<4 x "
+                                "ivec2>");
+            if (!constant_is_null(off_id)) {
+                Emitted off;
+                if (!operand(off_id, &off, error)) return false;
+                if (!off.is_array() || off.comps.size() != 8)
+                    return fail(error,
+                                std::string(what) +
+                                    " ConstOffsets constant has an unexpected "
+                                    "shape");
+                for (uint32_t k = 0; k < 8; ++k) {
+                    if (!off.comps[k].integer_constant)
+                        return fail(error,
+                                    std::string(what) +
+                                        " ConstOffsets must contain only "
+                                        "constant integer values");
+                    const int64_t v =
+                        os->is_signed
+                            ? static_cast<int32_t>(off.comps[k].integer)
+                            : static_cast<int64_t>(
+                                  static_cast<uint32_t>(
+                                      off.comps[k].integer));
+                    if (!check_range(v)) return false;
+                    if ((k & 1u) == 0)
+                        tap_dx[k / 2] = static_cast<int32_t>(v);
+                    else
+                        tap_dy[k / 2] = static_cast<int32_t>(v);
+                }
+            }
+        }
+
+        const std::string desc = image.tex_desc;
+        const bool int_result = image.sampled_int;
+        const std::string ty = int_result ? "i32" : "float";
+        const std::string one_lit = int_result ? "1" : "1.000000e+00";
+        const std::string zero_lit = int_result ? "0" : "0.000000e+00";
+
+        // Normalized (s, t) -> unnormalized linear gather footprint:
+        //   i0 = floor(s * W - 0.5), j0 = floor(t * H - 0.5)
+        const std::string width0 =
+            tmp_expr("call i32 @aurora.texture_width(i32 " + desc + ")");
+        const std::string height0 =
+            tmp_expr("call i32 @aurora.texture_height(i32 " + desc + ")");
+        const std::string wf =
+            tmp_expr("sitofp i32 " + width0 + " to float");
+        const std::string hf =
+            tmp_expr("sitofp i32 " + height0 + " to float");
+        const std::string ux =
+            tmp_expr("fmul float " + coord.comp(0).text + ", " + wf);
+        const std::string uy =
+            tmp_expr("fmul float " + coord.comp(1).text + ", " + hf);
+        const std::string fxm = tmp_expr("fsub float " + ux + ", 0.500000e+00");
+        const std::string fym = tmp_expr("fsub float " + uy + ", 0.500000e+00");
+        const std::string flx =
+            tmp_expr("call float @aurora.ffloor(float " + fxm + ")");
+        const std::string fly =
+            tmp_expr("call float @aurora.ffloor(float " + fym + ")");
+        std::string baseX = tmp_expr("fptosi float " + flx + " to i32");
+        std::string baseY = tmp_expr("fptosi float " + fly + " to i32");
+        if (!base_dx.empty())
+            baseX = tmp_expr("add i32 " + baseX + ", " + base_dx);
+        if (!base_dy.empty())
+            baseY = tmp_expr("add i32 " + baseY + ", " + base_dy);
+
+        std::string layer;
+        if (arrayed) {
+            const std::string layers =
+                tmp_expr("call i32 @aurora.texture_layers(i32 " + desc + ")");
+            const std::string maxl =
+                tmp_expr("sub i32 " + layers + ", 1");
+            const std::string maxl_ok = tmp_expr(
+                "select i1 " +
+                tmp_expr("icmp sgt i32 " + maxl + ", 0") + ", i32 " + maxl +
+                ", i32 0");
+            const std::string lf = tmp_expr(
+                "fadd float " + coord.comp(2).text + ", 0.500000e+00");
+            const std::string lfl =
+                tmp_expr("call float @aurora.ffloor(float " + lf + ")");
+            const std::string li =
+                tmp_expr("fptosi float " + lfl + " to i32");
+            const std::string lc0 = tmp_expr(
+                "select i1 " + tmp_expr("icmp slt i32 " + li + ", 0") +
+                ", i32 0, i32 " + li);
+            layer = tmp_expr(
+                "select i1 " +
+                tmp_expr("icmp sgt i32 " + lc0 + ", " + maxl_ok) + ", i32 " +
+                maxl_ok + ", i32 " + lc0);
+        }
+
+        // Descriptor flags: border colour mode (bits 2..3) and, for
+        // DrefGather, the compare op (bits 16..18).
+        const std::string flags =
+            tmp_expr("call i32 @aurora.texture_flags(i32 " + desc + ")");
+        const std::string border_mode = tmp_expr(
+            "and i32 " + tmp_expr("lshr i32 " + flags + ", 2") + ", 3");
+        std::string cmp_op;
+        if (dref)
+            cmp_op = tmp_expr(
+                "and i32 " + tmp_expr("lshr i32 " + flags + ", 16") + ", 7");
+
+        std::string border_val;
+        std::string border_depth;
+        if (dref) {
+            border_depth = tmp_expr(
+                "select i1 " + tmp_expr("icmp eq i32 " + border_mode + ", 2") +
+                ", float 1.000000e+00, float 0.000000e+00");
+        } else {
+            // Synthesize the border texel in the sampled type, apply the
+            // VkImageView component swizzle for the requested Component, then
+            // keep only the selected component.
+            const std::string addr_u = tmp_expr(
+                "call i32 @aurora.texture_address_u(i32 " + desc + ")");
+            const std::string swz = tmp_expr(
+                "and i32 " + tmp_expr("lshr i32 " + addr_u + ", 16") +
+                ", 4095");
+            const std::string code = tmp_expr(
+                "and i32 " +
+                tmp_expr("lshr i32 " + swz + ", " +
+                         std::to_string(3u * component)) +
+                ", 7");
+            const std::string is_white = tmp_expr(
+                "icmp eq i32 " + border_mode + ", 2");
+            const std::string alpha_on = tmp_expr(
+                "icmp ne i32 " + border_mode + ", 0");
+            const std::string val_rgb = tmp_expr(
+                "select i1 " + is_white + ", " + ty + " " + one_lit + ", " +
+                ty + " " + zero_lit);
+            const std::string val_a = tmp_expr(
+                "select i1 " + alpha_on + ", " + ty + " " + one_lit + ", " +
+                ty + " " + zero_lit);
+            std::string is_a;
+            if (component == 3) {
+                is_a = tmp_expr(
+                    "or i1 " + tmp_expr("icmp eq i32 " + code + ", 0") + ", " +
+                    tmp_expr("icmp eq i32 " + code + ", 6"));
+            } else {
+                is_a = tmp_expr("icmp eq i32 " + code + ", 6");
+            }
+            border_val = tmp_expr(
+                "select i1 " + is_a + ", " + ty + " " + val_a + ", " + ty +
+                " " + val_rgb);
+            const std::string code_zero =
+                tmp_expr("icmp eq i32 " + code + ", 1");
+            border_val = tmp_expr(
+                "select i1 " + code_zero + ", " + ty + " " + zero_lit + ", " +
+                ty + " " + border_val);
+            const std::string code_one =
+                tmp_expr("icmp eq i32 " + code + ", 2");
+            border_val = tmp_expr(
+                "select i1 " + code_one + ", " + ty + " " + one_lit + ", " +
+                ty + " " + border_val);
+        }
+
+        // Wrap one tap axis with the descriptor address mode.  Re-querying
+        // the dimension and computing the modulo before the clamp/mirror
+        // values keeps peak SSA pressure below the 23-GPR budget.  Returns the
+        // wrapped index in [0, dim-1] and sets *border to (mode==3 &&
+        // raw out of range).
+        auto wrap_axis = [&](const std::string& base, int32_t delta,
+                             const std::string& addr_expr,
+                             const std::string& dim_expr,
+                             const char* dim_fn, std::string* border)
+            -> std::string {
+            auto add_const = [&](const std::string& v, int32_t d) {
+                if (d == 0) return v;
+                return tmp_expr("add i32 " + v + ", " + std::to_string(d));
+            };
+            const std::string mode =
+                tmp_expr("and i32 " + addr_expr + ", 255");
+            const std::string dbl =
+                tmp_expr("add i32 " + dim_expr + ", " + dim_expr);
+            const std::string is_mir =
+                tmp_expr("icmp eq i32 " + mode + ", 2");
+            const std::string period = tmp_expr(
+                "select i1 " + is_mir + ", i32 " + dbl + ", i32 " + dim_expr);
+            const std::string raw1 = add_const(base, delta);
+            const std::string rem =
+                tmp_expr("srem i32 " + raw1 + ", " + period);
+            const std::string dim2 = tmp_expr(
+                std::string("call i32 ") + dim_fn + "(i32 " + desc + ")");
+            const std::string neg =
+                tmp_expr("icmp slt i32 " + rem + ", 0");
+            const std::string rem_add =
+                tmp_expr("add i32 " + rem + ", " + period);
+            const std::string r = tmp_expr(
+                "select i1 " + neg + ", i32 " + rem_add + ", i32 " + rem);
+            const std::string twod =
+                tmp_expr("add i32 " + dim2 + ", " + dim2);
+            const std::string twodm1 =
+                tmp_expr("sub i32 " + twod + ", 1");
+            const std::string rev =
+                tmp_expr("sub i32 " + twodm1 + ", " + r);
+            const std::string rlt =
+                tmp_expr("icmp slt i32 " + r + ", " + dim2);
+            const std::string mir = tmp_expr(
+                "select i1 " + rlt + ", i32 " + r + ", i32 " + rev);
+            const std::string raw = add_const(base, delta);
+            const std::string dimm1 =
+                tmp_expr("sub i32 " + dim2 + ", 1");
+            const std::string cl0 = tmp_expr(
+                "select i1 " + tmp_expr("icmp slt i32 " + raw + ", 0") +
+                ", i32 0, i32 " + raw);
+            const std::string cl1 = tmp_expr(
+                "select i1 " +
+                tmp_expr("icmp sgt i32 " + cl0 + ", " + dimm1) + ", i32 " +
+                dimm1 + ", i32 " + cl0);
+            const std::string negraw =
+                tmp_expr("sub i32 -1, " + raw);
+            const std::string mc_raw = tmp_expr(
+                "select i1 " + tmp_expr("icmp slt i32 " + raw + ", 0") +
+                ", i32 " + negraw + ", i32 " + raw);
+            const std::string mc0 = tmp_expr(
+                "select i1 " + tmp_expr("icmp slt i32 " + mc_raw + ", 0") +
+                ", i32 0, i32 " + mc_raw);
+            const std::string mc1 = tmp_expr(
+                "select i1 " +
+                tmp_expr("icmp sgt i32 " + mc0 + ", " + dimm1) + ", i32 " +
+                dimm1 + ", i32 " + mc0);
+            std::string sel = cl1;
+            sel = tmp_expr(
+                "select i1 " + tmp_expr("icmp eq i32 " + mode + ", 4") +
+                ", i32 " + mc1 + ", i32 " + sel);
+            sel = tmp_expr(
+                "select i1 " + tmp_expr("icmp eq i32 " + mode + ", 2") +
+                ", i32 " + mir + ", i32 " + sel);
+            sel = tmp_expr(
+                "select i1 " + tmp_expr("icmp eq i32 " + mode + ", 1") +
+                ", i32 " + r + ", i32 " + sel);
+            const std::string outlo =
+                tmp_expr("icmp slt i32 " + raw + ", 0");
+            const std::string outhi =
+                tmp_expr("icmp sge i32 " + raw + ", " + dim2);
+            const std::string out =
+                tmp_expr("or i1 " + outlo + ", " + outhi);
+            const std::string bmode =
+                tmp_expr("icmp eq i32 " + mode + ", 3");
+            *border = tmp_expr("and i1 " + out + ", " + bmode);
+            return sel;
+        };
+
+        auto dref_compare = [&](const std::string& ref,
+                                const std::string& depth,
+                                const std::string& op) -> std::string {
+            // IEEE ordered comparisons match the RefBackend/RTL cmp_float
+            // contract with ref = left operand (NOTEQUAL is unordered-or-
+            // unequal via !ordered_eq).
+            const std::string lt =
+                tmp_expr("fcmp olt float " + ref + ", " + depth);
+            const std::string eq =
+                tmp_expr("fcmp oeq float " + ref + ", " + depth);
+            const std::string gt =
+                tmp_expr("fcmp ogt float " + ref + ", " + depth);
+            auto pick = [&](const std::string& cur, int k,
+                            const std::string& cond) {
+                const std::string is = tmp_expr(
+                    "icmp eq i32 " + op + ", " + std::to_string(k));
+                return tmp_expr(
+                    "select i1 " + is + ", i1 " + cond + ", i1 " + cur);
+            };
+            std::string pass = pick("false", 7, "true");
+            {
+                const std::string ge =
+                    tmp_expr("or i1 " + gt + ", " + eq);
+                pass = pick(pass, 6, ge);
+            }
+            {
+                const std::string ne =
+                    tmp_expr("xor i1 " + eq + ", true");
+                pass = pick(pass, 5, ne);
+            }
+            pass = pick(pass, 4, gt);
+            {
+                const std::string le =
+                    tmp_expr("or i1 " + lt + ", " + eq);
+                pass = pick(pass, 3, le);
+            }
+            pass = pick(pass, 2, eq);
+            pass = pick(pass, 1, lt);
+            return tmp_expr(
+                "select i1 " + pass + ", float 1.000000e+00, float "
+                "0.000000e+00");
+        };
+
+        Emitted out;
+        out.ty = ty;
+        out.uniform = false;
+        for (uint32_t tap = 0; tap < 4; ++tap) {
+            const std::string addr_u = tmp_expr(
+                "call i32 @aurora.texture_address_u(i32 " + desc + ")");
+            const std::string dim_w = tmp_expr(
+                "call i32 @aurora.texture_width(i32 " + desc + ")");
+            std::string border_x;
+            const std::string ix = wrap_axis(
+                baseX, tap_dx[tap], addr_u, dim_w, "@aurora.texture_width",
+                &border_x);
+            const std::string addr_v = tmp_expr(
+                "call i32 @aurora.texture_address_v(i32 " + desc + ")");
+            const std::string dim_h = tmp_expr(
+                "call i32 @aurora.texture_height(i32 " + desc + ")");
+            std::string border_y;
+            const std::string iy = wrap_axis(
+                baseY, tap_dy[tap], addr_v, dim_h, "@aurora.texture_height",
+                &border_y);
+            const std::string tap_border =
+                tmp_expr("or i1 " + border_x + ", " + border_y);
+            const uint32_t tld_comp = dref ? 0u : component;
+            const std::string tld = tmp_expr(
+                int_result
+                    ? (arrayed
+                           ? "call i32 @aurora.texture_fetch_i32_array(i32 " +
+                                 desc + ", i32 " + ix + ", i32 " + iy +
+                                 ", i32 " + layer + ", i32 " +
+                                 std::to_string(tld_comp) + ")"
+                           : "call i32 @aurora.texture_fetch_i32(i32 " +
+                                 desc + ", i32 " + ix + ", i32 " + iy +
+                                 ", i32 " + std::to_string(tld_comp) + ")")
+                    : (arrayed
+                           ? "call float @aurora.texture_fetch_array(i32 " +
+                                 desc + ", i32 " + ix + ", i32 " + iy +
+                                 ", i32 " + layer + ", i32 " +
+                                 std::to_string(tld_comp) + ")"
+                           : "call float @aurora.texture_fetch(i32 " + desc +
+                                 ", i32 " + ix + ", i32 " + iy + ", i32 " +
+                                 std::to_string(tld_comp) + ")"));
+            std::string val;
+            if (dref) {
+                const std::string depth = tmp_expr(
+                    "select i1 " + tap_border + ", float " + border_depth +
+                    ", float " + tld);
+                val = dref_compare(dref_val.text, depth, cmp_op);
+            } else {
+                val = tmp_expr(
+                    "select i1 " + tap_border + ", " + ty + " " + border_val +
+                    ", " + ty + " " + tld);
+            }
+            Emitted ce;
+            ce.ty = ty;
+            ce.uniform = false;
+            ce.text = val;
+            out.comps.push_back(ce);
+        }
+        values_[result_id] = out;
+        return true;
+    }
+
     bool Frontend::image_fetch(const Insn& ins, std::string* error) {
         if (ins.args.size() < 4) return fail(error, "malformed OpImageFetch");
         const uint32_t result_id = ins.args[1];

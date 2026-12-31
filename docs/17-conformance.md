@@ -102,6 +102,13 @@ semantics. Candidate families:
   RefBackend and the RTL SimBackend (atomics, pointer arithmetic/comparison,
   pointer phis and graphics BDA are rejected loudly and are not claimed);
 - `dEQP-VK.pipeline.*.compute.*` — compute pipeline creation/binding subset;
+- `dEQP-VK.glsl.texture_gather.*` — bounded `shaderImageGatherExtended`
+  gather subset: 2D/2D-array non-sparse/non-AMD `basic`, `base_level`,
+  `filter_mode`, `offsets`/`offset`/`offset_dynamic` and `swizzle` cases for
+  `rgba8` and `depth32f` (including DrefGather on D32), excluding cube gather,
+  `rgba8ui`/`rgba8i` (existing single-mip integer sampled-image contract) and
+  2D-array `base_level` > 0 (existing sampled-array view restriction);
+  candidate cases only until a pinned dEQP run records results;
 - `dEQP-VK.synchronization.*` — only the timeline/synchronization2 cases that
   match the advertised feature set.
 

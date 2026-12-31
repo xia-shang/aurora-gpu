@@ -1319,11 +1319,19 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX anisotropy does not apply to TLD fetches");
     }
+    // Bounded B1 raw-depth fetch: TLD on a compare-enabled D32_SFLOAT
+    // 2D/2D-array descriptor returns the raw depth value in channel 0 (the
+    // compiler lowers OpImageDrefGather to four such fetches).  Every other
+    // compare+TLD/TXL combination stays a loud rejection.
+    const bool raw_depth_tld =
+        compare && op == aisa::tex::TLD &&
+        format == abi::TEXTURE_FORMAT_D32_SFLOAT && !cube && !volume;
     if (compare && op != aisa::tex::TEX &&
-        op != aisa::tex::TEX_GRAD && op != aisa::tex::TEX_CUBE) {
+        op != aisa::tex::TEX_GRAD && op != aisa::tex::TEX_CUBE &&
+        !raw_depth_tld) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX depth compare supports TEX, TEX.GRAD and TEX.CUBE "
-                     "only (no TLD/TXL)");
+                     "only (no TLD/TXL except bounded D32 raw-depth TLD)");
     }
     if (cube && op == aisa::tex::TLD) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
@@ -2363,7 +2371,16 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                  std::to_string(width) + "x" +
                                  std::to_string(height));
             }
-            if (astc_hdr_f16) {
+            if (raw_depth_tld) {
+                uint32_t raw = 0;
+                if (!load_raw(0, static_cast<uint32_t>(x),
+                              static_cast<uint32_t>(y), lane, layer, &raw))
+                    return false;
+                r[0] = raw;
+                r[1] = 0;
+                r[2] = 0;
+                r[3] = as_bits(1.0f);
+            } else if (astc_hdr_f16) {
                 uint32_t f[4] = {0, 0, 0, 0};
                 if (!load_texel_f32(0, static_cast<uint32_t>(x),
                                     static_cast<uint32_t>(y), lane, layer, f,

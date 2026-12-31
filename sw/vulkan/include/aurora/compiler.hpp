@@ -527,6 +527,9 @@ struct CompileResult {
     // shaderSubgroupRotateClustered features.
     bool uses_subgroup_rotate = false;
     bool uses_subgroup_rotate_clustered = false;
+    // Core shaderImageGatherExtended feature gating: the module declares the
+    // SPIR-V ImageGatherExtended capability and/or uses Offset/ConstOffsets.
+    bool uses_image_gather_extended = false;
     std::string listing;          // address / word / disassembly
 };
 

@@ -145,6 +145,7 @@ bool capability_supported(uint32_t cap) {
         case 12:  // Int64Atomics
         case 21:  // AtomicStorage
         case 22:  // Int16
+        case 25:  // ImageGatherExtended
         case 32:  // ClipDistance
         case 33:  // CullDistance
         case 34:  // ImageCubeArray

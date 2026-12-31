@@ -36,6 +36,7 @@ MIP_SRC = os.path.join(ROOT, "tests/programs/tex_mip.s")
 GRAD_SRC = os.path.join(ROOT, "tests/programs/tex_grad.s")
 ANISO_SRC = os.path.join(ROOT, "tests/programs/tex_aniso.s")
 DREF_SRC = os.path.join(ROOT, "tests/programs/tex_dref.s")
+TLD_RAWDEPTH_SRC = os.path.join(ROOT, "tests/programs/tex_tld_rawdepth.s")
 NONUNIF_SRC = os.path.join(ROOT, "tests/programs/tex_nonuniform.s")
 ARRAY_SRC = os.path.join(ROOT, "tests/programs/tex_array.s")
 ARRAY_BASIC_SRC = os.path.join(ROOT, "tests/programs/tex_array_basic.s")
@@ -1807,7 +1808,65 @@ def main() -> int:
               f"cycles={cycles} status=0x{status:x} fault={code}")
         faults += 1
 
-    # Compare is TEX-only: TLD with a compare descriptor faults at decode.
+    # Bounded B1 raw-depth TLD: compare-enabled D32_SFLOAT 2D/2D-array
+    # descriptors accept TLD and return raw depth in channel 0.
+    tld_raw_prog = assembler.assemble_file(TLD_RAWDEPTH_SRC)
+    raw_image = bytearray(tld_raw_prog.image())
+    need_raw = max(OUT_TEX + DUMP_SIZE, max(DEPTH_BASES.values()) + 0x100)
+    if len(raw_image) < need_raw:
+        raw_image.extend(b"\0" * (need_raw - len(raw_image)))
+    for i in range(32):
+        struct.pack_into("<ii", raw_image, XY_ADDR + i * 8,
+                         i % 4, (i // 4) % 4)
+    fill_depth(raw_image)
+    for op, opname in ((1, "less"), (3, "lequal"), (5, "notequal")):
+        image = bytearray(raw_image)
+        bank = bytearray(0x10000)
+        struct.pack_into("<III", bank, 0x00, 1, 1, 1)
+        struct.pack_into("<III", bank, 0x0C, 32, 1, 1)
+        struct.pack_into("<I", bank, 0x20, 32 * 1024)
+        put_desc(image, bank, filt=0, wu=0, wv=0, fmt=15, width=4, height=4,
+                 base=DEPTH_BASES[15], pitch=16,
+                 flags=(1 << 6) | (op << 16))
+        ref = run_emulator(tld_raw_prog, bytes(image), bank,
+                           expect_fault=False, tld_oob=False)
+        dump = os.path.join(build, "tex_tld_rawdepth.dump")
+        cycles, status, code, out = run_rtl(args.sim, bytes(image), dump,
+                                            build)
+        total_cycles += cycles
+        check(f"D32 raw-depth TLD {opname} RTL completes",
+              status & 0x2 != 0 and status & 0x4 == 0,
+              f"cycles={cycles} status=0x{status:x} fault={code}")
+        with open(dump, "rb") as fh:
+            got = fh.read()
+        want = bytes(ref.memory[OUT_TEX:OUT_TEX + DUMP_SIZE])
+        if got != want:
+            for off in range(0, DUMP_SIZE, 4):
+                g = int.from_bytes(got[off:off + 4], "little")
+                w = int.from_bytes(want[off:off + 4], "little")
+                if g != w:
+                    raise SystemExit(
+                        f"FAIL D32 raw-depth TLD {opname}: RTL/emulator "
+                        f"mismatch at 0x{OUT_TEX + off:04x}: "
+                        f"{g:08x} != {w:08x}")
+        # Every lane returns the raw depth word, zero G/B and alpha 1.0.
+        for i in range(32):
+            x, y = i % 4, (i // 4) % 4
+            raw = int.from_bytes(
+                ref.memory[DEPTH_BASES[15] + y * 16 + x * 4:
+                           DEPTH_BASES[15] + y * 16 + x * 4 + 4], "little")
+            if raw == 0x7FC00000:
+                raw = 0x7FC00000
+            words = struct.unpack_from("<IIII", got, i * 16)
+            if words != (raw, 0, 0, 0x3F800000):
+                raise SystemExit(
+                    f"FAIL D32 raw-depth TLD {opname} lane {i}: "
+                    f"{words} != ({raw:08x}, 0, 0, 3f800000)")
+        check(f"D32 raw-depth TLD {opname} exact", True,
+              "raw depth channel 0, zero G/B, alpha 1.0")
+        positive += 1
+
+    # Non-D32 compare+TLD stays a loud decode fault (TEX-only compare).
     image = bytearray(base_image)
     bank = bytearray(base_bank)
     put_desc(image, bank, filt=0, wu=0, wv=0, fmt=14, width=4, height=4,
@@ -1816,7 +1875,7 @@ def main() -> int:
     dump = os.path.join(build, "tex_cmp_tld.dump")
     cycles, status, code, out = run_rtl(args.sim, bytes(image), dump, build)
     total_cycles += cycles
-    check("compare with TLD faults", status & 0x4 != 0 and code == 1,
+    check("D16 compare with TLD faults", status & 0x4 != 0 and code == 1,
           f"cycles={cycles} status=0x{status:x} fault={code}")
     faults += 1
 

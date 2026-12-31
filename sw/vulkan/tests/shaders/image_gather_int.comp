@@ -1,0 +1,11 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform usampler2D texu;
+layout(set = 0, binding = 1) uniform isampler2D texi;
+layout(std430, set = 0, binding = 2) writeonly buffer OutU { uvec4 vu[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer OutI { ivec4 vi[]; };
+layout(push_constant) uniform PC { vec2 uv; } pc;
+void main() {
+    vu[0] = textureGather(texu, pc.uv, 1);
+    vi[0] = textureGatherOffset(texi, pc.uv, ivec2(1, -1), 3);
+}

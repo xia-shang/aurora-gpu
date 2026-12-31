@@ -262,6 +262,15 @@ void test_environment() {
     }
     {
         MinimalSpec s;
+        s.caps = {1, 25};  // ImageGatherExtended
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(r.ok, ("ImageGatherExtended capability accepted: " + r.error)
+                        .c_str());
+        CHECK(r.uses_image_gather_extended,
+              "ImageGatherExtended capability metadata recorded");
+    }
+    {
+        MinimalSpec s;
         s.caps = {62};
         aurora::CompileResult r = compile_words(minimal_module(s));
         CHECK(error_has(r, "Shader"), "missing Shader capability rejected");

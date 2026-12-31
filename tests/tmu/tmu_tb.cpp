@@ -576,6 +576,13 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
         return {0, 0, 0, 0};
       z = layerBits;
     }
+    if (cmp && d.format == 15) {
+      // Bounded B1 raw-depth TLD: channel 0 is the raw D32 word.
+      const uint32_t raw = fetch_raw(
+          0, static_cast<uint32_t>(static_cast<int32_t>(uBits)),
+          static_cast<uint32_t>(static_cast<int32_t>(vBits)), layer, z);
+      return {raw, 0, 0, f2b(1.0f)};
+    }
     auto c = fetch(0, static_cast<uint32_t>(static_cast<int32_t>(uBits)),
                    static_cast<uint32_t>(static_cast<int32_t>(vBits)), layer,
                    z);
@@ -2421,6 +2428,41 @@ int main(int argc, char **argv) {
                    gdxu, gdxv, gdyu, gdyv);
     }
 
+    // Bounded B1 raw-depth TLD: compare-enabled D32_SFLOAT returns raw depth
+    // in channel 0, zero G/B and alpha 1.0 (compiler OpImageDrefGather path).
+    {
+      uint32_t tx[32]{}, ty[32]{};
+      for (int l = 0; l < 32; l++) {
+        tx[l] = static_cast<uint32_t>(l % 4);
+        ty[l] = static_cast<uint32_t>((l / 4) % 4);
+      }
+      Desc dtld = dd32;
+      dtld.flags = (1u << 6) | (3u << 16);  // LEQUAL
+      writeDesc(0x900, dtld);
+      pulseInvalidate();
+      runModelCase("D32 compare raw-depth TLD", dtld, true, false, 0xff,
+                   tx, ty, false, nullptr, refs);
+      // 2D-array raw-depth TLD (second layer at the packed layer stride).
+      Desc dtlda = dd32;
+      dtlda.flags = (1u << 6) | (1u << 7) | (3u << 16);
+      dtlda.layerCount = 2;
+      dtlda.base = 0x11c00;
+      for (uint32_t y = 0; y < 4; y++)
+        for (uint32_t x = 0; x < 4; x++) {
+          put32(dtlda.base + y * dtlda.pitch + 4 * x,
+                f2b(0.01f + 0.05f * x + 0.07f * y));
+          put32(dtlda.base + 0x40 + y * dtlda.pitch + 4 * x,
+                f2b(0.31f + 0.05f * x + 0.07f * y));
+        }
+      uint32_t layers[32]{};
+      for (int l = 0; l < 32; l++) layers[l] = (l & 1) ? 1u : 0u;
+      writeDesc(0x900, dtlda);
+      pulseInvalidate();
+      runModelCase("D32 array compare raw-depth TLD", dtlda, true, false,
+                   0xff, tx, ty, false, nullptr, refs, false, nullptr,
+                   nullptr, nullptr, nullptr, layers);
+    }
+
     // CLAMP_TO_BORDER interaction: compare against the border depth.
     for (uint32_t border = 0; border < 3; border++) {
       Desc db = dd16;
@@ -2724,7 +2766,9 @@ int main(int argc, char **argv) {
     Desc dac = d; dac.flags = (1u << 6) | (1u << 4);  // compare + aniso
     Desc dint = d; dint.format = 2; dint.flags = 1u << 4;  // integer + aniso
     Desc daniso = d; daniso.flags = 1u << 4;               // aniso + TLD
-    Desc dctld = dnc; dctld.flags = 1u << 6;  // compare + TLD/TXL
+    Desc dctld = dnc; dctld.flags = 1u << 6;  // D16 compare + TLD/TXL
+    Desc dctld32 = dnc; dctld32.format = 15; dctld32.pitch = 16;
+    dctld32.flags = 1u << 6;  // D32 compare + TXL
     Desc dintm = d; dintm.format = 2; dintm.mipCount = 2;  // integer + mips
     Desc dintx = d; dintx.format = 3;  // integer + TXL
     struct Bad2 { Desc d; bool tld; bool txl; const char *what; };
@@ -2735,6 +2779,7 @@ int main(int argc, char **argv) {
                     {daniso, true, false, "anisotropy with TLD faults"},
                     {dctld, true, false, "compare with TLD faults"},
                     {dctld, false, true, "compare with TXL faults"},
+                    {dctld32, false, true, "D32 compare with TXL faults"},
                     {dintm, false, false, "integer format with mips faults"},
                     {dintm, true, false,
                      "integer format with mips faults on TLD"},

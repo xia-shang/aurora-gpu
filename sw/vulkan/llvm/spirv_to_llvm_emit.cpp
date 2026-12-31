@@ -772,6 +772,8 @@ namespace spirv_detail {
                  "declare i32 @aurora.texture_layers(i32)",
                  "declare i32 @aurora.texture_depth(i32)",
                  "declare i32 @aurora.texture_flags(i32)",
+                 "declare i32 @aurora.texture_address_u(i32)",
+                 "declare i32 @aurora.texture_address_v(i32)",
                  "declare i32 @aurora.texture_sample_count(i32)",
                  "declare float @aurora.texture_fetch(i32, i32, i32, i32)",
                  "declare float @aurora.texture_fetch_array"
@@ -1750,6 +1752,8 @@ namespace spirv_detail {
             case OpImageQueryLevels:
             case OpImageQuerySamples:
             case OpImageFetch:
+            case OpImageGather:
+            case OpImageDrefGather:
             case OpImageSampleImplicitLod:
             case OpImageSampleExplicitLod:
             case OpImageSampleDrefImplicitLod:

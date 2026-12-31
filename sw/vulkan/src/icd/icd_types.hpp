@@ -2243,6 +2243,8 @@ struct VkDevice_T {
     // VK_KHR_shader_subgroup_rotate features enabled at device creation.
     bool shader_subgroup_rotate = false;
     bool shader_subgroup_rotate_clustered = false;
+    // Core shaderImageGatherExtended feature enabled at device creation.
+    bool shader_image_gather_extended = false;
     // Core Vulkan 1.2 vulkanMemoryModel feature.  Not advertised yet; shaders
     // declaring OpMemoryModel Vulkan or SPV_KHR_vulkan_memory_model are
     // rejected loudly until the memory model is claimed.

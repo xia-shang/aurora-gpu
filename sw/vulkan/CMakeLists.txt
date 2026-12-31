@@ -962,6 +962,32 @@ foreach(shader array_fetch array_fetch_i array_bad_storage
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
 
+# Bounded OpImageGather / OpImageDrefGather shaders (2D/2D-array, offsets,
+# dynamic offset, integer and depth shadow gather; negative cube/dynamic
+# descriptor-array cases).
+foreach(shader image_gather image_gather_basic image_gather_array image_gather_dref image_gather_int image_gather_dynarray_bad)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp (image gather)"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/image_gather_cube_bad.frag.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/image_gather_cube_bad.frag"
+          -o "${DEMO_SPV_DIR}/image_gather_cube_bad.frag.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/image_gather_cube_bad.frag"
+  COMMENT "glslangValidator image_gather_cube_bad.frag"
+  VERBATIM)
+add_custom_target(shader_image_gather_cube_bad_frag ALL
+  DEPENDS "${DEMO_SPV_DIR}/image_gather_cube_bad.frag.spv")
+
 # Vulkan 1.1 mandatory colour format probes.
 foreach(shader vk11_fmt_linear_sample vk11_fmt_fetch_u vk11_fmt_fetch_i
                vk11_fmt_storage vk11_fmt_ubuf_f vk11_fmt_ubuf_u
@@ -1958,6 +1984,9 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_subgroup_workgroup128 shader_subgroup_clustered
   shader_subgroup_bad_f64 shader_subgroup_graphics
   shader_scalar_layout shader_ubsl_std430 shader_zero_workgroup
+  shader_image_gather shader_image_gather_basic shader_image_gather_array
+  shader_image_gather_dref shader_image_gather_int
+  shader_image_gather_dynarray_bad shader_image_gather_cube_bad_frag
   shader_demote_helper shader_terminate_invocation
   shader_gfx_storage_vert shader_gfx_storage_frag
   shader_gfx_early_vert shader_gfx_early_frag
@@ -2003,7 +2032,8 @@ target_compile_definitions(test_extensions PRIVATE
   AURORA_INFO_METADATA_NO_MAIN=1
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_extensions shader_atomic64 shader_subgroup_rotate
-  shader_subgroup_rotate_basic shader_subgroup_rotate_cluster_basic)
+  shader_subgroup_rotate_basic shader_subgroup_rotate_cluster_basic
+  shader_image_gather shader_image_gather_basic)
 add_test(NAME llm_extensions COMMAND test_extensions)
 
 add_executable(test_timeline tests/test_timeline.cpp)
@@ -3462,6 +3492,9 @@ add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_subgroup_float shader_subgroup_shuffle shader_subgroup_divergent
   shader_subgroup_workgroup48 shader_subgroup_workgroup128
   shader_scalar_layout shader_ubsl_std430 shader_zero_workgroup
+  shader_image_gather shader_image_gather_basic shader_image_gather_array
+  shader_image_gather_dref shader_image_gather_int
+  shader_image_gather_dynarray_bad shader_image_gather_cube_bad_frag
   shader_demote_helper shader_terminate_invocation
   shader_frag_out_scalar.frag shader_frag_out_vec2.frag
   shader_frag_out_vec3.frag shader_frag_out_pack.frag

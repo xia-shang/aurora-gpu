@@ -221,6 +221,14 @@ bool validate_vulkan12_shader_features(VkDevice_T* d,
         *error = VK_ERROR_FEATURE_NOT_PRESENT;
         return false;
     }
+    if (cr.uses_image_gather_extended && !d->shader_image_gather_extended) {
+        ICD_ERROR("%s: %s stage '%s' uses the SPIR-V ImageGatherExtended "
+                  "capability or gather Offset/ConstOffsets operands but the "
+                  "shaderImageGatherExtended feature is not enabled at "
+                  "device creation", api, stage, entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
     return true;
 }
 

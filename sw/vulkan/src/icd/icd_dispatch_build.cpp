@@ -514,7 +514,8 @@ uint64_t ensure_zero_texel(VkDevice_T* device, std::string* error) {
 
 // Conservative null sampled-image descriptor: a valid 1x1 descriptor over a
 // zero-filled 4 KiB device page with nearest/clamp sampling, format matching
-// the shader's sampled type (R8_UNORM + compare NEVER for shadow samplers),
+// the shader's sampled type (D32_SFLOAT + compare NEVER for shadow samplers
+// so both TEX compare and the bounded raw-depth TLD path return zero),
 // and the binding's array/cube/volume shape so normal sampling returns zero
 // and in-range texel fetches return zero.  Out-of-range layer/volume
 // coordinates still follow the documented deterministic code-3 policy.
@@ -543,7 +544,7 @@ bool fill_null_sampled_descriptor(VkDevice_T* device,
     const uint32_t row_pitch = 4u * ms_samples;
     uint32_t format = aurora::abi::TEXTURE_FORMAT_RGBA8_UNORM;
     if (b.sampled_depth)
-        format = aurora::abi::TEXTURE_FORMAT_R8_UNORM;
+        format = aurora::abi::TEXTURE_FORMAT_D32_SFLOAT;
     else if (b.sampled == aurora::BindingSlot::SampledType::Uint)
         format = aurora::abi::TEXTURE_FORMAT_RGBA8_UINT;
     else if (b.sampled == aurora::BindingSlot::SampledType::Sint)

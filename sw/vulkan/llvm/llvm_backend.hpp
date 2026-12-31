@@ -54,6 +54,10 @@ struct FrontendResult {
     // ClusterSize operand of OpGroupNonUniformRotateKHR.
     bool uses_subgroup_rotate = false;
     bool uses_subgroup_rotate_clustered = false;
+    // Module declares SPIR-V capability ImageGatherExtended and/or uses the
+    // Offset/ConstOffsets gather image operands.  Pipeline creation requires
+    // the core shaderImageGatherExtended feature to be enabled.
+    bool uses_image_gather_extended = false;
 };
 
 // SPIR-V reader + LLVM IR emitter for the documented Aurora shader subset.

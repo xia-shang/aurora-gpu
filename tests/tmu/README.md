@@ -190,8 +190,10 @@ or 2x2 compare/PCF lookup and the 255/0 results average with the same exact
 equal-tap weights. The model, RTL TMU, emulator, RefBackend, ICD and compiler
 share `texture_aniso_volume()`/`texture_aniso_volume_fixed()` in
 `backend.hpp`; integer/compressed/TLD anisotropy, compare on colour, depth
-without compare, compare with TLD/TXL, legacy cube-compare `TEX.GRAD` without
-`rc` and non-cube `TEX.CUBE` still fault code 1. GLSL 450 has no
+without compare, compare with TLD/TXL (except the bounded B1 raw-depth
+D32_SFLOAT 2D/2D-array TLD path, which returns raw depth in channel 0 with
+zero G/B and alpha 1.0), legacy cube-compare `TEX.GRAD` without `rc` and
+non-cube `TEX.CUBE` still fault code 1. GLSL 450 has no
 `sampler3DShadow`; 3D shadow compare is covered by raw/SPIR-V/TMU/RefBackend
 contracts, while GLSL `sampler3D` implicit sampling propagates smooth W
 gradients into the `rc` pair (`volume_aniso.frag`).
@@ -218,7 +220,8 @@ trilinear per-slice sampling) and a unified matrix-closure block: mip/LOD
 clamp and bias edges, opaque-white border with trilinear/anisotropy, 2D-array
 R8 shadow compare for all eight compare ops nearest plus linear PCF, and
 nineteen loud negative descriptor/format/flag cases (compare on colour, depth
-without compare, anisotropy on integer/BC/ASTC/TLD, compare with TLD/TXL, cube
+without compare, anisotropy on integer/BC/ASTC/TLD, compare with TLD/TXL
+(except bounded D32 raw-depth TLD), cube
 TLD, non-square cube, minLod>maxLod, reserved border/flag bits, mip 14,
 ASTC HDR linear/array, array layer 0/65, compare on BC).  `run_bw.sh` builds
 and runs the new deterministic `bandwidth_tb.cpp` per-CU TextureCache stress

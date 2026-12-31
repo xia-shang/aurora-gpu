@@ -54,6 +54,7 @@ namespace spirv_detail {
             requires_shader_draw_parameters_;
         r.uses_subgroup_rotate = uses_subgroup_rotate_;
         r.uses_subgroup_rotate_clustered = uses_subgroup_rotate_clustered_;
+        r.uses_image_gather_extended = uses_image_gather_extended_;
         if (graphics_) {
             r.graphics.stage = exec_model_ == ExecutionModelVertex
                                    ? GraphicsInfo::Vertex
@@ -387,6 +388,8 @@ namespace spirv_detail {
                 }
                 if (a[0] == CapGroupNonUniformRotateKHR)
                     uses_subgroup_rotate_ = true;
+                if (a[0] == kCapImageGatherExtended)
+                    uses_image_gather_extended_ = true;
                 if (a[0] == kCapVariablePointersStorageBuffer) {
                     has_vp_sb_cap_ = true;
                     return true;

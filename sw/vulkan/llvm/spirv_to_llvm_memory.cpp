@@ -1290,6 +1290,8 @@ namespace spirv_detail {
             e.sampled_1d = img && img->image_dim == 0;
             e.sampled_ms = img && img->image_ms != 0;
             e.sampled_subpass = img && img->image_dim == 6;
+            e.sampled_depth = img && img->image_depth != 0;
+            e.sampled_rect = img && img->image_dim == 4;
             e.tex_desc = p.tex_desc;
             e.uniform = true;
             values_[result_id] = e;

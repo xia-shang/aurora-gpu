@@ -2178,9 +2178,12 @@ class _Sim:
         if aniso_code != 0 and tld:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX anisotropy does not apply to TLD fetches")
-        if compare and (tld or txl):
+        raw_depth_tld = (compare and tld and fmt == 15 and
+                         not cube and not volume)
+        if compare and (txl or (tld and not raw_depth_tld)):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                         "TEX depth compare supports TEX only (no TLD/TXL)")
+                         "TEX depth compare supports TEX only (no TLD/TXL "
+                         "except bounded D32 raw-depth TLD)")
         if compare and any_linear:
             pass  # 2x2 PCF is the documented linear-compare contract
         mips = 1 if mip_count <= 1 else mip_count
@@ -3090,11 +3093,15 @@ class _Sim:
                     raise _Fault(FaultCode.PAGE_FAULT,
                                  f"TLD texel ({x},{y}) outside "
                                  f"{width}x{height}", lane)
-                c = texel(0, x, y, lane, layer, z)
-                if astc_hdr_f16:
-                    out = [astc.half_to_f32_bits(v) for v in c]
+                if raw_depth_tld:
+                    raw = texel_raw(0, x, y, lane, layer, z)
+                    out = [raw, 0, 0, _f32_bits(1.0)]
                 else:
-                    out = [encode(v) for v in c]
+                    c = texel(0, x, y, lane, layer, z)
+                    if astc_hdr_f16:
+                        out = [astc.half_to_f32_bits(v) for v in c]
+                    else:
+                        out = [encode(v) for v in c]
             else:
                 u_bits = (
                     self._read_reg(warp, lane, inst.ra, inst.ra_uni) & MASK32)

@@ -4219,6 +4219,10 @@ namespace spirv_detail {
                 return image_sample_dref(ins, true, error);
             case OpImageFetch:
                 return image_fetch(ins, error);
+            case OpImageGather:
+                return image_gather(ins, false, error);
+            case OpImageDrefGather:
+                return image_gather(ins, true, error);
             case OpImage:
                 return image_extract(ins, error);
             case OpImageRead:
