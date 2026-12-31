@@ -9340,7 +9340,7 @@ std::vector<uint8_t> make_image_gather_fixture(const GatherFixtureOpts& o) {
                 const uint32_t xc = nid();
                 const uint32_t yc = nid();
                 m.ins(43, {int_t, xc,
-                           (k == 0 && o.offsets_oob) ? 8u : 0u});
+                           (k == 0 && o.offsets_oob) ? 32u : 0u});
                 m.ins(43, {int_t, yc, 0u});
                 m.ins(44, {off_t, e, xc, yc});
                 (void)dx;
@@ -12183,10 +12183,10 @@ void test_image_gather() {
         o.opcode = 96;
         o.dim = 1;
         o.mask = 0x8u;
-        o.offset_x = 8;
+        o.offset_x = 32;
         auto lr = llvm_compile_blob(make_image_gather_fixture(o));
         CHECK(!lr.result.ok &&
-                  lr.result.error.find("[-8, 7]") != std::string::npos,
+                  lr.result.error.find("[-32, 31]") != std::string::npos,
               "out-of-range ConstOffset rejected loudly");
     }
     {
@@ -12247,7 +12247,7 @@ void test_image_gather() {
         o.offsets_oob = true;
         auto lr = llvm_compile_blob(make_image_gather_fixture(o));
         CHECK(!lr.result.ok &&
-                  lr.result.error.find("[-8, 7]") != std::string::npos,
+                  lr.result.error.find("[-32, 31]") != std::string::npos,
               "ConstOffsets out-of-range offset rejected loudly");
     }
     {

@@ -864,8 +864,8 @@ void test_default_api13() {
             EXPECT(l.subPixelPrecisionBits >= 4 && l.subTexelPrecisionBits >= 4 &&
                        l.mipmapPrecisionBits >= 4 &&
                        l.minTexelOffset <= -8 && l.maxTexelOffset >= 7 &&
-                       l.minTexelGatherOffset <= -8 &&
-                       l.maxTexelGatherOffset >= 7 &&
+                       l.minTexelGatherOffset == -32 &&
+                       l.maxTexelGatherOffset == 31 &&
                        l.minInterpolationOffset <= -0.5f &&
                        l.maxInterpolationOffset >= 0.5f &&
                        l.subPixelInterpolationOffsetBits >= 4 &&

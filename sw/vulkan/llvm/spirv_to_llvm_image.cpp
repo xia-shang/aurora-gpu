@@ -1823,12 +1823,12 @@ namespace spirv_detail {
         }
 
         auto check_range = [&](int64_t v) -> bool {
-            if (v < -8 || v > 7)
+            if (v < -32 || v > 31)
                 return fail(error,
                             std::string(what) + " offset " +
                                 std::to_string(v) +
                                 " is outside the device texel gather offset "
-                                "range [-8, 7] (minTexelGatherOffset/"
+                                "range [-32, 31] (minTexelGatherOffset/"
                                 "maxTexelGatherOffset)");
             return true;
         };

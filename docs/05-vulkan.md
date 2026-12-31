@@ -1352,7 +1352,7 @@ and the linear footprint texel order R=(i0,j0+1), G=(i0+1,j0+1), B=(i0+1,j0),
 A=(i0,j0) with `i0=floor(s*W-0.5)`, `j0=floor(t*H-0.5)`, independent of sampler
 min/mag filters; `ConstOffset` (0x8), runtime `Offset` (0x10) and constant
 `ConstOffsets` (0x20) are supported with constant offsets checked against
-`[-8, 7]` (`minTexelGatherOffset`/`maxTexelGatherOffset` are -8/7).  Address
+`[-32, 31]` (`minTexelGatherOffset`/`maxTexelGatherOffset` are -32/31).  Address
 modes clamp/repeat/mirrored-repeat/clamp-to-border/mirror-clamp-to-edge,
 component selection (constant 0..3, VUID-04664), VkImageView component
 swizzle, border colour synthesis and (for DrefGather) the descriptor compare

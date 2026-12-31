@@ -392,7 +392,7 @@ Executed and tested (all through the LLVM path):
   capability; `Offset` (0x10) and `ConstOffsets` (0x20) require SPIR-V
   `ImageGatherExtended` (25) and set `CompileResult::uses_image_gather_extended`
   for `shaderImageGatherExtended` pipeline gating.  Constant offsets outside
-  `[-8, 7]`, non-constant `Component`/offsets, cube/1D/3D/Rect/MS images,
+  `[-32, 31]`, non-constant `Component`/offsets, cube/1D/3D/Rect/MS images,
   depth-mismatch gather and dynamic sampled-image-array descriptors reject
   loudly;
 - storage images (`OpTypeImage` sampled=2, 2D, non-array, non-MS, texel format

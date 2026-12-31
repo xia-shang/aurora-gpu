@@ -109,8 +109,10 @@ VkPhysicalDevice_T* physical_device() {
         l.minStorageBufferOffsetAlignment = 16;
         l.minTexelOffset = -8;
         l.maxTexelOffset = 7;
-        l.minTexelGatherOffset = -8;
-        l.maxTexelGatherOffset = 7;
+        // Widened gather offset range; compiler validates constants against
+        // these advertised limits and wraps each tap in the shader.
+        l.minTexelGatherOffset = -32;
+        l.maxTexelGatherOffset = 31;
         l.minInterpolationOffset = -0.5f;
         l.maxInterpolationOffset = 0.5f;
         l.subPixelInterpolationOffsetBits = 4;
