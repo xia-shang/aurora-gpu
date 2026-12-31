@@ -209,6 +209,7 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_shader_atomic_int64",
     "VK_KHR_spirv_1_4",
     "VK_EXT_pipeline_protected_access",
+    "VK_EXT_primitive_topology_list_restart",
 };
 
 }  // namespace
@@ -285,6 +286,8 @@ int main(int argc, char** argv) {
                "VK_KHR_shader_subgroup_rotate advertised at spec version 2");
         EXPECT(!has_extension(exts, "VK_EXT_subgroup_size_control"),
                "variable subgroup size control is not advertised");
+        EXPECT(has_extension(exts, "VK_EXT_primitive_topology_list_restart"),
+               "list-topology primitive restart is advertised");
         std::printf("  device extensions: %u advertised\n", n);
     }
 
@@ -318,6 +321,9 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceBufferDeviceAddressFeatures bda{};
         bda.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+        VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT plr{};
+        plr.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT;
         f16i8.pNext = &s16;
         s16.pNext = &s8;
         s8.pNext = &dot;
@@ -327,6 +333,7 @@ int main(int argc, char** argv) {
         coop.pNext = &di;
         di.pNext = &rob2;
         rob2.pNext = &bda;
+        bda.pNext = &plr;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &f16i8;
@@ -388,6 +395,9 @@ int main(int argc, char** argv) {
                "bufferDeviceAddress advertised");
         EXPECT(bda.bufferDeviceAddressCaptureReplay == VK_FALSE,
                "bufferDeviceAddress capture replay not claimed");
+        EXPECT(plr.primitiveTopologyListRestart == VK_TRUE &&
+                   plr.primitiveTopologyPatchListRestart == VK_FALSE,
+               "list restart feature advertised true with patch-list false");
     }
 
     // Vulkan 1.2/1.3 core shader-layout and invocation-control features.
@@ -740,6 +750,10 @@ int main(int argc, char** argv) {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR;
     rotate.shaderSubgroupRotate = VK_TRUE;
     rotate.shaderSubgroupRotateClustered = VK_TRUE;
+    VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT plr{};
+    plr.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT;
+    plr.primitiveTopologyListRestart = VK_TRUE;
     base.features.vertexPipelineStoresAndAtomics = VK_TRUE;
     base.pNext = &f16i8;
     f16i8.pNext = &s16;
@@ -758,6 +772,7 @@ int main(int argc, char** argv) {
     term.pNext = &zinit;
     zinit.pNext = &a64;
     a64.pNext = &rotate;
+    rotate.pNext = &plr;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;

@@ -2182,6 +2182,11 @@ struct VkDevice_T {
     // draw indices are accepted only when the extension and this feature were
     // both enabled at device creation.
     bool index_type_uint8 = false;
+    // VK_EXT_primitive_topology_list_restart feature.  Enables indexed
+    // primitive restart on point/line/triangle list and adjacency-list
+    // topologies; strip/fan restart is always part of the core subset.
+    // primitiveTopologyPatchListRestart is not advertised or accepted.
+    bool primitive_topology_list_restart = false;
     // VK_EXT_extended_dynamic_state / VK_EXT_extended_dynamic_state2 feature
     // state.  The core Vulkan 1.3 EDS1/EDS2 states are always available; the
     // EDS2 logic-op dynamic state requires its extension feature bit.

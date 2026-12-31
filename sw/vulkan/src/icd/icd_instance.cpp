@@ -845,6 +845,23 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->cooperativeMatrixRobustBufferAccess = VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT*>(
+                    s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT;
+                f->primitiveTopologyListRestart =
+                    find_device_extension(
+                        "VK_EXT_primitive_topology_list_restart") != nullptr
+                        ? VK_TRUE
+                        : VK_FALSE;
+                // Patch-list tessellation is outside the supported topology
+                // set; the pipeline topology whitelist also rejects it.
+                f->primitiveTopologyPatchListRestart = VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT: {
                 auto* f = reinterpret_cast<
                     VkPhysicalDeviceIndexTypeUint8FeaturesKHR*>(s);

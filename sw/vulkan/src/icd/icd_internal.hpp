@@ -2170,6 +2170,11 @@ bool supported_topology(VkPrimitiveTopology t);
 
 bool strip_topology(VkPrimitiveTopology t);
 
+// Point/line/triangle list and adjacency-list topologies whose indexed
+// primitive restart is enabled only by VK_EXT_primitive_topology_list_restart
+// (primitiveTopologyListRestart).
+bool list_restart_topology(VkPrimitiveTopology t);
+
 bool point_line_topology(VkPrimitiveTopology t);
 
 bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,

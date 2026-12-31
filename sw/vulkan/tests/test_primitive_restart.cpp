@@ -6,8 +6,12 @@
 //    point/line topologies, including range/bounds rejection;
 //  * primitiveRestartEnable=true reset segmentation for UINT8/UINT16/UINT32 on
 //    strips/fans/line strips (start/middle/end/consecutive resets), all-reset
-//    no-degenerate-primitive draws, and loud rejection on unsupported list
-//    topologies;
+//    no-degenerate-primitive draws, and loud rejection on list topologies
+//    while primitiveTopologyListRestart is disabled;
+//  * VK_EXT_primitive_topology_list_restart metadata/feature query, device
+//    creation/feature gating, point/line/triangle list and adjacency-list
+//    restart with the feature enabled, incomplete-segment truncation, indirect
+//    list restart, patch-list rejection and malformed list index cases;
 //  * firstIndex/vertexOffset/vertexBaseIndex and indexed-indirect paths with
 //    restart enabled and disabled;
 //  * alignment/range/overflow negatives and vertex-format feature queries;
@@ -239,6 +243,55 @@ VkResult create_device_with_uint8(VkDevice* out) {
                           "VK_KHR_index_type_uint8"};
     dci.enabledExtensionCount = 2;
     dci.ppEnabledExtensionNames = exts;
+    return vkCreateDevice(g_phys, &dci, nullptr, out);
+}
+
+struct ListDeviceOpts {
+    bool list_extension = true;
+    bool list_feature = true;
+    bool patch_list_feature = false;
+    bool uint8_feature = true;
+    bool nested_features2 = false;
+};
+
+VkResult create_device_with_list_restart(const ListDeviceOpts& o,
+                                         VkDevice* out) {
+    *out = VK_NULL_HANDLE;
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{};
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = 0;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+    VkPhysicalDeviceIndexTypeUint8FeaturesKHR u8{};
+    u8.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT;
+    u8.indexTypeUint8 = o.uint8_feature ? VK_TRUE : VK_FALSE;
+    VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT plr{};
+    plr.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT;
+    plr.primitiveTopologyListRestart =
+        o.list_feature ? VK_TRUE : VK_FALSE;
+    plr.primitiveTopologyPatchListRestart =
+        o.patch_list_feature ? VK_TRUE : VK_FALSE;
+    std::vector<const char*> exts = {"VK_EXT_index_type_uint8",
+                                     "VK_KHR_index_type_uint8"};
+    if (o.list_extension)
+        exts.push_back("VK_EXT_primitive_topology_list_restart");
+    VkDeviceCreateInfo dci{};
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+    dci.ppEnabledExtensionNames = exts.data();
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    if (o.nested_features2) {
+        f2.pNext = &plr;
+        dci.pNext = &f2;
+    } else {
+        u8.pNext = &plr;
+        dci.pNext = &u8;
+    }
     return vkCreateDevice(g_phys, &dci, nullptr, out);
 }
 
@@ -609,6 +662,20 @@ std::vector<uint8_t> index_bytes_of(const std::vector<T>& values) {
     return out;
 }
 
+std::vector<uint8_t> index_bytes_for(VkIndexType type,
+                                     const std::vector<uint64_t>& values) {
+    if (type == VK_INDEX_TYPE_UINT8_EXT) {
+        std::vector<uint8_t> v(values.begin(), values.end());
+        return index_bytes_of(v);
+    }
+    if (type == VK_INDEX_TYPE_UINT16) {
+        std::vector<uint16_t> v(values.begin(), values.end());
+        return index_bytes_of(v);
+    }
+    std::vector<uint32_t> v(values.begin(), values.end());
+    return index_bytes_of(v);
+}
+
 void fill_quad(std::vector<V4PC>* verts, float r, float g, float b) {
     verts->clear();
     *verts = {vertex(-1, -1, r, g, b), vertex(1, -1, r, g, b),
@@ -649,6 +716,30 @@ VkResult one_shot_submit(const DrawOpts& o, const std::vector<V4PC>& verts,
     opts.topology = topo;
     opts.restart = restart;
     VkResult r = run_draw(c, t, pipe, verts, index_bytes, opts);
+    vkDestroyPipeline(c.device, pipe, nullptr);
+    destroy_target(c, t);
+    c.destroy();
+    return r;
+}
+
+VkResult one_shot_list_submit(const DrawOpts& o,
+                              const std::vector<V4PC>& verts,
+                              const std::vector<uint8_t>& index_bytes,
+                              VkPrimitiveTopology topo, bool restart,
+                              const ListDeviceOpts& opts = ListDeviceOpts{}) {
+    VkDevice dev = VK_NULL_HANDLE;
+    if (create_device_with_list_restart(opts, &dev) != VK_SUCCESS || !dev)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    Ctx c;
+    c.attach(dev);
+    Target t;
+    make_target(c, &t);
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VK_CHECK(make_pipeline(c, t.rp, topo, restart, &pipe));
+    DrawOpts draw = o;
+    draw.topology = topo;
+    draw.restart = restart;
+    VkResult r = run_draw(c, t, pipe, verts, index_bytes, draw);
     vkDestroyPipeline(c.device, pipe, nullptr);
     destroy_target(c, t);
     c.destroy();
@@ -1378,6 +1469,386 @@ bool test_negative_matrix(Ctx& c, Target& t) {
     return ok;
 }
 
+bool test_extension_and_device_gating() {
+    // Extension metadata and feature query consistency.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(g_phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(g_phys, nullptr, &n,
+                                                  exts.data()));
+    bool found = false;
+    uint32_t spec_version = 0;
+    for (const VkExtensionProperties& e : exts) {
+        if (std::strcmp(e.extensionName,
+                        "VK_EXT_primitive_topology_list_restart") == 0) {
+            found = true;
+            spec_version = e.specVersion;
+        }
+    }
+    EXPECT(found && spec_version == 1,
+           "VK_EXT_primitive_topology_list_restart advertised at spec 1");
+
+    VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT plr{};
+    plr.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &plr;
+    vkGetPhysicalDeviceFeatures2(g_phys, &f2);
+    EXPECT(plr.primitiveTopologyListRestart == VK_TRUE,
+           "primitiveTopologyListRestart advertised true");
+    EXPECT(plr.primitiveTopologyPatchListRestart == VK_FALSE,
+           "primitiveTopologyPatchListRestart advertised false");
+
+    // Requesting the feature without enabling its extension fails loudly.
+    {
+        ListDeviceOpts o;
+        o.list_extension = false;
+        o.list_feature = true;
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT(create_device_with_list_restart(o, &d) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT && d == VK_NULL_HANDLE,
+               "primitiveTopologyListRestart requires the extension");
+        if (d) vkDestroyDevice(d, nullptr);
+    }
+    // Patch-list restart feature is outside the supported topology set.
+    {
+        ListDeviceOpts o;
+        o.list_extension = true;
+        o.list_feature = false;
+        o.patch_list_feature = true;
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT(create_device_with_list_restart(o, &d) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT && d == VK_NULL_HANDLE,
+               "primitiveTopologyPatchListRestart rejected at device create");
+        if (d) vkDestroyDevice(d, nullptr);
+    }
+    // Extension enabled but feature disabled: list restart stays rejected
+    // while core strip restart remains available.
+    {
+        ListDeviceOpts o;
+        o.list_extension = true;
+        o.list_feature = false;
+        VkDevice d = VK_NULL_HANDLE;
+        VK_CHECK(create_device_with_list_restart(o, &d));
+        Ctx c;
+        c.attach(d);
+        Target t;
+        make_target(c, &t);
+        const VkPrimitiveTopology list_topos[] = {
+            VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
+            VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+            VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY,
+            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY,
+        };
+        for (VkPrimitiveTopology topo : list_topos) {
+            VkPipeline p = VK_NULL_HANDLE;
+            EXPECT(make_pipeline(c, t.rp, topo, true, &p) != VK_SUCCESS &&
+                       p == VK_NULL_HANDLE,
+                   "list restart rejected while feature disabled");
+            if (p) vkDestroyPipeline(c.device, p, nullptr);
+        }
+        VkPipeline strip = VK_NULL_HANDLE;
+        EXPECT(make_pipeline(c, t.rp,
+                             VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, true,
+                             &strip) == VK_SUCCESS && strip != VK_NULL_HANDLE,
+               "strip restart accepted while list feature disabled");
+        if (strip) vkDestroyPipeline(c.device, strip, nullptr);
+        destroy_target(c, t);
+        c.destroy();
+    }
+    // Feature chain nested under VkPhysicalDeviceFeatures2 and direct pNext
+    // both enable list restart; patch-list topology creation still rejects.
+    {
+        ListDeviceOpts o;
+        o.list_extension = true;
+        o.list_feature = true;
+        o.uint8_feature = false;
+        o.nested_features2 = true;
+        VkDevice d = VK_NULL_HANDLE;
+        VK_CHECK(create_device_with_list_restart(o, &d));
+        Ctx c;
+        c.attach(d);
+        Target t;
+        make_target(c, &t);
+        VkPipeline p = VK_NULL_HANDLE;
+        EXPECT(make_pipeline(c, t.rp, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+                             true, &p) == VK_SUCCESS && p != VK_NULL_HANDLE,
+               "list restart accepted via Features2 pNext chain");
+        if (p) vkDestroyPipeline(c.device, p, nullptr);
+        p = VK_NULL_HANDLE;
+        EXPECT(make_pipeline(c, t.rp, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, true,
+                             &p) != VK_SUCCESS && p == VK_NULL_HANDLE,
+               "patch-list topology with restart rejected loudly");
+        p = VK_NULL_HANDLE;
+        EXPECT(make_pipeline(c, t.rp, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, false,
+                             &p) != VK_SUCCESS && p == VK_NULL_HANDLE,
+               "patch-list topology rejected loudly");
+        destroy_target(c, t);
+        c.destroy();
+    }
+    return true;
+}
+
+bool test_list_restart_positive(const std::string& outdir, bool rtl_subset) {
+    ListDeviceOpts dopts;
+    VkDevice dev = VK_NULL_HANDLE;
+    VK_CHECK(create_device_with_list_restart(dopts, &dev));
+    Ctx c;
+    c.attach(dev);
+    Target t;
+    make_target(c, &t);
+
+    // Triangle list restart across index formats: complete primitives in
+    // each segment render the red/green split; resets at start/middle/
+    // consecutive/end positions are never fetched.
+    const VkIndexType triangle_types[] = {VK_INDEX_TYPE_UINT8_EXT,
+                                          VK_INDEX_TYPE_UINT16,
+                                          VK_INDEX_TYPE_UINT32};
+    for (VkIndexType type : triangle_types) {
+        if (rtl_subset && type != VK_INDEX_TYPE_UINT16) continue;
+        const uint64_t reset =
+            type == VK_INDEX_TYPE_UINT8_EXT
+                ? 0xFFu
+                : (type == VK_INDEX_TYPE_UINT16 ? 0xFFFFu : 0xFFFFFFFFu);
+        std::vector<V4PC> verts;
+        fill_split_quads(&verts);
+        // Include an incomplete middle segment referencing vertex 8 (outside
+        // the staged 0..7 range) between the complete red/green segments: its
+        // two indices must be discarded without fetching a vertex or faulting.
+        std::vector<uint64_t> vals = {
+            reset, 0, 1, 2, 1, 3, 2, reset, 8, 8, reset, reset,
+            4,     5, 6, 5, 7, 6, reset};
+        std::vector<uint8_t> ib = index_bytes_for(type, vals);
+        VkPipeline pipe = VK_NULL_HANDLE;
+        VK_CHECK(make_pipeline(c, t.rp, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+                               true, &pipe));
+        DrawOpts o;
+        o.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        o.restart = true;
+        o.index_type = type;
+        std::vector<uint8_t> px;
+        VkResult r = run_draw(c, t, pipe, verts, ib, o, &px);
+        EXPECT(r == VK_SUCCESS && split_image_ok(px),
+               "triangle list restart splits list segments exactly");
+        if (rtl_subset) write_dump(outdir, "list_triangle_u16.bin", px);
+        vkDestroyPipeline(c.device, pipe, nullptr);
+    }
+
+    // Incomplete trailing list segment is discarded, and an all-reset list
+    // produces no primitives.
+    {
+        std::vector<V4PC> verts;
+        fill_split_quads(&verts);
+        std::vector<uint8_t> ib = index_bytes_for(
+            VK_INDEX_TYPE_UINT16, {0, 1, 2, 0xFFFF, 4, 5});
+        VkPipeline pipe = VK_NULL_HANDLE;
+        VK_CHECK(make_pipeline(c, t.rp, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+                               true, &pipe));
+        DrawOpts o;
+        o.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        o.restart = true;
+        o.index_type = VK_INDEX_TYPE_UINT16;
+        std::vector<uint8_t> px;
+        VkResult r = run_draw(c, t, pipe, verts, ib, o, &px);
+        Stats s = analyze(px);
+        EXPECT(r == VK_SUCCESS && s.red > 0 && s.green == 0 &&
+                   s.blue == 0 && s.other == 0,
+               "incomplete list segment after reset is discarded");
+        vkDestroyPipeline(c.device, pipe, nullptr);
+
+        std::vector<uint8_t> all_reset = index_bytes_for(
+            VK_INDEX_TYPE_UINT16, {0xFFFF, 0xFFFF, 0xFFFF});
+        pipe = VK_NULL_HANDLE;
+        VK_CHECK(make_pipeline(c, t.rp, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+                               true, &pipe));
+        r = run_draw(c, t, pipe, verts, all_reset, o, &px);
+        s = analyze(px);
+        EXPECT(r == VK_SUCCESS && s.zero == 64 && s.red == 0,
+               "all-reset list generates no primitives");
+        vkDestroyPipeline(c.device, pipe, nullptr);
+    }
+
+    // Line list restart: reset separates red and green horizontal segments.
+    {
+        std::vector<V4PC> verts = {
+            vertex(-0.875f, -0.375f, 1, 0, 0),
+            vertex(-0.125f, -0.375f, 1, 0, 0),
+            vertex(0.125f, 0.375f, 0, 1, 0),
+            vertex(0.875f, 0.375f, 0, 1, 0)};
+        std::vector<uint8_t> ib = index_bytes_for(
+            VK_INDEX_TYPE_UINT16, {0xFFFF, 0, 1, 0xFFFF, 0xFFFF, 2, 3,
+                                   0xFFFF});
+        VkPipeline pipe = VK_NULL_HANDLE;
+        VK_CHECK(make_pipeline(c, t.rp, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, true,
+                               &pipe));
+        DrawOpts o;
+        o.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+        o.restart = true;
+        o.index_type = VK_INDEX_TYPE_UINT16;
+        std::vector<uint8_t> px;
+        VkResult r = run_draw(c, t, pipe, verts, ib, o, &px);
+        Stats s = analyze(px);
+        EXPECT(r == VK_SUCCESS && s.red > 0 && s.green > 0 &&
+                   s.blue == 0 && s.other == 0,
+               "line list restart keeps segment colours unmixed");
+        if (rtl_subset) write_dump(outdir, "list_line_u16.bin", px);
+        vkDestroyPipeline(c.device, pipe, nullptr);
+    }
+
+    // Line list with adjacency restart: four-vertex [adj,v0,v1,adj]
+    // primitives split at resets; main slots 1,2 rasterize and adjacency
+    // slot colours never leak into the target.
+    {
+        std::vector<V4PC> verts = {
+            vertex(-0.875f, -0.375f, 0, 0, 1),
+            vertex(-0.875f, -0.375f, 1, 0, 0),
+            vertex(-0.125f, -0.375f, 1, 0, 0),
+            vertex(-0.125f, -0.375f, 0, 0, 1),
+            vertex(0.125f, 0.375f, 0, 0, 1),
+            vertex(0.125f, 0.375f, 0, 1, 0),
+            vertex(0.875f, 0.375f, 0, 1, 0),
+            vertex(0.875f, 0.375f, 0, 0, 1)};
+        std::vector<uint8_t> ib = index_bytes_for(
+            VK_INDEX_TYPE_UINT16,
+            {0xFFFF, 0, 1, 2, 3, 0xFFFF, 4, 5, 6, 7, 0xFFFF});
+        VkPipeline pipe = VK_NULL_HANDLE;
+        VK_CHECK(make_pipeline(
+            c, t.rp, VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY, true,
+            &pipe));
+        DrawOpts o;
+        o.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY;
+        o.restart = true;
+        o.index_type = VK_INDEX_TYPE_UINT16;
+        std::vector<uint8_t> px;
+        VkResult r = run_draw(c, t, pipe, verts, ib, o, &px);
+        Stats s = analyze(px);
+        EXPECT(r == VK_SUCCESS && s.red > 0 && s.green > 0 &&
+                   s.blue == 0 && s.other == 0,
+               "line-list adjacency restart rasterizes only main segments");
+        if (rtl_subset) write_dump(outdir, "list_line_adj_u16.bin", px);
+        vkDestroyPipeline(c.device, pipe, nullptr);
+    }
+
+    // Triangle list with adjacency restart: six-vertex windows split at
+    // resets; main slots 0,2,4 render the red/green split and the on-screen
+    // blue adjacency vertex never rasterizes.
+    {
+        std::vector<V4PC> verts;
+        fill_split_quads(&verts);
+        verts.push_back(vertex(0.0f, 0.0f, 0, 0, 1));
+        std::vector<uint8_t> ib = index_bytes_for(
+            VK_INDEX_TYPE_UINT16,
+            {0xFFFF, 0, 8, 1, 8, 2, 8, 1, 8, 3, 8, 2, 8, 0xFFFF,
+             4,      8, 5, 8, 6, 8, 5, 8, 7, 8, 6, 8, 0xFFFF});
+        VkPipeline pipe = VK_NULL_HANDLE;
+        VK_CHECK(make_pipeline(
+            c, t.rp, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY,
+            true, &pipe));
+        DrawOpts o;
+        o.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY;
+        o.restart = true;
+        o.index_type = VK_INDEX_TYPE_UINT16;
+        std::vector<uint8_t> px;
+        VkResult r = run_draw(c, t, pipe, verts, ib, o, &px);
+        Stats s = analyze(px);
+        EXPECT(r == VK_SUCCESS && split_image_ok(px) && s.red > 0 &&
+                   s.green > 0 && s.blue == 0 && s.other == 0,
+               "triangle-list adjacency restart rasterizes main triangles");
+        if (rtl_subset)
+            write_dump(outdir, "list_triangle_adj_u16.bin", px);
+        vkDestroyPipeline(c.device, pipe, nullptr);
+    }
+
+    // Point list restart: one red and one green pixel with reset markers
+    // between and around them.
+    {
+        std::vector<V4PC> verts = {
+            vertex(-0.375f, -0.375f, 1, 0, 0),
+            vertex(0.375f, 0.375f, 0, 1, 0)};
+        std::vector<uint8_t> ib = index_bytes_for(
+            VK_INDEX_TYPE_UINT16, {0xFFFF, 0, 0xFFFF, 0xFFFF, 1, 0xFFFF});
+        VkPipeline pipe = VK_NULL_HANDLE;
+        VK_CHECK(make_pipeline(c, t.rp, VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
+                               true, &pipe));
+        DrawOpts o;
+        o.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+        o.restart = true;
+        o.index_type = VK_INDEX_TYPE_UINT16;
+        std::vector<uint8_t> px;
+        VkResult r = run_draw(c, t, pipe, verts, ib, o, &px);
+        Stats s = analyze(px);
+        EXPECT(r == VK_SUCCESS && s.red == 1 && s.green == 1 &&
+                   s.blue == 0 && s.other == 0,
+               "point list restart renders only non-reset points");
+        if (rtl_subset) write_dump(outdir, "list_point_u16.bin", px);
+        vkDestroyPipeline(c.device, pipe, nullptr);
+    }
+
+    // Indexed-indirect list restart uses the same prepare_draw_inputs path.
+    if (!rtl_subset) {
+        std::vector<V4PC> verts;
+        fill_split_quads(&verts);
+        std::vector<uint8_t> ib = index_bytes_for(
+            VK_INDEX_TYPE_UINT16,
+            {0xFFFF, 0, 1, 2, 1, 3, 2, 0xFFFF, 0xFFFF,
+             4,      5, 6, 5, 7, 6, 0xFFFF});
+        VkPipeline pipe = VK_NULL_HANDLE;
+        VK_CHECK(make_pipeline(c, t.rp, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+                               true, &pipe));
+        DrawOpts o;
+        o.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        o.restart = true;
+        o.index_type = VK_INDEX_TYPE_UINT16;
+        o.indirect = true;
+        o.indirect_first_index = 0;
+        o.indirect_vertex_offset = 0;
+        std::vector<uint8_t> px;
+        VkResult r = run_draw(c, t, pipe, verts, ib, o, &px);
+        EXPECT(r == VK_SUCCESS && split_image_ok(px),
+               "indirect triangle-list restart splits segments exactly");
+        vkDestroyPipeline(c.device, pipe, nullptr);
+    }
+
+    destroy_target(c, t);
+    c.destroy();
+    return true;
+}
+
+bool test_list_restart_negative() {
+    // Out-of-range non-reset index inside a complete list segment rejects
+    // loudly even with restart enabled.
+    {
+        std::vector<V4PC> verts;
+        fill_quad(&verts, 1, 0, 0);
+        std::vector<uint8_t> ib = index_bytes_for(
+            VK_INDEX_TYPE_UINT16, {0, 1, 2, 0xFFFF, 999, 999, 999});
+        DrawOpts o;
+        o.index_type = VK_INDEX_TYPE_UINT16;
+        VkResult r = one_shot_list_submit(
+            o, verts, ib, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, true);
+        EXPECT(r != VK_SUCCESS,
+               "list restart out-of-range vertex index rejected");
+    }
+    // Draw index range extending past the bound list index buffer rejects.
+    {
+        std::vector<V4PC> verts;
+        fill_quad(&verts, 1, 0, 0);
+        std::vector<uint8_t> ib = index_bytes_for(
+            VK_INDEX_TYPE_UINT16, {0, 1, 2, 0xFFFF, 0, 1, 2});
+        DrawOpts o;
+        o.index_type = VK_INDEX_TYPE_UINT16;
+        o.index_count = 8;
+        VkResult r = one_shot_list_submit(
+            o, verts, ib, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, true);
+        EXPECT(r != VK_SUCCESS,
+               "list restart truncated index range rejected");
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1400,6 +1871,7 @@ int main() {
     const std::string outdir = out_env ? std::string(out_env) : std::string();
 
     bool ok = test_format_properties();
+    ok = test_extension_and_device_gating() && ok;
 
     VkDevice dev = VK_NULL_HANDLE;
     VK_CHECK(create_device_with_uint8(&dev));
@@ -1413,6 +1885,8 @@ int main() {
     ok = test_negative_matrix(c, t) && ok;
     destroy_target(c, t);
     c.destroy();
+    ok = test_list_restart_positive(outdir, rtl_subset) && ok;
+    ok = test_list_restart_negative() && ok;
     vkDestroyInstance(g_instance, nullptr);
     EXPECT(aurora_icd_live_objects() == 0,
            "all ICD objects released (no leaks)");

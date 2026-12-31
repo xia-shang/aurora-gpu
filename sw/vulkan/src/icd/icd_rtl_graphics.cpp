@@ -1145,9 +1145,10 @@ ProvokingSlotPair topology_provoking_slots(VkPrimitiveTopology topology,
 
 
 // Expands the draw's index list into post-restart primitive topology
-// positions. A reset value ends the current strip/fan; only windows fully
-// inside one segment generate a primitive. The strip winding parity and the
-// fan origin are segment-local.
+// positions. A reset value ends the current segment; only windows or complete
+// list primitives fully inside one segment generate a primitive. Strip/fan
+// winding parity and fan origin are segment-local; list topologies have no
+// parity state and simply discard an incomplete trailing primitive segment.
 void restart_primitive_slots(VkPrimitiveTopology topology,
                              const std::vector<uint32_t>& indices,
                              uint32_t reset, std::vector<uint32_t>* slots,
@@ -1175,7 +1176,45 @@ void restart_primitive_slots(VkPrimitiveTopology topology,
         if (i != indices.size() && indices[i] != reset) continue;
         const size_t len = i - begin;
         const uint32_t b = static_cast<uint32_t>(begin);
-        if (topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP) {
+        if (list_restart_topology(topology)) {
+            const uint32_t n = topology_fetch_count(topology);
+            const uint32_t nprim =
+                len >= n ? static_cast<uint32_t>(len / n) : 0u;
+            for (uint32_t j = 0; j < nprim; ++j) {
+                const uint32_t base = b + j * n;
+                uint32_t pos[3];
+                switch (topology) {
+                    case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+                        pos[0] = base;
+                        pos[1] = base;
+                        pos[2] = base;
+                        break;
+                    case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+                        pos[0] = base;
+                        pos[1] = base + 1u;
+                        pos[2] = base + 1u;
+                        break;
+                    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
+                        pos[0] = base;
+                        pos[1] = base + 1u;
+                        pos[2] = base + 2u;
+                        break;
+                    case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
+                        pos[0] = base + 1u;
+                        pos[1] = base + 2u;
+                        pos[2] = base + 2u;
+                        break;
+                    default:  // VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY
+                        pos[0] = base;
+                        pos[1] = base + 2u;
+                        pos[2] = base + 4u;
+                        break;
+                }
+                uint32_t f[6];
+                for (uint32_t k = 0; k < n; ++k) f[k] = base + k;
+                emit(pos[0], pos[1], pos[2], f, j);
+            }
+        } else if (topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP) {
             for (uint32_t j = 0; j + 1 < len; ++j) {
                 const uint32_t f[2] = {b + j, b + j + 1u};
                 emit(b + j, b + j + 1u, b + j + 1u, f, j);
@@ -1230,13 +1269,17 @@ VkResult prepare_draw_inputs(VkDevice_T* device, const Cmd& cmd,
                              std::string* error) {
     *out = DrawInputs{};
     const VkPrimitiveTopology topology = p->graphics.topology;
-    const bool restart =
-        p->graphics.primitive_restart &&
-        (topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
-         topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ||
-         topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
-         topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY ||
-         topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY);
+    const bool restart_topology =
+        strip_topology(topology) ||
+        (list_restart_topology(topology) && device &&
+         device->primitive_topology_list_restart);
+    if (p->graphics.primitive_restart && !restart_topology) {
+        *error = "vkCmdDraw: primitive restart requires a strip topology or "
+                 "the primitiveTopologyListRestart feature from "
+                 "VK_EXT_primitive_topology_list_restart on list topologies";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    const bool restart = p->graphics.primitive_restart && restart_topology;
     out->fetch_stride = topology_fetch_count(topology);
     if (!cmd.indexed) {
         out->fetch_first = cmd.first_vertex;

@@ -566,7 +566,8 @@ void test_default_api13() {
              "VK_KHR_shader_non_semantic_info", "VK_KHR_driver_properties",
              "VK_KHR_shader_atomic_int64", "VK_KHR_spirv_1_4",
              "VK_EXT_pipeline_protected_access",
-             "VK_KHR_shader_subgroup_rotate"})
+             "VK_KHR_shader_subgroup_rotate",
+             "VK_EXT_primitive_topology_list_restart"})
         EXPECT(has_ext(dexts, name), name);
     uint32_t rotate_ver = 0;
     EXPECT(has_ext(dexts, "VK_KHR_shader_subgroup_rotate", &rotate_ver) &&
@@ -578,13 +579,20 @@ void test_default_api13() {
         VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR rot{};
         rot.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR;
+        VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT plr{};
+        plr.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &rot;
+        rot.pNext = &plr;
         vkGetPhysicalDeviceFeatures2(phys, &f2);
         EXPECT(rot.shaderSubgroupRotate == VK_TRUE &&
                    rot.shaderSubgroupRotateClustered == VK_TRUE,
                "subgroup rotate feature struct reports both bits true");
+        EXPECT(plr.primitiveTopologyListRestart == VK_TRUE &&
+                   plr.primitiveTopologyPatchListRestart == VK_FALSE,
+               "list restart feature reports list true and patch-list false");
     }
 
     // Proc-addr global table cases for a non-NULL instance.
@@ -765,6 +773,60 @@ void test_default_api13() {
                 nullptr, &dchain));
             if (dchain) vkDestroyDevice(dchain, nullptr);
             vkDestroyInstance(i10, nullptr);
+        }
+    }
+    // VK_EXT_primitive_topology_list_restart dependency: a 1.0 instance
+    // without get_physical_device_properties2 rejects the extension, while
+    // enabling properties2 permits device creation with the list feature.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10,
+                              {"VK_EXT_primitive_topology_list_restart"},
+                              nullptr, &dmiss),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 list-restart extension requires properties2 or "
+                          "Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10p));
+        if (i10p) {
+            VkPhysicalDevice p10 = get_single_phys(i10p);
+            VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT plr{};
+            plr.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT;
+            plr.primitiveTopologyListRestart = VK_TRUE;
+            VkDevice d = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_EXT_primitive_topology_list_restart"}, &plr, &d));
+            if (d) vkDestroyDevice(d, nullptr);
+            VkDevice dnoext = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(p10, {}, &plr, &dnoext),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "list feature requires its extension");
+            if (dnoext) vkDestroyDevice(dnoext, nullptr);
+            VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT patch{};
+            patch.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT;
+            patch.primitiveTopologyListRestart = VK_TRUE;
+            patch.primitiveTopologyPatchListRestart = VK_TRUE;
+            VkDevice dpatch = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10,
+                              {"VK_EXT_primitive_topology_list_restart"},
+                              &patch, &dpatch),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "primitiveTopologyPatchListRestart rejected");
+            if (dpatch) vkDestroyDevice(dpatch, nullptr);
+            vkDestroyInstance(i10p, nullptr);
         }
     }
 

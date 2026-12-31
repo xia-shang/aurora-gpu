@@ -45,9 +45,11 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   val indexFirst = Input(UInt(32.W))
   val vertexOffset = Input(SInt(32.W))
   val vertexBaseIndex = Input(UInt(32.W))
-  // G6.1c primitive restart for triangle strips/fans. The reset value comes
-  // from the index format (0xFFFF for UINT16, 0xFFFFFFFF for UINT32); a
-  // reset index ends the current strip/fan segment and is not a vertex.
+  // G6.1c primitive restart for indexed strips/fans and (when
+  // VK_EXT_primitive_topology_list_restart is enabled by the pipeline/device)
+  // list topologies. The reset value comes from the index format (0xFF for
+  // UINT8, 0xFFFF for UINT16, 0xFFFFFFFF for UINT32); a reset index ends the
+  // current segment and is not a vertex.
   val restartEnable = Input(Bool())
   // G6.10 instancing: the assembler iterates [0, instanceCount) internally and
   // fetches each instance's vertex-shader records at
@@ -132,10 +134,10 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   *  - fetches up to three vertex indices (directly or through an optional
   *    UINT8/UINT16/UINT32 index buffer) and the corresponding vertex-shader
   *    records,
-  *  - for indexed strips/fans with `restartEnable`, treats the index type's
-  *    reset value (0xFF/0xFFFF/0xFFFFFFFF) as a segment boundary, restarting the
-  *    strip winding parity and the fan origin, and never fetches it as a
-  *    vertex,
+  *  - for indexed draws with `restartEnable`, treats the index type's reset
+  *    value (0xFF/0xFFFF/0xFFFFFFFF) as a segment boundary, restarting the
+  *    strip winding parity and the fan origin and discarding incomplete list
+  *    primitives, and never fetches it as a vertex,
   *  - converts the IEEE-754 clip-space `x,y,z,w` to signed Q32.32,
   *  - clips the triangle against the Vulkan depth range (`0 <= z <= w`) and
   *    an axis-aligned guard band (`|x|,|y| <= guard*w`), interpolating new
@@ -241,7 +243,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     val ps = UInt(32.W)
   }
 
-  private val stEnc = Enum(50)
+  private val stEnc = Enum(52)
   val sIdle = stEnc(0)
   val sPosReq = stEnc(1)
   val sPosWait = stEnc(2)
@@ -292,6 +294,8 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val sVpTableWait = stEnc(47)
   val sWrVP = stEnc(48)
   val sWrVPWait = stEnc(49)
+  val sScanReq = stEnc(50)
+  val sScanWait = stEnc(51)
 
   val state = RegInit(sIdle)
   val busy = RegInit(false.B)
@@ -371,12 +375,20 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   // the fetched index through vertexOffset/vertexBaseIndex.
   val fetchStage = RegInit(0.U(32.W))
   // Restart-aware topology cursor. `slotBase` is the index slot (relative to
-  // `indexFirst`) where the current strip/fan segment starts; `segPrim` is the
-  // number of primitives already processed in that segment. Both reset on a
-  // restart index so strip winding parity and the fan origin restart with the
-  // new segment. Without restart slotBase stays 0 and segPrim tracks `tri`.
+  // `indexFirst`) where the current segment starts; `segPrim` is the number of
+  // primitives already processed in that segment. Both reset/advance on a
+  // restart index so strip winding parity, fan origin and list primitive
+  // alignment restart with the new segment. Without restart slotBase stays 0
+  // and segPrim tracks `tri`.
   val slotBase = RegInit(0.U(32.W))
   val segPrim = RegInit(0.U(32.W))
+  // Indexed list restart pre-scan: read all nFetch indices of one list
+  // primitive before fetching any vertex record so an incomplete/discarded
+  // segment after a reset never fetches a vertex (or faults on a staged
+  // range that covers only complete primitives). scanDone marks that the
+  // current primitive's scan passed and vertex fetching may proceed.
+  val scanIdx = RegInit(0.U(3.W))
+  val scanDone = RegInit(false.B)
   // Full fetched primitive window. Non-adjacency topologies use slots 0..2;
   // adjacency lines fetch 4 slots and adjacency triangles fetch 6 slots so
   // every fetched index is validated and staged, even though only the main
@@ -445,26 +457,28 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val isLine = topology === 4.U || topology === 5.U ||
     topology === 6.U || topology === 7.U
   val isTri = !isPoint && !isLine
+  val listTopology = topology === 0.U || topology === 3.U ||
+    topology === 4.U || topology === 6.U || topology === 8.U
   val nVerts: UInt = Mux(isPoint, 1.U, Mux(isLine, 2.U, 3.U))
   // Number of raw index/window slots fetched per input primitive. Adjacency
   // lists/strips carry 4 (line) or 6 (triangle) vertices per primitive.
   val nFetch: UInt = Mux(isPoint, 1.U,
     Mux(isLine, Mux(topology === 6.U || topology === 7.U, 4.U, 2.U),
       Mux(topology === 8.U || topology === 9.U, 6.U, 3.U)))
-  // Primitive restart is defined for strip topologies: triangle strip/fan,
-  // line strip and both adjacency strips. Lists (including adjacency lists)
-  // must leave it disabled.
-  val restartable = topology === 1.U || topology === 2.U ||
-    topology === 5.U || topology === 7.U || topology === 9.U
+  // Primitive restart is supported for every topology in the 0..9 supported
+  // set: strips/fans always, and point/line/triangle list plus adjacency-list
+  // topologies when the host enables restart only with the
+  // primitiveTopologyListRestart feature. Topology > 9 (patch list) is
+  // rejected by badConfig below.
+  val restartable = topology <= 9.U
 
   val badConfig = (io.inStride === 0.U) || (io.inStride(3, 0) =/= 0.U) ||
     // More than one instance needs a non-zero per-instance record stride.
     (io.instanceCount > 1.U && io.instanceStride === 0.U) ||
     (io.topology > 9.U) ||
-    // Primitive restart is defined only for strip topologies (triangle
-    // strip/fan, line strip, adjacency strips).
-    (io.restartEnable && !(io.topology === 1.U || io.topology === 2.U ||
-      io.topology === 5.U || io.topology === 7.U || io.topology === 9.U)) ||
+    // Primitive restart shares the per-pipeline restartEnable input; list
+    // reachability is gated by the host on the
+    // primitiveTopologyListRestart feature before programming the job.
     // Indexed format 3 is reserved/invalid. UINT16 needs 2-byte alignment,
     // UINT32 needs 4-byte alignment, and UINT8 has no alignment constraint.
     (io.indexed && (io.indexFormat === 3.U ||
@@ -712,15 +726,24 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   // instance and its topology position; instance 0 keeps the old value.
   def primId: UInt = ((instIdx * inTris) + tri)(31, 0)
 
-  // Topology position for the vertex currently being fetched. Triangle strips
-  // swap the first two vertices of every odd triangle so the winding matches
-  // the first one; fans always start at the segment's first vertex. The
-  // segment cursor (slotBase/segPrim) restarts at every primitive-restart
-  // index, so both the strip parity and the fan origin are segment-local.
+  // Topology position for the vertex currently being fetched. List
+  // topologies advance by a fixed primitive width inside a restart segment
+  // (slotBase + segPrim*n + vfetch); without restart slotBase=0 and
+  // segPrim=tri, so the legacy tri-based arithmetic is unchanged. Triangle
+  // strips swap the first two vertices of every odd triangle so the winding
+  // matches the first one; fans always start at the segment's first vertex.
+  // The segment cursor (slotBase/segPrim) restarts at every primitive-restart
+  // index, so list alignment, strip parity and fan origin are segment-local.
+  // List pre-scan steps through scanIdx; normal vertex fetch uses vfetch.
+  val fetchStep = Wire(UInt(3.W))
+  fetchStep := vfetch
+  when(state === sScanReq || state === sScanWait) {
+    fetchStep := scanIdx
+  }
   val primPos = Wire(UInt(32.W))
   primPos := 0.U
   switch(topology) {
-    is(0.U) { primPos := (tri << 1) + tri + vfetch }
+    is(0.U) { primPos := slotBase + (segPrim * 3.U) + fetchStep }
     is(1.U) {
       val base = slotBase + segPrim
       primPos := Mux(vfetch === 0.U,
@@ -732,20 +755,20 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       primPos := Mux(vfetch === 0.U, slotBase, slotBase + segPrim + vfetch)
     }
     // Point list: one vertex per output primitive.
-    is(3.U) { primPos := tri }
+    is(3.U) { primPos := slotBase + segPrim + fetchStep }
     // Line list: two vertices per primitive.
-    is(4.U) { primPos := (tri << 1) + vfetch }
+    is(4.U) { primPos := slotBase + (segPrim << 1) + fetchStep }
     // Line strip: the segment starts at the segment cursor and shares its
     // second vertex with the next segment. Restart resets the cursor.
     is(5.U) { primPos := slotBase + segPrim + vfetch }
     // Adjacency line lists: four vertices [adj, v0, v1, adj] per primitive.
-    is(6.U) { primPos := (tri << 2) + vfetch }
+    is(6.U) { primPos := slotBase + (segPrim << 2) + fetchStep }
     // Adjacency line strips: window [j, j+1, j+2, j+3] at segment cursor j;
     // only slots 1,2 are rasterized.
     is(7.U) { primPos := slotBase + segPrim + vfetch }
     // Adjacency triangle lists: six vertices [v0, a, v1, a, v2, a]; the main
     // triangle is slots 0,2,4.
-    is(8.U) { primPos := (tri * 6.U) + vfetch }
+    is(8.U) { primPos := slotBase + (segPrim * 6.U) + fetchStep }
     // Adjacency triangle strips: window of six indices starting at 2*segPrim
     // in the current segment; main triangle is (0,2,4) on even primitives and
     // (0,4,2) on odd primitives (Vulkan's winding-preserving p0,p2,p4 order).
@@ -927,6 +950,8 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         fetchStage := 0.U
         slotBase := 0.U
         segPrim := 0.U
+        scanIdx := 0.U
+        scanDone := false.B
         tvIdx := 0.U
         fault := 0.U
         done := false.B
@@ -948,10 +973,57 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
 
     is(sVertStart) {
       when(indexed) {
-        state := sIdxReq
+        when(vfetch === 0.U && restartEnable && listTopology &&
+          !scanDone) {
+          scanIdx := 0.U
+          state := sScanReq
+        }.otherwise {
+          state := sIdxReq
+        }
       }.otherwise {
         fetchStage := primPos
         state := sPosReq
+      }
+    }
+
+    // Read nFetch index values of one list primitive before fetching any
+    // vertex record. A reset discards the partial primitive (no vertex fetch)
+    // and restarts scanning at the following index; all-clear completes the
+    // pre-scan and hands off to the normal vertex fetch loop (which re-reads
+    // the same indices, now knowing no reset is present in the window).
+    is(sScanReq) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := idxLineAddr
+      when(io.mem.req.ready) { state := sScanWait }
+    }
+
+    is(sScanWait) {
+      when(io.mem.resp.valid) {
+        val line = io.mem.resp.bits.data
+        val idxBitOff = idxOff << 3
+        val raw = MuxLookup(indexFormat, 0.U(32.W))(Seq(
+          0.U(2.W) -> (line >> idxBitOff)(15, 0).pad(32),
+          1.U(2.W) -> extractWord(line, idxOff),
+          2.U(2.W) -> (line >> idxBitOff)(7, 0).pad(32)))
+        val resetValue = MuxLookup(indexFormat, 0.U(32.W))(Seq(
+          0.U(2.W) -> "hffff".U(32.W),
+          1.U(2.W) -> "hffffffff".U(32.W),
+          2.U(2.W) -> "hff".U(32.W)))
+        when(raw === resetValue) {
+          slotBase := primPos + 1.U
+          segPrim := 0.U
+          scanIdx := 0.U
+          vfetch := 0.U
+          scanDone := false.B
+          state := sVertStart
+        }.elsewhen(scanIdx + 1.U === nFetch) {
+          scanDone := true.B
+          vfetch := 0.U
+          state := sVertStart
+        }.otherwise {
+          scanIdx := scanIdx + 1.U
+          state := sScanReq
+        }
       }
     }
 
@@ -969,11 +1041,13 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
           0.U(2.W) -> (line >> idxBitOff)(15, 0).pad(32),
           1.U(2.W) -> extractWord(line, idxOff),
           2.U(2.W) -> (line >> idxBitOff)(7, 0).pad(32)))
-        // Primitive restart is defined only for strip/fan topologies
-        // (including adjacency strips). The reset value depends on the index
-        // type and is never a vertex index: it ends the current segment and
-        // the assembler retries the same output primitive from the index
-        // after the reset (so adjacency windows never cross a reset).
+        // Primitive restart is supported for all supported list/strip/fan
+        // topologies (host gates list topologies on the
+        // primitiveTopologyListRestart feature). The reset value depends on
+        // the index type and is never a vertex index: it ends the current
+        // segment and the assembler retries the same output primitive from
+        // the index after the reset (so adjacency windows and list primitive
+        // alignments never cross a reset).
         val resetValue = MuxLookup(indexFormat, 0.U(32.W))(Seq(
           0.U(2.W) -> "hffff".U(32.W),
           1.U(2.W) -> "hffffffff".U(32.W),
@@ -985,6 +1059,8 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
           slotBase := primPos + 1.U
           segPrim := 0.U
           vfetch := 0.U
+          scanIdx := 0.U
+          scanDone := false.B
           state := sVertStart
         }.elsewhen(staged < 0.S || staged >= vertexCount.pad(64).asSInt) {
           fault := MaxFaultIndex.U
@@ -1662,6 +1738,8 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
           vfetch := 0.U
           slotBase := 0.U
           segPrim := 0.U
+          scanIdx := 0.U
+          scanDone := false.B
           state := sVertStart
         }.otherwise {
           instIdx := 0.U
@@ -1672,6 +1750,8 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         tri := tri + 1.U
         segPrim := segPrim + 1.U
         vfetch := 0.U
+        scanIdx := 0.U
+        scanDone := false.B
         state := sVertStart
       }
     }

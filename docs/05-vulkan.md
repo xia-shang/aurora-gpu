@@ -1464,7 +1464,9 @@ point/line or S8 stencil-only); stencil face masks must be
 and masks/reference are 8-bit-effective; dynamic topology accepts only the ten
 list/strip/fan/point/line/adjacency topologies (patch list stays loudly
 rejected as the geometry/tessellation boundary) and primitive restart requires
-a strip topology at draw time; dynamic vertex stride is supplied via
+a strip topology unless `VK_EXT_primitive_topology_list_restart`'s
+`primitiveTopologyListRestart` feature is enabled for list/adjacency-list
+topologies (patch-list restart stays rejected); dynamic vertex stride is supplied via
 `vkCmdBindVertexBuffers2::pStrides` in `1..2048` and must cover every
 attribute on the binding (`pSizes`/robust vertex fetch stays loudly rejected).
 Invalid setter calls are ignored without corrupting prior state; a state
@@ -1576,6 +1578,22 @@ preservation requests and invalid enums/duplicate structs reject loudly.
 tessellation stages stay absent and adjacency remains fetch/validation-only.
 The path propagates through host rasterizer and RTL PrimitiveAssembler/Rasterizer
 without new MMIO/ports and preserves the default LAST_VERTEX behavior and ABI.
+
+**Primitive topology list restart.** `VK_EXT_primitive_topology_list_restart`
+(spec version 1) is implemented on host RefBackend and default RTL SimBackend:
+feature query reports `primitiveTopologyListRestart=TRUE` and
+`primitiveTopologyPatchListRestart=FALSE`; `vkCreateDevice` accepts the
+feature through direct pNext and `VkPhysicalDeviceFeatures2` chains only when
+the extension is enabled, and loudly rejects `primitiveTopologyPatchListRestart`
+and invalid feature requests. With the feature enabled, indexed `POINT_LIST`,
+`LINE_LIST`, `TRIANGLE_LIST`, `LINE_LIST_WITH_ADJACENCY` and
+`TRIANGLE_LIST_WITH_ADJACENCY` draws split at the format reset index
+(0xFF/0xFFFF/0xFFFFFFFF), discard incomplete list primitives per segment and
+never fetch the reset index; feature-off behavior, strip/fan restart,
+default RTL contracts and the A-block ABI are unchanged (the feature rides the
+existing per-draw `restartEnable` config with no new MMIO port). Patch-list
+topology remains unsupported and rejects loudly; the 1.0 dependency is
+`VK_KHR_get_physical_device_properties2` or Vulkan 1.1.
 
 **Multi-draw.** `VK_EXT_multi_draw` is advertised and accepted at device
 creation, with `VkPhysicalDeviceMultiDrawFeaturesEXT::multiDraw = VK_TRUE`
@@ -1782,7 +1800,7 @@ creation instead of falling back to host interpolation.
 Triangle-list/strip/fan and point/line assembly, near/far + guard-band
 clipping, culling, the perspective divide and the viewport transform execute in
 `PrimitiveAssembler.scala`. **G6.11** adds `VK_PRIMITIVE_TOPOLOGY_POINT_LIST`,
-`LINE_LIST` and `LINE_STRIP` (plus indexed line-strip restart): the assembler
+`LINE_LIST` and `LINE_STRIP` (plus indexed list/line-strip restart): the assembler
 emits one/two-vertex records in the triangle ABI, clips points by depth only and
 lines against the six planes, and bakes the provoking-vertex payload (second
 line vertex under Vulkan's default LAST_VERTEX convention). The rasterizer
@@ -1803,9 +1821,12 @@ remain loud rejections. **G6.1 adjacency** accepts
 geometry shader stage: the assembler fetches/validates the full 4/6-vertex
 adjacency window (including out-of-range faults and host staging) but clips,
 culls and rasterizes only the Vulkan main line/triangle with segment-local
-restart and provoking rules. Culling, MSAA points/lines/line adjacency,
-list-topology restart, stipple, wide lines with MSAA and geometry/tessellation
-stages are rejected loudly. The `demo_triangle_rtl` and `demo_cube_rtl`
+restart and provoking rules. Indexed list restart (point/line/triangle lists
+and adjacency lists) is enabled when the pipeline/device has
+`VK_EXT_primitive_topology_list_restart`'s `primitiveTopologyListRestart`
+feature; patch-list topology/restart remains outside the subset. Culling, MSAA
+points/lines/line adjacency, patch-list restart, stipple, wide lines with MSAA
+and geometry/tessellation stages are rejected loudly. The `demo_triangle_rtl` and `demo_cube_rtl`
 CTests run each demo through the loader at 64×64 with both backends and compare
 the images pixel for pixel; `primitives_rtl` does the same for points and lines,
 and `wide_lines_rtl` covers widths 1/2/3.5/8, strip/restart/adjacency and

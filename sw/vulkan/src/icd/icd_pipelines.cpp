@@ -1887,9 +1887,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
-        // Primitive restart is bounded to strip topologies (including
-        // adjacency strips), matching Vulkan's requirement that list
-        // topologies leave it disabled.
+        // Primitive restart is always available on strip/fan topologies.
+        // List topologies (including adjacency lists) additionally require
+        // the VK_EXT_primitive_topology_list_restart
+        // primitiveTopologyListRestart feature enabled at device creation;
+        // patch list stays outside the supported topology whitelist above.
         const bool strip_topology =
             ias.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
             ias.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ||
@@ -1898,11 +1900,24 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY ||
             ias.topology ==
                 VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
+        const bool list_restart_ok =
+            list_restart_topology(ias.topology) && d &&
+            d->primitive_topology_list_restart;
         if (!dyn_topology && !dyn_primitive_restart &&
-            ias.primitiveRestartEnable != VK_FALSE && !strip_topology) {
-            ICD_ERROR("vkCreateGraphicsPipelines: primitive restart requires "
-                      "a strip topology (topology %d)",
-                      static_cast<int>(ias.topology));
+            ias.primitiveRestartEnable != VK_FALSE && !strip_topology &&
+            !list_restart_ok) {
+            if (list_restart_topology(ias.topology)) {
+                ICD_ERROR("vkCreateGraphicsPipelines: primitive restart on "
+                          "list topology %d requires the "
+                          "primitiveTopologyListRestart feature from "
+                          "VK_EXT_primitive_topology_list_restart",
+                          static_cast<int>(ias.topology));
+            } else {
+                ICD_ERROR("vkCreateGraphicsPipelines: primitive restart "
+                          "requires a strip topology or a supported list "
+                          "topology (topology %d)",
+                          static_cast<int>(ias.topology));
+            }
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }

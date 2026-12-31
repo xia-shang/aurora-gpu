@@ -1387,10 +1387,19 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
     const bool strip_topology = job.topology == 1 || job.topology == 2 ||
                                 job.topology == 5 || job.topology == 7 ||
                                 job.topology == 9;
-    if (job.primitive_restart && !strip_topology) {
+    // List restart (topologies 0/3/4/6/8) is enabled only by the ICD when
+    // VK_EXT_primitive_topology_list_restart's
+    // primitiveTopologyListRestart feature is enabled at device creation;
+    // the assembler itself has no extra configuration bit beyond the
+    // existing per-draw `<restart>` flag.
+    const bool list_restart_topology =
+        job.topology == 0 || job.topology == 3 || job.topology == 4 ||
+        job.topology == 6 || job.topology == 8;
+    if (job.primitive_restart &&
+        !strip_topology && !list_restart_topology) {
         return failure(FaultCode::IllegalInstruction,
-                       "primitive restart is defined for strip topologies, "
-                       "not lists");
+                       "primitive restart is defined for supported list, "
+                       "strip and fan topologies only");
     }
     if (job.prim_kind > 2) {
         return failure(FaultCode::IllegalInstruction,

@@ -4,8 +4,9 @@
 Runs ``test_primitive_restart`` in its compact RTL-subset mode on the host
 RefBackend and on the RTL SimBackend. The subset covers UINT8/UINT16 reset
 values used as ordinary indices with restart disabled, UINT32 restart-enabled
-segment boundaries, and indexed-indirect restart-disabled/restart-enabled
-draws.  Every positive colour target must be byte-identical between the two
+segment boundaries, indexed-indirect restart-disabled/restart-enabled draws,
+and VK_EXT_primitive_topology_list_restart triangle/line/point list and
+adjacency-list restart draws.  Every positive colour target must be byte-identical between the two
 backends and the RTL run must really execute the draw/raster/shade/ROP path.
 The same process also runs the loud negative matrix on both backends.
 
@@ -26,6 +27,13 @@ CASES = (
     "enabled_strip_u32.bin",
     "indirect_disabled_u8.bin",
     "indirect_enabled_u16.bin",
+    # VK_EXT_primitive_topology_list_restart: list and adjacency-list
+    # restarts on the RTL PrimitiveAssembler.
+    "list_triangle_u16.bin",
+    "list_line_u16.bin",
+    "list_line_adj_u16.bin",
+    "list_triangle_adj_u16.bin",
+    "list_point_u16.bin",
 )
 
 

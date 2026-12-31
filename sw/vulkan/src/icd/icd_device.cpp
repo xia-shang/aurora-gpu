@@ -219,6 +219,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool inherited_queries_requested = false;
     bool occlusion_query_precise_requested = false;
     bool index_type_uint8_requested = false;
+    bool primitive_topology_list_restart_requested = false;
     bool extended_dynamic_state_requested = false;
     bool extended_dynamic_state2_requested = false;
     bool extended_dynamic_state2_logic_op_requested = false;
@@ -369,6 +370,37 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                   extension ? extension : "(none)");
         return false;
     };
+    auto capture_primitive_topology_list_restart =
+        [&](const VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT* f)
+        -> VkResult {
+        if ((f->primitiveTopologyListRestart != VK_FALSE &&
+             f->primitiveTopologyListRestart != VK_TRUE) ||
+            (f->primitiveTopologyPatchListRestart != VK_FALSE &&
+             f->primitiveTopologyPatchListRestart != VK_TRUE)) {
+            ICD_ERROR("vkCreateDevice: primitiveTopologyListRestart and "
+                      "primitiveTopologyPatchListRestart must be boolean "
+                      "values");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->primitiveTopologyPatchListRestart != VK_FALSE) {
+            ICD_ERROR("vkCreateDevice: primitiveTopologyPatchListRestart is "
+                      "not supported (patch-list tessellation is outside the "
+                      "Aurora graphics subset)");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->primitiveTopologyListRestart != VK_FALSE) {
+            if (enabled_ext_names.count(
+                    "VK_EXT_primitive_topology_list_restart") == 0) {
+                ICD_ERROR("vkCreateDevice: primitiveTopologyListRestart "
+                          "requires the "
+                          "VK_EXT_primitive_topology_list_restart extension "
+                          "to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            primitive_topology_list_restart_requested = true;
+        }
+        return VK_SUCCESS;
+    };
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
          s; s = s->pNext) {
@@ -417,6 +449,18 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     ICD_ERROR("vkCreateDevice: requested optional core "
                               "features are not supported");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                for (const VkBaseInStructure* inner =
+                         reinterpret_cast<const VkBaseInStructure*>(
+                             f2->pNext);
+                     inner; inner = inner->pNext) {
+                    if (inner->sType ==
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT) {
+                        VkResult rr = capture_primitive_topology_list_restart(
+                            reinterpret_cast<const VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    }
                 }
                 break;
             }
@@ -1293,6 +1337,14 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     robust_image_access_requested = true;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT*>(
+                    s);
+                VkResult rr = capture_primitive_topology_list_restart(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceIndexTypeUint8FeaturesKHR*>(s);
@@ -1751,6 +1803,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->inherited_queries = inherited_queries_requested;
     dev->occlusion_query_precise = occlusion_query_precise_requested;
     dev->index_type_uint8 = index_type_uint8_requested;
+    dev->primitive_topology_list_restart =
+        primitive_topology_list_restart_requested;
     dev->extended_dynamic_state = extended_dynamic_state_requested;
     dev->extended_dynamic_state2 = extended_dynamic_state2_requested;
     dev->extended_dynamic_state2_logic_op =

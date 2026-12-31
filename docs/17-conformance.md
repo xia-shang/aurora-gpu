@@ -128,6 +128,14 @@ work as the advertised path. Candidate families:
 - `dEQP-VK.fragment_operations.*` — early-Z, depth bounds, stencil ops and
   blending;
 - `dEQP-VK.pipeline.*.graphics.*` — graphics pipeline creation/binding;
+- `dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.*` — bounded
+  `VK_EXT_primitive_topology_list_restart` index-restart subset for
+  point/line/triangle lists and line/triangle list-with-adjacency on both
+  RefBackend and the RTL SimBackend (UINT8/UINT16/UINT32 `restart_all_*` and
+  `restart_disabled_*` list cases, together with the already-supported
+  strip/fan restart cases); `patch_list`/tessellation and geometry-dependent
+  adjacency cases stay excluded, and candidate cases are not added to the
+  tracked list until a pinned dEQP run records results;
 - `dEQP-VK.texture.*` and `dEQP-VK.image.*` — sampled images, filtering,
   wrap modes and TEX/TLD paths, including the bounded RGBA8 UINT/SINT
   `usampler2D`/`isampler2D` `texelFetch` and explicit Lod 0 nearest subset
@@ -140,8 +148,8 @@ work as the advertised path. Candidate families:
   bounded rotate subset executed on `AURORA_VK_BACKEND=sim` (8/16/32/64-bit
   integer, 16/32-bit float, bool scalar/vector; `double`/`dvec*` and
   `_requiredsubgroupsize` excluded), tracked as candidate cases until a pinned
-  RTL dEQP run records results; 8 `clusteredrotate` `i64vec3`/`i64vec4` and
-  `u64vec3`/`u64vec4` cases remain bounded 23-GPR pressure rejects;
+  RTL dEQP run records results; the bounded candidate set now compiles and
+  passes on host (including clustered 64-bit vectors through pressure relief);
 - `dEQP-VK.ssbo.*` and `dEQP-VK.ubo.*` — storage/uniform buffer paths;
 - `dEQP-VK.binding_model.buffer_device_address.*` — only the bounded G5.xb
   compute `PhysicalStorageBuffer` scalar/vector load/store slice (same

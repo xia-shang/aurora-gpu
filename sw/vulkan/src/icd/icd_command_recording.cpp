@@ -731,6 +731,14 @@ bool strip_topology(VkPrimitiveTopology t) {
            t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
 }
 
+bool list_restart_topology(VkPrimitiveTopology t) {
+    return t == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
+           t == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
+           t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+           t == VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY ||
+           t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY;
+}
+
 bool point_line_topology(VkPrimitiveTopology t) {
     return t == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
            t == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
@@ -1315,8 +1323,15 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
                           "before draw");
         gs->primitive_restart = cb->dyn_primitive_restart;
     }
-    if (gs->primitive_restart && !strip_topology(gs->topology))
-        return reject("primitive restart requires a strip topology");
+    if (gs->primitive_restart && !strip_topology(gs->topology)) {
+        if (!list_restart_topology(gs->topology))
+            return reject("primitive restart requires a strip or supported "
+                          "list topology");
+        if (!cb->device || !cb->device->primitive_topology_list_restart)
+            return reject("primitive restart on list topologies requires the "
+                          "primitiveTopologyListRestart feature from "
+                          "VK_EXT_primitive_topology_list_restart");
+    }
     if (gs->dyn_vertex_stride) {
         if (!cb->dyn_has_vertex_strides)
             return reject("dynamic vertex binding stride was not set before "
