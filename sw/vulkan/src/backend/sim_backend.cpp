@@ -1452,6 +1452,32 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                        "indexed primitive assembly supports UINT8/UINT16/UINT32 "
                        "indices only");
     }
+    if (job.clip_distance_count > 8 || job.cull_distance_count > 8 ||
+        job.clip_distance_count + job.cull_distance_count > 8) {
+        return failure(FaultCode::IllegalInstruction,
+                       "user ClipDistance/CullDistance supports at most 8 "
+                       "planes each and 8 combined");
+    }
+    if ((job.clip_distance_count != 0 || job.cull_distance_count != 0) &&
+        !job.assemble) {
+        return failure(FaultCode::IllegalInstruction,
+                       "user ClipDistance/CullDistance requires primitive "
+                       "assembly");
+    }
+    if (job.clip_distance_count != 0 &&
+        ((job.clip_distance_offset % 4) != 0 ||
+         job.clip_distance_offset + 32u > job.in_stride)) {
+        return failure(FaultCode::IllegalInstruction,
+                       "the vertex ClipDistance block must be a 4-byte "
+                       "aligned 32-byte region inside the vertex record");
+    }
+    if (job.cull_distance_count != 0 &&
+        ((job.cull_distance_offset % 4) != 0 ||
+         job.cull_distance_offset + 32u > job.in_stride)) {
+        return failure(FaultCode::IllegalInstruction,
+                       "the vertex CullDistance block must be a 4-byte "
+                       "aligned 32-byte region inside the vertex record");
+    }
     if (job.attr16 & ~0xFu) {
         return failure(FaultCode::IllegalInstruction,
                        "16-bit varying flags cover blocks 0..3 only");
@@ -1546,15 +1572,15 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                            "primitive assembly needs a vertex count and a "
                            "16-byte-multiple vertex stride");
         }
-        if (job.prim_count > (0xFFFFFFFFu / 8u) ||
+        if (job.prim_count > (0xFFFFFFFFu / 16u) ||
             static_cast<uint64_t>(job.prim_count) * job.instance_count >
-                (0xFFFFFFFFu / 8u)) {
+                (0xFFFFFFFFu / 16u)) {
             return failure(FaultCode::IllegalInstruction,
                            "primitive count overflows the triangle record "
                            "budget");
         }
         const uint64_t max_tris =
-            static_cast<uint64_t>(job.prim_count) * 8u *
+            static_cast<uint64_t>(job.prim_count) * 16u *
             job.instance_count;
         const uint64_t tri_stride = (job.attr3_offset ? 256u
                                      : job.attr2_offset ? 192u : 128u) +
@@ -1709,6 +1735,14 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                              hex64(kViewportTable)
                        : std::string()) +
                   (job.depth_bias_slope ? " B 1" : std::string()) +
+                  ((job.clip_distance_count != 0 ||
+                    job.cull_distance_count != 0)
+                       ? " C " + std::to_string(job.clip_distance_offset) +
+                             " " +
+                             std::to_string(job.clip_distance_count) + " " +
+                             std::to_string(job.cull_distance_offset) + " " +
+                             std::to_string(job.cull_distance_count)
+                       : std::string()) +
                   " P " +
                   std::to_string(job.topology) + " " +
                   std::to_string(job.prim_count) + " " +

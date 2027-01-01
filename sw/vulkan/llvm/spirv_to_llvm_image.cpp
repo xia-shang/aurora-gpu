@@ -1669,10 +1669,6 @@ namespace spirv_detail {
             return fail(error, std::string(what) +
                                    " requires a loaded combined sampled image "
                                    "(OpTypeSampledImage, Sampled=1)");
-        if (image.sampled_cube)
-            return fail(error, std::string(what) +
-                                   " cube/cube-array gather is not supported "
-                                   "by the bounded subset");
         if (image.sampled_volume)
             return fail(error, std::string(what) +
                                    " 3D image gather is not supported by the "
@@ -1724,13 +1720,17 @@ namespace spirv_detail {
                                    "descriptor slot (dynamic sampled-image "
                                    "arrays are not supported)");
 
+        const bool cube = image.sampled_cube;
         const bool arrayed = image.sampled_arrayed;
-        const uint32_t coord_need = arrayed ? 3u : 2u;
+        const uint32_t coord_need =
+            cube ? (arrayed ? 4u : 3u) : (arrayed ? 3u : 2u);
         if (!coord.is_vector() || coord.count() < coord_need)
             return fail(error,
                         std::string(what) + " coordinate must be " +
-                            (arrayed ? "vec3 (u, v, layer)"
-                                     : "vec2 (u, v)"));
+                            (cube ? (arrayed ? "vec4 (x, y, z, layer)"
+                                             : "vec3 (x, y, z)")
+                                  : (arrayed ? "vec3 (u, v, layer)"
+                                             : "vec2 (u, v)")));
         for (uint32_t k = 0; k < coord_need; ++k)
             if (coord.comp(k).ty != "float")
                 return fail(error, std::string(what) +
@@ -1812,6 +1812,11 @@ namespace spirv_detail {
                                            : OffsetKind::ConstOffsets;
             }
         }
+        if (cube && off_kind != OffsetKind::None)
+            return fail(error,
+                        std::string(what) +
+                            " ConstOffset/Offset/ConstOffsets are not valid "
+                            "for Cube/CubeArray images");
         if (off_kind == OffsetKind::Offset ||
             off_kind == OffsetKind::ConstOffsets) {
             if (!env_.has_capability(kCapImageGatherExtended))
@@ -1953,6 +1958,126 @@ namespace spirv_detail {
         const std::string ty = int_result ? "i32" : "float";
         const std::string one_lit = int_result ? "1" : "1.000000e+00";
         const std::string zero_lit = int_result ? "0" : "0.000000e+00";
+
+        auto dref_compare = [&](const std::string& ref,
+                                const std::string& depth,
+                                const std::string& op) -> std::string {
+            // IEEE ordered comparisons match the RefBackend/RTL cmp_float
+            // contract with ref = left operand (NOTEQUAL is unordered-or-
+            // unequal via !ordered_eq).
+            const std::string lt =
+                tmp_expr("fcmp olt float " + ref + ", " + depth);
+            const std::string eq =
+                tmp_expr("fcmp oeq float " + ref + ", " + depth);
+            const std::string gt =
+                tmp_expr("fcmp ogt float " + ref + ", " + depth);
+            auto pick = [&](const std::string& cur, int k,
+                            const std::string& cond) {
+                const std::string is = tmp_expr(
+                    "icmp eq i32 " + op + ", " + std::to_string(k));
+                return tmp_expr(
+                    "select i1 " + is + ", i1 " + cond + ", i1 " + cur);
+            };
+            std::string pass = pick("false", 7, "true");
+            {
+                const std::string ge =
+                    tmp_expr("or i1 " + gt + ", " + eq);
+                pass = pick(pass, 6, ge);
+            }
+            {
+                const std::string ne =
+                    tmp_expr("xor i1 " + eq + ", true");
+                pass = pick(pass, 5, ne);
+            }
+            pass = pick(pass, 4, gt);
+            {
+                const std::string le =
+                    tmp_expr("or i1 " + lt + ", " + eq);
+                pass = pick(pass, 3, le);
+            }
+            pass = pick(pass, 2, eq);
+            pass = pick(pass, 1, lt);
+            return tmp_expr(
+                "select i1 " + pass + ", float 1.000000e+00, float "
+                "0.000000e+00");
+        };
+
+        if (cube) {
+            // Cube/CubeArray gather: the TMU maps the direction to the
+            // face-local linear-gather footprint and maps each of the four
+            // taps seamlessly across cube faces.  The AISA TLD cube encoding
+            // carries direction x/y/z (ra+0/1/6), the tap selector 0..3 in
+            // ra+2 (R = +Y, G = +X+Y, B = +X, A = base texel), the signed
+            // cube-array index in ra+7, and the descriptor offset in ra+3.
+            std::string cube_index;
+            std::string max_cube;
+            if (arrayed) {
+                const std::string layers = tmp_expr(
+                    "call i32 @aurora.texture_layers(i32 " + desc + ")");
+                const std::string ccount =
+                    tmp_expr("sdiv i32 " + layers + ", 6");
+                const std::string max0 =
+                    tmp_expr("sub i32 " + ccount + ", 1");
+                max_cube = tmp_expr(
+                    "select i1 " + tmp_expr("icmp sgt i32 " + max0 +
+                                            ", 0") +
+                    ", i32 " + max0 + ", i32 0");
+                const std::string lf = tmp_expr(
+                    "fadd float " + coord.comp(3).text +
+                    ", 0.500000e+00");
+                const std::string lfl =
+                    tmp_expr("call float @aurora.ffloor(float " + lf + ")");
+                const std::string li =
+                    tmp_expr("fptosi float " + lfl + " to i32");
+                const std::string lc0 = tmp_expr(
+                    "select i1 " + tmp_expr("icmp slt i32 " + li +
+                                            ", 0") +
+                    ", i32 0, i32 " + li);
+                cube_index = tmp_expr(
+                    "select i1 " + tmp_expr("icmp sgt i32 " + lc0 +
+                                            ", " + max_cube) +
+                    ", i32 " + max_cube + ", i32 " + lc0);
+            }
+            std::string cmp_op;
+            if (dref) {
+                const std::string flags = tmp_expr(
+                    "call i32 @aurora.texture_flags(i32 " + desc + ")");
+                cmp_op = tmp_expr(
+                    "and i32 " + tmp_expr("lshr i32 " + flags + ", 16") +
+                    ", 7");
+            }
+            const std::string x = coord.comp(0).text;
+            const std::string y = coord.comp(1).text;
+            const std::string z = coord.comp(2).text;
+            Emitted out;
+            out.ty = ty;
+            out.uniform = false;
+            for (uint32_t tap = 0; tap < 4; ++tap) {
+                const uint32_t tld_comp = dref ? 0u : component;
+                std::string call = int_result
+                    ? (arrayed
+                           ? "call i32 @aurora.texture_fetch_i32_cube_array("
+                           : "call i32 @aurora.texture_fetch_i32_cube(")
+                    : (arrayed
+                           ? "call float @aurora.texture_fetch_cube_array("
+                           : "call float @aurora.texture_fetch_cube(");
+                call += "i32 " + desc + ", float " + x + ", float " + y +
+                        ", float " + z;
+                if (arrayed) call += ", i32 " + cube_index;
+                call += ", i32 " + std::to_string(tap) + ", i32 " +
+                        std::to_string(tld_comp) + ")";
+                const std::string tld = tmp_expr(call);
+                const std::string val =
+                    dref ? dref_compare(dref_val.text, tld, cmp_op) : tld;
+                Emitted ce;
+                ce.ty = ty;
+                ce.uniform = false;
+                ce.text = val;
+                out.comps.push_back(ce);
+            }
+            values_[result_id] = out;
+            return true;
+        }
 
         // Normalized (s, t) -> unnormalized linear gather footprint:
         //   i0 = floor(s * W - 0.5), j0 = floor(t * H - 0.5)
@@ -2155,49 +2280,6 @@ namespace spirv_detail {
                 tmp_expr("icmp eq i32 " + mode + ", 3");
             *border = tmp_expr("and i1 " + out + ", " + bmode);
             return sel;
-        };
-
-        auto dref_compare = [&](const std::string& ref,
-                                const std::string& depth,
-                                const std::string& op) -> std::string {
-            // IEEE ordered comparisons match the RefBackend/RTL cmp_float
-            // contract with ref = left operand (NOTEQUAL is unordered-or-
-            // unequal via !ordered_eq).
-            const std::string lt =
-                tmp_expr("fcmp olt float " + ref + ", " + depth);
-            const std::string eq =
-                tmp_expr("fcmp oeq float " + ref + ", " + depth);
-            const std::string gt =
-                tmp_expr("fcmp ogt float " + ref + ", " + depth);
-            auto pick = [&](const std::string& cur, int k,
-                            const std::string& cond) {
-                const std::string is = tmp_expr(
-                    "icmp eq i32 " + op + ", " + std::to_string(k));
-                return tmp_expr(
-                    "select i1 " + is + ", i1 " + cond + ", i1 " + cur);
-            };
-            std::string pass = pick("false", 7, "true");
-            {
-                const std::string ge =
-                    tmp_expr("or i1 " + gt + ", " + eq);
-                pass = pick(pass, 6, ge);
-            }
-            {
-                const std::string ne =
-                    tmp_expr("xor i1 " + eq + ", true");
-                pass = pick(pass, 5, ne);
-            }
-            pass = pick(pass, 4, gt);
-            {
-                const std::string le =
-                    tmp_expr("or i1 " + lt + ", " + eq);
-                pass = pick(pass, 3, le);
-            }
-            pass = pick(pass, 2, eq);
-            pass = pick(pass, 1, lt);
-            return tmp_expr(
-                "select i1 " + pass + ", float 1.000000e+00, float "
-                "0.000000e+00");
         };
 
         Emitted out;

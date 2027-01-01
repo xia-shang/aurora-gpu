@@ -382,7 +382,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     const uint32_t total_input_tris = din.prim_count * instances;
     if ((din.prim_count != 0 &&
          total_input_tris / din.prim_count != instances) ||
-        total_input_tris > (0xFFFFFFFFu / 8u)) {
+        total_input_tris > (0xFFFFFFFFu / 16u)) {
         *error = "vkCmdDraw: instanceCount times the primitive count overflows "
                  "the triangle-record budget";
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -524,9 +524,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         }
     }
     const uint32_t input_tris = din.prim_count;
-    // Sutherland-Hodgman against six planes can produce at most 3+6 vertices,
-    // i.e. seven fan triangles, per input primitive.
-    const uint32_t max_out_tris = total_input_tris * 8u;
+    // Sutherland-Hodgman against six clip-volume planes plus up to eight
+    // user ClipDistance planes can produce at most 3+14 vertices, i.e.
+    // fifteen fan triangles, per input primitive.
+    const uint32_t max_out_tris = total_input_tris * 16u;
     const uint64_t pixels = static_cast<uint64_t>(width) * height;
     uint64_t frag_cap = std::min<uint64_t>(
         1u << 20, static_cast<uint64_t>(max_out_tris ? max_out_tris : 1u) *
@@ -698,6 +699,33 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // is carried to the RTL assembler/rasterizer per vertex.
     rj.point_size = 65536u;
     rj.point_size_offset = vi.has_point_size ? vi.point_size_offset : 0u;
+    if (vi.has_clip_distance || vi.has_cull_distance) {
+        const uint32_t nc = vi.has_clip_distance ? vi.clip_distance_count : 0u;
+        const uint32_t nu = vi.has_cull_distance ? vi.cull_distance_count : 0u;
+        if (nc > 8 || nu > 8 || nc + nu > 8) {
+            *error = "vkCmdDraw: vertex ClipDistance/CullDistance exceeds the "
+                     "8-plane combined limit";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if ((nc != 0 &&
+             ((vi.clip_distance_offset % 4) != 0 ||
+              vi.clip_distance_offset + 32u > out_stride)) ||
+            (nu != 0 &&
+             ((vi.cull_distance_offset % 4) != 0 ||
+              vi.cull_distance_offset + 32u > out_stride))) {
+            *error = "vkCmdDraw: vertex ClipDistance/CullDistance staging "
+                     "does not fit the vertex output record";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (nc != 0) {
+            rj.clip_distance_offset = vi.clip_distance_offset;
+            rj.clip_distance_count = nc;
+        }
+        if (nu != 0) {
+            rj.cull_distance_offset = vi.cull_distance_offset;
+            rj.cull_distance_count = nu;
+        }
+    }
     if (vi.has_viewport_index) {
         rj.viewport_index_offset = vi.viewport_index_offset;
         rj.viewport_count = static_cast<uint32_t>(eff_viewports.size());

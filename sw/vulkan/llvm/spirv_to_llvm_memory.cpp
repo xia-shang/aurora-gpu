@@ -220,6 +220,10 @@ namespace spirv_detail {
         if (!q.scalars.empty()) {
             const uint32_t elem_scalars = et ? value_scalars(et) : 0;
             q.scalar_element += index * elem_scalars;
+        } else if (q.space == Ptr::Space::StageOut &&
+                   (q.builtin == BuiltInClipDistance ||
+                    q.builtin == BuiltInCullDistance)) {
+            q.const_offset += static_cast<int64_t>(index) * 4;
         } else if (q.space == Ptr::Space::StageIn ||
                    q.space == Ptr::Space::StageOut) {
             q.const_offset += static_cast<int64_t>(index) * 16;
@@ -271,6 +275,48 @@ namespace spirv_detail {
             q.scalar_element += flat;
         } else if (q.space == Ptr::Space::StageIn ||
                    q.space == Ptr::Space::StageOut) {
+            if (q.space == Ptr::Space::StageOut) {
+                auto bdit = decorations_.find(struct_type_id);
+                if (bdit != decorations_.end()) {
+                    auto mbit = bdit->second.member_builtins.find(member);
+                    if (mbit != bdit->second.member_builtins.end()) {
+                        const uint32_t b = mbit->second;
+                        if (b == BuiltInPosition) {
+                            q.builtin = b;
+                            q.cur_type = member_type;
+                            q.matrix_stride = 0;
+                            q.matrix_row_major = false;
+                            q.pending_matrix_layout = false;
+                            *out = q;
+                            return true;
+                        }
+                        if (b == BuiltInPointSize) {
+                            q.builtin = b;
+                            q.const_offset += 16;
+                            q.cur_type = member_type;
+                            q.matrix_stride = 0;
+                            q.matrix_row_major = false;
+                            q.pending_matrix_layout = false;
+                            *out = q;
+                            return true;
+                        }
+                        if (b == BuiltInClipDistance ||
+                            b == BuiltInCullDistance) {
+                            q.builtin = b;
+                            q.const_offset += static_cast<int64_t>(
+                                b == BuiltInClipDistance
+                                    ? clip_distance_offset_
+                                    : cull_distance_offset_);
+                            q.cur_type = member_type;
+                            q.matrix_stride = 0;
+                            q.matrix_row_major = false;
+                            q.pending_matrix_layout = false;
+                            *out = q;
+                            return true;
+                        }
+                    }
+                }
+            }
             auto sdit = decorations_.find(struct_type_id);
             if (sdit != decorations_.end() &&
                 !sdit->second.member_locations.empty()) {

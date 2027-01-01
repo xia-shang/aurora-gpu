@@ -106,7 +106,27 @@ struct ClipVertex {
     double clip[4] = {0.0, 0.0, 0.0, 1.0};
     double point_size = 0.0;
     std::vector<double> vary;
+    double clip_distance[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    double cull_distance[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 };
+
+ClipVertex lerp_clip_vertex(const ClipVertex& a, const ClipVertex& b,
+                           double t) {
+    ClipVertex v;
+    for (int c = 0; c < 4; ++c)
+        v.clip[c] = a.clip[c] + t * (b.clip[c] - a.clip[c]);
+    v.point_size = a.point_size + t * (b.point_size - a.point_size);
+    v.vary.resize(a.vary.size());
+    for (size_t c = 0; c < a.vary.size(); ++c)
+        v.vary[c] = a.vary[c] + t * (b.vary[c] - a.vary[c]);
+    for (int c = 0; c < 8; ++c) {
+        v.clip_distance[c] =
+            a.clip_distance[c] + t * (b.clip_distance[c] - a.clip_distance[c]);
+        v.cull_distance[c] =
+            a.cull_distance[c] + t * (b.cull_distance[c] - a.cull_distance[c]);
+    }
+    return v;
+}
 
 struct ScreenVertex {
     double x = 0.0;
@@ -132,14 +152,7 @@ bool clip_near(const ClipVertex* in, uint32_t n, double eps,
         if (a_in) out->push_back(a);
         if (a_in != b_in) {
             const double t = (eps - a.clip[3]) / (b.clip[3] - a.clip[3]);
-            ClipVertex v;
-            for (int c = 0; c < 4; ++c)
-                v.clip[c] = a.clip[c] + t * (b.clip[c] - a.clip[c]);
-            v.point_size = a.point_size + t * (b.point_size - a.point_size);
-            v.vary.resize(a.vary.size());
-            for (size_t c = 0; c < a.vary.size(); ++c)
-                v.vary[c] = a.vary[c] + t * (b.vary[c] - a.vary[c]);
-            out->push_back(std::move(v));
+            out->push_back(lerp_clip_vertex(a, b, t));
         }
     }
     return out->size() >= 3;
@@ -167,18 +180,56 @@ bool clip_line_depth(const ClipVertex& a, const ClipVertex& b, double eps,
             return false;
     }
     if (!(t0 < t1)) return false;
-    auto lerp = [&](const ClipVertex& x, const ClipVertex& y, double t) {
-        ClipVertex v;
-        for (int c = 0; c < 4; ++c)
-            v.clip[c] = x.clip[c] + t * (y.clip[c] - x.clip[c]);
-        v.point_size = x.point_size + t * (y.point_size - x.point_size);
-        v.vary.resize(x.vary.size());
-        for (size_t c = 0; c < x.vary.size(); ++c)
-            v.vary[c] = x.vary[c] + t * (y.vary[c] - x.vary[c]);
-        return v;
-    };
-    out[0] = t0 > 0.0 ? lerp(a, b, t0) : a;
-    out[1] = t1 < 1.0 ? lerp(a, b, t1) : b;
+    out[0] = t0 > 0.0 ? lerp_clip_vertex(a, b, t0) : a;
+    out[1] = t1 < 1.0 ? lerp_clip_vertex(a, b, t1) : b;
+    return true;
+}
+
+// Clip a convex polygon against one user ClipDistance plane (distance >= 0
+// kept).  New vertices interpolate all clip-space attributes and every user
+// clip distance so subsequent planes see the clipped geometry.
+void clip_user_polygon(const std::vector<ClipVertex>& in, uint32_t plane,
+                       std::vector<ClipVertex>* out) {
+    out->clear();
+    if (in.empty()) return;
+    const size_t n = in.size();
+    for (size_t i = 0; i < n; ++i) {
+        const ClipVertex& a = in[i];
+        const ClipVertex& b = in[(i + 1) % n];
+        const bool a_in = a.clip_distance[plane] >= 0.0;
+        const bool b_in = b.clip_distance[plane] >= 0.0;
+        if (a_in) out->push_back(a);
+        if (a_in != b_in) {
+            const double t = (0.0 - a.clip_distance[plane]) /
+                             (b.clip_distance[plane] -
+                              a.clip_distance[plane]);
+            out->push_back(lerp_clip_vertex(a, b, t));
+        }
+    }
+}
+
+// Clip a single line segment against one user ClipDistance plane.  Returns
+// false when the whole segment is outside.
+bool clip_user_line(const ClipVertex& a, const ClipVertex& b, uint32_t plane,
+                    ClipVertex out[2]) {
+    const bool a_in = a.clip_distance[plane] >= 0.0;
+    const bool b_in = b.clip_distance[plane] >= 0.0;
+    if (!a_in && !b_in) return false;
+    if (a_in && b_in) {
+        out[0] = a;
+        out[1] = b;
+        return true;
+    }
+    const double t = (0.0 - a.clip_distance[plane]) /
+                     (b.clip_distance[plane] - a.clip_distance[plane]);
+    const ClipVertex isect = lerp_clip_vertex(a, b, t);
+    if (a_in) {
+        out[0] = a;
+        out[1] = isect;
+    } else {
+        out[0] = isect;
+        out[1] = b;
+    }
     return true;
 }
 
@@ -538,6 +589,13 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             }
         }
     }
+    if (config.clip_distance_count > 8 ||
+        config.cull_distance_count > 8 ||
+        config.clip_distance_count + config.cull_distance_count > 8) {
+        *error = "clip/cull distance planes are limited to 8 each and 8 "
+                 "combined";
+        return false;
+    }
     const double eps = static_cast<double>(config.w_epsilon);
     if (eps <= 0.0) {
         *error = "near-plane epsilon must be positive";
@@ -679,6 +737,12 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             poly_in[k].vary.resize(4u * varying_count);
             for (uint32_t c = 0; c < 4u * varying_count; ++c)
                 poly_in[k].vary[c] = static_cast<double>(src.vary[c]);
+            for (uint32_t p = 0; p < config.clip_distance_count; ++p)
+                poly_in[k].clip_distance[p] =
+                    static_cast<double>(src.clip_distance[p]);
+            for (uint32_t p = 0; p < config.cull_distance_count; ++p)
+                poly_in[k].cull_distance[p] =
+                    static_cast<double>(src.cull_distance[p]);
             if (!std::isfinite(src.clip[0]) || !std::isfinite(src.clip[1]) ||
                 !std::isfinite(src.clip[2]) || !std::isfinite(src.clip[3]))
                 valid = false;
@@ -686,6 +750,27 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
         if (!valid) {
             local.degenerate++;
             continue;
+        }
+        // A cull half-space discards the primitive only when its distance is
+        // negative for every vertex of the primitive.
+        {
+            const uint32_t nverts = config.prim_kind == 1 ? 1u
+                                    : config.prim_kind == 2 ? 2u : 3u;
+            bool culled = false;
+            for (uint32_t p = 0; p < config.cull_distance_count && !culled;
+                 ++p) {
+                bool all_negative = true;
+                for (uint32_t k = 0; k < nverts; ++k)
+                    if (poly_in[k].cull_distance[p] >= 0.0) {
+                        all_negative = false;
+                        break;
+                    }
+                if (all_negative) culled = true;
+            }
+            if (culled) {
+                local.culled++;
+                continue;
+            }
         }
         const uint8_t prov_slot =
             config.provoking_slot.empty()
@@ -749,7 +834,11 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                 // VK_KHR_maintenance2 / core 1.1 pointClippingBehavior =
                 // ALL_CLIP_PLANES: a point must lie inside the clip volume
                 // (x/y within +-w and z in [0,w] unless depthClamp clamps z).
-                if (!(p.clip[3] > eps) ||
+                bool point_clip_distance_ok = true;
+                for (uint32_t pl = 0; pl < config.clip_distance_count; ++pl)
+                    if (p.clip_distance[pl] < 0.0) point_clip_distance_ok = false;
+                if (!point_clip_distance_ok ||
+                    !(p.clip[3] > eps) ||
                     p.clip[0] < -p.clip[3] || p.clip[0] > p.clip[3] ||
                     p.clip[1] < -p.clip[3] || p.clip[1] > p.clip[3] ||
                     (!config.depth_clamp &&
@@ -808,6 +897,20 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             ClipVertex seg[2];
             if (!clip_line_depth(poly_in[0], poly_in[1], eps,
                                  !config.depth_clamp, seg)) {
+                local.clipped++;
+                continue;
+            }
+            bool line_clipped = false;
+            for (uint32_t pl = 0; pl < config.clip_distance_count; ++pl) {
+                ClipVertex next[2];
+                if (!clip_user_line(seg[0], seg[1], pl, next)) {
+                    line_clipped = true;
+                    break;
+                }
+                seg[0] = next[0];
+                seg[1] = next[1];
+            }
+            if (line_clipped) {
                 local.clipped++;
                 continue;
             }
@@ -931,6 +1034,16 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
         }
         std::vector<ClipVertex> poly;
         if (!clip_near(poly_in, 3, eps, &poly)) {
+            local.clipped++;
+            continue;
+        }
+        for (uint32_t pl = 0; pl < config.clip_distance_count; ++pl) {
+            std::vector<ClipVertex> next;
+            clip_user_polygon(poly, pl, &next);
+            poly.swap(next);
+            if (poly.size() < 3) break;
+        }
+        if (poly.size() < 3) {
             local.clipped++;
             continue;
         }

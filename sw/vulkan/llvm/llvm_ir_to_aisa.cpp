@@ -3273,6 +3273,39 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.texture_fetch_cube" ||
+        name == "@aurora.texture_fetch_cube_array" ||
+        name == "@aurora.texture_fetch_i32_cube" ||
+        name == "@aurora.texture_fetch_i32_cube_array") {
+        // Bounded cube TLD fetch (OpImageGather cube/cube-array): ra+0/1/6
+        // carry the F32 direction x/y/z, ra+2 carries the tap selector 0..3,
+        // ra+7 carries the signed cube-array index, and ra+3 holds the
+        // 48-byte descriptor offset (rb = ra+3).  The TMU maps the direction
+        // to the face-local linear-gather footprint and seamlessly maps each
+        // requested tap across cube faces.  No new AISA opcode/encoding.
+        const bool arr = name == "@aurora.texture_fetch_cube_array" ||
+                         name == "@aurora.texture_fetch_i32_cube_array";
+        int64_t comp = 0;
+        if (!int_arg(arr ? 6 : 5, &comp)) return false;
+        if (comp < 0 || comp > 3)
+            return fail("LLVM backend: cube TLD component out of range");
+        if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2) ||
+            !put_arg(kArrBlock + 6, 3) ||
+            !put_arg(kArrBlock + 2, arr ? 5 : 4))
+            return false;
+        if (arr && !put_arg(kArrBlock + 7, 4)) return false;
+        if (!put_desc(kArrBlock + 3, 0)) return false;
+        b_.emit(aisa::make_tld(kArrRd, kArrBlock, kArrBlock + 3));
+        const int out = alloc_regs(1);
+        if (out < 0) return false;
+        b_.emit(aisa::make_mov(out, kArrRd + static_cast<int>(comp)));
+        if (!emit_tex_alias_swap(out, kArrRd, comp, args[0])) {
+            free_regs(out, 1);
+            return false;
+        }
+        vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.texture_fetch_ms" ||
         name == "@aurora.texture_fetch_i32_ms") {
         // Multisampled 2D texel fetch: arguments (desc, x, y, sample,

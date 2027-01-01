@@ -162,6 +162,10 @@ struct RasterConfig {
     // same anchor offset.  Centroid does not change the derivative plane.
     // Empty means no derivatives.
     std::vector<uint32_t> varying_deriv_offsets;
+    // User-defined ClipDistance/CullDistance plane counts (0..8 each,
+    // combined <= 8).  Zero keeps the legacy path byte/cycle-identical.
+    uint32_t clip_distance_count = 0;
+    uint32_t cull_distance_count = 0;
 };
 
 struct RasterVertex {
@@ -177,6 +181,11 @@ struct RasterVertex {
     // 4 floats per varying slot, in the order the caller passes
     // `varying_offsets` to rasterize_triangle_list().
     std::vector<float> vary;
+    // Per-vertex user clip/cull distances (BuiltIn ClipDistance/CullDistance).
+    // Only the first config.clip_distance_count / cull_distance_count entries
+    // are read; all-zero keeps the legacy path unchanged.
+    float clip_distance[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float cull_distance[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 };
 
 // IEEE-754 binary16 conversion helpers shared by the host rasterizer and the

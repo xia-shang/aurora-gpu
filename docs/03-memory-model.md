@@ -1342,9 +1342,12 @@ addresses inside the descriptor's validated layer/mip geometry. Bounded 2D
 arrays (1..64 layers) filter inside one layer; cube/cube-array descriptors
 (6..60 face layers) map a direction to `face + cubeIndex*6` and, since
 G6.6n, use seamless cross-face filtering: an out-of-face filter tap is
-mapped to the adjacent face at the cube edge/corner with flipped/rotated
-integer coordinates, keeping `cubeBase = cubeIndex*6` fixed so taps never
-cross cube-array layers. G6.6o also uses the same seamless mapping for
+mapped to the adjacent face at the cube edge/corner with reoriented integer
+coordinates, keeping `cubeBase = cubeIndex*6` fixed so taps never cross
+cube-array layers. Bounded cube TLD gather (tap selector 0..3 in `ra+2`,
+signed cube index in `ra+7`) uses the same face/seam mapping and reads one
+gather tap per instruction, including raw-depth `D32_SFLOAT` compare
+descriptors for `OpImageDrefGather`. G6.6o also uses the same seamless mapping for
 implicit-LOD cube/cube-array shadow compare (`TEX.CUBE` opcode 9 with the
 reference in `rc`); cube faces must be square and non-square cube descriptors
 fault code 1 loudly. Single-tap nearest keeps face-edge clamping. The tap

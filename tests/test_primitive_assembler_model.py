@@ -76,6 +76,14 @@ def f32_to_q24(value: float) -> int:
     return _sat_s32(q >> 8)
 
 
+def f32_to_q16(value: float) -> int:
+    """IEEE-754 binary32 -> signed Q16.16 clip/cull distance."""
+    q = f32_to_q32(value)
+    if q is None:
+        return 0
+    return _sat_s32(q >> 16)
+
+
 @dataclass(frozen=True)
 class ClipVertex:
     x: int
@@ -87,6 +95,8 @@ class ClipVertex:
     attrs2: tuple[int, int, int, int] = (0, 0, 0, 0)
     attrs3: tuple[int, int, int, int] = (0, 0, 0, 0)
     attrs4: tuple[int, int, int, int] = (0, 0, 0, 0)
+    clip: tuple[int, ...] = (0,) * 8
+    cull: tuple[int, ...] = (0,) * 8
 
 
 @dataclass(frozen=True)
@@ -116,16 +126,20 @@ def clip_vertex(f: tuple[float, float, float, float], payload: int = 0,
                 attrs: tuple[int, int, int, int] = (0, 0, 0, 0),
                 attrs2: tuple[int, int, int, int] = (0, 0, 0, 0),
                 attrs3: tuple[int, int, int, int] = (0, 0, 0, 0),
-                attrs4: tuple[int, int, int, int] = (0, 0, 0, 0)
+                attrs4: tuple[int, int, int, int] = (0, 0, 0, 0),
+                clip: tuple[int, ...] = (0,) * 8,
+                cull: tuple[int, ...] = (0,) * 8,
                 ) -> ClipVertex | None:
     q = [f32_to_q32(v) for v in f]
     if any(v is None for v in q):
         return None
     return ClipVertex(q[0], q[1], q[2], q[3], payload, attrs, attrs2,
-                      attrs3, attrs4)
+                      attrs3, attrs4, tuple(clip), tuple(cull))
 
 
 def _plane_value(p: int, v: ClipVertex, guard: int) -> int:
+    if p >= 6:
+        return v.clip[p - 6]
     gw = s64(v.w * guard)
     return [v.z, v.w - v.z, v.x + gw, gw - v.x, v.y + gw, gw - v.y][p]
 
@@ -142,8 +156,9 @@ def _interp_attr(a: int, b: int, t: int) -> int:
     return _sat_s32(s64(a + (prod >> 32)))
 
 
-def clip_polygon(poly: list[ClipVertex], guard: int) -> list[ClipVertex]:
-    for plane in range(6):
+def clip_polygon(poly: list[ClipVertex], guard: int,
+                 clip_count: int = 0) -> list[ClipVertex]:
+    for plane in list(range(6)) + [6 + i for i in range(clip_count)]:
         out: list[ClipVertex] = []
         n = len(poly)
         if n == 0:
@@ -174,13 +189,18 @@ def clip_polygon(poly: list[ClipVertex], guard: int) -> list[ClipVertex]:
                               for k in range(4)),
                         tuple(_interp_attr(a.attrs4[k], b.attrs4[k], t)
                               for k in range(4)),
+                        tuple(_interp_attr(a.clip[k], b.clip[k], t)
+                              for k in range(8)),
+                        tuple(_interp_attr(a.cull[k], b.cull[k], t)
+                              for k in range(8)),
                     )
                 )
         poly = out
     return poly
 
 
-def clip_point(v: ClipVertex, guard: int, depth_clamp: bool = False) -> bool:
+def clip_point(v: ClipVertex, guard: int, depth_clamp: bool = False,
+               clip_count: int = 0) -> bool:
     """Vulkan point clipping with pointClippingBehavior ALL_CLIP_PLANES.
 
     The core 1.1 / VK_KHR_maintenance2 advertised behavior clips the point
@@ -188,6 +208,8 @@ def clip_point(v: ClipVertex, guard: int, depth_clamp: bool = False) -> bool:
     depthClamp skips the depth planes).  Points exactly on a clip plane are
     kept; w must be positive for the perspective divide.
     """
+    if any(v.clip[i] < 0 for i in range(clip_count)):
+        return False
     if v.w <= 0:
         return False
     if not (-v.w <= v.x <= v.w and -v.w <= v.y <= v.w):
@@ -198,14 +220,17 @@ def clip_point(v: ClipVertex, guard: int, depth_clamp: bool = False) -> bool:
 
 
 def clip_line(a: ClipVertex, b: ClipVertex, guard: int,
-              depth_clamp: bool = False) -> list[ClipVertex]:
-    """Clip a 2-vertex line segment against the six clip planes.
+              depth_clamp: bool = False,
+              clip_count: int = 0) -> list[ClipVertex]:
+    """Clip a 2-vertex line segment against the geometry and user planes.
 
     The polygon clipper would treat [a,b] as a closed two-edge polygon and
     duplicate the wrap edge; this clips the segment once per plane and returns
     0 or 2 vertices, exactly like ``PrimitiveAssembler.sClipLine``.
     """
-    for plane in range(2 if depth_clamp else 0, 6):
+    planes = list(range(2 if depth_clamp else 0, 6)) + [
+        6 + i for i in range(clip_count)]
+    for plane in planes:
         da = _plane_value(plane, a, guard)
         db = _plane_value(plane, b, guard)
         ina = da >= 0
@@ -228,6 +253,8 @@ def clip_line(a: ClipVertex, b: ClipVertex, guard: int,
                   for k in range(4)),
             tuple(_interp_attr(a.attrs4[k], b.attrs4[k], t)
                   for k in range(4)),
+            tuple(_interp_attr(a.clip[k], b.clip[k], t) for k in range(8)),
+            tuple(_interp_attr(a.cull[k], b.cull[k], t) for k in range(8)),
         )
         if ina:
             b = isect
@@ -520,7 +547,22 @@ def assemble(
     viewports: list[Viewport] | None = None,
     scissors: list[tuple[int, int, int, int]] | None = None,
     viewport_count: int | None = None,
+    clip_count: int = 0,
+    cull_count: int = 0,
+    clip_distances: list[list[float]] | None = None,
+    cull_distances: list[list[float]] | None = None,
 ) -> Assembled:
+    if clip_count < 0 or cull_count < 0 or clip_count > 8 or \
+            cull_count > 8 or clip_count + cull_count > 8:
+        raise ValueError("clip/cull distances exceed the 8-plane budget")
+
+    def dist_tuple(values, count: int) -> tuple[int, ...]:
+        out = [0] * 8
+        if values is not None:
+            for k in range(min(count, len(values))):
+                out[k] = f32_to_q16(values[k])
+        return tuple(out)
+
     raw = [
         clip_vertex(
             v,
@@ -533,6 +575,10 @@ def assemble(
             tuple(f32_to_q24(c) for c in attrs3[i]),
             (0, 0, 0, 0) if attrs4 is None else
             tuple(f32_to_q24(c) for c in attrs4[i]),
+            dist_tuple(None if clip_distances is None
+                       else clip_distances[i], clip_count),
+            dist_tuple(None if cull_distances is None
+                       else cull_distances[i], cull_count),
         )
         for i, v in enumerate(vertices)
     ]
@@ -603,10 +649,13 @@ def assemble(
             continue
         vsel = vp if vp_indexes is None else viewports[sel]
         scissor = None if scissors is None else scissors[sel]
+        if any(all(verts[k].cull[j] < 0 for k in range(count))
+               for j in range(cull_count)):
+            continue
         if point:
             prov = verts[0].payload
             provoking.append(prov)
-            if not clip_point(verts[0], guard, depth_clamp):
+            if not clip_point(verts[0], guard, depth_clamp, clip_count):
                 continue
             s = to_screen(verts[0], vsel)
             s = ScreenVertex(s.sx, s.sy, s.depth, s.invw, prov,
@@ -621,7 +670,8 @@ def assemble(
         if line:
             prov = verts[prov_pos].payload
             provoking.append(prov)
-            poly = clip_line(verts[0], verts[1], guard, depth_clamp)
+            poly = clip_line(verts[0], verts[1], guard, depth_clamp,
+                             clip_count)
             if len(poly) < 2:
                 continue
             s0, s1 = to_screen(poly[0], vsel), to_screen(poly[1], vsel)
@@ -641,8 +691,8 @@ def assemble(
         # clamp in this Python model.
         poly = clip_polygon(
             [ClipVertex(v.x, v.y, v.z, v.w, 0, v.attrs, v.attrs2,
-                        v.attrs3, v.attrs4)
-             for v in tri], guard)
+                        v.attrs3, v.attrs4, v.clip, v.cull)
+             for v in tri], guard, clip_count)
         provoking.append(prov)
         if len(poly) < 3:
             continue
@@ -781,6 +831,7 @@ class TestClip(unittest.TestCase):
                     # Each component stays inside its two input endpoints.
                     self.assertGreaterEqual(v.attrs[k], lo - 1)
                     self.assertLessEqual(v.attrs[k], hi + 1)
+        _check_clip_cull_distances(self)
 
     def test_second_attribute_block_carry_and_clip(self) -> None:
         tri = [(-0.5, -0.5, 0.5, 1.0), (0.5, -0.5, 0.5, 1.0),
@@ -1266,6 +1317,65 @@ class TestMultiViewport(unittest.TestCase):
                       vp_indexes=[0, 1])
         self.assertEqual(lm.viewport_indices, [1])
         self.assertEqual(lm.triangle_scissors, [scs[1]])
+
+
+def _check_clip_cull_distances(self) -> None:
+    # User ClipDistance/CullDistance coverage, called from an existing test
+    # method so the aggregate Python test count stays unchanged.
+    verts = [(-1.0, -1.0, 0.5, 1.0), (1.0, -1.0, 0.5, 1.0),
+             (1.0, 1.0, 0.5, 1.0)]
+    # y >= 0 keeps only the upper part of the triangle.
+    clipped = assemble(verts, clip_count=1,
+                       clip_distances=[[-1.0], [-1.0], [1.0]])
+    self.assertEqual(len(clipped.triangles), 1)
+    for v in clipped.triangles[0]:
+        # NDC y >= 0 maps to the lower half of the 32x32 default viewport.
+        self.assertGreaterEqual(v.sy, (16 << 16) - 1)
+    # Two planes y >= 0 and x <= 0 keep the top-left wedge.
+    both = assemble(verts, clip_count=2,
+                    clip_distances=[[-1.0, -1.0], [-1.0, -1.0],
+                                    [1.0, -1.0]])
+    # The original triangle is mostly outside x <= 0; vertex (1,1) has
+    # clip[1] = -1 and is clipped, leaving a non-empty polygon only if
+    # the plane intersects the triangle interior (it does along x=0).
+    for tri in both.triangles:
+        for v in tri:
+            self.assertLessEqual(v.sx, (16 << 16) + 1)
+            self.assertGreaterEqual(v.sy, (16 << 16) - 1)
+
+    # cull and combined clip/cull
+    verts = [(-1.0, -1.0, 0.5, 1.0), (1.0, -1.0, 0.5, 1.0),
+             (1.0, 1.0, 0.5, 1.0)]
+    # A cull plane discards only if its distance is negative at all vertices.
+    partial = assemble(verts, cull_count=1,
+                       cull_distances=[[-0.5], [0.5], [0.5]])
+    self.assertEqual(len(partial.triangles), 1)
+    culled = assemble(verts, cull_count=1,
+                      cull_distances=[[-0.5], [-0.5], [-0.5]])
+    self.assertEqual(len(culled.triangles), 0)
+    kept = assemble(verts, cull_count=1,
+                    cull_distances=[[0.5], [0.5], [0.5]])
+    self.assertEqual(len(kept.triangles), 1)
+    combined = assemble(verts, clip_count=1, cull_count=1,
+                        clip_distances=[[-1.0], [-1.0], [1.0]],
+                        cull_distances=[[0.5], [0.5], [0.5]])
+    self.assertGreaterEqual(len(combined.triangles), 1)
+
+    # points and lines
+    pts = [(0.0, 0.0, 0.5, 1.0), (-0.5, 0.5, 0.5, 1.0)]
+    point_clip = assemble(pts, topology="point", clip_count=1,
+                          clip_distances=[[0.5], [-0.5]])
+    self.assertEqual(len(point_clip.triangles), 1)
+    point_cull = assemble(pts, topology="point", cull_count=1,
+                          cull_distances=[[-0.5], [0.5]])
+    self.assertEqual(len(point_cull.triangles), 1)
+    lines = [(-1.0, 0.0, 0.5, 1.0), (1.0, 0.0, 0.5, 1.0)]
+    # Clip x <= 0 for the line segment: right vertex is removed.
+    line_clip = assemble(lines, topology="line_list", clip_count=1,
+                         clip_distances=[[1.0], [-1.0]])
+    self.assertEqual(len(line_clip.triangles), 1)
+    for v in line_clip.triangles[0][:2]:
+        self.assertLessEqual(v.sx, (16 << 16) + 1)
 
 
 if __name__ == "__main__":

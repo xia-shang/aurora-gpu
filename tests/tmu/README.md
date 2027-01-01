@@ -151,8 +151,12 @@ G6.6k adds bounded cube/cube-array coverage: six-face/edge/corner directions,
 cube TXL trilinear and `TEX.GRAD` anisotropy, cube-array layer selection
 (`face + cubeIndex*6`), explicit cube R8 compare nearest/2x2 PCF, cube BC1
 bilinear, cube RGBA8_UINT nearest, and code-1 faults for bad cube layer
-counts/TLD/compare `TEX.GRAD` plus code-3 faults for zero directions and
-out-of-range/NaN/inf cube indices. G6.6n adds seamless cross-face cube
+counts/compare `TEX.GRAD` plus code-3 faults for zero directions and
+out-of-range/NaN/inf cube indices.  The bounded cube TLD gather path (direction
+x/y/z, tap selector 0..3 in `ra+2`, signed cube index in `ra+7`, descriptor in
+`ra+3`) is covered by positive single-cube/cube-array colour and D32 raw-depth
+compare-tap model cases with seamless face mapping, plus code-1 invalid
+tap-selector faults. G6.6n adds seamless cross-face cube
 filtering: out-of-face taps map to the adjacent face within the same cube
 (cube-array taps never cross cube index), pinned for edges, corners,
 cube-array layer 1, trilinear TXL, `TEX.GRAD` anisotropy and R8 shadow compare
@@ -221,9 +225,9 @@ clamp and bias edges, opaque-white border with trilinear/anisotropy, 2D-array
 R8 shadow compare for all eight compare ops nearest plus linear PCF, and
 nineteen loud negative descriptor/format/flag cases (compare on colour, depth
 without compare, anisotropy on integer/BC/ASTC/TLD, compare with TLD/TXL
-(except bounded D32 raw-depth TLD), cube
-TLD, non-square cube, minLod>maxLod, reserved border/flag bits, mip 14,
-ASTC HDR linear/array, array layer 0/65, compare on BC).  `run_bw.sh` builds
+(except bounded D32 raw-depth TLD), non-square cube, minLod>maxLod, reserved
+border/flag bits, mip 14, ASTC HDR linear/array, array layer 0/65, compare on
+BC).  `run_bw.sh` builds
 and runs the new deterministic `bandwidth_tb.cpp` per-CU TextureCache stress
 (hot, cold 4 KiB streaming, 33-line same-set conflict thrash, 8-tap
 anisotropic/mip footprint) and prints exact cycle/hit/miss/fill/eviction/line-byte counters.

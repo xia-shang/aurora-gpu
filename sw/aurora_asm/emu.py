@@ -2179,7 +2179,7 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX anisotropy does not apply to TLD fetches")
         raw_depth_tld = (compare and tld and fmt == 15 and
-                         not cube and not volume)
+                         not volume)
         if compare and (txl or (tld and not raw_depth_tld)):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX depth compare supports TEX only (no TLD/TXL "
@@ -2249,10 +2249,6 @@ class _Sim:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              f"TEX cube faces must be square (width == height, "
                              f"got {width}x{height})")
-            if tld:
-                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                             "TEX cube descriptors do not support TLD "
-                             "fetches")
             if compare and grad and not cube_grad:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "cube shadow implicit-LOD compare needs the "
@@ -2775,7 +2771,7 @@ class _Sim:
             else:
                 face = 5 if nz else 4
                 ma, sc_mag, sc_neg = mz, mx, (nx != nz)
-                tc_mag, tc_neg = my, ny
+                tc_mag, tc_neg = my, (not ny)
 
             def axis_q16(mag: int, neg: bool) -> int:
                 signed_sc = -mag if neg else mag
@@ -2794,35 +2790,35 @@ class _Sim:
                 side = 0 if cx < 0 else (1 if cx >= size else
                                          (2 if cy < 0 else 3))
                 if f == 0:
-                    if side == 0: nf, nx, ny = 4, m, m - cy
-                    elif side == 1: nf, nx, ny = 5, 0, m - cy
+                    if side == 0: nf, nx, ny = 4, m, cy
+                    elif side == 1: nf, nx, ny = 5, 0, cy
                     elif side == 2: nf, nx, ny = 2, m, m - cx
                     else: nf, nx, ny = 3, m, cx
                 elif f == 1:
-                    if side == 0: nf, nx, ny = 5, m, m - cy
-                    elif side == 1: nf, nx, ny = 4, 0, m - cy
+                    if side == 0: nf, nx, ny = 5, m, cy
+                    elif side == 1: nf, nx, ny = 4, 0, cy
                     elif side == 2: nf, nx, ny = 2, 0, cx
                     else: nf, nx, ny = 3, 0, m - cx
                 elif f == 2:
                     if side == 0: nf, nx, ny = 1, cy, 0
                     elif side == 1: nf, nx, ny = 0, m - cy, 0
-                    elif side == 2: nf, nx, ny = 5, m - cx, m
-                    else: nf, nx, ny = 4, cx, m
+                    elif side == 2: nf, nx, ny = 5, m - cx, 0
+                    else: nf, nx, ny = 4, cx, 0
                 elif f == 3:
                     if side == 0: nf, nx, ny = 1, m - cy, m
                     elif side == 1: nf, nx, ny = 0, cy, m
-                    elif side == 2: nf, nx, ny = 4, cx, 0
-                    else: nf, nx, ny = 5, m - cx, 0
+                    elif side == 2: nf, nx, ny = 4, cx, m
+                    else: nf, nx, ny = 5, m - cx, m
                 elif f == 4:
-                    if side == 0: nf, nx, ny = 1, m, m - cy
-                    elif side == 1: nf, nx, ny = 0, 0, m - cy
-                    elif side == 2: nf, nx, ny = 3, cx, 0
-                    else: nf, nx, ny = 2, cx, m
+                    if side == 0: nf, nx, ny = 1, m, cy
+                    elif side == 1: nf, nx, ny = 0, 0, cy
+                    elif side == 2: nf, nx, ny = 2, cx, m
+                    else: nf, nx, ny = 3, cx, 0
                 else:
-                    if side == 0: nf, nx, ny = 0, m, m - cy
-                    elif side == 1: nf, nx, ny = 1, 0, m - cy
-                    elif side == 2: nf, nx, ny = 3, m - cx, m
-                    else: nf, nx, ny = 2, m - cx, 0
+                    if side == 0: nf, nx, ny = 0, m, cy
+                    elif side == 1: nf, nx, ny = 1, 0, cy
+                    elif side == 2: nf, nx, ny = 2, m - cx, 0
+                    else: nf, nx, ny = 3, m - cx, m
                 f, cx, cy = nf, nx, ny
             return f, cx, cy
 
@@ -3060,39 +3056,77 @@ class _Sim:
             layer = 0
             cur_ms_sample = 0
             if tld:
-                x = isa.sign_extend(
-                    self._read_reg(warp, lane, inst.ra, inst.ra_uni), 32)
-                y = isa.sign_extend(
-                    self._read_reg(warp, lane, inst.ra + 1, inst.ra_uni), 32)
+                x = y = 0
                 z = 0
-                if volume:
-                    z = isa.sign_extend(
-                        self._read_reg(warp, lane, inst.ra + 7,
+                if cube:
+                    u_bits = (self._read_reg(warp, lane, inst.ra,
+                                             inst.ra_uni) & MASK32)
+                    v_bits = (self._read_reg(warp, lane, inst.ra + 1,
+                                             inst.ra_uni) & MASK32)
+                    z_bits = (self._read_reg(warp, lane, inst.ra + 6,
+                                             inst.ra_uni) & MASK32)
+                    face, cube_sq, cube_tq = cube_map_dir(
+                        u_bits, v_bits, z_bits)
+                    tap = isa.sign_extend(
+                        self._read_reg(warp, lane, inst.ra + 2,
                                        inst.ra_uni), 32)
-                    if z < 0 or z >= depth:
-                        raise _Fault(FaultCode.PAGE_FAULT,
-                                     f"TLD z {z} outside 0..{depth - 1}",
-                                     lane)
-                elif arrayed:
-                    layer = isa.sign_extend(
-                        self._read_reg(warp, lane, inst.ra + 7,
+                    if tap < 0 or tap > 3:
+                        raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                     f"cube TLD tap selector {tap} is "
+                                     "outside 0..3", lane)
+                    cube_base = 0
+                    if arrayed:
+                        cube_index = isa.sign_extend(
+                            self._read_reg(warp, lane, inst.ra + 7,
+                                           inst.ra_uni), 32)
+                        cube_count = layer_count // 6
+                        if cube_index < 0 or cube_index >= cube_count:
+                            raise _Fault(FaultCode.PAGE_FAULT,
+                                         f"TLD cube array index "
+                                         f"{cube_index} outside 0.."
+                                         f"{cube_count - 1}", lane)
+                        cube_base = cube_index * 6
+                    x0 = (cube_sq * width - 32768) // 65536
+                    y0 = (cube_tq * width - 32768) // 65536
+                    ddx, ddy = ((0, 1), (1, 1), (1, 0), (0, 0))[tap]
+                    nf, mx, my = cube_seamless_tap(
+                        face, x0 + ddx, y0 + ddy, width)
+                    x, y = mx, my
+                    layer = cube_base + nf
+                else:
+                    x = isa.sign_extend(
+                        self._read_reg(warp, lane, inst.ra, inst.ra_uni), 32)
+                    y = isa.sign_extend(
+                        self._read_reg(warp, lane, inst.ra + 1,
                                        inst.ra_uni), 32)
-                    if layer < 0 or layer >= layer_count:
+                    if volume:
+                        z = isa.sign_extend(
+                            self._read_reg(warp, lane, inst.ra + 7,
+                                           inst.ra_uni), 32)
+                        if z < 0 or z >= depth:
+                            raise _Fault(FaultCode.PAGE_FAULT,
+                                         f"TLD z {z} outside 0..{depth - 1}",
+                                         lane)
+                    elif arrayed:
+                        layer = isa.sign_extend(
+                            self._read_reg(warp, lane, inst.ra + 7,
+                                           inst.ra_uni), 32)
+                        if layer < 0 or layer >= layer_count:
+                            raise _Fault(FaultCode.PAGE_FAULT,
+                                         f"TLD layer {layer} outside 0.."
+                                         f"{layer_count - 1}", lane)
+                    elif ms:
+                        cur_ms_sample = isa.sign_extend(
+                            self._read_reg(warp, lane, inst.ra + 7,
+                                           inst.ra_uni), 32)
+                        if cur_ms_sample < 0 or cur_ms_sample >= ms_samples:
+                            raise _Fault(FaultCode.PAGE_FAULT,
+                                         f"TLD sample index {cur_ms_sample} "
+                                         f"outside 0..{ms_samples - 1}", lane)
+                    if x < 0 or y < 0 or x >= width or y >= height:
                         raise _Fault(FaultCode.PAGE_FAULT,
-                                     f"TLD layer {layer} outside 0.."
-                                     f"{layer_count - 1}", lane)
-                elif ms:
-                    cur_ms_sample = isa.sign_extend(
-                        self._read_reg(warp, lane, inst.ra + 7,
-                                       inst.ra_uni), 32)
-                    if cur_ms_sample < 0 or cur_ms_sample >= ms_samples:
-                        raise _Fault(FaultCode.PAGE_FAULT,
-                                     f"TLD sample index {cur_ms_sample} "
-                                     f"outside 0..{ms_samples - 1}", lane)
-                if x < 0 or y < 0 or x >= width or y >= height:
-                    raise _Fault(FaultCode.PAGE_FAULT,
-                                 f"TLD texel ({x},{y}) outside "
-                                 f"{width}x{height}", lane)
+                                     f"TLD texel ({x},{y}) outside "
+                                     f"{width}x{height}", lane)
                 if raw_depth_tld:
                     raw = texel_raw(0, x, y, lane, layer, z)
                     out = [raw, 0, 0, _f32_bits(1.0)]

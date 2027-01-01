@@ -962,10 +962,10 @@ foreach(shader array_fetch array_fetch_i array_bad_storage
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
 
-# Bounded OpImageGather / OpImageDrefGather shaders (2D/2D-array, offsets,
-# dynamic offset, integer and depth shadow gather; negative cube/dynamic
-# descriptor-array cases).
-foreach(shader image_gather image_gather_basic image_gather_array image_gather_dref image_gather_int image_gather_dynarray_bad)
+# Bounded OpImageGather / OpImageDrefGather shaders (2D/2D-array/cube/cube-
+# array color, integer, depth shadow, offsets, dynamic offset; negative
+# dynamic descriptor-array case).
+foreach(shader image_gather image_gather_basic image_gather_array image_gather_dref image_gather_int image_gather_dynarray_bad image_gather_cube image_gather_cube_array image_gather_cube_dref image_gather_cube_array_dref image_gather_cube_int)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -977,16 +977,6 @@ foreach(shader image_gather image_gather_basic image_gather_array image_gather_d
   add_custom_target(shader_${shader} ALL
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
-add_custom_command(
-  OUTPUT "${DEMO_SPV_DIR}/image_gather_cube_bad.frag.spv"
-  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
-          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/image_gather_cube_bad.frag"
-          -o "${DEMO_SPV_DIR}/image_gather_cube_bad.frag.spv"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/image_gather_cube_bad.frag"
-  COMMENT "glslangValidator image_gather_cube_bad.frag"
-  VERBATIM)
-add_custom_target(shader_image_gather_cube_bad_frag ALL
-  DEPENDS "${DEMO_SPV_DIR}/image_gather_cube_bad.frag.spv")
 
 # Vulkan 1.1 mandatory colour format probes.
 foreach(shader vk11_fmt_linear_sample vk11_fmt_fetch_u vk11_fmt_fetch_i
@@ -1986,7 +1976,9 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_scalar_layout shader_ubsl_std430 shader_zero_workgroup
   shader_image_gather shader_image_gather_basic shader_image_gather_array
   shader_image_gather_dref shader_image_gather_int
-  shader_image_gather_dynarray_bad shader_image_gather_cube_bad_frag
+  shader_image_gather_dynarray_bad shader_image_gather_cube
+  shader_image_gather_cube_array shader_image_gather_cube_dref
+  shader_image_gather_cube_array_dref shader_image_gather_cube_int
   shader_demote_helper shader_terminate_invocation
   shader_gfx_storage_vert shader_gfx_storage_frag
   shader_gfx_early_vert shader_gfx_early_frag
@@ -2008,6 +2000,10 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_core_output_init_frag shader_fragment_interp_offset_frag
   shader_fragment_interp_centroid_bad_frag shader_fragment_decoration_group
   shader_fragment_two_entries shader_fragment_private_init
+  shader_clip_basic_vert shader_clip_multi_vert shader_clip_interp_vert
+  shader_clip_cull_vert shader_clip_cull_discard_vert
+  shader_clip_bad_combined_vert shader_clip_bad_frag_frag
+  shader_clip_bad_size_vert
   ${AURORA_DRAW_PARAMS_SHADER_TARGETS})
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
 set_tests_properties(llvm_compiler PROPERTIES SKIP_RETURN_CODE 77)
@@ -2033,7 +2029,8 @@ target_compile_definitions(test_extensions PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_extensions shader_atomic64 shader_subgroup_rotate
   shader_subgroup_rotate_basic shader_subgroup_rotate_cluster_basic
-  shader_image_gather shader_image_gather_basic)
+  shader_image_gather shader_image_gather_basic shader_image_gather_cube
+  shader_image_gather_cube_array)
 add_test(NAME llm_extensions COMMAND test_extensions)
 
 add_executable(test_timeline tests/test_timeline.cpp)
@@ -2167,6 +2164,52 @@ add_dependencies(test_viewport_index shader_viewport_index_vert
   shader_viewport_index_frag_in shader_vp_index_frag_out
   shader_vp_index_unwritten_vert shader_multiview_layer_vert)
 add_test(NAME viewport_index_host COMMAND test_viewport_index)
+
+# Core shaderClipDistance / shaderCullDistance shaders and differential test.
+foreach(shader clip_basic.vert clip_multi.vert clip_interp.vert
+        clip_cull.vert clip_cull_discard.vert clip_bad_combined.vert
+        clip_bad_frag.frag)
+  get_filename_component(shader_ext "${shader}" EXT)
+  string(REPLACE "." "_" shader_target "${shader}")
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}"
+    COMMENT "glslangValidator ${shader} (clip/cull distances)"
+    VERBATIM)
+  add_custom_target(shader_${shader_target} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+if(SPIRV_AS)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/clip_bad_size.vert.spv"
+    COMMAND "${SPIRV_AS}" --target-env spv1.3
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/clip_bad_size.vert.spvasm"
+            -o "${DEMO_SPV_DIR}/clip_bad_size.vert.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/clip_bad_size.vert.spvasm"
+    COMMENT "spirv-as clip_bad_size.vert.spvasm (negative ClipDistance size)"
+    VERBATIM)
+  add_custom_target(shader_clip_bad_size_vert ALL
+    DEPENDS "${DEMO_SPV_DIR}/clip_bad_size.vert.spv")
+else()
+  add_custom_target(shader_clip_bad_size_vert)
+endif()
+
+add_executable(test_clip_distance tests/test_clip_distance.cpp)
+target_include_directories(test_clip_distance PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_clip_distance PRIVATE vulkan_aurora)
+target_compile_definitions(test_clip_distance PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_clip_distance shader_clip_basic_vert
+  shader_clip_multi_vert shader_clip_interp_vert shader_clip_cull_vert
+  shader_clip_cull_discard_vert shader_clip_bad_combined_vert
+  shader_clip_bad_frag_frag shader_core_rast_vert shader_core_rast_frag)
+add_test(NAME clip_distance_host COMMAND test_clip_distance)
+set_tests_properties(clip_distance_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_CLIP_DISTANCE_OUT=${CMAKE_CURRENT_BINARY_DIR}/clip_distance_host")
 
 add_executable(test_graphics tests/test_graphics.cpp)
 target_include_directories(test_graphics PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -3494,7 +3537,9 @@ add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_scalar_layout shader_ubsl_std430 shader_zero_workgroup
   shader_image_gather shader_image_gather_basic shader_image_gather_array
   shader_image_gather_dref shader_image_gather_int
-  shader_image_gather_dynarray_bad shader_image_gather_cube_bad_frag
+  shader_image_gather_dynarray_bad shader_image_gather_cube
+  shader_image_gather_cube_array shader_image_gather_cube_dref
+  shader_image_gather_cube_array_dref shader_image_gather_cube_int
   shader_demote_helper shader_terminate_invocation
   shader_frag_out_scalar.frag shader_frag_out_vec2.frag
   shader_frag_out_vec3.frag shader_frag_out_pack.frag
@@ -3595,6 +3640,19 @@ add_test(NAME primitive_restart_rtl
           "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
           "${CMAKE_CURRENT_BINARY_DIR}/primitive_restart_rtl")
 set_tests_properties(primitive_restart_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 7200
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+# Core shaderClipDistance / shaderCullDistance RefBackend-vs-RTL differential
+# (clip/cull planes, multi-plane, interpolation, feature/negative gating).
+add_test(NAME clip_distance_rtl
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_clip_distance_rtl.py"
+          "$<TARGET_FILE:test_clip_distance>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/clip_distance_rtl")
+set_tests_properties(clip_distance_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 7200
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

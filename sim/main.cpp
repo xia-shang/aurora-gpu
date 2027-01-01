@@ -5138,7 +5138,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
               while (ss.peek() != 'P' && ss.peek() != 'K' &&
                      ss.peek() != 'V' && ss.peek() != 'G' &&
                      ss.peek() != 'Q' && ss.peek() != 'J' &&
-                     ss.peek() != 'B' &&
+                     ss.peek() != 'B' && ss.peek() != 'C' &&
                      ss.peek() != EOF && (ss >> tok)) {
                 const uint32_t v =
                     (uint32_t)std::strtoul(tok.c_str(), nullptr, 0);
@@ -5234,7 +5234,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         asm_point_size = (uint32_t)std::strtoul(psize.c_str(), nullptr, 0);
         ss >> std::ws;
         if (ss.peek() != 'P' && ss.peek() != 'G' && ss.peek() != 'Q' &&
-            ss.peek() != 'J' && ss.peek() != 'B' && ss.peek() != EOF) {
+            ss.peek() != 'J' && ss.peek() != 'B' && ss.peek() != 'C' &&
+            ss.peek() != EOF) {
           std::string lwidth;
           if (!(ss >> lwidth)) {
             fprintf(stderr, "script %d: bad A K line width\n", lineno);
@@ -5250,12 +5251,16 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       uint32_t asm_vp_idx_off = 0;
       uint32_t asm_vp_count = 0;
       uint32_t asm_vp_table = 0;
+      uint32_t asm_clip_off = 0;
+      uint32_t asm_clip_count = 0;
+      uint32_t asm_cull_off = 0;
+      uint32_t asm_cull_count = 0;
       ss >> std::ws;
       while (ss.peek() == 'G' || ss.peek() == 'Q' || ss.peek() == 'J' ||
-             ss.peek() == 'B') {
+             ss.peek() == 'B' || ss.peek() == 'C') {
         std::string gtag;
         if (!(ss >> gtag)) {
-          fprintf(stderr, "script %d: bad A G/Q/J/B\n", lineno);
+          fprintf(stderr, "script %d: bad A G/Q/J/B/C\n", lineno);
           return false;
         }
         if (gtag == "J") {
@@ -5270,6 +5275,20 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
               (uint32_t)std::strtoul(cnt.c_str(), nullptr, 0) & 0x1Fu;
           asm_vp_table =
               (uint32_t)std::strtoul(table.c_str(), nullptr, 0);
+        } else if (gtag == "C") {
+          std::string co, cc, uo, uc;
+          if (!(ss >> co >> cc >> uo >> uc)) {
+            fprintf(stderr, "script %d: bad A C\n", lineno);
+            return false;
+          }
+          asm_clip_off =
+              (uint32_t)std::strtoul(co.c_str(), nullptr, 0) & 0x3FFu;
+          asm_clip_count =
+              (uint32_t)std::strtoul(cc.c_str(), nullptr, 0) & 0xFu;
+          asm_cull_off =
+              (uint32_t)std::strtoul(uo.c_str(), nullptr, 0) & 0x3FFu;
+          asm_cull_count =
+              (uint32_t)std::strtoul(uc.c_str(), nullptr, 0) & 0xFu;
         } else {
           std::string gval;
           if (!(ss >> gval)) {
@@ -5289,6 +5308,13 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         }
         ss >> std::ws;
       }
+      const uint32_t asm_attr16_packed =
+          (asm_attr16 & 0xFu) |
+          ((asm_clip_count & 0xFu) << 4) |
+          ((asm_cull_count & 0xFu) << 8) |
+          ((asm_clip_off & 0x3FFu) << 12) |
+          ((asm_cull_off & 0x3FFu) << 22);
+      host_write(REG_ASM_ATTR16, asm_attr16_packed);
       host_write(REG_RASTER_INTERP,
                  asm_interp_bits | (asm_bias_slope ? (1u << 12) : 0u));
       host_write(REG_RASTER_PRIMKIND, asm_prim_kind);

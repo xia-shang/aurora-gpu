@@ -55,6 +55,10 @@ namespace spirv_detail {
         r.uses_subgroup_rotate = uses_subgroup_rotate_;
         r.uses_subgroup_rotate_clustered = uses_subgroup_rotate_clustered_;
         r.uses_image_gather_extended = uses_image_gather_extended_;
+        r.uses_shader_clip_distance =
+            uses_clip_distance_ || has_clip_distance_;
+        r.uses_shader_cull_distance =
+            uses_cull_distance_ || has_cull_distance_;
         if (graphics_) {
             r.graphics.stage = exec_model_ == ExecutionModelVertex
                                    ? GraphicsInfo::Vertex
@@ -110,6 +114,18 @@ namespace spirv_detail {
             r.graphics.has_viewport_index = vertex_viewport_index_output_;
             r.graphics.viewport_index_offset =
                 vertex_viewport_index_output_ ? viewport_index_offset_ : 0u;
+            r.graphics.has_clip_distance = has_clip_distance_;
+            r.graphics.clip_distance_count = has_clip_distance_
+                                                 ? clip_distance_count_
+                                                 : 0u;
+            r.graphics.clip_distance_offset =
+                has_clip_distance_ ? clip_distance_offset_ : 0u;
+            r.graphics.has_cull_distance = has_cull_distance_;
+            r.graphics.cull_distance_count = has_cull_distance_
+                                                 ? cull_distance_count_
+                                                 : 0u;
+            r.graphics.cull_distance_offset =
+                has_cull_distance_ ? cull_distance_offset_ : 0u;
             r.graphics.uses_shader_draw_parameters =
                 uses_shader_draw_parameters_;
             r.graphics.has_dual_source = fragment_dual_source_output_;
@@ -390,6 +406,10 @@ namespace spirv_detail {
                     uses_subgroup_rotate_ = true;
                 if (a[0] == kCapImageGatherExtended)
                     uses_image_gather_extended_ = true;
+                if (a[0] == CapClipDistance)
+                    uses_clip_distance_ = true;
+                if (a[0] == CapCullDistance)
+                    uses_cull_distance_ = true;
                 if (a[0] == kCapVariablePointersStorageBuffer) {
                     has_vp_sb_cap_ = true;
                     return true;

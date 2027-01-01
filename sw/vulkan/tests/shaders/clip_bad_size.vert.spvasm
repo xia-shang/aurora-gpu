@@ -1,0 +1,31 @@
+; Negative SPIR-V: ClipDistance array length 9 exceeds maxClipDistances=8.
+               OpCapability Shader
+               OpCapability ClipDistance
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %_ %position
+               OpMemberDecorate %gl_PerVertex 0 BuiltIn Position
+               OpMemberDecorate %gl_PerVertex 1 BuiltIn ClipDistance
+               OpDecorate %gl_PerVertex Block
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+     %v4float = OpTypeVector %float 4
+       %uint = OpTypeInt 32 0
+     %uint_9 = OpConstant %uint 9
+        %arr = OpTypeArray %float %uint_9
+ %gl_PerVertex = OpTypeStruct %v4float %arr
+  %ptr_pv = OpTypePointer Output %gl_PerVertex
+          %_ = OpVariable %ptr_pv Output
+%ptr_in_v4 = OpTypePointer Input %v4float
+   %position = OpVariable %ptr_in_v4 Input
+        %int = OpTypeInt 32 1
+       %int_0 = OpConstant %int 0
+  %ptr_out_v4 = OpTypePointer Output %v4float
+       %zero = OpConstant %float 0
+      %vzero = OpConstantComposite %v4float %zero %zero %zero %zero
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+        %pos = OpAccessChain %ptr_out_v4 %_ %int_0
+               OpStore %pos %vzero
+               OpReturn
+               OpFunctionEnd

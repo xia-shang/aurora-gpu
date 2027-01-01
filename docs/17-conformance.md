@@ -105,10 +105,15 @@ semantics. Candidate families:
 - `dEQP-VK.glsl.texture_gather.*` — bounded `shaderImageGatherExtended`
   gather subset: 2D/2D-array non-sparse/non-AMD `basic`, `base_level`,
   `filter_mode`, `offsets`/`offset`/`offset_dynamic` and `swizzle` cases for
-  `rgba8` and `depth32f` (including DrefGather on D32), excluding cube gather,
-  `rgba8ui`/`rgba8i` (existing single-mip integer sampled-image contract) and
-  2D-array `base_level` > 0 (existing sampled-array view restriction);
-  candidate cases only until a pinned dEQP run records results;
+  `rgba8` and `depth32f` (including DrefGather on D32), plus the Cube
+  (`basic.cube.{rgba8,depth32f}`) `basic`/`filter_mode`/`size_pot`/
+  `size_npot`/`no_corners`/`texture_swizzle`/`compare_*` cases
+  (CubeArray coverage is verified by compiler/differential tests; the local
+  glsl.txt has no cube-array gather leaves).  Still excluded: `rgba8ui`/`rgba8i`
+  cube and 2D leaves (existing single-mip integer sampled-image contract),
+  2D-array/cube `base_level` (baseMipLevel > 0) view restrictions, sparse
+  variants and AMD bias/LOD variants.  Candidate cases only until a pinned
+  dEQP run records results;
 - `dEQP-VK.synchronization.*` — only the timeline/synchronization2 cases that
   match the advertised feature set.
 
@@ -123,6 +128,12 @@ work as the advertised path. Candidate families:
 - `dEQP-VK.draw.*` — primitive assembly, culling, viewport/scissor and
   top-left raster coverage, plus the bounded indirect draw/indexed-draw path
   (`maxDrawIndirectCount = 65535`, `instanceCount = 1`);
+- `dEQP-VK.clipping.user_defined.*` — vertex-only bounded clip/cull distance
+  subset (`clip_distance.vert.*`, `clip_cull_distance.vert.*`,
+  `clip_distance_dynamic_index.vert.*`, `clip_cull_distance_dynamic_index.vert.*`
+  without `_fragmentshader_read`; 32 leaves) after a pinned dEQP run records
+  results. Fragment clip/cull reads, tessellation/geometry-stage groups and
+  full-family sweeps stay out of scope;
 - `dEQP-VK.rasterization.*` — fill rules, interpolation, depth/stencil and
   multisample coverage;
 - `dEQP-VK.fragment_operations.*` — early-Z, depth bounds, stencil ops and
@@ -377,9 +388,10 @@ errors.
 | CTS result | **bounded tracked-subset PASS** in local compatibility runs: RefBackend Vulkan 1.1 profile **729/729 PASS** on the tracked 1.3.9.2 selection (expanded API/copy/blit, draw/raster/culling/scissor, dynamic rendering, render-pass attachment matrix, D16/RGBA32F/BGRA8 formats, descriptor indexing, RowMajor BDA, dynamic state/wideLines, sync/timeline/event/query, compute/SSBO, graphics uniform-block, entry/exit point and image query/layout/transfer/atomic coverage), RTL SimBackend **21/21 PASS** on the fast selection (API/format/feature queries, object management, buffer copies, empty compute/zero-workgroup dispatch, device/host events and binary semaphores). Official 1.1.6.3 local diagnostic runs: the tracked-selection intersection available in 1.1.6.3 was **411/412 PASS**, with only the environment mismatch `api.version_check.version` (loader 1.4.341 vs 1.1.6.3 CTS); targeted 1.1.6.3 probes on the bounded features included depth/stencil-resolve **830 pass / 0 fail / 46 NotSupported** (geometryShader-required cases), subgroup compute **1,314 pass / 0 fail / 93 NotSupported**, and multiview **228 pass / 0 fail / 32 NotSupported**. `conformance_claim=false`; this is not a full Vulkan conformance verdict. Full 256x256 graphics draw cases are tracked on host but omitted from the RTL sim selection because the default `-O0` Verilator model cannot finish them in practical wall time; RTL graphics remains covered by the repository's own graphics differentials. Validation layers are not installed. |
 | Expected-failure list | empty; all currently tracked cases pass on their selected backend |
 | Validation layer | `VK_LAYER_KHRONOS_validation` is not installed in this environment; validation-layer-clean runs remain a gap |
-| CTest | 364 configured entries (209 `SKIP_RETURN_CODE` rows for optional simulator/special-build/CTS and legacy cooperative-matrix memory-model prerequisites): host/API/compute/graphics/texture rows pass, targeted RTL rows pass on the simulator, and `cts_deqp_api` SKIPs without a compatible pinned binary (passes the 729-case tracked Vulkan 1.1 host subset when `DEQP_VK_BIN` points at the local 1.3.9.2 compatibility binary; archived 1.3 list 796 host cases); the unpatched 1.1.6.3 binary has only 412 of those leaves and fails the environment-only version check, so it is used only for targeted 1.1.6.3 probes, not the 729 case subset. See `docs/06-verification.md` as the measured authority; `run_cts.py --api-version 1.3` selects the archived 1.3 list |
+| CTest | 366 configured entries (210 `SKIP_RETURN_CODE` rows for optional simulator/special-build/CTS and legacy cooperative-matrix memory-model prerequisites): host/API/compute/graphics/texture rows pass, targeted RTL rows pass on the simulator, and `cts_deqp_api` SKIPs without a compatible pinned binary (passes the 729-case tracked Vulkan 1.1 host subset when `DEQP_VK_BIN` points at the local 1.3.9.2 compatibility binary; archived 1.3 list 796 host cases); the unpatched 1.1.6.3 binary has only 412 of those leaves and fails the environment-only version check, so it is used only for targeted 1.1.6.3 probes, not the 729 case subset. See `docs/06-verification.md` as the measured authority; `run_cts.py --api-version 1.3` selects the archived 1.3 list |
 | LLVM compiler gate | 4/4 compiler entries pass with LLVM 18 `opt` |
 | Graphics | RTL triangle/cube and TEX/TLD paths via the ICD and `tests/graphics/`/`tests/run_tex_sim.py`; host graphics/texture/MSAA CTests; no CTS result |
+| Clip/cull distances | `shaderClipDistance`/`shaderCullDistance` advertised with limits 8/8/8; vertex-only `gl_ClipDistance`/`gl_CullDistance` staged, clipped/interpolated and culled on host RefBackend and RTL PrimitiveAssembler (`clip_distance_host`/`clip_distance_rtl`, `test_primitive_assembler_model`); fragment reads and >8/combined>8 reject loudly; bounded local `clipping.user_defined` leaf proposal (32 host leaves: `clip_distance.vert.1..8`, `clip_cull_distance.vert.*`, and the matching `*_dynamic_index.vert.*` groups without `_fragmentshader_read`) is not yet in the pinned tracked list and has no CTS result |
 | Layered framebuffers | Non-multiview 2D/2D_ARRAY layered render-pass and inline dynamic rendering with `maxFramebufferLayers = 256` (per-layer clear/load/store and colour/depth-stencil resolve loops, base-layer offsets, default relative layer-0 draws). Host tests plus 9-dump RefBackend-vs-RTL differential pass (`docs/06-verification.md` §82). `shaderOutputLayer`/`VK_EXT_shader_viewport_index_layer` and layered dynamic secondaries remain unadvertised/loudly rejected; no CTS result |
 | Texture integer formats | RGBA8 UINT/SINT (`R8G8B8A8_UINT/SINT`) sampled through `usampler2D`/`isampler2D` with raw `uvec4`/`ivec4` results; `texture_integer_rtl` compares RefBackend vs RTL words exactly, and the ICD rejects linear/mipmap/implicit-LOD/mismatched-format/wrong-view cases loudly. R8/RG8 integer formats, integer render targets and integer storage images are out of scope |
 | Tensor/cooperative matrix | legacy, out of scope and not advertised; excluded from the tracked list, and the harness rejects such case names |

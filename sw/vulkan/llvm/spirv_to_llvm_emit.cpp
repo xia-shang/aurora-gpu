@@ -782,6 +782,10 @@ namespace spirv_detail {
                  "(i32, i32, i32, i32, i32)",
                  "declare float @aurora.texture_fetch_ms"
                  "(i32, i32, i32, i32, i32)",
+                 "declare float @aurora.texture_fetch_cube"
+                 "(i32, float, float, float, i32, i32)",
+                 "declare float @aurora.texture_fetch_cube_array"
+                 "(i32, float, float, float, i32, i32, i32)",
                  "declare i32 @aurora.texture_sample_i32"
                  "(i32, float, float, i32)",
                  "declare i32 @aurora.texture_sample_i32_array"
@@ -799,6 +803,10 @@ namespace spirv_detail {
                  "(i32, i32, i32, i32, i32)",
                  "declare i32 @aurora.texture_fetch_i32_ms"
                  "(i32, i32, i32, i32, i32)",
+                 "declare i32 @aurora.texture_fetch_i32_cube"
+                 "(i32, float, float, float, i32, i32)",
+                 "declare i32 @aurora.texture_fetch_i32_cube_array"
+                 "(i32, float, float, float, i32, i32, i32)",
                  "declare i32 @aurora.storage_image_load(i32, i32, i32)",
                  "declare void @aurora.storage_image_store(i32, i32, i32, i32)",
                  "declare i32 @aurora.storage_image_dim(i32, i32)",
@@ -1542,6 +1550,16 @@ namespace spirv_detail {
                                odit->second.builtin == BuiltInViewportIndex) {
                         p.builtin = BuiltInViewportIndex;
                         base = viewport_index_offset_;
+                    } else if (odit != decorations_.end() &&
+                               odit->second.has_builtin &&
+                               odit->second.builtin == BuiltInClipDistance) {
+                        p.builtin = BuiltInClipDistance;
+                        base = clip_distance_offset_;
+                    } else if (odit != decorations_.end() &&
+                               odit->second.has_builtin &&
+                               odit->second.builtin == BuiltInCullDistance) {
+                        p.builtin = BuiltInCullDistance;
+                        base = cull_distance_offset_;
                     } else if (odit != decorations_.end() &&
                                odit->second.has_builtin &&
                                odit->second.builtin == BuiltInFragDepth) {

@@ -2250,6 +2250,10 @@ struct VkDevice_T {
     bool shader_subgroup_rotate_clustered = false;
     // Core shaderImageGatherExtended feature enabled at device creation.
     bool shader_image_gather_extended = false;
+    // Core Vulkan 1.0 shaderClipDistance / shaderCullDistance features
+    // enabling vertex-stage user clip/cull distance outputs.
+    bool shader_clip_distance = false;
+    bool shader_cull_distance = false;
     // Core Vulkan 1.2 vulkanMemoryModel feature.  Not advertised yet; shaders
     // declaring OpMemoryModel Vulkan or SPV_KHR_vulkan_memory_model are
     // rejected loudly until the memory model is claimed.

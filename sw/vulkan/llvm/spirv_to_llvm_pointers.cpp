@@ -1605,6 +1605,46 @@ namespace spirv_detail {
                     p.pending_matrix_layout = false;
                     continue;
                 }
+                if (p.space == Ptr::Space::StageOut) {
+                    auto bdit = decorations_.find(p.cur_type);
+                    if (bdit != decorations_.end()) {
+                        auto mbit = bdit->second.member_builtins.find(member);
+                        if (mbit != bdit->second.member_builtins.end()) {
+                            const uint32_t b = mbit->second;
+                            if (b == BuiltInPosition) {
+                                p.builtin = b;
+                                p.cur_type = cur->members.at(member);
+                                p.matrix_stride = 0;
+                                p.matrix_row_major = false;
+                                p.pending_matrix_layout = false;
+                                continue;
+                            }
+                            if (b == BuiltInPointSize) {
+                                p.builtin = b;
+                                p.const_offset += 16;
+                                p.cur_type = cur->members.at(member);
+                                p.matrix_stride = 0;
+                                p.matrix_row_major = false;
+                                p.pending_matrix_layout = false;
+                                continue;
+                            }
+                            if (b == BuiltInClipDistance ||
+                                b == BuiltInCullDistance) {
+                                p.builtin = b;
+                                p.const_offset +=
+                                    static_cast<int64_t>(
+                                        b == BuiltInClipDistance
+                                            ? clip_distance_offset_
+                                            : cull_distance_offset_);
+                                p.cur_type = cur->members.at(member);
+                                p.matrix_stride = 0;
+                                p.matrix_row_major = false;
+                                p.pending_matrix_layout = false;
+                                continue;
+                            }
+                        }
+                    }
+                }
                 if (p.space == Ptr::Space::StageIn ||
                     p.space == Ptr::Space::StageOut) {
                     auto sdit = decorations_.find(p.cur_type);
@@ -1695,6 +1735,28 @@ namespace spirv_detail {
                                     "gl_SampleMask/gl_SampleMaskIn supports "
                                     "only element 0");
                     p.cur_type = cur->elem;
+                    continue;
+                }
+                if (p.space == Ptr::Space::StageOut &&
+                    (p.builtin == BuiltInClipDistance ||
+                     p.builtin == BuiltInCullDistance)) {
+                    // BuiltIn ClipDistance/CullDistance are packed 32-bit
+                    // float arrays (4-byte element stride), not 16-byte
+                    // location slots.
+                    uint32_t idx = 0;
+                    if (constant_u32(idx_id, &idx)) {
+                        if (cur->count != 0 && idx >= cur->count)
+                            return fail(error, "array index out of range");
+                        p.const_offset += static_cast<int64_t>(idx) * 4;
+                        flush_ptr(&p);
+                    } else {
+                        if (!append_dynamic_index(&p, idx_id, 4, error))
+                            return false;
+                    }
+                    p.cur_type = cur->elem;
+                    p.matrix_stride = 0;
+                    p.matrix_row_major = false;
+                    p.pending_matrix_layout = false;
                     continue;
                 }
                 if (p.space == Ptr::Space::StageIn ||

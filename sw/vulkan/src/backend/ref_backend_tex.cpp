@@ -756,43 +756,84 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             uint32_t out_words[4] = {0, 0, 0, 0};
             g_cur_sample = 0;
             if (op == aisa::tex::TLD) {
-                const int32_t x = static_cast<int32_t>(w.r[i.ra][lane]);
-                const int32_t y =
-                    static_cast<int32_t>(w.r[(i.ra + 1) & 31][lane]);
+                int32_t x = 0, y = 0;
                 uint32_t z = 0;
-                if (g_volume) {
-                    const int32_t zz =
-                        static_cast<int32_t>(w.r[(i.ra + 7) & 31][lane]);
-                    if (zz < 0 || static_cast<uint32_t>(zz) >= g_depth) {
+                if (g_cube) {
+                    const uint32_t u_bits = w.r[i.ra][lane];
+                    const uint32_t v_bits = w.r[(i.ra + 1) & 31][lane];
+                    const uint32_t z_bits = w.r[(i.ra + 6) & 31][lane];
+                    abi::TextureCubeCoord cc{};
+                    if (!abi::texture_cube_map(u_bits, v_bits, z_bits, &cc)) {
                         return fault(ctx, w, pc, FaultCode::PageFault, lane,
-                                     "TLD z outside volume depth");
+                                     "cube direction is zero/NaN");
                     }
-                    z = static_cast<uint32_t>(zz);
-                } else if (g_arrayed) {
-                    const int32_t ll =
-                        static_cast<int32_t>(w.r[(i.ra + 7) & 31][lane]);
-                    if (ll < 0 ||
-                        static_cast<uint32_t>(ll) >= g_layer_count) {
+                    const int32_t tap = static_cast<int32_t>(
+                        w.r[(i.ra + 2) & 31][lane]);
+                    if (tap < 0 || tap > 3) {
+                        return fault(ctx, w, pc,
+                                     FaultCode::IllegalInstruction, lane,
+                                     "cube TLD tap selector outside 0..3");
+                    }
+                    uint32_t cube_base = 0;
+                    if (g_arrayed) {
+                        const int32_t ci = static_cast<int32_t>(
+                            w.r[(i.ra + 7) & 31][lane]);
+                        const uint32_t cube_count =
+                            g_layer_count / abi::TEXTURE_CUBE_FACES;
+                        if (ci < 0 ||
+                            static_cast<uint32_t>(ci) >= cube_count) {
+                            return fault(ctx, w, pc, FaultCode::PageFault,
+                                         lane,
+                                         "TLD cube array index outside "
+                                         "array");
+                        }
+                        cube_base = static_cast<uint32_t>(ci) *
+                                    abi::TEXTURE_CUBE_FACES;
+                    }
+                    const auto ct = abi::texture_cube_gather_tap(
+                        cc.face, cc.s_q16, cc.t_q16, width,
+                        static_cast<uint32_t>(tap));
+                    x = static_cast<int32_t>(ct.x);
+                    y = static_cast<int32_t>(ct.y);
+                    layer = cube_base + ct.face;
+                } else {
+                    x = static_cast<int32_t>(w.r[i.ra][lane]);
+                    y = static_cast<int32_t>(w.r[(i.ra + 1) & 31][lane]);
+                    if (g_volume) {
+                        const int32_t zz =
+                            static_cast<int32_t>(w.r[(i.ra + 7) & 31][lane]);
+                        if (zz < 0 || static_cast<uint32_t>(zz) >= g_depth) {
+                            return fault(ctx, w, pc, FaultCode::PageFault,
+                                         lane, "TLD z outside volume depth");
+                        }
+                        z = static_cast<uint32_t>(zz);
+                    } else if (g_arrayed) {
+                        const int32_t ll = static_cast<int32_t>(
+                            w.r[(i.ra + 7) & 31][lane]);
+                        if (ll < 0 ||
+                            static_cast<uint32_t>(ll) >= g_layer_count) {
+                            return fault(ctx, w, pc, FaultCode::PageFault,
+                                         lane, "TLD layer outside array");
+                        }
+                        layer = static_cast<uint32_t>(ll);
+                    } else if (g_ms) {
+                        const int32_t ms = static_cast<int32_t>(
+                            w.r[(i.ra + 7) & 31][lane]);
+                        if (ms < 0 ||
+                            static_cast<uint32_t>(ms) >= g_ms_samples) {
+                            return fault(ctx, w, pc, FaultCode::PageFault,
+                                         lane,
+                                         "TLD sample index outside "
+                                         "multisampled image");
+                        }
+                        g_cur_sample = static_cast<uint32_t>(ms);
+                    }
+                    if (x < 0 || y < 0 ||
+                        static_cast<uint32_t>(x) >= width ||
+                        static_cast<uint32_t>(y) >= height) {
                         return fault(ctx, w, pc, FaultCode::PageFault, lane,
-                                     "TLD layer outside array");
+                                     "TLD texel outside image");
                     }
-                    layer = static_cast<uint32_t>(ll);
-                } else if (g_ms) {
-                    const int32_t ms =
-                        static_cast<int32_t>(w.r[(i.ra + 7) & 31][lane]);
-                    if (ms < 0 ||
-                        static_cast<uint32_t>(ms) >= g_ms_samples) {
-                        return fault(ctx, w, pc, FaultCode::PageFault, lane,
-                                     "TLD sample index outside multisampled "
-                                     "image");
-                    }
-                    g_cur_sample = static_cast<uint32_t>(ms);
-                }
-                if (x < 0 || y < 0 ||
-                    static_cast<uint32_t>(x) >= width ||
-                    static_cast<uint32_t>(y) >= height) {
-                    return fault(ctx, w, pc, FaultCode::PageFault, lane,
-                                 "TLD texel outside image");
                 }
                 uint32_t u[4];
                 int32_t s[4];
@@ -1320,22 +1361,18 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                      "TEX anisotropy does not apply to TLD fetches");
     }
     // Bounded B1 raw-depth fetch: TLD on a compare-enabled D32_SFLOAT
-    // 2D/2D-array descriptor returns the raw depth value in channel 0 (the
-    // compiler lowers OpImageDrefGather to four such fetches).  Every other
-    // compare+TLD/TXL combination stays a loud rejection.
+    // 2D/2D-array/cube descriptor returns the raw depth value in channel 0
+    // (the compiler lowers OpImageDrefGather to four such fetches).  Every
+    // other compare+TLD/TXL combination stays a loud rejection.
     const bool raw_depth_tld =
         compare && op == aisa::tex::TLD &&
-        format == abi::TEXTURE_FORMAT_D32_SFLOAT && !cube && !volume;
+        format == abi::TEXTURE_FORMAT_D32_SFLOAT && !volume;
     if (compare && op != aisa::tex::TEX &&
         op != aisa::tex::TEX_GRAD && op != aisa::tex::TEX_CUBE &&
         !raw_depth_tld) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX depth compare supports TEX, TEX.GRAD and TEX.CUBE "
                      "only (no TLD/TXL except bounded D32 raw-depth TLD)");
-    }
-    if (cube && op == aisa::tex::TLD) {
-        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                     "cube texture descriptors do not support TLD fetches");
     }
     if (cube && compare && grad_op && !cube_grad_op) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
@@ -2329,47 +2366,91 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         uint32_t layer = 0;
         cur_ms_sample = 0;
         if (op == aisa::tex::TLD) {
-            const int32_t x = static_cast<int32_t>(w.r[i.ra][lane]);
-            const int32_t y = static_cast<int32_t>(w.r[(i.ra + 1) & 31][lane]);
+            int32_t x = 0, y = 0;
             uint32_t z = 0;
-            if (volume) {
-                const int32_t zz = static_cast<int32_t>(
-                    w.r[(i.ra + 7) & 31][lane]);
-                if (zz < 0 || static_cast<uint32_t>(zz) >= depth) {
+            if (cube) {
+                const uint32_t u_bits = w.r[i.ra][lane];
+                const uint32_t v_bits = w.r[(i.ra + 1) & 31][lane];
+                const uint32_t z_bits = w.r[(i.ra + 6) & 31][lane];
+                abi::TextureCubeCoord cc{};
+                if (!abi::texture_cube_map(u_bits, v_bits, z_bits, &cc)) {
                     return fault(ctx, w, pc, FaultCode::PageFault, lane,
-                                 "TLD z " + std::to_string(zz) +
-                                     " outside 0.." +
-                                     std::to_string(depth - 1));
+                                 "cube direction is zero/NaN");
                 }
-                z = static_cast<uint32_t>(zz);
-            } else if (arrayed) {
-                const int32_t l = static_cast<int32_t>(
-                    w.r[(i.ra + 7) & 31][lane]);
-                if (l < 0 || static_cast<uint32_t>(l) >= layer_count) {
+                const int32_t tap = static_cast<int32_t>(
+                    w.r[(i.ra + 2) & 31][lane]);
+                if (tap < 0 || tap > 3) {
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction,
+                                 lane,
+                                 "cube TLD tap selector " +
+                                     std::to_string(tap) +
+                                     " is outside 0..3");
+                }
+                uint32_t cube_base = 0;
+                if (arrayed) {
+                    const int32_t ci = static_cast<int32_t>(
+                        w.r[(i.ra + 7) & 31][lane]);
+                    const uint32_t cube_count =
+                        layer_count / abi::TEXTURE_CUBE_FACES;
+                    if (ci < 0 ||
+                        static_cast<uint32_t>(ci) >= cube_count) {
+                        return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                     "TLD cube array index " +
+                                         std::to_string(ci) + " outside 0.." +
+                                         std::to_string(cube_count - 1));
+                    }
+                    cube_base = static_cast<uint32_t>(ci) *
+                                abi::TEXTURE_CUBE_FACES;
+                }
+                const auto ct = abi::texture_cube_gather_tap(
+                    cc.face, cc.s_q16, cc.t_q16, width,
+                    static_cast<uint32_t>(tap));
+                x = static_cast<int32_t>(ct.x);
+                y = static_cast<int32_t>(ct.y);
+                layer = cube_base + ct.face;
+            } else {
+                x = static_cast<int32_t>(w.r[i.ra][lane]);
+                y = static_cast<int32_t>(w.r[(i.ra + 1) & 31][lane]);
+                if (volume) {
+                    const int32_t zz = static_cast<int32_t>(
+                        w.r[(i.ra + 7) & 31][lane]);
+                    if (zz < 0 || static_cast<uint32_t>(zz) >= depth) {
+                        return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                     "TLD z " + std::to_string(zz) +
+                                         " outside 0.." +
+                                         std::to_string(depth - 1));
+                    }
+                    z = static_cast<uint32_t>(zz);
+                } else if (arrayed) {
+                    const int32_t l = static_cast<int32_t>(
+                        w.r[(i.ra + 7) & 31][lane]);
+                    if (l < 0 || static_cast<uint32_t>(l) >= layer_count) {
+                        return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                     "TLD layer " + std::to_string(l) +
+                                         " outside 0.." +
+                                         std::to_string(layer_count - 1));
+                    }
+                    layer = static_cast<uint32_t>(l);
+                } else if (ms) {
+                    const int32_t s = static_cast<int32_t>(
+                        w.r[(i.ra + 7) & 31][lane]);
+                    if (s < 0 || static_cast<uint32_t>(s) >= ms_samples) {
+                        return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                     "TLD sample index " + std::to_string(s) +
+                                         " outside 0.." +
+                                         std::to_string(ms_samples - 1));
+                    }
+                    cur_ms_sample = static_cast<uint32_t>(s);
+                }
+                if (x < 0 || y < 0 ||
+                    static_cast<uint32_t>(x) >= width ||
+                    static_cast<uint32_t>(y) >= height) {
                     return fault(ctx, w, pc, FaultCode::PageFault, lane,
-                                 "TLD layer " + std::to_string(l) +
-                                     " outside 0.." +
-                                     std::to_string(layer_count - 1));
+                                 "TLD texel (" + std::to_string(x) + "," +
+                                     std::to_string(y) + ") outside " +
+                                     std::to_string(width) + "x" +
+                                     std::to_string(height));
                 }
-                layer = static_cast<uint32_t>(l);
-            } else if (ms) {
-                const int32_t s = static_cast<int32_t>(
-                    w.r[(i.ra + 7) & 31][lane]);
-                if (s < 0 || static_cast<uint32_t>(s) >= ms_samples) {
-                    return fault(ctx, w, pc, FaultCode::PageFault, lane,
-                                 "TLD sample index " + std::to_string(s) +
-                                     " outside 0.." +
-                                     std::to_string(ms_samples - 1));
-                }
-                cur_ms_sample = static_cast<uint32_t>(s);
-            }
-            if (x < 0 || y < 0 || static_cast<uint32_t>(x) >= width ||
-                static_cast<uint32_t>(y) >= height) {
-                return fault(ctx, w, pc, FaultCode::PageFault, lane,
-                             "TLD texel (" + std::to_string(x) + "," +
-                                 std::to_string(y) + ") outside " +
-                                 std::to_string(width) + "x" +
-                                 std::to_string(height));
             }
             if (raw_depth_tld) {
                 uint32_t raw = 0;

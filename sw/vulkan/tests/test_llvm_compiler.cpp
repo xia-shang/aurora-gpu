@@ -1428,6 +1428,96 @@ void test_matrix_graphics() {
                 static_cast<unsigned long long>(vr.instructions));
 }
 
+// User-defined ClipDistance/CullDistance vertex outputs: staging metadata,
+// layout preservation when absent, combined limit and fragment-read rejects.
+void test_clip_cull_distances() {
+    auto basic = llvm_compile(shader("clip_basic.vert.spv"));
+    CHECK(basic.result.ok,
+          ("clip_basic.vert: " + basic.result.error).c_str());
+    if (basic.result.ok) {
+        const auto& g = basic.result.graphics;
+        CHECK(g.has_clip_distance && g.clip_distance_count == 1 &&
+                  g.clip_distance_offset == 32 && !g.has_cull_distance,
+              "clip_basic: clip block after varyings at 32");
+        CHECK(g.output_stride == 64,
+              "clip_basic: stride includes the 32-byte clip region");
+        CHECK(basic.result.uses_shader_clip_distance &&
+                  !basic.result.uses_shader_cull_distance,
+              "clip_basic: shaderClipDistance feature metadata");
+        CHECK(!basic.result.code.empty(), "clip_basic emits AISA");
+    }
+    auto multi = llvm_compile(shader("clip_multi.vert.spv"));
+    CHECK(multi.result.ok,
+          ("clip_multi.vert: " + multi.result.error).c_str());
+    if (multi.result.ok) {
+        const auto& g = multi.result.graphics;
+        CHECK(g.has_clip_distance && g.clip_distance_count == 2 &&
+                  g.clip_distance_offset == 32 && g.output_stride == 64,
+              "clip_multi: two clip planes share the 32-byte block");
+    }
+    auto both = llvm_compile(shader("clip_cull.vert.spv"));
+    CHECK(both.result.ok,
+          ("clip_cull.vert: " + both.result.error).c_str());
+    if (both.result.ok) {
+        const auto& g = both.result.graphics;
+        CHECK(g.has_clip_distance && g.clip_distance_count == 1 &&
+                  g.clip_distance_offset == 32 && g.has_cull_distance &&
+                  g.cull_distance_count == 1 && g.cull_distance_offset == 64 &&
+                  g.output_stride == 96,
+              "clip_cull: clip then cull blocks after varyings");
+        CHECK(both.result.uses_shader_clip_distance &&
+                  both.result.uses_shader_cull_distance,
+              "clip_cull: both feature flags recorded");
+    }
+    auto cull = llvm_compile(shader("clip_cull_discard.vert.spv"));
+    CHECK(cull.result.ok,
+          ("clip_cull_discard.vert: " + cull.result.error).c_str());
+    if (cull.result.ok) {
+        const auto& g = cull.result.graphics;
+        CHECK(!g.has_clip_distance && g.has_cull_distance &&
+                  g.cull_distance_count == 1 &&
+                  g.cull_distance_offset == 32 && g.output_stride == 64,
+              "cull-only: cull block starts after varyings");
+        CHECK(cull.result.uses_shader_cull_distance &&
+                  !cull.result.uses_shader_clip_distance,
+              "cull-only: shaderCullDistance metadata");
+    }
+    auto plain = llvm_compile(shader("core_rast.vert.spv"));
+    CHECK(plain.result.ok,
+          ("core_rast.vert: " + plain.result.error).c_str());
+    if (plain.result.ok) {
+        const auto& g = plain.result.graphics;
+        CHECK(!g.has_clip_distance && !g.has_cull_distance &&
+                  g.output_stride == 32,
+              "clip/cull-disabled vertex layout stays unchanged");
+        CHECK(!plain.result.uses_shader_clip_distance &&
+                  !plain.result.uses_shader_cull_distance,
+              "clip/cull-disabled feature metadata stays clear");
+    }
+    auto combined = llvm_compile(shader("clip_bad_combined.vert.spv"));
+    CHECK(!combined.result.ok &&
+              combined.result.error.find("maxCombinedClipAndCullDistances") !=
+                  std::string::npos,
+          "combined clip/cull array size >8 rejected loudly");
+    auto frag = llvm_compile(shader("clip_bad_frag.frag.spv"));
+    CHECK(!frag.result.ok &&
+              frag.result.error.find("fragment input reads are not supported") !=
+                  std::string::npos,
+          "fragment gl_ClipDistance input rejected loudly");
+    const std::vector<uint8_t> bad_size =
+        read_file(shader("clip_bad_size.vert.spv"));
+    if (!bad_size.empty()) {
+        aurora::LlvmCompileResult bad =
+            aurora::compile_spirv_llvm(bad_size.data(), bad_size.size(), {});
+        CHECK(!bad.result.ok &&
+                  bad.result.error.find("array of 1..8 32-bit floats") !=
+                      std::string::npos,
+              "ClipDistance array size 9 rejected loudly");
+    }
+    std::printf("  clip/cull distances: metadata/layout, combined/fragment "
+                "negatives ok\n");
+}
+
 void test_graphics() {
     struct Case {
         const char* name;
@@ -11634,6 +11724,26 @@ void test_image_gather() {
                   "integer gather lowers to TLD");
         }
     }
+    for (const char* name : {"image_gather_cube.spv",
+                             "image_gather_cube_array.spv",
+                             "image_gather_cube_dref.spv",
+                             "image_gather_cube_array_dref.spv",
+                             "image_gather_cube_int.spv"}) {
+        aurora::LlvmCompileResult lr = llvm_compile(shader(name));
+        CHECK(lr.result.ok, (std::string(name) + ": " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.spirv_ir.find("@aurora.texture_fetch_cube") !=
+                      std::string::npos,
+                  "cube gather lowers to cube TLD fetches");
+            CHECK(lr.result.listing.find("TLD") != std::string::npos,
+                  "cube gather listing contains TLD");
+            CHECK(lr.result.listing.find("TEX") == std::string::npos,
+                  "cube gather does not emit filtered TEX");
+            CHECK(!lr.result.uses_image_gather_extended,
+                  "basic cube gather needs no ImageGatherExtended gating");
+        }
+    }
 
     // RefBackend execution: color gather component/order, offsets, wrap,
     // swizzle, border synthesis, 2D array.
@@ -12183,19 +12293,469 @@ void test_image_gather() {
         }
     }
 
+    // RefBackend execution: Cube / CubeArray gather (color, cube array,
+    // D32 DrefGather, integer).  Verifies cube TLD intrinsic lowering, the
+    // Vulkan face table and seamless tap selection.
+    {
+        auto px = [](uint32_t layer, uint32_t x, uint32_t y, uint32_t c) {
+            return static_cast<uint8_t>(
+                (13u + layer * 37u + x * 11u + y * 7u + c * 53u) & 0xffu);
+        };
+        auto fbits = [](float v) -> uint32_t {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return b;
+        };
+        auto fill_color = [&](aurora::Memory& mem, uint64_t base) {
+            std::vector<uint8_t> img(768, 0);
+            for (uint32_t layer = 0; layer < 12; ++layer)
+                for (uint32_t y = 0; y < 4; ++y)
+                    for (uint32_t x = 0; x < 4; ++x)
+                        for (uint32_t c = 0; c < 4; ++c)
+                            img[(layer * 16 + y * 4 + x) * 4 + c] =
+                                px(layer, x, y, c);
+            std::string err;
+            CHECK(mem.write(base, img.data(), img.size(), &err),
+                  "cube gather image upload");
+        };
+        auto put_desc = [&](aurora::Kernel& k,
+                            const aurora::BindingSlot& b, uint64_t img,
+                            uint32_t layers, uint32_t flags, uint32_t fmt) {
+            const uint32_t td =
+                aurora::abi::texture_descriptor_offset(b.const_bank_offset);
+            put_u64(k.constants, b.const_bank_offset, img);
+            put_u64(k.constants, b.const_bank_offset + 8, 768);
+            put_u64(k.constants, td + aurora::abi::TEXTURE_TEXEL_BASE, img);
+            put_u32(k.constants, td + aurora::abi::TEXTURE_WIDTH, 4);
+            put_u32(k.constants, td + aurora::abi::TEXTURE_HEIGHT, 4);
+            put_u32(k.constants, td + aurora::abi::TEXTURE_ROW_PITCH, 16);
+            put_u32(k.constants, td + aurora::abi::TEXTURE_FILTER, 0);
+            put_u32(k.constants, td + aurora::abi::TEXTURE_ADDRESS_U, 0);
+            put_u32(k.constants, td + aurora::abi::TEXTURE_ADDRESS_V, 0);
+            put_u32(k.constants, td + aurora::abi::TEXTURE_FORMAT, fmt);
+            put_u32(k.constants, td + aurora::abi::TEXTURE_MIP_COUNT,
+                    1u | (layers << 16));
+            put_u32(k.constants, td + aurora::abi::TEXTURE_MIP_STRIDE, 0);
+            put_u32(k.constants, td + aurora::abi::TEXTURE_FLAGS, flags);
+        };
+        auto make_kernel = [&](const aurora::CompileResult& cr) {
+            aurora::Kernel k;
+            k.code = cr.code;
+            k.entry_pc = cr.entry_pc[0];
+            k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+            k.smem_bytes = cr.smem_bytes;
+            k.num_gprs = cr.num_gprs;
+            k.launch.grid[0] = k.launch.grid[1] = k.launch.grid[2] = 1;
+            k.launch.block[0] = k.launch.block[1] = k.launch.block[2] = 1;
+            return k;
+        };
+        auto expected = [&](float dx, float dy, float dz, uint32_t comp,
+                            uint32_t cube_base, uint8_t out[4]) {
+            aurora::abi::TextureCubeCoord cc{};
+            if (!aurora::abi::texture_cube_map(fbits(dx), fbits(dy),
+                                               fbits(dz), &cc))
+                return false;
+            for (uint32_t t = 0; t < 4; ++t) {
+                const auto ct = aurora::abi::texture_cube_gather_tap(
+                    cc.face, cc.s_q16, cc.t_q16, 4, t);
+                out[t] = px(cube_base + ct.face, ct.x, ct.y, comp);
+            }
+            return true;
+        };
+        const float dirs[8][3] = {
+            {1.f, 0.f, 0.f}, {-1.f, 0.f, 0.f}, {0.f, 1.f, 0.f},
+            {0.f, -1.f, 0.f}, {0.f, 0.f, 1.f}, {0.f, 0.f, -1.f},
+            {0.9f, 0.f, 1.f}, {0.9f, 0.9f, 1.f}};
+
+        // Cube color gather, component 2.
+        {
+            aurora::LlvmCompileResult lr =
+                llvm_compile(shader("image_gather_cube.spv"));
+            CHECK(lr.result.ok, ("cube gather exec compile: " +
+                                 lr.result.error).c_str());
+            if (lr.result.ok) {
+                aurora::Memory mem;
+                std::string err;
+                const uint64_t img = mem.allocate(768, 16, &err);
+                const uint64_t out = mem.allocate(256, 16, &err);
+                fill_color(mem, img);
+                std::vector<uint8_t> zero(256, 0);
+                CHECK(mem.write(out, zero.data(), zero.size(), &err),
+                      "cube gather out clear");
+                aurora::Kernel k = make_kernel(lr.result);
+                for (const auto& b : lr.result.bindings) {
+                    if (b.binding == 0)
+                        put_desc(k, b, img, 6,
+                                 aurora::abi::TEXTURE_FLAG_CUBE,
+                                 aurora::abi::TEXTURE_FORMAT_RGBA8_UNORM);
+                    else if (b.binding == 1) {
+                        put_u64(k.constants, b.const_bank_offset, out);
+                        put_u64(k.constants, b.const_bank_offset + 8, 256);
+                    }
+                }
+                bool all = true;
+                for (const auto& d : dirs) {
+                    put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 0,
+                            d[0]);
+                    put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 4,
+                            d[1]);
+                    put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 8,
+                            d[2]);
+                    aurora::DispatchResult r =
+                        aurora::make_ref_backend()->dispatch(k, mem);
+                    if (!r.ok) {
+                        std::fprintf(stderr, "cube gather dispatch: %s\n",
+                                     r.fault.message.c_str());
+                        all = false;
+                        break;
+                    }
+                    uint8_t got[16] = {0};
+                    uint8_t wantv[4] = {0};
+                    if (!mem.read(out, got, 16, &err) ||
+                        !expected(d[0], d[1], d[2], 2, 0, wantv)) {
+                        all = false;
+                        break;
+                    }
+                    for (int t = 0; t < 4; ++t) {
+                        float g = 0.0f;
+                        std::memcpy(&g, got + t * 4, 4);
+                        if (std::fabs(g -
+                                      static_cast<float>(wantv[t]) / 255.0f) >
+                            1e-6f)
+                            all = false;
+                    }
+                }
+                CHECK(all, "cube gather color components/taps exact");
+                // Same cube gather over the generic sampled-format path
+                // (VkFormat magic word: VK_FORMAT_R8G8B8A8_UNORM = 37).
+                if (all) {
+                    for (const auto& b : lr.result.bindings) {
+                        if (b.binding == 0) {
+                            const uint32_t td =
+                                aurora::abi::texture_descriptor_offset(
+                                    b.const_bank_offset);
+                            put_u32(k.constants,
+                                    td + aurora::abi::TEXTURE_FORMAT,
+                                    aurora::abi::TEXTURE_FORMAT_VULKAN_MAGIC |
+                                        37u);
+                        }
+                    }
+                    const auto& d = dirs[6];
+                    put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 0,
+                            d[0]);
+                    put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 4,
+                            d[1]);
+                    put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 8,
+                            d[2]);
+                    aurora::DispatchResult gr =
+                        aurora::make_ref_backend()->dispatch(k, mem);
+                    bool gok = gr.ok;
+                    uint8_t got[16] = {0}, wantv[4] = {0};
+                    if (gok)
+                        gok = mem.read(out, got, 16, &err) &&
+                              expected(d[0], d[1], d[2], 2, 0, wantv);
+                    for (int t = 0; gok && t < 4; ++t) {
+                        float g = 0.0f;
+                        std::memcpy(&g, got + t * 4, 4);
+                        if (std::fabs(g -
+                                      static_cast<float>(wantv[t]) / 255.0f) >
+                            1e-6f)
+                            gok = false;
+                    }
+                    CHECK(gok, "cube gather generic-format path exact");
+                }
+            }
+        }
+        // Cube-array gather component 1, layer clamp and seams.
+        {
+            aurora::LlvmCompileResult lr =
+                llvm_compile(shader("image_gather_cube_array.spv"));
+            CHECK(lr.result.ok, ("cube array gather exec compile: " +
+                                 lr.result.error).c_str());
+            if (lr.result.ok) {
+                aurora::Memory mem;
+                std::string err;
+                const uint64_t img = mem.allocate(768, 16, &err);
+                const uint64_t out = mem.allocate(256, 16, &err);
+                fill_color(mem, img);
+                std::vector<uint8_t> zero(256, 0);
+                CHECK(mem.write(out, zero.data(), zero.size(), &err),
+                      "cube array gather out clear");
+                aurora::Kernel k = make_kernel(lr.result);
+                for (const auto& b : lr.result.bindings) {
+                    if (b.binding == 0)
+                        put_desc(k, b, img, 12,
+                                 aurora::abi::TEXTURE_FLAG_CUBE |
+                                     aurora::abi::TEXTURE_FLAG_ARRAYED,
+                                 aurora::abi::TEXTURE_FORMAT_RGBA8_UNORM);
+                    else if (b.binding == 1) {
+                        put_u64(k.constants, b.const_bank_offset, out);
+                        put_u64(k.constants, b.const_bank_offset + 8, 256);
+                    }
+                }
+                const float layers[4] = {0.0f, 1.0f, 5.0f, -2.0f};
+                const uint32_t want_layer[4] = {0, 1, 1, 0};
+                bool all = true;
+                for (int li = 0; li < 4; ++li) {
+                    const auto& d = dirs[6];
+                    put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 0,
+                            d[0]);
+                    put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 4,
+                            d[1]);
+                    put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 8,
+                            d[2]);
+                    put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 12,
+                            layers[li]);
+                    aurora::DispatchResult r =
+                        aurora::make_ref_backend()->dispatch(k, mem);
+                    if (!r.ok) {
+                        all = false;
+                        break;
+                    }
+                    uint8_t got[16] = {0};
+                    uint8_t wantv[4] = {0};
+                    if (!mem.read(out, got, 16, &err) ||
+                        !expected(d[0], d[1], d[2], 1,
+                                  want_layer[li] * 6, wantv)) {
+                        all = false;
+                        break;
+                    }
+                    for (int t = 0; t < 4; ++t) {
+                        float g = 0.0f;
+                        std::memcpy(&g, got + t * 4, 4);
+                        if (std::fabs(g -
+                                      static_cast<float>(wantv[t]) / 255.0f) >
+                            1e-6f)
+                            all = false;
+                    }
+                }
+                CHECK(all, "cube array gather layers/clamp/seams exact");
+            }
+        }
+        // Cube D32 DrefGather.
+        {
+            aurora::LlvmCompileResult lr =
+                llvm_compile(shader("image_gather_cube_dref.spv"));
+            CHECK(lr.result.ok, ("cube dref gather exec compile: " +
+                                 lr.result.error).c_str());
+            if (lr.result.ok) {
+                aurora::Memory mem;
+                std::string err;
+                const uint64_t img = mem.allocate(384, 16, &err);
+                const uint64_t out = mem.allocate(256, 16, &err);
+                std::vector<uint8_t> dimg(384, 0);
+                auto depth = [](uint32_t layer, uint32_t x, uint32_t y) {
+                    return 0.05f + 0.07f * layer + 0.11f * x + 0.13f * y;
+                };
+                for (uint32_t layer = 0; layer < 6; ++layer)
+                    for (uint32_t y = 0; y < 4; ++y)
+                        for (uint32_t x = 0; x < 4; ++x) {
+                            const float v = depth(layer, x, y);
+                            std::memcpy(dimg.data() +
+                                            (layer * 16 + y * 4 + x) * 4,
+                                        &v, 4);
+                        }
+                CHECK(mem.write(img, dimg.data(), dimg.size(), &err),
+                      "cube dref upload");
+                std::vector<uint8_t> zero(256, 0);
+                CHECK(mem.write(out, zero.data(), zero.size(), &err),
+                      "cube dref out clear");
+                aurora::Kernel k = make_kernel(lr.result);
+                for (const auto& b : lr.result.bindings) {
+                    if (b.binding == 0)
+                        put_desc(k, b, img, 6,
+                                 aurora::abi::TEXTURE_FLAG_CUBE |
+                                     aurora::abi::TEXTURE_FLAG_COMPARE |
+                                     (3u << aurora::abi::
+                                                TEXTURE_COMPARE_OP_SHIFT),
+                                 aurora::abi::TEXTURE_FORMAT_D32_SFLOAT);
+                    else if (b.binding == 1) {
+                        put_u64(k.constants, b.const_bank_offset, out);
+                        put_u64(k.constants, b.const_bank_offset + 8, 256);
+                    }
+                }
+                bool all = true;
+                for (const auto& d : dirs) {
+                    const float ref = 0.42f;
+                    put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 0,
+                            d[0]);
+                    put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 4,
+                            d[1]);
+                    put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 8,
+                            d[2]);
+                    put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 12,
+                            ref);
+                    aurora::DispatchResult r =
+                        aurora::make_ref_backend()->dispatch(k, mem);
+                    if (!r.ok) {
+                        all = false;
+                        break;
+                    }
+                    uint8_t got[16] = {0};
+                    uint8_t wantv[4] = {0};
+                    if (!mem.read(out, got, 16, &err) ||
+                        !expected(d[0], d[1], d[2], 0, 0, wantv)) {
+                        all = false;
+                        break;
+                    }
+                    aurora::abi::TextureCubeCoord cc{};
+                    aurora::abi::texture_cube_map(fbits(d[0]), fbits(d[1]),
+                                                  fbits(d[2]), &cc);
+                    for (int t = 0; t < 4; ++t) {
+                        const auto ct = aurora::abi::texture_cube_gather_tap(
+                            cc.face, cc.s_q16, cc.t_q16, 4, t);
+                        const bool pass =
+                            ref <= depth(ct.face, ct.x, ct.y);
+                        const float wantf = pass ? 1.0f : 0.0f;
+                        float g = 0.0f;
+                        std::memcpy(&g, got + t * 4, 4);
+                        if (std::fabs(g - wantf) > 1e-6f) all = false;
+                    }
+                }
+                CHECK(all, "cube D32 DrefGather compare taps exact");
+            }
+        }
+        // Cube integer gather (usamplerCube / isamplerCube).
+        {
+            aurora::LlvmCompileResult lr =
+                llvm_compile(shader("image_gather_cube_int.spv"));
+            CHECK(lr.result.ok, ("cube int gather exec compile: " +
+                                 lr.result.error).c_str());
+            if (lr.result.ok) {
+                auto ipx = [](uint32_t layer, uint32_t x, uint32_t y,
+                              uint32_t c) -> uint8_t {
+                    return static_cast<uint8_t>(
+                        (20u + layer * 17u + x * 5u + y * 3u + c * 41u) &
+                        0xffu);
+                };
+                aurora::Memory mem;
+                std::string err;
+                const uint64_t img = mem.allocate(768, 16, &err);
+                const uint64_t outu = mem.allocate(256, 16, &err);
+                const uint64_t outi = mem.allocate(256, 16, &err);
+                std::vector<uint8_t> texels(768, 0);
+                for (uint32_t layer = 0; layer < 6; ++layer)
+                    for (uint32_t y = 0; y < 4; ++y)
+                        for (uint32_t x = 0; x < 4; ++x)
+                            for (uint32_t c = 0; c < 4; ++c)
+                                texels[(layer * 16 + y * 4 + x) * 4 + c] =
+                                    ipx(layer, x, y, c);
+                CHECK(mem.write(img, texels.data(), texels.size(), &err),
+                      "cube int upload");
+                std::vector<uint8_t> zero(256, 0);
+                CHECK(mem.write(outu, zero.data(), zero.size(), &err) &&
+                          mem.write(outi, zero.data(), zero.size(), &err),
+                      "cube int outputs clear");
+                aurora::Kernel k = make_kernel(lr.result);
+                for (const auto& b : lr.result.bindings) {
+                    if (b.binding == 0 || b.binding == 1) {
+                        put_desc(k, b, img, 6,
+                                 aurora::abi::TEXTURE_FLAG_CUBE,
+                                 b.binding == 0
+                                     ? aurora::abi::TEXTURE_FORMAT_RGBA8_UINT
+                                     : aurora::abi::TEXTURE_FORMAT_RGBA8_SINT);
+                    } else if (b.binding == 2) {
+                        put_u64(k.constants, b.const_bank_offset, outu);
+                        put_u64(k.constants, b.const_bank_offset + 8, 256);
+                    } else if (b.binding == 3) {
+                        put_u64(k.constants, b.const_bank_offset, outi);
+                        put_u64(k.constants, b.const_bank_offset + 8, 256);
+                    }
+                }
+                const auto& d = dirs[7];
+                put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 0, d[0]);
+                put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 4, d[1]);
+                put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 8, d[2]);
+                aurora::DispatchResult r =
+                    aurora::make_ref_backend()->dispatch(k, mem);
+                CHECK(r.ok, ("cube int gather dispatch: " +
+                             r.fault.message).c_str());
+                if (r.ok) {
+                    uint8_t bu[16] = {0}, bi[16] = {0};
+                    CHECK(mem.read(outu, bu, 16, &err) &&
+                              mem.read(outi, bi, 16, &err),
+                          "cube int readback");
+                    aurora::abi::TextureCubeCoord cc{};
+                    aurora::abi::texture_cube_map(fbits(d[0]), fbits(d[1]),
+                                                  fbits(d[2]), &cc);
+                    bool ok = true;
+                    for (uint32_t t = 0; t < 4; ++t) {
+                        const auto ct = aurora::abi::texture_cube_gather_tap(
+                            cc.face, cc.s_q16, cc.t_q16, 4, t);
+                        const uint32_t wu = ipx(ct.face, ct.x, ct.y, 1);
+                        const int32_t wi = static_cast<int8_t>(
+                            ipx(ct.face, ct.x, ct.y, 3));
+                        uint32_t gu = 0;
+                        int32_t gi = 0;
+                        std::memcpy(&gu, bu + t * 4, 4);
+                        std::memcpy(&gi, bi + t * 4, 4);
+                        if (gu != wu || gi != wi) ok = false;
+                    }
+                    CHECK(ok, "cube integer gather raw words exact");
+                }
+            }
+        }
+    }
+
     // Compiler negative matrix: loud rejects with clear diagnostics.
     {
-        aurora::LlvmCompileResult cube =
-            llvm_compile(shader("image_gather_cube_bad.frag.spv"));
-        CHECK(!cube.result.ok &&
-                  cube.result.error.find("cube") != std::string::npos,
-              "cube gather rejected loudly");
         aurora::LlvmCompileResult dyn =
             llvm_compile(shader("image_gather_dynarray_bad.spv"));
         CHECK(!dyn.result.ok &&
                   dyn.result.error.find("statically bound") !=
                       std::string::npos,
               "dynamic sampled-image-array gather rejected loudly");
+    }
+    {
+        // Cube gather accepts the basic form but rejects offsets/formats.
+        GatherFixtureOpts o;
+        o.opcode = 96;
+        o.dim = 3;
+        o.coord_comps = 3;
+        auto okc = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(okc.result.ok,
+              ("basic cube gather fixture compiles: " +
+               okc.result.error).c_str());
+        o.mask = 0x8u;
+        o.include_cap = true;
+        auto lr = llvm_compile_blob(make_image_gather_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("not valid for Cube") !=
+                      std::string::npos,
+              "cube ConstOffset gather rejected loudly");
+        GatherFixtureOpts arr;
+        arr.opcode = 96;
+        arr.dim = 3;
+        arr.arrayed = true;
+        arr.coord_comps = 4;
+        auto oka = llvm_compile_blob(make_image_gather_fixture(arr));
+        CHECK(oka.result.ok,
+              ("basic cube-array gather fixture compiles: " +
+               oka.result.error).c_str());
+        arr.coord_comps = 3;
+        auto lra = llvm_compile_blob(make_image_gather_fixture(arr));
+        CHECK(!lra.result.ok &&
+                  lra.result.error.find("vec4 (x, y, z, layer)") !=
+                      std::string::npos,
+              "cube-array gather requires vec4 coordinate");
+        GatherFixtureOpts shortc;
+        shortc.opcode = 96;
+        shortc.dim = 3;
+        shortc.coord_comps = 2;
+        auto lrs = llvm_compile_blob(make_image_gather_fixture(shortc));
+        CHECK(!lrs.result.ok &&
+                  lrs.result.error.find("vec3 (x, y, z)") !=
+                      std::string::npos,
+              "cube gather requires vec3 coordinate");
+        GatherFixtureOpts dref;
+        dref.opcode = 97;
+        dref.dim = 3;
+        dref.depth = true;
+        dref.coord_comps = 3;
+        auto lrd = llvm_compile_blob(make_image_gather_fixture(dref));
+        CHECK(lrd.result.ok,
+              ("cube DrefGather fixture compiles: " +
+               lrd.result.error).c_str());
     }
     {
         GatherFixtureOpts o;
@@ -12659,6 +13219,7 @@ int main() {
     test_glsl_vec_index();
     test_spirv_ops_breadth();
     test_primitive_id();
+    test_clip_cull_distances();
     test_draw_parameters();
     test_image_queries_and_log2();
     test_image_offsets_and_projection();

@@ -38,7 +38,7 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | 64-bit integer ALU/memory (bounded) | **Working** | i64 add/sub/mul/udiv/sdiv/urem/srem/smod, bitwise/shifts, signed/unsigned compares/select/`sext`/`zext`/`trunc`, `OpSNegate`/`OpNot`, and bounded structured `phi`/loops on aligned register pairs, lowered to `IADD64`/`ISUB64`/`SETP.EQ64` and class-7 `AND64..MOV64`/`SETP.*64`, `NEG64`/`NOT64`, and op-31 `MUL64..MAX64`; `int64_alu` and `int64_wide` run on RefBackend and the RTL `SimBackend`; scalar 64-bit global memory loads/stores (`int64_mem.spv`) lower to aligned-pair `LDG.U64`/`STG.U64`; G2.9 adds 64-bit shared loads/stores (`int64_shared.spv`) lowered to `LDS.64`/`STS.64` with dynamic index/divergence; G2.9b extends 64-bit atomics to all eight selectors on global `ATOM`/`RED` and shared `ATOMS` (`atomic64.spv`, `atomic64_breadth.spv`: SPIR-V all selectors including signed/unsigned MIN/MAX, EXCH and CAS, `.S64`/`.U64`), all executing on RefBackend and narrow-address RTL `SimBackend`; saturating/128-bit results, 16-byte atomics, vector 64-bit memory and unstructured i64 CFG remain rejected |
 | 128-bit vector global memory (bounded, G2.10) | **Working** | Whole `<4 x i32>`/`<4 x float>` storage-buffer (`uvec4`/`ivec4` use i32 lanes) loads and stores lower to one naturally 16-byte-aligned `LDG.128`/`STG.128` (four contiguous little-endian words in an even-base four-register GPR window) with extract/insert component handling, dynamic/constant 16-byte indices, predication and divergence; `vec128_mem.spv` (float + u32 copy/arithmetic) runs on RefBackend and the narrow-address RTL `SimBackend`; statically misaligned 128-bit constant offsets, shared/constant 128-bit accesses and 16-byte atomics reject/fault loudly; 64-bit/shared/other malformed forms unchanged |
 | Subgroup operations (wave32 compute) | **Working (bounded + S6.5 8/16-bit + Batch-15 R4 advertisement)** | SPIR-V `OpGroupNonUniform*` vote/ballot/ballot-bit/shuffle/quad/reduction/scan ops lower to AISA `VOTE.*`, `SHFL.*`, `MATCH.ANY`, `REDUX.*`, `POPC`/`CLZ`/`BREV` and bounded active-mask shuffle walks; subgroup builtins (`SubgroupSize`, `SubgroupMaxSize`, `NumSubgroups`, `SubgroupId`, `SubgroupLocalInvocationId`, `SubgroupMask` Eq/Ge/Gt/Le/Lt); S6.5 lowers signed/unsigned 8-bit and 16-bit result types for the same operations by truncating or sign/zero-extending the 32-bit lane result (`subgroup_ext16.comp`, 248 AISA words exact on RefBackend + RTL); `subgroup_*.spv` kernels run word-exact on RefBackend and the RTL `SimBackend`; Batch-15 R4 advertises `VK_KHR_shader_subgroup_extended_types` with flat/Vulkan1.2 `shaderSubgroupExtendedTypes = TRUE` for this bounded 8/16-bit result-type subset; clustered/partitioned and 64-bit forms remain loud rejections (`g5_residual_host`/`g5_residual_rtl`) |
-| Bounded image gather (`OpImageGather` / `OpImageDrefGather`) | **Working (bounded 2D/2D-array slice)** | Four class-5 `TLD` fetches per gather with compiler-side linear-footprint coordinates, wrap (clamp/repeat/mirror/clamp-to-border/mirror-clamp), border synthesis, component swizzle, constant `0..3` component selection and `ConstOffset`/`Offset`/`ConstOffsets` (constant range `[-8,7]`); `OpImageDrefGather` lowers over the bounded raw-depth D32 `TLD` path and descriptor compare-op bits using IEEE ordered/unordered compares matching the backends; new LDC-only `@aurora.texture_address_u`/`_v` descriptor queries; `ImageGatherExtended` capability metadata gates pipeline creation on `shaderImageGatherExtended`; cube/1D/3D/Rect/MS/Buffer/SubpassData, depth-mismatch gather, dynamic sampled-image arrays, non-constant component/offsets and unsupported operands reject loudly | cube gather, D16/R16/R8 shadow DrefGather and non-identity depth swizzle remain unsupported; synthesized border ignores mutable-format RB alias swap; sparse/AMD gather extensions are not supported |
+| Bounded image gather (`OpImageGather` / `OpImageDrefGather`) | **Working (bounded 2D/2D-array/Cube/CubeArray slice)** | Four class-5 `TLD` fetches per gather: 2D/2D-array use compiler-side linear-footprint coordinates, wrap (clamp/repeat/mirror/clamp-to-border/mirror-clamp), border synthesis, component swizzle, constant `0..3` component selection and `ConstOffset`/`Offset`/`ConstOffsets` (constant range `[-32,31]`); Cube/CubeArray use the bounded cube TLD encoding (direction x/y/z, tap selector 0..3 in `ra+2`, signed cube index in `ra+7`, descriptor in `ra+3`) with TMU face mapping and seamless cross-face taps, no offsets allowed; `OpImageDrefGather` lowers over the bounded raw-depth D32 `TLD` path and descriptor compare-op bits using IEEE ordered/unordered compares matching the backends; new LDC-only `@aurora.texture_address_u`/`_v` descriptor queries; `ImageGatherExtended` capability metadata gates pipeline creation on `shaderImageGatherExtended`; 1D/3D/Rect/MS/Buffer/SubpassData, cube offsets, depth-mismatch gather, dynamic sampled-image arrays, non-constant component/offsets and unsupported operands reject loudly | D16/R16/R8 shadow DrefGather and non-identity depth swizzle remain unsupported; synthesized border ignores mutable-format RB alias swap; sparse/AMD gather extensions are not supported; cube arrays clamp the layer/cube-index in shader arithmetic (bounded finite coordinates) |
 | Explicit-LOD / gradient sampling, offsets/projection, 3D volume surface and ASTC breadth | **Working (G6.6r + bounded offset/projection slice)** | `textureGrad` -> `TEX.GRAD` (including volume W gradients in `rc`), nonzero/dynamic float `textureLod` -> `TXL` (`ra+2` Lod, `ra+7` W/layer; compare+TXL rejected), constant Lod 0 preserved as `TEX`/`TLD`; bounded `ConstOffset`/`Offset` on sampling/fetch/storage (integer adds for fetch/storage, per-selected-mip normalized offsets and two-level `TXL`/`TEX.GRAD` blend for normalized sampling), `OpImageSampleProj*` with RTL-compatible software reciprocal and quotient-rule implicit derivatives; 3D Dref implicit/explicit lowering tested via patched SPIR-V; all 14 ASTC LDR 2D footprints + HDR loud rejection; other storage-image formats/image atomics, Bias/ConstOffsets/MinLod/unsupported projection shapes and lane-varying `OpSwitch` remain rejected |
 
 CTest: **224 entries / 138 `SKIP_RETURN_CODE` properties** when configured with
@@ -152,7 +152,17 @@ pipeline layout, otherwise ascending `(set, binding)` slots at `0x100 + 16*i`.
 The graphics staging layout is the same constant-bank ABI the deleted
 compiler used (`0x700` block: in/out base + stride).  Module metadata
 (`bindings`, local size, `smem_bytes`, `GraphicsInfo`) is computed by the
-front-end and returned next to the IR.
+front-end and returned next to the IR.  Vertex-stage `gl_ClipDistance`
+and `gl_CullDistance` (`BuiltIn ClipDistance`/`CullDistance`, standalone or
+`gl_PerVertex` members) are accepted as arrays of 1..8 32-bit floats with a
+combined size of at most 8 and packed at a 4-byte element stride; when
+written they occupy optional 32-byte blocks after all location varyings
+(`clip_distance_offset`, then `cull_distance_offset`).  When neither is
+written the vertex output stride and all existing offsets are unchanged.
+`GraphicsInfo` carries the counts/offsets and `CompileResult` carries
+`uses_shader_clip_distance`/`uses_shader_cull_distance` for device feature
+gating.  Fragment-stage clip/cull reads, arrays outside 1..8, combined sizes
+above 8 and malformed member types reject loudly.
 
 ### 2. LLVM optimization
 
@@ -383,18 +393,25 @@ Executed and tested (all through the LLVM path):
   coordinates use the additive `ra+7` slot, cube direction z `ra+6`, and
   volume W derivatives the optional `rc` pair of `TEX.GRAD`; integer sampled
   images stay nearest/fetch with constant Lod 0 only;
-- image gather: `OpImageGather` (96) and `OpImageDrefGather` (97) for 2D and
-  2D-array sampled images (float, single-mip integer, and D32 shadow
-  DrefGather) lower to four `@aurora.texture_fetch[_array][_i32]` TLD calls
-  with compiler-emitted floor/remainder/wrap/border/component-select and
-  compare-op arithmetic; `@aurora.texture_address_u`/`_v` are LDC-only
-  descriptor queries for wrap mode and swizzle.  `ConstOffset` (0x8) needs no
-  capability; `Offset` (0x10) and `ConstOffsets` (0x20) require SPIR-V
-  `ImageGatherExtended` (25) and set `CompileResult::uses_image_gather_extended`
-  for `shaderImageGatherExtended` pipeline gating.  Constant offsets outside
-  `[-32, 31]`, non-constant `Component`/offsets, cube/1D/3D/Rect/MS images,
-  depth-mismatch gather and dynamic sampled-image-array descriptors reject
-  loudly;
+- image gather: `OpImageGather` (96) and `OpImageDrefGather` (97) for 2D,
+  2D-array, Cube and CubeArray sampled images (float, single-mip integer, and
+  D32 shadow DrefGather) lower to four TLD calls.  2D/2D-array use
+  `@aurora.texture_fetch[_array][_i32]` with compiler-emitted
+  floor/remainder/wrap/border/component-select and compare-op arithmetic;
+  Cube/CubeArray use new compiler-internal
+  `@aurora.texture_fetch[_i32]_cube[_array](desc, x, y, z, [cube_index],
+  tap, component)` intrinsic calls lowered to the existing class-5 TLD opcode
+  with the descriptor offset in `ra+3`, tap selector 0..3 in `ra+2`, the
+  signed clamped cube index in `ra+7`, and TMU face/seam mapping (no cube
+  offsets; SPIR-V/Vulkan rejects offsets on Cube).  `@aurora.texture_address_u`/
+  `_v` are LDC-only descriptor queries for wrap mode and swizzle.
+  `ConstOffset` (0x8) needs no capability; `Offset` (0x10) and `ConstOffsets`
+  (0x20) require SPIR-V `ImageGatherExtended` (25) and set
+  `CompileResult::uses_image_gather_extended` for
+  `shaderImageGatherExtended` pipeline gating.  Constant offsets outside
+  `[-32, 31]`, non-constant `Component`/offsets, cube offsets, 1D/3D/Rect/MS
+  images, depth-mismatch gather, short Cube/CubeArray coordinates and dynamic
+  sampled-image-array descriptors reject loudly;
 - storage images (`OpTypeImage` sampled=2, 2D, non-array, non-MS, texel format
   `Rgba8`/`Rgba8ui`/`Rgba8i`/`R32ui`/`R32i`/`Rgba16f`; SPIR-V `Unknown` maps
   to RGBA8): `OpImageRead`, `OpImageWrite`, `OpImageQuerySize`.  The handle is
@@ -460,7 +477,8 @@ Executed and tested (all through the LLVM path):
   null/misaligned physical guard (`BSSY`/`BSSY...CTRL.7` trap).  Misaligned
   constant offsets, unattached/non-Physical pointer conversions and BDA
   graphics pipelines remain rejected loudly;
-- `InstanceIndex`, clip/cull distance, image ConstOffsets/MinLod and
+- `InstanceIndex`, fragment-stage clip/cull distance reads, image
+  ConstOffsets/MinLod and
   unsupported offset/projection shapes, dynamic/nonzero Lod on `OpImageFetch`, nonzero/dynamic explicit Lod on integer
   sampled images, the remaining
   deferred 64-bit forms (saturating and 128-bit results, unstructured i64 CFG,
@@ -959,10 +977,12 @@ These are instruction counts and functional checks, not performance claims.
   and remaining v2-L classes stay loud rejections.  Bounded 128-bit vector
   global memory (`vec4`/`uvec4` 32-bit storage buffers) is implemented by
   G2.10.
-2. **Graphics v2:** `InstanceIndex`, clip/cull distance, centroid/sample
-   interpolation, and 8/16-bit varyings.  Integer and flat/noperspective
-   varyings, `FragCoord`, `FrontFacing` and `discard` are implemented, and a
-   vertex stage can apply a push-constant `mat3` to its position.
+2. **Graphics v2:** `InstanceIndex`, centroid/sample interpolation and
+   8/16-bit varyings (vertex `gl_ClipDistance`/`gl_CullDistance` outputs are
+   now implemented; fragment reads remain unsupported).  Integer and
+   flat/noperspective varyings, `FragCoord`, `FrontFacing` and `discard` are
+   implemented, and a vertex stage can apply a push-constant `mat3` to its
+   position.
 3. **RTL model gap:** the current `FPU` marks `FSQRT`/`FDIV`/`FRCP`/`FRSQ` as
    unsupported; the compiler emits them for RefBackend and the RTL math test
    omits sqrt until the FPU model gains them.  The RTL implements the

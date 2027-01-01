@@ -13,13 +13,13 @@ mkdir -p "$WORKDIR"
 
 fail() { printf 'reject_unsupported: FAIL: %s\n' "$*" >&2; exit 1; }
 
-# 1. Bounded 2D/2D-array gather is supported, but cube gather
-#    (OpImageGather on a Cube sampled image) remains outside the subset.
+# 1. Bounded 2D/2D-array/cube gather is supported, but 3D image gather
+#    (OpImageGather on a 3D sampled image) remains outside the subset.
 cat > "$WORKDIR/bad_image.frag" <<'GLSL'
 #version 450
 layout(location = 0) in vec3 vDir;
 layout(location = 0) out vec4 oColor;
-layout(binding = 0) uniform samplerCube tex;
+layout(binding = 0) uniform sampler3D tex;
 void main() {
     oColor = textureGather(tex, vDir, 0);
 }

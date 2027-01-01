@@ -752,6 +752,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val asmAttr3Off = RegInit(0.U(16.W))
   val asmAttr4Off = RegInit(0.U(16.W))
   val asmAttr16 = RegInit(0.U(4.W))
+  val asmClipCount = RegInit(0.U(4.W))
+  val asmCullCount = RegInit(0.U(4.W))
+  val asmClipOff = RegInit(0.U(10.W))
+  val asmCullOff = RegInit(0.U(10.W))
   val asmPointSizeOff = RegInit(0.U(16.W))
   val asmVpIndexOff = RegInit(0.U(16.W))
   val asmVpCount = RegInit(0.U(5.W))
@@ -3055,7 +3059,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ASM_ATTR2_OFF.U(16.W)) { asmAttr2Off := io.host.wdata(15, 0) }
       is(HostRegs.ASM_ATTR3_OFF.U(16.W)) { asmAttr3Off := io.host.wdata(15, 0) }
       is(HostRegs.ASM_ATTR4_OFF.U(16.W)) { asmAttr4Off := io.host.wdata(15, 0) }
-      is(HostRegs.ASM_ATTR16.U(16.W)) { asmAttr16 := io.host.wdata(3, 0) }
+      is(HostRegs.ASM_ATTR16.U(16.W)) {
+        asmAttr16 := io.host.wdata(3, 0)
+        asmClipCount := io.host.wdata(7, 4)
+        asmCullCount := io.host.wdata(11, 8)
+        asmClipOff := io.host.wdata(21, 12)
+        asmCullOff := io.host.wdata(31, 22)
+      }
       is(HostRegs.ASM_POINTSIZE_OFF.U(16.W)) { asmPointSizeOff := io.host.wdata(15, 0) }
       is(HostRegs.ASM_VP_INDEX_OFF.U(16.W)) { asmVpIndexOff := io.host.wdata(15, 0) }
       is(HostRegs.ASM_VP_COUNT.U(16.W)) { asmVpCount := io.host.wdata(4, 0) }
@@ -3915,6 +3925,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   asm.io.viewportIndexOffset := asmVpIndexOff
   asm.io.viewportCount := asmVpCount
   asm.io.viewportTableBase := Cat(0.U((c.addrBits - 32).W), asmVpTable)
+  asm.io.clipOffset := asmClipOff.pad(16)
+  asm.io.clipCount := asmClipCount
+  asm.io.cullOffset := asmCullOff.pad(16)
+  asm.io.cullCount := asmCullCount
   when(asm.io.done) {
     asmDone := true.B
     when(asm.io.fault =/= 0.U) { asmFault := asm.io.fault }

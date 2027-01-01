@@ -1,0 +1,8 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform samplerCubeShadow tex;
+layout(std430, set = 0, binding = 1) writeonly buffer Out { vec4 v[]; };
+layout(push_constant) uniform PC { vec3 dir; float ref; } pc;
+void main() {
+    v[0] = textureGather(tex, pc.dir, pc.ref);
+}

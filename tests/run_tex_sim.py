@@ -2732,18 +2732,20 @@ def main() -> int:
         struct.pack_into("<I", image, CUBE_Z + i * 4, f32_bits(sz))
         struct.pack_into("<I", image, CUBE_LAYER + i * 4, f32_bits(0.0))
     put_desc(image, bank, **single_linear)
-    # (0.9,0,1) -> +Z face, tx=6552, ty=32768; right tap maps to +X with
-    # flipped y.  (0.9,0.9,1) maps the corner to +Y (7,7).
+    # (0.9,0,1) -> +Z face, tx=6552, ty=32768; Vulkan face table tc=-y
+    # keeps the +X seam tap at (0,3)/(0,4) without vertical flip, and the
+    # (0.9,0.9,1) corner maps its x0+1/y0-1 taps to +Y/+X corners with
+    # ty=(tq*8 - 32768) & 0xffff = 58984.
     edge_want = [seam_blend(face_pixel(4, 0, 7, 3, c),
-                            face_pixel(0, 0, 0, 4, c),
-                            face_pixel(4, 0, 7, 4, c),
                             face_pixel(0, 0, 0, 3, c),
+                            face_pixel(4, 0, 7, 4, c),
+                            face_pixel(0, 0, 0, 4, c),
                             6552, 32768) for c in range(4)]
-    corner_want = [seam_blend(face_pixel(4, 0, 7, 7, c),
+    corner_want = [seam_blend(face_pixel(2, 0, 7, 7, c),
+                              face_pixel(2, 0, 7, 7, c),
+                              face_pixel(4, 0, 7, 0, c),
                               face_pixel(0, 0, 0, 0, c),
-                              face_pixel(2, 0, 7, 7, c),
-                              face_pixel(2, 0, 7, 7, c),
-                              6552, 6552) for c in range(4)]
+                              6552, 58984) for c in range(4)]
     check_seam_lane("cube seamless edge tap blend exact", cprog, image,
                     bank, 0, edge_want)
     check_seam_lane("cube seamless corner tap blend exact", cprog, image,
@@ -2759,9 +2761,9 @@ def main() -> int:
         struct.pack_into("<I", image, CUBE_LAYER + i * 4, f32_bits(1.0))
     put_desc(image, bank, **array_linear)
     array_want = [seam_blend(face_pixel(23, 0, 7, 3, c),
-                             face_pixel(19, 0, 0, 4, c),
-                             face_pixel(23, 0, 7, 4, c),
                              face_pixel(19, 0, 0, 3, c),
+                             face_pixel(23, 0, 7, 4, c),
+                             face_pixel(19, 0, 0, 4, c),
                              6552, 32768) for c in range(4)]
     check_seam_lane("cube array seamless edge same-cube exact", cprog,
                     image, bank, 0, array_want)
@@ -2799,13 +2801,54 @@ def main() -> int:
         cube_cycles += expect_cube_fault(label, cprog, image, bank, 1,
                                          "tex_cube_bad_desc.dump")
         faults += 1
-    # Cube TLD is rejected loudly at descriptor validation.
-    image = overlay_cube(ctprog)
+    # Bounded cube TLD gather taps (OpImageGather lowers to four TLD fetches
+    # with tap selector 0..3 in ra+2, signed cube index in ra+7).
+    def tld_cube_image(layer_i32=None, taps=None):
+        img = overlay_cube(ctprog)
+        for i in range(32):
+            tv = (i & 3) if taps is None else taps[i]
+            struct.pack_into("<I", img, CUBE_LOD + i * 4, tv & 0xFFFFFFFF)
+            if layer_i32 is not None:
+                struct.pack_into("<i", img, CUBE_LAYER + i * 4,
+                                 layer_i32[i])
+        return img
+    tld_layers = [(i & 1) for i in range(32)]
+    for label, desc, img in [
+            ("cube rgba8 TLD gather taps", single_nearest,
+             tld_cube_image()),
+            ("cube array rgba8 TLD gather taps", array_nearest,
+             tld_cube_image(layer_i32=tld_layers)),
+            ("cube rgba8 TLD gather tap xor", single_nearest,
+             tld_cube_image(taps=[(i * 3) & 3 for i in range(32)])),
+            ("cube D32 raw-depth TLD gather taps",
+             cube_desc(width=4, height=4, pitch=16, fmt=15, mip_count=1,
+                       base=CUBE_DEPTH[15], layer_count=6,
+                       flags=CUBE_FLAG | (1 << 6) | (3 << 16)),
+             tld_cube_image()),
+            ("cube array D32 raw-depth TLD gather taps",
+             cube_desc(width=4, height=4, pitch=16, fmt=15, mip_count=1,
+                       base=CUBE_DEPTH[15], layer_count=12,
+                       flags=CUBE_FLAG | (1 << 7) | (1 << 6) | (3 << 16)),
+             tld_cube_image(layer_i32=tld_layers))]:
+        bank = bytearray(cbank)
+        put_desc(img, bank, **desc)
+        cube_cycles += diff_array_case(label, ctprog, img, bank)
+        positive += 1
+    # Invalid cube TLD tap selector (4) faults code 1.
+    image = tld_cube_image(taps=[4] * 32)
     bank = bytearray(cbank)
     put_desc(image, bank, **single_nearest)
-    cube_cycles += expect_cube_fault("cube descriptor with TLD faults code 1",
+    cube_cycles += expect_cube_fault("cube TLD tap selector 4 faults code 1",
                                      ctprog, image, bank, 1,
-                                     "tex_cube_tld.dump")
+                                     "tex_cube_tld_tap.dump")
+    faults += 1
+    # Out-of-range cube-array index (2 of 2) faults code 3.
+    image = tld_cube_image(layer_i32=[2] * 32)
+    bank = bytearray(cbank)
+    put_desc(image, bank, **array_nearest)
+    cube_cycles += expect_cube_fault("cube TLD layer 2 of 2 faults code 3",
+                                     ctprog, image, bank, 3,
+                                     "tex_cube_tld_layer.dump")
     faults += 1
     # TEX.CUBE on a non-cube descriptor and legacy TEX.GRAD cube compare are
     # rejected loudly.

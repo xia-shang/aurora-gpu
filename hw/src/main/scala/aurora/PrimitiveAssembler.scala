@@ -109,6 +109,13 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   val viewportIndexOffset = Input(UInt(16.W))
   val viewportCount = Input(UInt(5.W))
   val viewportTableBase = Input(UInt(c.addrBits.W))
+  // User-defined ClipDistance/CullDistance vertex outputs: 16-byte aligned
+  // 32-byte blocks inside the vertex record and active plane counts (0..8
+  // each, combined <= 8).  Zero counts keep the legacy path bit/cycle-exact.
+  val clipOffset = Input(UInt(16.W))
+  val clipCount = Input(UInt(4.W))
+  val cullOffset = Input(UInt(16.W))
+  val cullCount = Input(UInt(4.W))
   val busy = Output(Bool())
   val done = Output(Bool())
   val triCount = Output(UInt(32.W))
@@ -185,8 +192,8 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
 
   val io = IO(new PrimitiveAssemblerIO(c))
 
-  val MaxPoly = 16
-  val TrisPerInput = 8
+  val MaxPoly = 20
+  val TrisPerInput = 16
   val MaxFaultOverflow = 1
   val MaxFaultConfig = 2
   val MaxFaultIndex = 3
@@ -215,6 +222,9 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     val attr4_3 = SInt(32.W)
     val ps = UInt(32.W)
     val vpIndex = UInt(32.W)
+    // User ClipDistance/CullDistance values in signed Q16.16.
+    val clipDist = Vec(8, SInt(32.W))
+    val cullDist = Vec(8, SInt(32.W))
     val finite = Bool()
   }
 
@@ -243,7 +253,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     val ps = UInt(32.W)
   }
 
-  private val stEnc = Enum(52)
+  private val stEnc = Enum(60)
   val sIdle = stEnc(0)
   val sPosReq = stEnc(1)
   val sPosWait = stEnc(2)
@@ -296,6 +306,14 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val sWrVPWait = stEnc(49)
   val sScanReq = stEnc(50)
   val sScanWait = stEnc(51)
+  val sClip0Req = stEnc(52)
+  val sClip0Wait = stEnc(53)
+  val sClip1Req = stEnc(54)
+  val sClip1Wait = stEnc(55)
+  val sCull0Req = stEnc(56)
+  val sCull0Wait = stEnc(57)
+  val sCull1Req = stEnc(58)
+  val sCull1Wait = stEnc(59)
 
   val state = RegInit(sIdle)
   val busy = RegInit(false.B)
@@ -349,6 +367,14 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val viewportCount = RegInit(0.U(5.W))
   val viewportTableBase = RegInit(0.U(c.addrBits.W))
   val hasVpLine = viewportIndexOffset =/= 0.U
+  val clipOffset = RegInit(0.U(16.W))
+  val clipCount = RegInit(0.U(4.W))
+  val cullOffset = RegInit(0.U(16.W))
+  val cullCount = RegInit(0.U(4.W))
+  val clipLineLo = RegInit(0.U(c.dataBits.W))
+  val cullLineLo = RegInit(0.U(c.dataBits.W))
+  val lastPlane = Wire(UInt(4.W))
+  lastPlane := 5.U + clipCount
   // Per-primitive effective viewport/scissor loaded from the slot table.
   val primVpX = RegInit(0.S(32.W))
   val primVpY = RegInit(0.S(32.W))
@@ -401,7 +427,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val srcSel = RegInit(0.U(1.W))
   val nPoly = RegInit(0.U(5.W))
   val iEdge = RegInit(0.U(5.W))
-  val plane = RegInit(0.U(3.W))
+  val plane = RegInit(0.U(4.W))
   val outPoly = RegInit(0.U(5.W))
 
   val sVerts = Reg(Vec(MaxPoly, new ScreenVertex))
@@ -522,6 +548,18 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       ((io.pointSizeOffset(1, 0) =/= 0.U) ||
        (io.pointSizeOffset > (io.inStride - 4.U)) ||
        (io.pointSizeOffset(5, 0) > 60.U))) ||
+    // User ClipDistance/CullDistance: 0..8 planes each, 8 combined, each
+    // active block is a 4-byte-aligned 32-byte region inside the record.
+    (io.clipCount > 8.U) || (io.cullCount > 8.U) ||
+    (io.clipCount +& io.cullCount > 8.U) ||
+    (io.clipCount =/= 0.U &&
+      ((io.clipOffset(1, 0) =/= 0.U) ||
+       (io.clipOffset > (io.inStride - 32.U)))) ||
+    (io.cullCount =/= 0.U &&
+      ((io.cullOffset(1, 0) =/= 0.U) ||
+       (io.cullOffset > (io.inStride - 32.U)))) ||
+    (io.clipCount =/= 0.U && io.cullCount =/= 0.U &&
+      io.clipOffset === io.cullOffset) ||
     // gl_ViewportIndex is one int32 word inside one 64-byte input line and
     // requires 1..16 viewport slots with a 64-byte-aligned memory table.
     (io.viewportIndexOffset =/= 0.U &&
@@ -574,6 +612,13 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   def f32ToQ24(f: UInt): SInt = {
     val q = (f32ToQ32(f)._1 >> 8).asSInt
     clampToS32(q)
+  }
+
+  /** Convert one IEEE-754 binary32 clip/cull distance to signed Q16.16. */
+  def f32ToQ16(f: UInt): SInt = {
+    val (q32, finite) = f32ToQ32(f)
+    val q = (q32 >> 16).asSInt
+    Mux(!finite, 0.S, clampToS32(q))
   }
 
   /** Convert one packed IEEE-754 binary16 varying component to signed Q8.24.
@@ -689,7 +734,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
 
   def planeValue(p: UInt, v: ClipVertex): SInt = {
     val gw = gm(v.w)
-    MuxLookup(p, 0.S(64.W))(Seq(
+    val geom = MuxLookup(p, 0.S(64.W))(Seq(
       0.U -> v.z,                   // near: z >= 0
       1.U -> (v.w - v.z),           // far:  w - z >= 0
       2.U -> (v.x + gw),            // left:  x + G*w >= 0
@@ -697,6 +742,17 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       4.U -> (v.y + gw),            // bottom
       5.U -> (gw - v.y)             // top
     ))
+    val user = MuxLookup(p(3, 0), 0.S(64.W))(Seq(
+      6.U -> v.clipDist(0).pad(64),
+      7.U -> v.clipDist(1).pad(64),
+      8.U -> v.clipDist(2).pad(64),
+      9.U -> v.clipDist(3).pad(64),
+      10.U -> v.clipDist(4).pad(64),
+      11.U -> v.clipDist(5).pad(64),
+      12.U -> v.clipDist(6).pad(64),
+      13.U -> v.clipDist(7).pad(64)
+    ))
+    Mux(p >= 6.U, user, geom)
   }
 
   def interpCoord(a: SInt, b: SInt, t: SInt): SInt = {
@@ -828,6 +884,14 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val vpAddr = curVertAddr + viewportIndexOffset.pad(c.addrBits)
   val vpLineAddr = alignDown64(vpAddr)
   val vpOff = vpAddr(5, 0)
+  val clipAddr = curVertAddr + clipOffset.pad(c.addrBits)
+  val clipLineAddr = alignDown64(clipAddr)
+  val clipOff = clipAddr(5, 0)
+  val cullAddr = curVertAddr + cullOffset.pad(c.addrBits)
+  val cullLineAddr = alignDown64(cullAddr)
+  val cullOff = cullAddr(5, 0)
+  def extractWordWide(lo: UInt, hi: UInt, off: UInt): UInt =
+    ((Cat(hi, lo) >> (off << 3))(31, 0))
   val vpTableOffset =
     (provVpIndex.pad(c.addrBits) * 64.U)(c.addrBits - 1, 0)
   val vpTableAddr =
@@ -853,6 +917,17 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   def triRecAddr(byte: Int): UInt =
     (triBase + (outTris * triStrideBytes).pad(c.addrBits) +
       byte.U(c.addrBits.W))(c.addrBits - 1, 0)
+
+  def afterClip(): Unit = {
+    when(cullCount =/= 0.U) { state := sCull0Req }
+      .otherwise { state := sNextVert }
+  }
+
+  def afterVp(): Unit = {
+    when(clipCount =/= 0.U) { state := sClip0Req }
+      .elsewhen(cullCount =/= 0.U) { state := sCull0Req }
+      .otherwise { state := sNextVert }
+  }
 
   /** Advance after the last record line of one generated primitive. Triangles
     * may fan out of a clipped polygon, so they either emit the next fan
@@ -930,6 +1005,10 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         viewportIndexOffset := io.viewportIndexOffset
         viewportCount := io.viewportCount
         viewportTableBase := io.viewportTableBase
+        clipOffset := io.clipOffset
+        clipCount := io.clipCount
+        cullOffset := io.cullOffset
+        cullCount := io.cullCount
         primVpX := io.vpX
         primVpY := io.vpY
         primVpW := io.vpW
@@ -1109,10 +1188,16 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         inV(vfetch).attr4_3 := 0.S
         inV(vfetch).ps := 65536.U
         inV(vfetch).vpIndex := 0.U
+        for (i <- 0 until 8) {
+          inV(vfetch).clipDist(i) := 0.S
+          inV(vfetch).cullDist(i) := 0.S
+        }
         when(payloadOffset =/= 0.U) { state := sPayReq }
           .elsewhen(attrOffset =/= 0.U) { state := sAttrReq }
           .elsewhen(pointSizeOffset =/= 0.U) { state := sPsReq }
           .elsewhen(viewportIndexOffset =/= 0.U) { state := sVpReq }
+          .elsewhen(clipCount =/= 0.U) { state := sClip0Req }
+          .elsewhen(cullCount =/= 0.U) { state := sCull0Req }
           .otherwise { state := sNextVert }
       }
     }
@@ -1129,7 +1214,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         when(attrOffset =/= 0.U) { state := sAttrReq }
           .elsewhen(pointSizeOffset =/= 0.U) { state := sPsReq }
           .elsewhen(viewportIndexOffset =/= 0.U) { state := sVpReq }
-          .otherwise { state := sNextVert }
+          .otherwise { afterVp() }
       }
     }
 
@@ -1157,7 +1242,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         when(attr2Offset =/= 0.U) { state := sAttr2Req }
           .elsewhen(pointSizeOffset =/= 0.U) { state := sPsReq }
           .elsewhen(viewportIndexOffset =/= 0.U) { state := sVpReq }
-          .otherwise { state := sNextVert }
+          .otherwise { afterVp() }
       }
     }
 
@@ -1184,7 +1269,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         when(attr3Offset =/= 0.U) { state := sAttr3Req }
           .elsewhen(pointSizeOffset =/= 0.U) { state := sPsReq }
           .elsewhen(viewportIndexOffset =/= 0.U) { state := sVpReq }
-          .otherwise { state := sNextVert }
+          .otherwise { afterVp() }
       }
     }
 
@@ -1211,7 +1296,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         when(attr4Offset =/= 0.U) { state := sAttr4Req }
           .elsewhen(pointSizeOffset =/= 0.U) { state := sPsReq }
           .elsewhen(viewportIndexOffset =/= 0.U) { state := sVpReq }
-          .otherwise { state := sNextVert }
+          .otherwise { afterVp() }
       }
     }
 
@@ -1237,7 +1322,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         }
         when(pointSizeOffset =/= 0.U) { state := sPsReq }
           .elsewhen(viewportIndexOffset =/= 0.U) { state := sVpReq }
-          .otherwise { state := sNextVert }
+          .otherwise { afterVp() }
       }
     }
 
@@ -1252,7 +1337,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         val line = io.mem.resp.bits.data
         inV(vfetch).ps := f32ToPointSize(extractWord(line, psOff))
         when(viewportIndexOffset =/= 0.U) { state := sVpReq }
-          .otherwise { state := sNextVert }
+          .otherwise { afterVp() }
       }
     }
 
@@ -1266,6 +1351,89 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       when(io.mem.resp.valid) {
         val line = io.mem.resp.bits.data
         inV(vfetch).vpIndex := extractWord(line, vpOff)
+        afterVp()
+      }
+    }
+
+    // ---- user ClipDistance/CullDistance blocks ----------------------------
+    is(sClip0Req) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := clipLineAddr
+      when(io.mem.req.ready) { state := sClip0Wait }
+    }
+
+    is(sClip0Wait) {
+      when(io.mem.resp.valid) {
+        val line = io.mem.resp.bits.data
+        when(clipOff <= 32.U) {
+          for (i <- 0 until 8) {
+            val o = clipOff.pad(8) + (4 * i).U
+            inV(vfetch).clipDist(i) :=
+              f32ToQ16(extractWordWide(line, 0.U(c.dataBits.W), o))
+          }
+          afterClip()
+        }.otherwise {
+          clipLineLo := line
+          state := sClip1Req
+        }
+      }
+    }
+
+    is(sClip1Req) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := clipLineAddr + 64.U
+      when(io.mem.req.ready) { state := sClip1Wait }
+    }
+
+    is(sClip1Wait) {
+      when(io.mem.resp.valid) {
+        val hi = io.mem.resp.bits.data
+        for (i <- 0 until 8) {
+          val o = clipOff.pad(8) + (4 * i).U
+          inV(vfetch).clipDist(i) :=
+            f32ToQ16(extractWordWide(clipLineLo, hi, o))
+        }
+        afterClip()
+      }
+    }
+
+    is(sCull0Req) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := cullLineAddr
+      when(io.mem.req.ready) { state := sCull0Wait }
+    }
+
+    is(sCull0Wait) {
+      when(io.mem.resp.valid) {
+        val line = io.mem.resp.bits.data
+        when(cullOff <= 32.U) {
+          for (i <- 0 until 8) {
+            val o = cullOff.pad(8) + (4 * i).U
+            inV(vfetch).cullDist(i) :=
+              f32ToQ16(extractWordWide(line, 0.U(c.dataBits.W), o))
+          }
+          state := sNextVert
+        }.otherwise {
+          cullLineLo := line
+          state := sCull1Req
+        }
+      }
+    }
+
+    is(sCull1Req) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := cullLineAddr + 64.U
+      when(io.mem.req.ready) { state := sCull1Wait }
+    }
+
+    is(sCull1Wait) {
+      when(io.mem.resp.valid) {
+        val hi = io.mem.resp.bits.data
+        for (i <- 0 until 8) {
+          val o = cullOff.pad(8) + (4 * i).U
+          inV(vfetch).cullDist(i) :=
+            f32ToQ16(extractWordWide(cullLineLo, hi, o))
+        }
         state := sNextVert
       }
     }
@@ -1279,7 +1447,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       }
     }
 
-    // ---- Sutherland-Hodgman: one edge per cycle, six planes ---------------
+    // ---- Sutherland-Hodgman: one edge per cycle, 6 + clipCount planes ----
     is(sClipStart) {
       for (k <- 0 until 3) {
         when(k.U < nVerts) { poly(0)(k) := pickV(k) }
@@ -1342,14 +1510,29 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       // point is discarded unless its centre lies inside the clip volume
       // (-w <= x,y <= w and 0 <= z <= w; depthClamp clamps z instead). A
       // point exactly on a clip plane is kept. w must be positive.
-      val pointOk = (pickV(0).w > 0.S) &&
+      // A cull plane discards the primitive only when its cull distance is
+      // negative for every vertex of that primitive (including points).
+      def cullPlaneBad(i: Int): Bool =
+        (cullCount > i.U(4.W)) && (pickV(0).cullDist(i) < 0.S) &&
+          Mux(isPoint, true.B,
+            Mux(isLine, pickV(1).cullDist(i) < 0.S,
+              pickV(2).cullDist(i) < 0.S))
+      val cullBad = (0 until 8).foldLeft(false.B)((acc, i) =>
+        acc || cullPlaneBad(i))
+      def clipBadV(v: ClipVertex): Bool =
+        (0 until 8).foldLeft(false.B)((acc, i) =>
+          acc || ((clipCount > i.U(4.W)) && (v.clipDist(i) < 0.S)))
+      val pointClipOk = !clipBadV(pickV(0))
+      val pointOk = pointClipOk && (pickV(0).w > 0.S) &&
         (pickV(0).x >= -pickV(0).w) && (pickV(0).x <= pickV(0).w) &&
         (pickV(0).y >= -pickV(0).w) && (pickV(0).y <= pickV(0).w) &&
         Mux(depthClamp, true.B,
           (pickV(0).z >= 0.S) && ((pickV(0).w - pickV(0).z) >= 0.S))
       val vpRangeBad = hasVpLine &&
         (pickVpIndex >= viewportCount.pad(32))
-      when(vpRangeBad) {
+      when(cullBad) {
+        state := sNextTri
+      }.elsewhen(vpRangeBad) {
         // Out-of-range ViewportIndex primitives are discarded (Vulkan leaves
         // their viewport-transform result undefined).
         state := sNextTri
@@ -1371,8 +1554,8 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
 
     is(sClipEdge) {
       val src = Mux(srcSel === 0.U, poly(0), poly(1))
-      val a = src(iEdge(3, 0))
-      val b = src(Mux(iEdge + 1.U === nPoly, 0.U, iEdge + 1.U)(3, 0))
+      val a = src(iEdge(4, 0))
+      val b = src(Mux(iEdge + 1.U === nPoly, 0.U, iEdge + 1.U)(4, 0))
       val dA = planeValue(plane, a)
       val dB = planeValue(plane, b)
       val inA = dA >= 0.S
@@ -1408,11 +1591,15 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       isect.ps := Mux(a.ps === b.ps, a.ps,
         interpAttr(a.ps.asSInt, b.ps.asSInt, t).asUInt)
       isect.vpIndex := 0.U
+      for (i <- 0 until 8) {
+        isect.clipDist(i) := interpAttr(a.clipDist(i), b.clipDist(i), t)
+        isect.cullDist(i) := interpAttr(a.cullDist(i), b.cullDist(i), t)
+      }
       isect.finite := true.B
 
       def writeDst(idx: UInt, v: ClipVertex): Unit = {
-        when(srcSel === 0.U) { poly(1)(idx(3, 0)) := v }
-          .otherwise { poly(0)(idx(3, 0)) := v }
+        when(srcSel === 0.U) { poly(1)(idx(4, 0)) := v }
+          .otherwise { poly(0)(idx(4, 0)) := v }
       }
 
       when(inA) { writeDst(outPoly, a) }
@@ -1430,7 +1617,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         outPoly := 0.U
         when(nextOut === 0.U) {
           state := sNextTri
-        }.elsewhen(plane === 5.U) {
+        }.elsewhen(plane === lastPlane) {
           state := Mux(hasVpLine, sVpTableReq, sXform)
           xfIdx := 0.U
         }.otherwise {
@@ -1488,6 +1675,10 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       isect.ps := Mux(a.ps === b.ps, a.ps,
         interpAttr(a.ps.asSInt, b.ps.asSInt, t).asUInt)
       isect.vpIndex := 0.U
+      for (i <- 0 until 8) {
+        isect.clipDist(i) := interpAttr(a.clipDist(i), b.clipDist(i), t)
+        isect.cullDist(i) := interpAttr(a.cullDist(i), b.cullDist(i), t)
+      }
       isect.finite := true.B
 
       def writeDst(idx: UInt, v: ClipVertex): Unit = {
@@ -1508,7 +1699,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
 
       when(!inA && !inB) {
         state := sNextTri
-      }.elsewhen(plane === 5.U) {
+      }.elsewhen(plane === lastPlane) {
         srcSel := ~srcSel
         nPoly := 2.U
         xfIdx := 0.U
@@ -1546,7 +1737,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     // ---- perspective divide + viewport transform for the clipped polygon --
     is(sXform) {
       val src = Mux(srcSel === 0.U, poly(0), poly(1))
-      sVerts(xfIdx(3, 0)) := toScreen(src(xfIdx(3, 0)))
+      sVerts(xfIdx(4, 0)) := toScreen(src(xfIdx(4, 0)))
       when(xfIdx + 1.U === nPoly) {
         state := sTriStart
         fanK := 1.U
@@ -1581,8 +1772,8 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         state := sWr0
       }.otherwise {
         val v0 = sVerts(0)
-        val v1 = sVerts(fanK(3, 0))
-        val v2 = sVerts((fanK + 1.U)(3, 0))
+        val v1 = sVerts(fanK(4, 0))
+        val v2 = sVerts((fanK + 1.U)(4, 0))
         val area2 = ((v1.sx - v0.sx).pad(128) * (v2.sy - v0.sy).pad(128)) -
           ((v1.sy - v0.sy).pad(128) * (v2.sx - v0.sx).pad(128))
         val front = Mux(frontCcw, area2 < 0.S, area2 > 0.S)
@@ -1794,6 +1985,10 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         v.attr4_0 := 0.S; v.attr4_1 := 0.S; v.attr4_2 := 0.S; v.attr4_3 := 0.S
         v.ps := 65536.U
         v.vpIndex := 0.U
+        for (i <- 0 until 8) {
+          v.clipDist(i) := 0.S
+          v.cullDist(i) := 0.S
+        }
         v.finite := fx && fy && fz && fw
         val s = Wire(new ScreenVertex)
         s := toScreen(v)

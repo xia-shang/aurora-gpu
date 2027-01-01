@@ -350,6 +350,8 @@ enum SpvDecoration : uint32_t {
 enum SpvBuiltIn : uint32_t {
     BuiltInPosition = 0,
     BuiltInPointSize = 1,
+    BuiltInClipDistance = 3,
+    BuiltInCullDistance = 4,
     BuiltInPrimitiveId = 7,
     BuiltInLayer = 9,
     BuiltInViewportIndex = 10,
@@ -1236,6 +1238,18 @@ private:
     // 32-bit int in GLSL; accept a scalar as a bounded convenience.
     bool is_sample_mask_type(const Type* pt) const;
 
+    // Validate a BuiltIn ClipDistance/CullDistance output declaration (an
+    // array of 1..8 32-bit floats) and record its variable/member identity.
+    bool register_clip_cull_output(bool is_clip, uint32_t id, bool is_member,
+                                   uint32_t member_idx, const Type* pt,
+                                   const std::string& label,
+                                   std::string* error);
+
+    // True when any OpStore in the module targets the standalone builtin
+    // variable or a pointer derived from its struct member.
+    bool builtin_output_written(bool is_member, uint32_t var_id,
+                                uint32_t member_idx) const;
+
     bool prepare_input(uint32_t id, uint32_t type_id, const Type* pt,
                        const Decoration* dec, const std::string& label,
                        std::string* error);
@@ -2069,6 +2083,16 @@ private:
     bool point_size_declared_ = false;
     uint32_t point_size_var_id_ = 0;
     uint32_t point_size_member_idx_ = 0;
+    bool clip_distance_declared_ = false;
+    bool clip_distance_is_member_ = false;
+    uint32_t clip_distance_var_id_ = 0;
+    uint32_t clip_distance_member_idx_ = 0;
+    uint32_t clip_distance_count_ = 0;
+    bool cull_distance_declared_ = false;
+    bool cull_distance_is_member_ = false;
+    uint32_t cull_distance_var_id_ = 0;
+    uint32_t cull_distance_member_idx_ = 0;
+    uint32_t cull_distance_count_ = 0;
     bool fragment_dual_source_output_ = false;
     uint32_t dual_source_offset_ = 0;
     bool has_discard_ = false;
@@ -2110,6 +2134,8 @@ private:
     bool uses_subgroup_rotate_ = false;
     bool uses_subgroup_rotate_clustered_ = false;
     bool uses_image_gather_extended_ = false;
+    bool uses_clip_distance_ = false;
+    bool uses_cull_distance_ = false;
     bool declared_vertex_index_ = false;
     bool declared_instance_index_ = false;
     bool declared_base_vertex_ = false;
@@ -2129,6 +2155,10 @@ private:
     uint32_t viewport_index_var_id_ = 0;
     bool vertex_viewport_index_output_ = false;
     uint32_t viewport_index_offset_ = 0;
+    bool has_clip_distance_ = false;
+    uint32_t clip_distance_offset_ = 0;
+    bool has_cull_distance_ = false;
+    uint32_t cull_distance_offset_ = 0;
     uint32_t discard_offset_ = 16;
     uint32_t max_in_location_ = 0;
     uint32_t max_out_location_ = 0;

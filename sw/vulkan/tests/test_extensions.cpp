@@ -921,7 +921,12 @@ int main(int argc, char** argv) {
         const std::vector<uint32_t> basic =
             read_spv("image_gather_basic.spv");
         const std::vector<uint32_t> gather = read_spv("image_gather.spv");
-        EXPECT(!basic.empty() && !gather.empty(),
+        const std::vector<uint32_t> cube =
+            read_spv("image_gather_cube.spv");
+        const std::vector<uint32_t> cube_arr =
+            read_spv("image_gather_cube_array.spv");
+        EXPECT(!basic.empty() && !gather.empty() && !cube.empty() &&
+                   !cube_arr.empty(),
                "image gather SPIR-V modules available");
         VkPipeline p_ok = VK_NULL_HANDLE;
         VkResult rr =
@@ -934,6 +939,16 @@ int main(int argc, char** argv) {
         EXPECT(rr == VK_SUCCESS && p_ok != VK_NULL_HANDLE,
                "extended gather Offset/ConstOffsets pipeline accepted with "
                "feature");
+        if (p_ok) vkDestroyPipeline(dev, p_ok, nullptr);
+        p_ok = VK_NULL_HANDLE;
+        rr = create_gather_compute_pipeline(dev, cube, true, &p_ok);
+        EXPECT(rr == VK_SUCCESS && p_ok != VK_NULL_HANDLE,
+               "cube gather pipeline accepted");
+        if (p_ok) vkDestroyPipeline(dev, p_ok, nullptr);
+        p_ok = VK_NULL_HANDLE;
+        rr = create_gather_compute_pipeline(dev, cube_arr, true, &p_ok);
+        EXPECT(rr == VK_SUCCESS && p_ok != VK_NULL_HANDLE,
+               "cube-array gather pipeline accepted");
         if (p_ok) vkDestroyPipeline(dev, p_ok, nullptr);
 
         VkDevice no_feature = VK_NULL_HANDLE;
@@ -952,6 +967,12 @@ int main(int argc, char** argv) {
                    "basic gather/ConstOffset accepted without "
                    "shaderImageGatherExtended");
             if (p_basic) vkDestroyPipeline(no_feature, p_basic, nullptr);
+            VkPipeline p_cube = VK_NULL_HANDLE;
+            rr = create_gather_compute_pipeline(no_feature, cube, true,
+                                                &p_cube);
+            EXPECT(rr == VK_SUCCESS && p_cube != VK_NULL_HANDLE,
+                   "cube gather accepted without shaderImageGatherExtended");
+            if (p_cube) vkDestroyPipeline(no_feature, p_cube, nullptr);
             VkPipeline p_bad = VK_NULL_HANDLE;
             rr = create_gather_compute_pipeline(no_feature, gather, true,
                                                 &p_bad);

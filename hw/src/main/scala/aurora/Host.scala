@@ -422,7 +422,10 @@ object HostRegs {
   val ASM_INSTANCE_STRIDE = 0x2088 // bytes between per-instance vertex blocks
   val ASM_INPUT_COUNT = 0x2098    // logical IA vertices/indices (0 = unknown)
   // StorageInputOutput16: bits 0..3 mark assembler attribute blocks 0..3 as
-  // four packed binary16 components instead of four binary32 words.
+  // four packed binary16 components instead of four binary32 words.  Bits
+  // 4..31 carry the bounded user ClipDistance/CullDistance configuration:
+  // [7:4] clip count, [11:8] cull count, [21:12] clip offset, [31:22] cull
+  // offset.  Zero counts keep the legacy layout and PA fetch path unchanged.
   val ASM_ATTR16 = 0x209c
 
   // Performance-counter window (docs/perf.md). The block is deliberately

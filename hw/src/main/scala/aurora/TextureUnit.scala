@@ -1511,10 +1511,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
     when(xOut && !yOut) {
       when(face === 0.U) {
         ef := Mux(xl, 4.U(3.W), 5.U(3.W))
-        ex := Mux(xl, m, 0.U(32.W)); ey := my
+        ex := Mux(xl, m, 0.U(32.W)); ey := rawYU
       }.elsewhen(face === 1.U) {
         ef := Mux(xl, 5.U(3.W), 4.U(3.W))
-        ex := Mux(xl, m, 0.U(32.W)); ey := my
+        ex := Mux(xl, m, 0.U(32.W)); ey := rawYU
       }.elsewhen(face === 2.U) {
         ef := Mux(xl, 1.U(3.W), 0.U(3.W))
         ex := Mux(xl, rawYU, my); ey := 0.U(32.W)
@@ -1523,10 +1523,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
         ex := Mux(xl, my, rawYU); ey := m
       }.elsewhen(face === 4.U) {
         ef := Mux(xl, 1.U(3.W), 0.U(3.W))
-        ex := Mux(xl, m, 0.U(32.W)); ey := my
+        ex := Mux(xl, m, 0.U(32.W)); ey := rawYU
       }.otherwise {
         ef := Mux(xl, 0.U(3.W), 1.U(3.W))
-        ex := Mux(xl, m, 0.U(32.W)); ey := my
+        ex := Mux(xl, m, 0.U(32.W)); ey := rawYU
       }
     }
 
@@ -1542,16 +1542,16 @@ class TextureUnit(c: AuroraConfig) extends Module {
         yx := 0.U(32.W); yy := Mux(yl, rawXU, mx)
       }.elsewhen(face === 2.U) {
         yf := Mux(yl, 5.U(3.W), 4.U(3.W))
-        yx := Mux(yl, mx, rawXU); yy := m
+        yx := Mux(yl, mx, rawXU); yy := 0.U(32.W)
       }.elsewhen(face === 3.U) {
         yf := Mux(yl, 4.U(3.W), 5.U(3.W))
-        yx := Mux(yl, rawXU, mx); yy := 0.U(32.W)
+        yx := Mux(yl, rawXU, mx); yy := m
       }.elsewhen(face === 4.U) {
-        yf := Mux(yl, 3.U(3.W), 2.U(3.W))
-        yx := rawXU; yy := Mux(yl, 0.U(32.W), m)
+        yf := Mux(yl, 2.U(3.W), 3.U(3.W))
+        yx := rawXU; yy := Mux(yl, m, 0.U(32.W))
       }.otherwise {
-        yf := Mux(yl, 3.U(3.W), 2.U(3.W))
-        yx := mx; yy := Mux(yl, m, 0.U(32.W))
+        yf := Mux(yl, 2.U(3.W), 3.U(3.W))
+        yx := mx; yy := Mux(yl, 0.U(32.W), m)
       }
     }
 
@@ -1568,16 +1568,16 @@ class TextureUnit(c: AuroraConfig) extends Module {
         cx := 0.U(32.W); cy := Mux(same, 0.U(32.W), m)
       }.elsewhen(face === 2.U) {
         cf := Mux(yl, 5.U(3.W), 4.U(3.W))
-        cx := Mux(same, m, 0.U(32.W)); cy := m
+        cx := Mux(same, m, 0.U(32.W)); cy := 0.U(32.W)
       }.elsewhen(face === 3.U) {
         cf := Mux(yl, 4.U(3.W), 5.U(3.W))
-        cx := Mux(same, 0.U(32.W), m); cy := 0.U(32.W)
+        cx := Mux(same, 0.U(32.W), m); cy := m
       }.elsewhen(face === 4.U) {
-        cf := Mux(yl, 3.U(3.W), 2.U(3.W))
-        cx := Mux(xl, 0.U(32.W), m); cy := Mux(yl, 0.U(32.W), m)
+        cf := Mux(yl, 2.U(3.W), 3.U(3.W))
+        cx := Mux(xl, 0.U(32.W), m); cy := Mux(yl, m, 0.U(32.W))
       }.otherwise {
-        cf := Mux(yl, 3.U(3.W), 2.U(3.W))
-        cx := Mux(xl, m, 0.U(32.W)); cy := Mux(yl, m, 0.U(32.W))
+        cf := Mux(yl, 2.U(3.W), 3.U(3.W))
+        cx := Mux(xl, m, 0.U(32.W)); cy := Mux(yl, 0.U(32.W), m)
       }
     }
 
@@ -2272,7 +2272,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val cubeScNeg = Mux(cubeMajorX, cubeNz =/= !cubeNx,
     Mux(cubeMajorY, cubeNx, cubeNx =/= cubeNz))
   val cubeTcNeg = Mux(cubeMajorX, !cubeNy,
-    Mux(cubeMajorY, cubeNz =/= cubeNy, cubeNy))
+    Mux(cubeMajorY, cubeNz =/= cubeNy, !cubeNy))
   val cubeDen = Mux(cubeMa === 0.U, 1.U(23.W), cubeMa).pad(40)
   def cubeAxisQ(mag: UInt, neg: Bool): UInt = {
     val ma24 = cubeMa.pad(24)
@@ -2283,7 +2283,30 @@ class TextureUnit(c: AuroraConfig) extends Module {
   }
   val cubeQu = cubeAxisQ(cubeScMag, cubeScNeg)
   val cubeQv = cubeAxisQ(cubeTcMag, cubeTcNeg)
+  // Bounded cube TLD gather tap (OpImageGather): x0/y0 are the face-local
+  // linear-gather footprint origin floor((s_q16*size - 32768)/65536); the
+  // selector in ra+2 (reqReg.lod, unused on TLD) chooses R/G/B/A.  The
+  // existing mapCubeTap in the tap loop maps the resulting out-of-face
+  // coordinates seamlessly across faces within the same cube.
+  val cubeTapBits = reqReg.lod(nextLane(4, 0))
+  val cubeTapValid = cubeTapBits <= 3.U
+  val cubeTapSel = cubeTapBits(1, 0)
+  val cubeQuS = cubeQu.pad(20).asSInt
+  val cubeQvS = cubeQv.pad(20).asSInt
+  val cubeSx = (cubeQuS * texWidth.pad(20).asSInt).pad(52)
+  val cubeSy = (cubeQvS * texHeight.pad(20).asSInt).pad(52)
+  val cubeFx0 = (cubeSx - 32768.S(52.W)) >> 16
+  val cubeFy0 = (cubeSy - 32768.S(52.W)) >> 16
+  val cubeTapDx = Mux(cubeTapSel === 1.U || cubeTapSel === 2.U, 1.S(52.W),
+    0.S(52.W))
+  val cubeTapDy = Mux(cubeTapSel === 0.U || cubeTapSel === 1.U, 1.S(52.W),
+    0.S(52.W))
+  val cubeTapX = (cubeFx0 + cubeTapDx).asUInt(31, 0)
+  val cubeTapY = (cubeFy0 + cubeTapDy).asUInt(31, 0)
   val cubeCount = texLayerCount / 6.U
+  val tldCubeIndexS = layerBits.asSInt
+  val tldCubeIndexValid = tldCubeIndexS >= 0.S &&
+    tldCubeIndexS < cubeCount.pad(33).asSInt
   val layerLimit = Mux(texCube, cubeCount, texLayerCount)
   val (fLayerValid, fLayerVal) =
     FloatToLayer.select(layerBits, layerLimit)
@@ -2292,12 +2315,17 @@ class TextureUnit(c: AuroraConfig) extends Module {
     tldLayerS < texLayerCount.pad(33).asSInt
   val rawLayerValid = Mux(texVolume, true.B,
     Mux(texCube,
-      Mux(texArrayed, fLayerValid, true.B),
+      Mux(reqReg.tld,
+        Mux(texArrayed, tldCubeIndexValid, true.B),
+        Mux(texArrayed, fLayerValid, true.B)),
       Mux(texArrayed, Mux(reqReg.tld, tldLayerValid, fLayerValid), true.B)))
   val rawLayerSel = Mux(texVolume, 0.U(16.W),
     Mux(texCube,
-      Mux(texArrayed,
-        cubeFace.pad(16) + (fLayerVal * 6.U)(15, 0), cubeFace.pad(16)),
+      Mux(reqReg.tld,
+        cubeFace.pad(16) +
+          Mux(texArrayed, (tldCubeIndexS(15, 0) * 6.U)(15, 0), 0.U(16.W)),
+        Mux(texArrayed,
+          cubeFace.pad(16) + (fLayerVal * 6.U)(15, 0), cubeFace.pad(16))),
       Mux(texArrayed,
         Mux(reqReg.tld, tldLayerS(15, 0), fLayerVal), 0.U(16.W))))
 
@@ -2821,7 +2849,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
         // descriptors may use TLD to fetch raw depth in channel 0 (compiler
         // OpImageDrefGather); other compare+TLD/TXL combinations reject.
         (flags(6) && (reqReg.txl ||
-          (reqReg.tld && (format =/= 15.U || cube || volume)))) ||
+          (reqReg.tld && (format =/= 15.U || volume)))) ||
         (anisoCode =/= 0.U && (integer || compressed)) ||
         (anisoCode =/= 0.U && reqReg.tld) ||
         (reqReg.cubeGrad && !(cube && compare)) ||
@@ -2838,7 +2866,6 @@ class TextureUnit(c: AuroraConfig) extends Module {
         minLodQ8 > maxLodQ8 ||
         reduction === 3.U || reductionReserved ||
         (cube && width =/= height) ||
-        (cube && reqReg.tld) ||
         (msCandidate && !msOk) ||
         (msOk && !reqReg.tld) ||
         extBad || texMmuFmtBad
@@ -2960,7 +2987,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
         respFaultCode := 3.U
         respFaultLane := nextLane
         state := sResp
-      }.elsewhen(reqReg.tld && tldOob) {
+      }.elsewhen(reqReg.tld && texCube && !cubeTapValid) {
+        respFault := true.B
+        respFaultCode := 1.U
+        respFaultLane := nextLane
+        state := sResp
+      }.elsewhen(reqReg.tld && !texCube && tldOob) {
         respFault := true.B
         respFaultCode := 3.U
         respFaultLane := nextLane
@@ -3028,8 +3060,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
           mipLo := 0.U
           mipHi := 0.U
           mipFrac := 0.U
-          tapX(0) := tldX.asUInt
-          tapY(0) := tldY.asUInt
+          tapX(0) := Mux(texCube, cubeTapX, tldX.asUInt)
+          tapY(0) := Mux(texCube, cubeTapY, tldY.asUInt)
           tapZ(0) := Mux(texVolume, tldZ.asUInt, 0.U)
           tapBorder(0) := false.B
         }.elsewhen(texYcbcr) {

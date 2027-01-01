@@ -58,6 +58,8 @@ struct FrontendResult {
     // Offset/ConstOffsets gather image operands.  Pipeline creation requires
     // the core shaderImageGatherExtended feature to be enabled.
     bool uses_image_gather_extended = false;
+    bool uses_shader_clip_distance = false;
+    bool uses_shader_cull_distance = false;
 };
 
 // SPIR-V reader + LLVM IR emitter for the documented Aurora shader subset.

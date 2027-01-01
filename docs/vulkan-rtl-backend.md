@@ -268,7 +268,7 @@ fails loudly (see §5.4) and nothing is silently re-rendered on the host.
 |---|---|---|
 | Input attribute fetch | host | attributes → canonical 16-byte-per-location record (no primitive work) |
 | Vertex shader | **RTL** | AISA kernel via `L`; `GRAPHICS_IN/OUT_BASE` + `STRIDE` |
-| Primitive assembly (lists/strips/fans), optional UINT8/UINT16/UINT32 index fetch, primitive restart for indexed strips/fans and feature-enabled list/adjacency-list topologies, near/far + guard-band clip, culling, perspective divide, viewport transform, provoking vertex | **RTL** | `PrimitiveAssembler`, driven by the `A` script command (G6.1/G6.1b/G6.1c); indexed draws fetch indices in the assembler |
+| Primitive assembly (lists/strips/fans), optional UINT8/UINT16/UINT32 index fetch, primitive restart for indexed strips/fans and feature-enabled list/adjacency-list topologies, near/far + guard-band clip, user `ClipDistance` plane clipping and `CullDistance` discard (up to 8 combined planes, Q16.16 vertex distances), culling, perspective divide, viewport transform, provoking vertex | **RTL** | `PrimitiveAssembler`, driven by the `A` script command (G6.1/G6.1b/G6.1c); indexed draws fetch indices in the assembler |
 | Rasterization (coverage) | **RTL** | `A`/`R`; 128-byte legacy or 192/256-byte extended triangle/point/line records → multi-line fragment records (line 0 64 bytes, optional MSAA/derivative lines, final block 2/3 extension line; 64..256 bytes), scanned as 2×2 pixel quads with a partial-quad mask at box/viewport edges. Lines: width 1 diamond-exit, widths 1..8/16-step fixed-point butt-capped rectangle |
 | MSAA (G6.5/G6.5h/G6.5i) | **RTL** | fixed-pattern 4×/8× sample coverage in the 2×2 scan; one fragment per covered pixel with a 4-/8-bit coverage mask and four/eight per-sample depths in the second 64-byte line. With `RASTER_SAMPLE_SHADING=1` (`sampleShadingEnable`) the rasterizer shades the lowest `N = max(1, ceil(minSampleShading * samples))` covered sample ids (or all with `N=0`): depth and smooth/noperspective/centroid varyings are evaluated at each selected sample position, coverage is that sample's bit, the lowest selected sample's record also owns the remaining unshaded covered samples (replicated colour/depth), and side-record words 25/26 carry the selected sample id and full pixel coverage for `gl_SampleID`/`gl_SampleMaskIn`. `RASTER_SHADED_SAMPLES` (`0x052c`) selects `N` (1..samples; 0 = all); `RASTER_INTERP` bits 4/5 select averaged centroid interpolation for RTL varying blocks 0/1 and bits 10/11 select it for G6.2e blocks 2/3 (rounded Q16.16 average of the covered sample positions; full coverage equals the pixel centre; sample shading overrides with the selected sample position). `ROP_ALPHA_TO_COVERAGE` (`0x04ac`) and `ROP_ALPHA_TO_ONE` (`0x04b0`) gate 4×/8× MSAA fragment jobs with the ordered target-0 alpha threshold mask and format-max source alpha before blend/store |
 | Derivatives (G6.2d/G6.5i/G6.6f/G6.2e) | **RTL** | `ddx`/`ddy` for the first two interpolated varying blocks (blocks 0/1) in a 64-byte derivative line: byte 64 at 1× or byte 128 after the MSAA side line at 4×/8× (offsets unchanged when the G6.2e block 2/3 extension line is present, because that line is appended last), as forward differences of the unqualified interpolation plane to the helper-extrapolated `(x+1, y)`/`(x, y+1)` anchors at the pixel-centre anchor (non-sample-shaded) or selected-sample anchor (sample-shaded/fractional). Centroid qualifiers do not change the derivative plane; the fragment shader reads the derivative line through the staging derivative area. G6.6f reserves this area for `OpImageSampleImplicitLod`/`OpImageSampleDrefImplicitLod` even when the shader never spells out `dFdx`, lowers the sample to `TEX.GRAD` and lets the TMU select the mip. Derivative requests for flat/non-input expressions reject at pipeline creation and for the third/fourth non-flat locations reject loudly at draw validation |
@@ -380,6 +380,7 @@ pass 2  L <EXIT> 1 1 <const> 0
              [<sample-shading flag> [<shaded-sample count>]]]]]]
            [V <third attribute offset> <fourth attribute offset>]]
           [K <prim kind> <point size 16.16> [<line width 16.16>]]
+          [C <clip offset> <clip count> <cull offset> <cull count>]
           [P <topology> <prim count> <indexed> <index base> <index format>
              <first index> <vertex offset> <vertex base index> [<restart>]]
 pass 3  L <FS code> <grid> <block> <const> <entry>       fragment shader
@@ -519,6 +520,23 @@ storage unit and rejects a non-zero `depthBiasSlopeFactor` at pipeline
 creation. `depthClampEnable` is carried into the primitive assembler through
 `ASM_DEPTH_CLAMP`, which skips the near/far clip planes; the viewport
 transform then saturates z into [0,1].
+
+**User clip/cull distances.** `ASM_ATTR16` bits `[7:4]`/`[11:8]` carry the
+active `gl_ClipDistance`/`gl_CullDistance` plane counts (0..8 each, combined
+<= 8) and bits `[21:12]`/`[31:22]` the byte offsets of their 32-byte blocks
+inside the vertex output record (0 counts keep the legacy register contents and
+PA fetch path). The assembler fetches each active block from the staged
+firmware record into per-vertex Q16.16 values, discards a primitive when an
+active cull distance is negative for all vertices of that primitive, clips triangles/lines against every active
+clip plane with Sutherland-Hodgman interpolation of positions, attributes,
+PointSize and all distances, and rejects points whose active clip distance is
+negative. `MaxPoly` is 20 and `TrisPerInput` is 16 so a triangle clipped by the
+six geometry planes plus eight user planes (at most 17 vertices / 15 fan
+triangles) fits; the existing six-plane path and cycle counts are unchanged
+when both counts are zero. The ROP and CU block ABI contracts are untouched
+(`L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU 238` defaults preserved). The
+ICD validator still rejects fragment clip/cull reads and >8 combined planes
+loudly at pipeline creation.
 
 The bracketed `O` fields are the G6.4 ROP v2 configuration; omitted fields
 keep the legacy RGBA8/D24/no-stencil/no-clear defaults. The ICD emits only
@@ -1082,10 +1100,15 @@ have a 3600 s timeout.
   draws stage one contiguous vertex range (at most
   65,536 entries, including adjacency vertices). The Q32.32
   clip/perspective divides are combinational in this increment. Clipping is
-  exact against the Vulkan depth range and a fixed `2w` guard band; provoking
-  vertex uses the ordered triangle (odd strip triangles swap the first two
-  vertices), and clipped polygons are fan-triangulated (one input primitive
-  can produce up to seven outputs).
+  exact against the Vulkan depth range and a fixed `2w` guard band, plus the
+  active user `ClipDistance` planes; provoking vertex uses the ordered triangle
+  (odd strip triangles swap the first two vertices), and clipped polygons are
+  fan-triangulated (one input primitive can produce up to fifteen outputs when
+  eight user clip planes are active: six geometry planes + eight user planes ->
+  at most 17 vertices). Perfect symmetry is not assumed between host double and
+  RTL Q16.16 user distances; axis-aligned and exact-distance cases are
+  byte-exact in the differential, while interpolated-color checks are bounded
+  tolerance checks on each backend.
 - G6.2 (third increment): the RTL rasterizer now interpolates 24-bit viewport
   depth in screen space, so the ICD no longer maps NDC z on the host. It also
   interpolates up to two four-component varying blocks, each smooth or
@@ -1320,7 +1343,9 @@ format-dependent row size, filter 0/1, wrap 0..3, format 0..15, BC
 base/pitch/stride block alignment, integer formats require nearest filtering,
 no sRGB/trilinear flags, exactly one mip level and TEX/TLD only (TXL and
 implicit-LOD `TEX.GRAD` fault), depth formats only with compare, compare only
-on depth formats and only for TEX/TEX.GRAD/TEX.CUBE, compare+anisotropy
+on depth formats and only for TEX/TEX.GRAD/TEX.CUBE or bounded D32 raw-depth
+TLD, cube TLD accepted only for the bounded gather tap encoding,
+compare+anisotropy
 accepted on depth formats (including volumes), anisotropy only on colour or
 depth formats and not TLD, `TEX.CUBE` only on cube compare descriptors, format 0..43, compressed
 base/pitch/stride alignment to the 8/16-byte block size, mip count <= 13, mip
@@ -1387,8 +1412,8 @@ integer contract as `FloatToQ16.magnitude`: `floor(min(|x|, 64) * 65536)`
 bit.  The major axis is selected by unsigned magnitude with ties ordered X,
 then Y, then Z, and face plus signed two's-complement `sc`/`tc` follow the
 public Vulkan/GLSL table (+X face 0 `sc=-z tc=-y`, -X face 1 `sc=+z tc=-y`,
-+Y face 2 `sc=+x tc=+z`, -Y face 3 `sc=+x tc=-z`, +Z face 4 `sc=+x tc=+y`,
--Z face 5 `sc=-x tc=+y`).  With `ma = |major|` and signed fixed-point
++Y face 2 `sc=+x tc=+z`, -Y face 3 `sc=+x tc=-z`, +Z face 4 `sc=+x tc=-y`,
+-Z face 5 `sc=-x tc=-y`).  With `ma = |major|` and signed fixed-point
 `sc`/`tc`, the face-local Q16.16 coordinates are
 `sQ = floor(((ma + sc) * 32768) / ma)` and
 `tQ = floor(((ma + tc) * 32768) / ma)` (range 0..65536).  The face layer is
@@ -1405,7 +1430,15 @@ height`), and non-square cube descriptors fault code 1 loudly.  Cube
 `TEX.GRAD` uses the bounded rotated-ellipse LOD/anisotropy contract over the
 x/y direction derivatives; cube shadows accept explicit Lod 0 `TEX` compare
 and implicit-LOD `TEX.CUBE` opcode 9 compare (compare reference in `rc`) with
-seamless cross-face compare taps.
+seamless cross-face compare taps.  Bounded cube TLD gather (class-5 opcode 3,
+flag bit 27) reads per-lane direction x/y/z in `ra+0/1/6`, tap selector 0..3
+in `ra+2`, signed cube array index in `ra+7` when bit 7 is set, and the
+descriptor offset via `rb` (compiler uses `ra+3`); each tap computes
+`x0=floor((sQ*size-32768)/65536)`, `y0=floor((tQ*size-32768)/65536)` and maps
+`(x0+dx, y0+dy)` through the same seamless face table (R=+Y, G=+X+Y, B=+X,
+A=base).  Compare-enabled `D32_SFLOAT` cube TLD returns raw depth in channel
+0 (0/0/1.0 in G/B/A) before swizzle; invalid tap selector faults code 1 and
+zero/NaN directions or out-of-range cube indices fault code 3.
 The Python emulator, RefBackend, RTL TMU and TMU testbench implement exactly
 this integer contract.
 
@@ -1563,8 +1596,9 @@ contract in `texture_aniso_ellipse()` (`backend.hpp`) is:
   rotation.  Compare+anisotropy is accepted for depth formats on 2D, arrays,
   cube/cube-arrays and volumes (per-tap compare/PCF then exact equal-tap
   average); anisotropy on integer/compressed/TLD, compare on colour, depth
-  without compare, compare with TLD/TXL, legacy cube-compare `TEX.GRAD`
-  without `rc`, non-cube `TEX.CUBE` and non-square cube faces fault code 1
+  without compare, compare with TLD/TXL (except bounded D32 raw-depth TLD),
+  legacy cube-compare `TEX.GRAD` without `rc`, non-cube `TEX.CUBE`,
+  invalid cube TLD tap selectors and non-square cube faces fault code 1
   loudly.  Implicit-LOD cube/cube-array shadow compare uses `TEX.CUBE`
   opcode 9 (x/y/z, gradients, layer, compare reference in `rc`) and shares
   the same seamless cube/array tap mapping.  The Python emulator, RefBackend,

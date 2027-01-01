@@ -557,8 +557,12 @@ constexpr uint32_t TEXTURE_MAX_LAYERS = 256;
 // shared cube edge via texture_cube_seamless_tap() (seamless cross-face
 // filtering within the same cube, never across cube-array layers); zero/NaN
 // directions and out-of-range cube indices deterministically fault with code
-// 3.  Cube TLD is rejected loudly with descriptor code 1.  Cube/cube-array
-// shadow compare supports both explicit Lod 0 TEX and the implicit-LOD
+// 3.  Bounded cube TLD gather uses the class-5 TLD opcode: direction x/y/z
+// in ra+0/1/6, tap selector 0..3 in ra+2, signed cube-array index in ra+7,
+// descriptor offset in rb (compiler uses ra+3); the TMU maps the requested
+// linear-gather tap across cube faces and returns RGBA (or raw D32 depth for
+// compare-enabled D32_SFLOAT).  Cube/cube-array shadow compare supports both
+// explicit Lod 0 TEX and the implicit-LOD
 // TEX.CUBE (class-5 opcode 9) gradient encoding, with bounded compare
 // anisotropy on both (G6.6p).
 constexpr uint32_t TEXTURE_FLAG_CUBE = 1u << 27;
@@ -682,7 +686,7 @@ inline bool texture_layer_from_f32(uint32_t bits, uint32_t layer_count,
 // Vulkan/GLSL cube face table:
 //   +X: face 0, sc=-z, tc=-y      -X: face 1, sc=+z, tc=-y
 //   +Y: face 2, sc=+x, tc=+z      -Y: face 3, sc=+x, tc=-z
-//   +Z: face 4, sc=+x, tc=+y      -Z: face 5, sc=-x, tc=+y
+//   +Z: face 4, sc=+x, tc=-y      -Z: face 5, sc=-x, tc=-y
 // The returned S/T coordinates are Q16.16 in [0, 65536]:
 //   sQ = floor(((ma + sc_fixed) * 32768) / ma)
 //   tQ = floor(((ma + tc_fixed) * 32768) / ma)
@@ -745,7 +749,7 @@ inline bool texture_cube_map(uint32_t xb, uint32_t yb, uint32_t zb,
         sc_mag = mx;
         sc_neg = nx ^ nz;    // +Z: sc=+x; -Z: sc=-x
         tc_mag = my;
-        tc_neg = ny;         // tc=+y on both Z faces
+        tc_neg = !ny;        // tc=-y on both Z faces
     }
     auto axis_q16 = [&](uint32_t mag, bool neg) -> uint32_t {
         const uint64_t signed_sc = neg ? -static_cast<int64_t>(mag)
@@ -787,35 +791,35 @@ inline TextureCubeTap texture_cube_seamless_tap(uint32_t face, int64_t x,
         int64_t nx = cx, ny = cy;
         const int side = (cx < 0) ? 0 : (cx >= n) ? 1 : (cy < 0) ? 2 : 3;
         if (f == 0) {
-            if (side == 0) { nf = 4; nx = m; ny = m - cy; }
-            else if (side == 1) { nf = 5; nx = 0; ny = m - cy; }
+            if (side == 0) { nf = 4; nx = m; ny = cy; }
+            else if (side == 1) { nf = 5; nx = 0; ny = cy; }
             else if (side == 2) { nf = 2; nx = m; ny = m - cx; }
             else { nf = 3; nx = m; ny = cx; }
         } else if (f == 1) {
-            if (side == 0) { nf = 5; nx = m; ny = m - cy; }
-            else if (side == 1) { nf = 4; nx = 0; ny = m - cy; }
+            if (side == 0) { nf = 5; nx = m; ny = cy; }
+            else if (side == 1) { nf = 4; nx = 0; ny = cy; }
             else if (side == 2) { nf = 2; nx = 0; ny = cx; }
             else { nf = 3; nx = 0; ny = m - cx; }
         } else if (f == 2) {
             if (side == 0) { nf = 1; nx = cy; ny = 0; }
             else if (side == 1) { nf = 0; nx = m - cy; ny = 0; }
-            else if (side == 2) { nf = 5; nx = m - cx; ny = m; }
-            else { nf = 4; nx = cx; ny = m; }
+            else if (side == 2) { nf = 5; nx = m - cx; ny = 0; }
+            else { nf = 4; nx = cx; ny = 0; }
         } else if (f == 3) {
             if (side == 0) { nf = 1; nx = m - cy; ny = m; }
             else if (side == 1) { nf = 0; nx = cy; ny = m; }
-            else if (side == 2) { nf = 4; nx = cx; ny = 0; }
-            else { nf = 5; nx = m - cx; ny = 0; }
+            else if (side == 2) { nf = 4; nx = cx; ny = m; }
+            else { nf = 5; nx = m - cx; ny = m; }
         } else if (f == 4) {
-            if (side == 0) { nf = 1; nx = m; ny = m - cy; }
-            else if (side == 1) { nf = 0; nx = 0; ny = m - cy; }
-            else if (side == 2) { nf = 3; nx = cx; ny = 0; }
-            else { nf = 2; nx = cx; ny = m; }
+            if (side == 0) { nf = 1; nx = m; ny = cy; }
+            else if (side == 1) { nf = 0; nx = 0; ny = cy; }
+            else if (side == 2) { nf = 2; nx = cx; ny = m; }
+            else { nf = 3; nx = cx; ny = 0; }
         } else {
-            if (side == 0) { nf = 0; nx = m; ny = m - cy; }
-            else if (side == 1) { nf = 1; nx = 0; ny = m - cy; }
-            else if (side == 2) { nf = 3; nx = m - cx; ny = m; }
-            else { nf = 2; nx = m - cx; ny = 0; }
+            if (side == 0) { nf = 0; nx = m; ny = cy; }
+            else if (side == 1) { nf = 1; nx = 0; ny = cy; }
+            else if (side == 2) { nf = 2; nx = m - cx; ny = 0; }
+            else { nf = 3; nx = m - cx; ny = m; }
         }
         f = nf;
         cx = nx;
@@ -826,6 +830,34 @@ inline TextureCubeTap texture_cube_seamless_tap(uint32_t face, int64_t x,
     out.x = static_cast<uint32_t>(cx);
     out.y = static_cast<uint32_t>(cy);
     return out;
+}
+
+// Bounded cube TLD gather tap contract shared by the RefBackend, Python
+// emulator, RTL TMU and TMU testbench.  Given the face-local Q16.16
+// coordinates from texture_cube_map() and a tap selector in R/G/B/A order
+// (0 = +Y, 1 = +X+Y, 2 = +X, 3 = base), return the face-local linear-gather
+// footprint texel mapped seamlessly across cube faces:
+//   x0 = floor((s_q16 * size - 32768) / 65536)
+//   y0 = floor((t_q16 * size - 32768) / 65536)
+// The returned face is relative to the cube (cube-array base is added by the
+// caller).  Tap selectors outside 0..3 must be rejected loudly by the caller.
+inline TextureCubeTap texture_cube_gather_tap(uint32_t face, uint32_t s_q16,
+                                              uint32_t t_q16, uint32_t size,
+                                              uint32_t tap) {
+    auto floor_div = [](int64_t a, int64_t b) -> int64_t {
+        int64_t q = a / b;
+        const int64_t r = a % b;
+        if (r != 0 && ((r < 0) != (b < 0))) --q;
+        return q;
+    };
+    const int64_t sx = static_cast<int64_t>(s_q16) * size;
+    const int64_t sy = static_cast<int64_t>(t_q16) * size;
+    const int64_t x0 = floor_div(sx - 32768, 65536);
+    const int64_t y0 = floor_div(sy - 32768, 65536);
+    static const int32_t dx[4] = {0, 1, 1, 0};
+    static const int32_t dy[4] = {1, 1, 0, 0};
+    const uint32_t t = tap & 3u;
+    return texture_cube_seamless_tap(face, x0 + dx[t], y0 + dy[t], size);
 }
 
 // G6.6o exact bounded rotated elliptical anisotropy contract shared by the
@@ -1488,6 +1520,14 @@ struct RasterJob {
     uint32_t point_size_offset = 0;
     uint32_t point_size = 65536u;
     uint32_t line_width = 65536u;
+    // User-defined ClipDistance/CullDistance vertex outputs: byte offsets
+    // (16-byte aligned 32-byte blocks inside the vertex output record) and
+    // active plane counts (0..8 each, combined <= 8).  Zero counts keep the
+    // legacy PrimitiveAssembler path bit/cycle-identical.
+    uint32_t clip_distance_offset = 0;
+    uint32_t clip_distance_count = 0;
+    uint32_t cull_distance_offset = 0;
+    uint32_t cull_distance_count = 0;
     uint32_t prim_count = 0;
     bool indexed = false;
     uint64_t index_base = 0;

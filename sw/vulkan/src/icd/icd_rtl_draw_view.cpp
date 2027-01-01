@@ -1162,6 +1162,20 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                     std::memcpy(&vp_index, rec + vi.viewport_index_offset, 4);
                     rv.viewport_index = vp_index;
                 }
+                if (vi.has_clip_distance) {
+                    for (uint32_t p = 0;
+                         p < vi.clip_distance_count && p < 8; ++p)
+                        std::memcpy(&rv.clip_distance[p],
+                                    rec + vi.clip_distance_offset + 4u * p,
+                                    4);
+                }
+                if (vi.has_cull_distance) {
+                    for (uint32_t p = 0;
+                         p < vi.cull_distance_count && p < 8; ++p)
+                        std::memcpy(&rv.cull_distance[p],
+                                    rec + vi.cull_distance_offset + 4u * p,
+                                    4);
+                }
                 rv.vary.assign(4ull * frag_locs.size(), 0.0f);
                 const uint32_t vtx_varying_base = vertex_varying_base(vi);
                 for (size_t li = 0; li < frag_locs.size(); ++li) {
@@ -1313,6 +1327,25 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                                   ? 2u
                                   : 0u);
     cfg.depth_clamp = p->graphics.depth_clamp_enable;
+    if (vi.has_clip_distance || vi.has_cull_distance) {
+        const uint32_t nc = vi.has_clip_distance ? vi.clip_distance_count : 0;
+        const uint32_t nu = vi.has_cull_distance ? vi.cull_distance_count : 0;
+        if (nc > 8 || nu > 8 || nc + nu > 8) {
+            *error = "vkCmdDraw: vertex ClipDistance/CullDistance exceeds the "
+                     "8-plane combined limit";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if ((nc != 0 && (vi.clip_distance_offset + 32u > out_stride ||
+                         (vi.clip_distance_offset % 16) != 0)) ||
+            (nu != 0 && (vi.cull_distance_offset + 32u > out_stride ||
+                         (vi.cull_distance_offset % 16) != 0))) {
+            *error = "vkCmdDraw: vertex ClipDistance/CullDistance staging "
+                     "does not fit the vertex output record";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    cfg.clip_distance_count = vi.has_clip_distance ? vi.clip_distance_count : 0;
+    cfg.cull_distance_count = vi.has_cull_distance ? vi.cull_distance_count : 0;
     cfg.provoking_last = p->graphics.provoking_last;
     cfg.provoking_slot = std::move(host_provoking_slot);
     std::vector<uint32_t> varying_offsets;

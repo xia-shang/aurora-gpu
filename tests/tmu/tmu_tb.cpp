@@ -368,7 +368,7 @@ static bool cubeMap(uint32_t xb, uint32_t yb, uint32_t zb,
     scMag = mx;
     scNeg = nx != nz;
     tcMag = my;
-    tcNeg = ny;
+    tcNeg = !ny;
   }
   auto axisQ = [&](uint32_t mag, bool neg) -> uint32_t {
     const int64_t sc = neg ? -static_cast<int64_t>(mag)
@@ -394,35 +394,35 @@ static CubeTap cubeSeamlessTap(uint32_t face, int64_t x, int64_t y,
     int64_t nx = cx, ny = cy;
     const int side = (cx < 0) ? 0 : (cx >= n) ? 1 : (cy < 0) ? 2 : 3;
     if (f == 0) {
-      if (side == 0) { nf = 4; nx = m; ny = m - cy; }
-      else if (side == 1) { nf = 5; nx = 0; ny = m - cy; }
+      if (side == 0) { nf = 4; nx = m; ny = cy; }
+      else if (side == 1) { nf = 5; nx = 0; ny = cy; }
       else if (side == 2) { nf = 2; nx = m; ny = m - cx; }
       else { nf = 3; nx = m; ny = cx; }
     } else if (f == 1) {
-      if (side == 0) { nf = 5; nx = m; ny = m - cy; }
-      else if (side == 1) { nf = 4; nx = 0; ny = m - cy; }
+      if (side == 0) { nf = 5; nx = m; ny = cy; }
+      else if (side == 1) { nf = 4; nx = 0; ny = cy; }
       else if (side == 2) { nf = 2; nx = 0; ny = cx; }
       else { nf = 3; nx = 0; ny = m - cx; }
     } else if (f == 2) {
       if (side == 0) { nf = 1; nx = cy; ny = 0; }
       else if (side == 1) { nf = 0; nx = m - cy; ny = 0; }
-      else if (side == 2) { nf = 5; nx = m - cx; ny = m; }
-      else { nf = 4; nx = cx; ny = m; }
+      else if (side == 2) { nf = 5; nx = m - cx; ny = 0; }
+      else { nf = 4; nx = cx; ny = 0; }
     } else if (f == 3) {
       if (side == 0) { nf = 1; nx = m - cy; ny = m; }
       else if (side == 1) { nf = 0; nx = cy; ny = m; }
-      else if (side == 2) { nf = 4; nx = cx; ny = 0; }
-      else { nf = 5; nx = m - cx; ny = 0; }
+      else if (side == 2) { nf = 4; nx = cx; ny = m; }
+      else { nf = 5; nx = m - cx; ny = m; }
     } else if (f == 4) {
-      if (side == 0) { nf = 1; nx = m; ny = m - cy; }
-      else if (side == 1) { nf = 0; nx = 0; ny = m - cy; }
-      else if (side == 2) { nf = 3; nx = cx; ny = 0; }
-      else { nf = 2; nx = cx; ny = m; }
+      if (side == 0) { nf = 1; nx = m; ny = cy; }
+      else if (side == 1) { nf = 0; nx = 0; ny = cy; }
+      else if (side == 2) { nf = 2; nx = cx; ny = m; }
+      else { nf = 3; nx = cx; ny = 0; }
     } else {
-      if (side == 0) { nf = 0; nx = m; ny = m - cy; }
-      else if (side == 1) { nf = 1; nx = 0; ny = m - cy; }
-      else if (side == 2) { nf = 3; nx = m - cx; ny = m; }
-      else { nf = 2; nx = m - cx; ny = 0; }
+      if (side == 0) { nf = 0; nx = m; ny = cy; }
+      else if (side == 1) { nf = 1; nx = 0; ny = cy; }
+      else if (side == 2) { nf = 2; nx = m - cx; ny = 0; }
+      else { nf = 3; nx = m - cx; ny = m; }
     }
     f = nf; cx = nx; cy = ny;
   }
@@ -488,16 +488,25 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   const uint32_t ww = wrap_w(d);
   const uint32_t volDepth = volume ? d.layerCount : 1u;
   uint32_t layer = 0;
-  uint32_t cubeQu = 0, cubeQv = 0;
+  uint32_t cubeQu = 0, cubeQv = 0, cubeFaceMapped = 0;
   if (cube) {
     uint32_t face = 0, sq = 0, tq = 0;
     if (!cubeMap(uBits, vBits, zBits, &face, &sq, &tq)) return {0, 0, 0, 0};
+    cubeFaceMapped = face;
     cubeQu = sq;
     cubeQv = tq;
     if ((d.flags & 0x80u) != 0) {
-      uint32_t idx = 0;
-      if (!layerFromBits(layerBits, d.layerCount / 6u, &idx)) idx = 0;
-      layer = face + idx * 6u;
+      if (op == 3) {
+        // Cube TLD carries a signed integer cube index in ra+7.
+        const int32_t idx = static_cast<int32_t>(layerBits);
+        if (idx < 0 || idx >= static_cast<int32_t>(d.layerCount / 6u))
+          return {0, 0, 0, 0};
+        layer = face + static_cast<uint32_t>(idx) * 6u;
+      } else {
+        uint32_t idx = 0;
+        if (!layerFromBits(layerBits, d.layerCount / 6u, &idx)) idx = 0;
+        layer = face + idx * 6u;
+      }
     } else {
       layer = face;
     }
@@ -576,16 +585,43 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
         return {0, 0, 0, 0};
       z = layerBits;
     }
+    uint32_t x = 0, y = 0;
+    if (cube) {
+      // Cube TLD gather tap: tap selector in ra+2 (lodBits), signed integer
+      // cube index in ra+7.  Face-local footprint origin from Q16.16 S/T.
+      const int32_t tap = static_cast<int32_t>(lodBits);
+      if (tap < 0 || tap > 3) return {0, 0, 0, 0};
+      auto floor_div = [](int64_t a, int64_t b) -> int64_t {
+        int64_t q = a / b;
+        const int64_t r = a % b;
+        if (r != 0 && ((r < 0) != (b < 0))) --q;
+        return q;
+      };
+      const int64_t sx = static_cast<int64_t>(cubeQu) * d.width;
+      const int64_t sy = static_cast<int64_t>(cubeQv) * d.width;
+      const int64_t x0 = floor_div(sx - 32768, 65536);
+      const int64_t y0 = floor_div(sy - 32768, 65536);
+      const int32_t dxs[4] = {0, 1, 1, 0};
+      const int32_t dys[4] = {1, 1, 0, 0};
+      const uint32_t cubeBase =
+          (d.flags & 0x80u) != 0
+              ? static_cast<uint32_t>(static_cast<int32_t>(layerBits)) * 6u
+              : 0u;
+      const CubeTap ct = cubeSeamlessTap(cubeFaceMapped, x0 + dxs[tap],
+                                         y0 + dys[tap], d.width);
+      x = ct.x;
+      y = ct.y;
+      layer = cubeBase + ct.face;
+    } else {
+      x = static_cast<uint32_t>(static_cast<int32_t>(uBits));
+      y = static_cast<uint32_t>(static_cast<int32_t>(vBits));
+    }
     if (cmp && d.format == 15) {
       // Bounded B1 raw-depth TLD: channel 0 is the raw D32 word.
-      const uint32_t raw = fetch_raw(
-          0, static_cast<uint32_t>(static_cast<int32_t>(uBits)),
-          static_cast<uint32_t>(static_cast<int32_t>(vBits)), layer, z);
+      const uint32_t raw = fetch_raw(0, x, y, layer, z);
       return {raw, 0, 0, f2b(1.0f)};
     }
-    auto c = fetch(0, static_cast<uint32_t>(static_cast<int32_t>(uBits)),
-                   static_cast<uint32_t>(static_cast<int32_t>(vBits)), layer,
-                   z);
+    auto c = fetch(0, x, y, layer, z);
     return {encode(c[0]), encode(c[1]), encode(c[2]), encode(c[3])};
   }
   float u, v, w = 0.0f;
@@ -3392,12 +3428,61 @@ int main(int argc, char **argv) {
                          layerC, zF);
     check(rda7.fault && rda7.code == 1,
           "cube array layer count 7 faults code 1");
+    // Bounded cube TLD gather taps (OpImageGather lowers to four TLD
+    // fetches with tap selector 0..3 in ra+2).  Compare the four tap outputs
+    // against the model over all 16 directions and cube/cube-array layouts.
     writeDesc(0x900, dc);
     pulseInvalidate();
-    Sample rtldc = runTmu(true, 0x900, 0x1, u, v, 200000, false, nullptr,
-                          nullptr, false, nullptr, nullptr, nullptr, nullptr,
-                          layerC, zF);
-    check(rtldc.fault && rtldc.code == 1, "cube descriptor with TLD faults");
+    {
+      uint32_t tmask = kMask;
+      for (int tap = 0; tap < 4; ++tap) {
+        uint32_t tapBits[32]{};
+        for (int l = 0; l < 32; ++l) tapBits[l] = static_cast<uint32_t>(tap);
+        runModelCase(tap == 0   ? "cube TLD gather tap 0 R"
+                     : tap == 1 ? "cube TLD gather tap 1 G"
+                     : tap == 2 ? "cube TLD gather tap 2 B"
+                                : "cube TLD gather tap 3 A",
+                     dc, true, false, tmask, u, v, false, tapBits, nullptr,
+                     false, nullptr, nullptr, nullptr, nullptr, layerC, zF);
+      }
+    }
+    writeDesc(0x900, da2);
+    pulseInvalidate();
+    {
+      uint32_t cubeIdx[32]{};
+      for (int l = 0; l < 16; ++l) cubeIdx[l] = (l & 1) ? 1u : 0u;
+      uint32_t tapBits[32]{};
+      for (int l = 0; l < 16; ++l) tapBits[l] = static_cast<uint32_t>(l & 3);
+      runModelCase("cube array TLD gather taps two cubes", da2, true, false,
+                   kMask, u, v, false, tapBits, nullptr, false, nullptr,
+                   nullptr, nullptr, nullptr, cubeIdx, zF);
+    }
+    // D32 cube shadow raw-depth TLD taps (OpImageDrefGather path).
+    {
+      Desc dd32;
+      dd32.base = 0x7e000; dd32.width = 4; dd32.height = 4; dd32.pitch = 16;
+      dd32.mipCount = 1; dd32.layerCount = 6; dd32.format = 15;
+      dd32.flags = (1u << 27) | (1u << 6) | (3u << 16);
+      for (uint32_t layerI = 0; layerI < 6; layerI++)
+        for (uint32_t yy = 0; yy < 4; yy++)
+          for (uint32_t xx = 0; xx < 4; xx++)
+            put32(dd32.base + layerI * 64 + yy * dd32.pitch + 4 * xx,
+                  f2b((layerI + 1) * 0.05f + xx * 0.1f + yy * 0.07f));
+      writeDesc(0x900, dd32);
+      pulseInvalidate();
+      uint32_t tapBits[32]{};
+      for (int l = 0; l < 32; ++l) tapBits[l] = static_cast<uint32_t>(l & 3);
+      runModelCase("cube D32 raw-depth TLD gather taps", dd32, true, false,
+                   kMask, u, v, false, tapBits, nullptr, false, nullptr,
+                   nullptr, nullptr, nullptr, layerC, zF);
+      // Invalid tap selector faults code 1.
+      for (int l = 0; l < 32; ++l) tapBits[l] = 4u;
+      Sample rbad = runTmu(true, 0x900, 0x1, u, v, 200000, false, tapBits,
+                           nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                           layerC, zF);
+      check(rbad.fault && rbad.code == 1,
+            "cube TLD tap selector 4 faults code 1");
+    }
     Desc dcg = dd;
     writeDesc(0x900, dcg);
     pulseInvalidate();
@@ -3505,15 +3590,15 @@ int main(int argc, char **argv) {
     uint8_t er[4], ec[4];
     for (uint32_t c = 0; c < 4; c++) {
       er[c] = blendSeam(seamPx(4, 0, 3, 1, c),
-                        seamPx(0, 0, 0, 2, c),
-                        seamPx(4, 0, 3, 2, c),
                         seamPx(0, 0, 0, 1, c),
+                        seamPx(4, 0, 3, 2, c),
+                        seamPx(0, 0, 0, 2, c),
                         19660, 32768);
-      ec[c] = blendSeam(seamPx(4, 0, 3, 3, c),
+      ec[c] = blendSeam(seamPx(2, 0, 3, 3, c),
+                        seamPx(2, 0, 3, 3, c),
+                        seamPx(4, 0, 3, 0, c),
                         seamPx(0, 0, 0, 0, c),
-                        seamPx(2, 0, 3, 3, c),
-                        seamPx(2, 0, 3, 3, c),
-                        19660, 19660);
+                        19660, 45876);
     }
     checkRgba("cube seamless edge blend exact", se, 0, er[0], er[1], er[2],
               er[3]);
@@ -3548,8 +3633,8 @@ int main(int argc, char **argv) {
                        sl, sz);
     uint8_t ar[4];
     for (uint32_t c = 0; c < 4; c++)
-      ar[c] = blendSeam(seamPx(10, 0, 3, 1, c), seamPx(6, 0, 0, 2, c),
-                        seamPx(10, 0, 3, 2, c), seamPx(6, 0, 0, 1, c),
+      ar[c] = blendSeam(seamPx(10, 0, 3, 1, c), seamPx(6, 0, 0, 1, c),
+                        seamPx(10, 0, 3, 2, c), seamPx(6, 0, 0, 2, c),
                         19660, 32768);
     checkRgba("cube array seamless edge exact same cube", sa, 0, ar[0],
               ar[1], ar[2], ar[3]);
@@ -3570,13 +3655,13 @@ int main(int argc, char **argv) {
     uint8_t tr[4];
     for (uint32_t c = 0; c < 4; c++) {
       const uint8_t b0 = blendSeam(seamPx(4, 0, 3, 1, c),
-                                   seamPx(0, 0, 0, 2, c),
+                                   seamPx(0, 0, 0, 1, c),
                                    seamPx(4, 0, 3, 2, c),
-                                   seamPx(0, 0, 0, 1, c), 19660, 32768);
+                                   seamPx(0, 0, 0, 2, c), 19660, 32768);
       const uint8_t b1 = blendSeam(seamPx(4, 1, 1, 0, c),
-                                   seamPx(0, 1, 0, 1, c),
+                                   seamPx(0, 1, 0, 0, c),
                                    seamPx(4, 1, 1, 1, c),
-                                   seamPx(0, 1, 0, 0, c), 26214, 32768);
+                                   seamPx(0, 1, 0, 1, c), 26214, 32768);
       tr[c] = static_cast<uint8_t>(
           (b0 * 32768ull + b1 * 32768ull + 32768ull) >> 16);
     }
@@ -3620,8 +3705,8 @@ int main(int argc, char **argv) {
     };
     uint8_t cr[4];
     for (uint32_t c = 0; c < 4; c++) {
-      cr[c] = blendSeam(cbit(4, 3, 1), cbit(0, 0, 2), cbit(4, 3, 2),
-                        cbit(0, 0, 1), 19660, 32768);
+      cr[c] = blendSeam(cbit(4, 3, 1), cbit(0, 0, 1), cbit(4, 3, 2),
+                        cbit(0, 0, 2), 19660, 32768);
     }
     Sample scmp = runTmu(false, 0x900, 0x1, su, sv, 200000, false, nullptr,
                          sref, false, nullptr, nullptr, nullptr, nullptr, sl,
@@ -4634,9 +4719,6 @@ int main(int argc, char **argv) {
       bads.push_back({"compare with TLD", d, true, false});
       d = badBase(); d.format = 12; d.flags = 1u << 6;
       bads.push_back({"compare with TXL", d, false, true});
-      d = badBase(); d.width = 4; d.height = 4; d.pitch = 16;
-      d.layerCount = 6; d.flags = (1u << 27);
-      bads.push_back({"cube TLD fetch", d, true, false});
       d = badBase(); d.width = 8; d.height = 4; d.pitch = 32;
       d.layerCount = 6; d.flags = (1u << 27);
       bads.push_back({"non-square cube descriptor", d, false, false});

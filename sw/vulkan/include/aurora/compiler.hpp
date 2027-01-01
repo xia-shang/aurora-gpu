@@ -427,6 +427,18 @@ struct GraphicsInfo {
     // scissor slot; out-of-range indices discard the primitive.
     bool has_viewport_index = false;
     uint32_t viewport_index_offset = 0;
+    // Vertex shader writes user clip/cull distances (BuiltIn ClipDistance /
+    // CullDistance arrays of 32-bit float, length 1..8, combined <= 8).
+    // When present, each block occupies a 32-byte (8-float) region after all
+    // location varyings; `*_count` is the declared array length (1..8) read
+    // by the rasterizer.  The vertex staging stride is unchanged when
+    // neither builtin is written, preserving the default ABI.
+    bool has_clip_distance = false;
+    uint32_t clip_distance_count = 0;
+    uint32_t clip_distance_offset = 0;
+    bool has_cull_distance = false;
+    uint32_t cull_distance_count = 0;
+    uint32_t cull_distance_offset = 0;
     // Fragment shader writes a dual-source second colour (Location 0,
     // Index 1).  It is stored in a dedicated 16-byte slot at
     // dual_source_offset after the normal attachment colour slots; the host
@@ -530,6 +542,11 @@ struct CompileResult {
     // Core shaderImageGatherExtended feature gating: the module declares the
     // SPIR-V ImageGatherExtended capability and/or uses Offset/ConstOffsets.
     bool uses_image_gather_extended = false;
+    // Core shaderClipDistance / shaderCullDistance feature gating: the
+    // module declares the SPIR-V ClipDistance/CullDistance capability or a
+    // vertex shader writes the corresponding builtin output.
+    bool uses_shader_clip_distance = false;
+    bool uses_shader_cull_distance = false;
     std::string listing;          // address / word / disassembly
 };
 

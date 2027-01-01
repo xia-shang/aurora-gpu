@@ -234,6 +234,7 @@ ray tracing, video, or display engine.
 | `maxStorageBufferRange` | 256 MiB | device window |
 | `lineWidthRange`, `lineWidthGranularity` | `[1, 8]`, `1/16` | fixed-point wide-line path for line topologies at 1× |
 | `pointSizeRange`, `pointSizeGranularity` | `[1, 1]`, `0` | ICD cannot forward shader `gl_PointSize`; raw RTL/model support 1..64 at 1/16 |
+| `maxClipDistances`, `maxCullDistances`, `maxCombinedClipAndCullDistances` | `8, 8, 8` | vertex `gl_ClipDistance`/`gl_CullDistance` arrays of 1..8 floats, combined <= 8; clipped/culled by host rasterizer and RTL PrimitiveAssembler |
 
 Implemented `VkPhysicalDeviceFeatures` include
 `shaderStorageBufferArrayDynamicIndexing`, `shaderSampledImageArrayDynamicIndexing`,
@@ -244,7 +245,8 @@ Implemented `VkPhysicalDeviceFeatures` include
 `fragmentStoresAndAtomics`,
 `vertexPipelineStoresAndAtomics`, `depthClamp`, `depthBiasClamp`,
 `fillModeNonSolid`, `largePoints`, `independentBlend`, `dualSrcBlend`,
-`logicOp`, `multiViewport` and `shaderOutputViewportIndex` (each within the bounded host/RTL subset
+`logicOp`, `multiViewport`, `shaderOutputViewportIndex` and
+`shaderClipDistance`/`shaderCullDistance` (each within the bounded host/RTL subset
 documented below; unsupported combinations reject loudly). Vulkan 1.2/1.3
 features include `shaderBufferInt64Atomics`/`shaderSharedInt64Atomics`
 (`VK_KHR_shader_atomic_int64`), `hostQueryReset`, `privateData`,
@@ -377,7 +379,7 @@ Q16.16 fixed-point contract.
 | Sampler | `VK_FILTER_NEAREST`/`VK_FILTER_LINEAR` (mag == min), `CLAMP_TO_EDGE`, `REPEAT`, `MIRRORED_REPEAT`, `CLAMP_TO_BORDER` and (with `VK_KHR_sampler_mirror_clamp_to_edge`/`samplerMirrorClampToEdge`) `MIRROR_CLAMP_TO_EDGE` on U/V/W (`mipmapMode` nearest/linear, `mipLodBias` in `[-8, 8]` as Q4.4; `maxSamplerLodBias` reports 8). **G6.6f:** implicit sampling computes the LOD from the fragment UV derivatives on the TMU, adds `mipLodBias`, then clamps to `[minLod, maxLod]`; the two clamps are stored as integer mip levels (`round(clamp(x, 0, 15))`, 15 = `VK_LOD_CLAMP_NONE`), a documented bounded quantization. CLAMP_TO_BORDER accepts transparent black, opaque black and opaque white. **G6.6e/G6.6i/G6.6o/G6.6p:** `compareEnable` with every `VkCompareOp` (0 NEVER..7 ALWAYS) and `anisotropyEnable` with `maxAnisotropy` quantized to 1/2/4/8 (`maxSamplerAnisotropy` reports 8). Anisotropy is a bounded rotated elliptical filter with an explicit budget of at most 8 sub-samples (32 raw bilinear fetches per mip). For `TEX.GRAD` (`OpImageSampleImplicitLod`/`OpImageSampleDrefImplicitLod`) the TMU forms the signed 2×2 derivative covariance in Q16.16 (derivative components scaled by descriptor width/height, saturated to ±0x7fffffff), selects the major eigenvector as the tap axis, chooses the mip LOD from the minor footprint length (`isqrt(lambdaMin<<16)`, biased/clamped through the implicit-LOD path), and selects 1/2/4/8 taps from squared-eigenvalue tiers `lambdaMax >= 4/16/64*lambdaMin` capped by `maxAnisotropy` (zero minor length uses the maximum). Ellipse taps sit one texel apart across N texels and rotate by `(cos,sin)` Q16.16 (fallback +U when the eigenvector is degenerate); each tap is nearest or 16-bit-weighted bilinear, with seamless cross-face cube taps and 2D array/cube/cube-array support. Explicit `TEX`/`TXL` have no derivative source and retain the fixed U axis with the historical sub-texel offsets extended to odd sixteenths for 8 taps. Non-anisotropic `TEX.GRAD` keeps the original L-infinity LOD and single-tap contract. **G6.6p:** for volume/3D descriptors `TEX.GRAD` reads the optional `rc` register pair as signed raw `(ddx_w, ddy_w)`, scales them by depth, derives the W footprint `wLen = max(|ddx_w*depth|, |ddy_w*depth|)`, selects 1/2/4/8 W taps by the `wLen`/in-plane-minor length ratio (zero minor uses the sampler maximum, zero `wLen` keeps one W slice), and caps the total sub-samples `uvTaps*wTaps` at 4 for linear filtering (each 3D sample is 8 raw fetches, so at most 32 raw taps) or 8 for nearest filtering; W taps use centred `(2*s+1-N)*32768` Q16.16 offsets and the implicit-LOD minor length is `min(uvMinor,wLen)` when `wLen!=0`, else `uvMinor`. Fixed-axis `TEX`/`TXL` volumes use `min(maxAnisotropy,budget)` UV taps with one W slice. Compare+anisotropy is supported for depth formats on 2D, 2D-array, cube/cube-array (`TEX`, `TEX.GRAD`, `TEX.CUBE`) and volumes: each tap is a nearest or 2x2 compare/PCF lookup and the 0/255 results are averaged by the same exact equal-tap weights, separate from colour filtering. Unnormalized coordinates, `maxAnisotropy` above 8, anisotropy on integer/BC/ASTC formats and anisotropy with TLD remain rejected loudly, as are compare on colour, depth without compare, compare with TLD/TXL (except the bounded D32 raw-depth TLD path in §5.7a) and legacy `TEX.GRAD` cube compare without `rc`. **G6.6g:** integer sampled images require `VK_FILTER_NEAREST`, nearest `mipmapMode`, one mip level, an integer border colour (`VK_BORDER_COLOR_INT_*`), and no compare/anisotropy; linear filtering, linear mipmapMode, float border colours, compare and anisotropy are rejected loudly at submit |
 | Descriptor | `VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER` (shader `sampler2D`/`sampler2DShadow`/`usampler2D`/`isampler2D`/`sampler2DArray`/`sampler2DArrayShadow`/`usampler2DArray`/`isampler2DArray`, G6.6k `samplerCube`/`usamplerCube`/`isamplerCube`/`samplerCubeArray`/`usamplerCubeArray`/`isamplerCubeArray`, and G6.6l `sampler3D`/`usampler3D`/`isampler3D`) and `SAMPLED_IMAGE`; `SAMPLER` is accepted but separate `texture2D`+`sampler` `OpSampledImage` lowering is rejected. The compiler records the SPIR-V sampled type, arrayed, Cube and 3D-volume dimension; the ICD requires `usampler2D[Array]`/`usamplerCube[Array]`/`usampler3D`↔`R8G8B8A8_UINT`, `isampler2D[Array]`/`isamplerCube[Array]`/`isampler3D`↔`R8G8B8A8_SINT`, float↔non-integer formats, and a matching view type (2D vs 2D_ARRAY vs 3D, CUBE vs CUBE_ARRAY, cube vs non-cube vs volume) exactly for the shader dimension. Volume descriptors accept sampler anisotropy (G6.6p) and the W address mode comes from `VkSamplerCreateInfo::addressModeW` |
 | SPIR-V | `OpTypeImage`/`OpTypeSampler`/`OpTypeSampledImage` (2D or Cube, Arrayed=0/1, non-MS, sampled=1; `Depth=1` for shadow samplers; sampled element type 32-bit float, uint or int), `OpLoad` of `UniformConstant`, `OpImageSampleImplicitLod` (float only), `OpImageSampleDrefImplicitLod`/`DrefExplicitLod` (Lod 0 or Grad; nonzero/dynamic Dref Lod rejected loudly because compare+TXL is unsupported), `OpImageSampleExplicitLod` (constant +0 Lod -> `TEX`/Lod-0 path, any other/dynamic float Lod -> `TXL`, or Grad -> `TEX.GRAD` for float colour/compare 2D/array/cube/3D), `OpImageFetch` (+ `OpImage` extraction), `OpVectorTimesScalar`. **Bounded offset/projection slice:** `OpImageSampleProjImplicitLod`/`ProjExplicitLod`/`ProjDrefImplicitLod`/`ProjDrefExplicitLod` divide consumed `(u[,v][,w])` and Dref by the trailing `q` using an RTL-compatible bit/Newton reciprocal (no `FDIV`), with quotient-rule implicit derivatives and loud rejection of arrayed/cube projection. `ConstOffset` (0x8) and `Offset` (0x10) are accepted on sampling ops and `OpImageFetch`/`OpImageRead`/`OpImageWrite`; fetch/storage offsets are integer coordinate adds (never layer), while normalized sampling offsets are scaled by the selected mip-level descriptor dimensions (computed per level, including trilinear pairs) and lowered to existing per-level `TEX`/`TXL`/`TEX.GRAD` intrinsics with x2 blend in the shader. ConstOffsets, Cube offsets, MinLod/Sample/texel qualifiers outside the bounded slice and offsets with mismatched component counts reject loudly. **G6.6r** adds explicit image-gradient (`textureGrad`/`OpImageSampleExplicitLod` Grad) and explicit/nonzero LOD (`textureLod` -> `TXL`, with explicit `ra+2` Lod and `ra+7` W/layer) lowering for `sampler3D`/`usampler3D`/`isampler3D` and 2D/array/cube forms; integer formats remain constant Lod 0 only. Gradients on integer images and mismatched gradient widths fail loudly. Arrayed sampling/fetch requires a 3-component coordinate (vec3/ivec3 for sample/fetch, vec4 for array shadow where the reference is the separate Dref operand) and lowers to additive array intrinsics (`@aurora.texture_sample_array`, `..._grad_array`, `..._dref_array`, `..._dref_grad_array`, `..._fetch_array`, integer `i32` variants) carrying the layer in AISA operand slot `ra+7`. **G6.6k/G6.6o** Cube/CubeArray requires a vec3 direction (vec4 x/y/z + cube index for cube array) and lowers to `@aurora.texture_sample_cube[_array]`, `..._grad_cube[_array]`, `..._dref_cube[_array]` (explicit Lod 0), `..._dref_grad_cube[_array]` (implicit Lod via `TEX.CUBE` opcode 9 with the compare reference in `rc`), and integer `..._sample_i32_cube[_array]`; the direction z is in AISA operand slot `ra+6` and the cube-array index in `ra+7`. `OpImageFetch` on cube images is rejected loudly; implicit-LOD cube/cube-array shadow compare requires a fragment-input x/y derivative source (otherwise it fails loudly with the UV-derivative diagnostic). **G6.6l/G6.6p** `Dim=3D` (non-arrayed) images require a vec3/ivec3 coordinate `(u,v,w)` and lower to additive `@aurora.texture_sample_3d`, `..._grad_3d`, `..._dref_3d`, `..._dref_grad_3d`, `..._sample_i32_3d`, `..._fetch_3d` and `..._fetch_i32_3d` intrinsics; the normalized W / signed TLD z is carried in AISA slot `ra+7`. 3D implicit LOD propagates the U/V derivatives and, when W traces to a smooth/noperspective fragment input or a linear expression of one, also passes the W derivatives into the `rc` register pair of `TEX.GRAD` (zero W gradients when W derives from `gl_FragCoord`/non-derivable expressions); the shared 3D anisotropy contract then applies the bounded UV/W tap budget. Integer 3D is nearest/fetch only with one mip level; 3D `OpImageSampleDref*` (SPIR-V depth compare) is accepted with explicit Lod 0, explicit Grad or UV-gradient implicit LOD (plus optional W gradients under the same contract; nonzero Dref Lod is rejected because compare+TXL is unsupported), but GLSL 450 has no `sampler3DShadow` type so the Vulkan GLSL surface cannot spell 3D shadow compare (it is tested through raw AISA/TMU/emulator/RefBackend, SPIR-V lowering, and G6.6r patched-SPIR-V draws on the ICD RefBackend/RTL; no GLSL source surface is claimed). Integer results must be `uvec4`/`ivec4` matching the sampled type with no implicit float conversion; integer implicit-LOD sampling is rejected loudly, and `texelFetch`/explicit Lod 0 lower to the integer TEX/TLD intrinsics. Implicit float samples require a UV coordinate whose gradient is derivable from a smooth/noperspective fragment input (directly or through add/sub/mul/negate and vector composition); otherwise pipeline creation fails loudly; for cube implicit sampling the bounded contract uses the x/y direction derivatives. Image Bias/ConstOffsets/MinLod operands and gradient ops on integer images are rejected; unsupported sampled types, arrayed 3D storage images and mismatched result types fail loudly |
-| AISA | class-5 `TEX` (explicit LOD/descriptor bias; implicit LOD = `TEX.GRAD`), `TXL` (explicit F32 LOD in `ra+2`) and `TLD` (unfiltered mip-0 fetch) executed by the RefBackend texture unit and the RTL TMU: `ra/ra+1` = (u,v) or (x,y), `ra+2` = the depth-compare reference for compare-enabled `TEX` (and `ra+2..ra+5` gradients for `TEX.GRAD`), **additive arrayed layer / 3D W coordinate in `ra+7`** (F32 bits for `TEX`/`TXL`/`TEX.GRAD`, signed i32 for `TLD`; ignored by non-arrayed/non-volume descriptors and absent from old 2D encodings), **G6.6k cube direction z in `ra+6`** (F32 bits; cube TLD is rejected), **G6.6p optional `TEX.GRAD` `rc` as the first of two registers holding raw `(ddx_w, ddy_w)` on volume descriptors** (ignored outside volume/anisotropy). Cube/cube-array implicit-LOD shadow compare uses class-5 opcode 9 `TEX.CUBE`: `ra+0/1` = direction x/y, `ra+2..5` = derivatives, `ra+6` = direction z, `ra+7` = cube index (when arrayed), and `rc` = the per-lane compare reference (the legacy `TEX.GRAD` cube-compare form without `rc` faults descriptor code 1). `rb` = constant-bank TEX descriptor offset, `rd..rd+3` = RGBA F32 (or raw zero/sign-extended 32-bit integer words for `RGBA8_UINT/SINT`) |
+| AISA | class-5 `TEX` (explicit LOD/descriptor bias; implicit LOD = `TEX.GRAD`), `TXL` (explicit F32 LOD in `ra+2`) and `TLD` (unfiltered mip-0 fetch) executed by the RefBackend texture unit and the RTL TMU: `ra/ra+1` = (u,v) or (x,y), `ra+2` = the depth-compare reference for compare-enabled `TEX` (and `ra+2..ra+5` gradients for `TEX.GRAD`), **additive arrayed layer / 3D W coordinate in `ra+7`** (F32 bits for `TEX`/`TXL`/`TEX.GRAD`, signed i32 for `TLD`; ignored by non-arrayed/non-volume descriptors and absent from old 2D encodings), **G6.6k cube direction z in `ra+6`** (F32 bits), **G6.6p optional `TEX.GRAD` `rc` as the first of two registers holding raw `(ddx_w, ddy_w)` on volume descriptors** (ignored outside volume/anisotropy). Bounded **cube/cube-array TLD** (G6.6x cube gather) uses the same class-5 opcode 3 with `ra+0/1` = direction x/y F32, `ra+2` = signed tap selector 0..3 (R/G/B/A), `ra+6` = direction z F32, `ra+7` = signed i32 cube array index (when arrayed; ignored for a single cube), `rb` = constant-bank TEX descriptor offset (the compiler places it in `ra+3`), and `rd..rd+3` = RGBA after view swizzle (or raw recoverable D32 depth in channel 0, zero G/B, alpha 1.0 for compare-enabled `D32_SFLOAT`). Cube/cube-array implicit-LOD shadow compare uses class-5 opcode 9 `TEX.CUBE`: `ra+0/1` = direction x/y, `ra+2..5` = derivatives, `ra+6` = direction z, `ra+7` = cube index (when arrayed), and `rc` = the per-lane compare reference (the legacy `TEX.GRAD` cube-compare form without `rc` faults descriptor code 1). `rb` = constant-bank TEX descriptor offset, `rd..rd+3` = RGBA F32 (or raw zero/sign-extended 32-bit integer words for `RGBA8_UINT/SINT`) |
 
 TEX descriptor ABI (48 bytes, little-endian, filled by the ICD at draw/
 dispatch time):
@@ -468,8 +470,8 @@ subnormals floored, sign from the F32 sign bit) and a signed two's-complement
 sign. The major axis is selected by unsigned magnitude with ties ordered X
 then Y then Z, and the face plus signed `sc`/`tc` follow the public
 Vulkan/GLSL cube table: +X face 0 `sc=-z tc=-y`; -X face 1 `sc=+z tc=-y`;
-+Y face 2 `sc=+x tc=+z`; -Y face 3 `sc=+x tc=-z`; +Z face 4 `sc=+x tc=+y`;
--Z face 5 `sc=-x tc=+y`. With `ma = |major|` and signed fixed-point
++Y face 2 `sc=+x tc=+z`; -Y face 3 `sc=+x tc=-z`; +Z face 4 `sc=+x tc=-y`;
+-Z face 5 `sc=-x tc=-y`. With `ma = |major|` and signed fixed-point
 `sc`/`tc`, the returned Q16.16 face-local S/T coordinates are
 `sQ = floor(((ma + sc) * 32768) / ma)` and
 `tQ = floor(((ma + tc) * 32768) / ma)` (range 0..65536, equal to
@@ -482,8 +484,12 @@ and G6.6n maps out-of-face filter taps across cube edges within the same cube
 (seamless bilinear/trilinear/TEX.GRAD-anisotropy/BC/ASTC/compare; single-tap
 nearest stays face-edge clamped; cube-array taps change only the face offset,
 never the cube index; cube faces must be square, non-square descriptors fault
-code 1). Cube descriptors
-reject `TLD` and reserved flags with descriptor code 1. Cube shadows support
+code 1). Cube descriptors accept bounded `TLD` gather taps (direction x/y/z,
+tap selector 0..3 in `ra+2`, signed cube index in `ra+7`, descriptor offset in
+`ra+3`; zero/NaN direction and out-of-range cube index fault code 3, a tap
+selector outside 0..3 faults code 1, and compare-enabled `D32_SFLOAT` returns
+raw depth in channel 0 for `DrefGather`); all other cube `TLD` uses and
+reserved flags fault descriptor code 1. Cube shadows support
 explicit Lod 0 `TEX` compare (reference in `ra+2`) and implicit-LOD
 `TEX.CUBE` compare (opcode 9, gradients in `ra+2..5`, reference in `rc`);
 legacy cube compare `TEX.GRAD` without the reference-register encoding faults
@@ -1344,47 +1350,61 @@ extension/conformance tests (`test_extensions`, `test_conformance`,
 `VkPhysicalDeviceFeatures::shaderImageGatherExtended` is advertised and both
 RefBackend and the RTL TMU execute the bounded gather slice.  The compiler
 accepts `OpImageGather` (opcode 96) and `OpImageDrefGather` (opcode 97) for
-2D and 2D-array sampled images: float colour (`sampler2D[Array]`),
-single-mip integer `usampler2D`/`isampler2D` (existing integer descriptor
-contract), and `sampler2DShadow`/`sampler2DArrayShadow` Dref gather over
-compare-enabled `D32_SFLOAT` descriptors.  Gather always uses the base mip
-and the linear footprint texel order R=(i0,j0+1), G=(i0+1,j0+1), B=(i0+1,j0),
-A=(i0,j0) with `i0=floor(s*W-0.5)`, `j0=floor(t*H-0.5)`, independent of sampler
-min/mag filters; `ConstOffset` (0x8), runtime `Offset` (0x10) and constant
-`ConstOffsets` (0x20) are supported with constant offsets checked against
-`[-32, 31]` (`minTexelGatherOffset`/`maxTexelGatherOffset` are -32/31).  Address
-modes clamp/repeat/mirrored-repeat/clamp-to-border/mirror-clamp-to-edge,
+2D, 2D-array, Cube and CubeArray sampled images: float colour
+(`sampler2D[Array]`/`samplerCube[Array]`), single-mip integer
+`usampler*`/`isampler*` (existing integer descriptor contract), and
+`sampler2DShadow`/`sampler2DArrayShadow`/`samplerCubeShadow`/
+`samplerCubeArrayShadow` Dref gather over compare-enabled `D32_SFLOAT`
+descriptors.  Gather always uses the base mip and the linear footprint texel
+order R=(i0,j0+1), G=(i0+1,j0+1), B=(i0+1,j0), A=(i0,j0) with
+`i0=floor(s*W-0.5)`, `j0=floor(t*H-0.5)`, independent of sampler min/mag
+filters; `ConstOffset` (0x8), runtime `Offset` (0x10) and constant
+`ConstOffsets` (0x20) are supported on 2D/2D-array only (SPIR-V validation
+forbids offsets on Cube/CubeArray, and the compiler rejects them loudly) with
+constant offsets checked against `[-32, 31]` (`minTexelGatherOffset`/
+`maxTexelGatherOffset` are -32/31).  Address modes
+clamp/repeat/mirrored-repeat/clamp-to-border/mirror-clamp-to-edge,
 component selection (constant 0..3, VUID-04664), VkImageView component
 swizzle, border colour synthesis and (for DrefGather) the descriptor compare
 op bits 16..18 with `ref` as the left operand are implemented in compiler
 arithmetic over four existing class-5 `TLD` fetches (`texture_fetch` /
 `texture_fetch_array` / `_i32` variants plus new LDC-only
-`@aurora.texture_address_u`/`_v` queries); the 48-byte TEX descriptor, AISA
-encoding, MMIO and default timing contracts are unchanged.  DrefGather uses
-the bounded B1 raw-depth TLD path: compare-enabled `D32_SFLOAT` 2D/2D-array
-descriptors accept `TLD` and return raw depth F32 in channel 0 (zero G/B,
-alpha 1.0) on RefBackend, the Python emulator and RTL; compare+TLD for
-R8/R16/D16 and compare+TXL remain loud code-1 faults.
+`@aurora.texture_address_u`/`_v` queries).  Cube/CubeArray gather uses the
+new bounded cube TLD encoding (one TLD per tap with direction x/y/z,
+selector 0..3 in `ra+2`, signed cube index in `ra+7`, descriptor in `ra+3`):
+the TMU maps the direction to the Vulkan face-local Q16.16 S/T footprint
+origin (`+X,-X,+Y,-Y,+Z,-Z`, `tc=-y` on both Z faces), extracts the requested
+tap (R=+Y, G=+X+Y, B=+X, A=base) and maps it seamlessly across cube faces
+within the same cube; cube-array indices are clamped in the shader to
+`0..layers/6-1` (the TMU faults code 3 for raw out-of-range indices), zero/NaN
+directions fault code 3, and invalid tap selectors fault code 1.  The 48-byte
+TEX descriptor, AISA encoding, MMIO and default timing contracts are
+unchanged.  DrefGather uses the bounded B1 raw-depth TLD path: compare-enabled
+`D32_SFLOAT` 2D/2D-array/cube descriptors accept `TLD` and return raw depth
+F32 in channel 0 (zero G/B, alpha 1.0) on RefBackend, the Python emulator and
+RTL; compare+TLD for R8/R16/D16, compare+TXL and compare+TLD on volumes remain
+loud code-1 faults.
 
 `Capability ImageGatherExtended` (25) and the `Offset`/`ConstOffsets`
 operands require the enabled `shaderImageGatherExtended` feature at pipeline
 creation (basic gather and `ConstOffset` do not), and capability 25 is
-recorded in compiler metadata.  Cube/cube-array, 1D, 3D, Rect, Buffer,
-SubpassData and multisampled gather, `OpImageGather` on depth images,
+recorded in compiler metadata.  1D, 3D, Rect, Buffer, SubpassData and
+multisampled gather, Cube/CubeArray offsets, `OpImageGather` on depth images,
 `OpImageDrefGather` on non-depth images, dynamic sampled-image-array
 descriptors, non-constant/out-of-range Component, Bias/Lod/Grad/MinLod/
-Sample operands, malformed or non-constant offsets and out-of-range
-ConstOffsets reject loudly.  Known gaps: cube gather, DrefGather on
+Sample operands, malformed or non-constant offsets, short cube coordinates
+and out-of-range ConstOffsets reject loudly.  Known gaps: DrefGather on
 D16/R16/R8 shadow formats and non-identity depth view swizzle are unsupported;
 synthesized border taps do not apply mutable-format BGRA/RGBA alias R/B swap;
-2D-array views with baseMipLevel>0 and multi-mip integer sampled images retain
-their existing separate restrictions; sparse and AMD gather-bias/LOD
-variants are not advertised.  Evidence: `llvm_compiler` (compiler
-positive/negative matrix and RefBackend execution for colour/dref/integer,
-offsets, wrap, swizzle, border and 2D array), `tests/tmu/tmu_tb.cpp` and
-`tests/run_tex_sim.py` (D32 raw-depth TLD plus D16 rejection), and ICD
-feature/gating tests in `test_extensions`, `test_conformance`,
-`test_info_metadata` and `spirv13_frontend`.
+2D-array views with baseMipLevel>0, multi-mip integer sampled images, sparse
+gather and AMD gather-bias/LOD extensions retain their existing separate
+restrictions/are not advertised.  Evidence: `llvm_compiler` (compiler
+positive/negative matrix and RefBackend execution for 2D/2D-array/cube/cube-
+array colour/dref/integer, offsets, wrap, swizzle, border and cube taps),
+`tests/tmu/tmu_tb.cpp` and `tests/run_tex_sim.py` (2D/array/cube D32
+raw-depth TLD, cube gather taps/array/layer faults, invalid tap and D16
+rejection), and ICD feature/gating tests in `test_extensions`,
+`test_conformance`, `test_info_metadata` and `spirv13_frontend`.
 
 ### 5.8 Copy, blit and resolve commands (Vulkan 1.3 copy_commands2)
 
@@ -1562,6 +1582,25 @@ reports only `shaderOutputViewportIndex`). Fragment builtins, declaration-only
 outputs and layer output are rejected loudly; the path propagates through
 guarded RTL/backend/script changes without altering the default block ABI or
 contracts.
+
+**User-defined clip/cull distances.** Core `shaderClipDistance` and
+`shaderCullDistance` are advertised with `maxClipDistances=8`,
+`maxCullDistances=8` and `maxCombinedClipAndCullDistances=8` and implemented
+on both RefBackend and the default RTL SimBackend: vertex-stage
+`BuiltIn ClipDistance`/`CullDistance` outputs (standalone or `gl_PerVertex`
+struct members, arrays of 1..8 32-bit floats, combined <= 8, including
+constant/dynamic array element writes) are staged in optional 32-byte blocks
+after the location varyings, leaving the vertex output stride unchanged when
+unused. The host rasterizer and RTL `PrimitiveAssembler` evaluate all active
+planes in fixed/floating point, clip primitives against `ClipDistance < 0`
+with attribute interpolation at the new edge, discard a primitive when an
+active `CullDistance` is negative for all of its vertices, and handle points
+and lines as well as
+triangles. Pipeline creation requires the corresponding enabled device
+feature; fragment `ClipDistance`/`CullDistance` reads, geometry/tessellation
+stages, arrays outside 1..8 and combined sizes above 8 reject loudly. See
+`docs/06-verification.md` (proposed evidence in the clip/cull slice) and
+`docs/17-conformance.md` for the bounded CTS user_defined subset.
 
 **Provoking vertex.** `VK_EXT_provoking_vertex` (spec version 1) is
 implemented on host RefBackend and default RTL SimBackend (`docs/06` §51):
@@ -1765,9 +1804,9 @@ Supported graphics matrix (verified by `graphics_pipeline` + `demo_triangle` +
 |---|---|---|
 | Images | 2D, linear, RGBA8 UNORM colour (attachment/transfer), RGBA8/RGB10A2/sRGB/RGBA16/RGBA32F (1× replace-only) and bounded 1× replace/write-mask R8_UNORM/R8G8_UNORM (also MRT-mixed and large-point targets; R8 preserves its shadow-sampled/transfer role) render targets and D32_SFLOAT/D24S8/D16_UNORM/D32S8/X8_D24/S8_UINT depth/stencil (1× D16/X8_D24/S8_UINT on the RTL path; depth attachment only), 1 mip/layer; colour/depth attachments at 1× or fixed-pattern 4×/8× (4×/8× attachment-only; MSAA colour covers RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 with RGBA16 attachment 0 only; depth D32/D24S8/D32S8), device-local + host-visible | optimal tiling, sRGB/BGRA/float colour formats, mips, arrays, cubemaps, multisampled sampling/copy, MSAA D16/X8/S8 |
 | Render pass | 1–4 colour attachments (indices 0..N-1) + optional D32/D24S8/D32S8 depth at index N + optional per-attachment 1× colour resolves at indices N(+depth)+0..N-1 (all-or-none; single target keeps legacy index) + optional 1× depth/stencil resolve attachment via `VkSubpassDescriptionDepthStencilResolve` (vkCreateRenderPass2), per-attachment `CLEAR`/`LOAD`/`DONT_CARE` and `STORE`/`DONT_CARE`, 1–8 subpasses with `vkCmdNextSubpass(2)`, per-subpass colour/depth references, preserve attachment lists, bounded multi-dependency chains (`vkCreateRenderPass`/`2`, `VK_SUBPASS_EXTERNAL` source/destination, `NONE`/`BY_REGION`, validated graphics stage/access masks and self-dependency rules) and 1× RGBA8_UNORM input-attachment sampling (`VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT`, read-only `SHADER_READ_ONLY_OPTIMAL` view matching the active subpass input; resolves limited to the last subpass and may cover 1..16 non-overlapping partial 2D rectangles); G6.9g render-pass secondary command buffers support `VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS` + `vkCmdExecuteCommands` with draw-only inheritance for subpass 0..N-1 (matching/optional null framebuffer, inherited render area/viewport/scissor, graphics-state binds + draws only; inline/secondary byte-exact pixels including 4×/8× MSAA resolves); G6.9g.3 dynamic-rendering secondary command buffers support `VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT` + `VkCommandBufferInheritanceRenderingInfo` format/sample inheritance and atomic `vkCmdExecuteCommands` validation with the same draw/ROP path; bounded core dynamic state (Batch-15 residual set in §5.9) accepted, remaining dynamic state rejected; 4×/8× MRT supports 1..4 mixed-format colour targets (RGBA16 target 0 only) + shared D32/D24S8/D32S8 depth (per-sample stencil supported; render-pass clears use the ROP fast-clear at 4×/8× for colour/depth/stencil); dynamic rendering supports the same 1–4 colour/optional D32/D24S8/D32S8 depth set with per-attachment `CLEAR`/`LOAD`/`DONT_CARE` and `STORE`/`DONT_CARE`, all-or-none per-attachment 1× AVERAGE colour resolves, combined depth/stencil requiring matching `pStencilAttachment` view/layout, bounded depth/stencil resolve (one shared resolve view for dual aspects), partial render areas clipped for draws, and 4×/8× MRT. Unsupported resolve modes, partial/mismatched CUBE/3D resolves, RGBA16 secondary MRT targets, >8 subpasses, MSAA/non-RGBA8/non-earlier/overlapping input attachments, invalid preserve/dependency forms, mismatched dynamic-rendering secondary inheritance/execution, inherited conditional rendering in unsupported secondary forms, suspend/resume, attachment/resolve image aliasing and CLEAR/resolve with a partial render area stay rejected loudly; inherited occlusion/pipeline-statistics queries, secondary query/timestamp commands, non-rendering secondary reset/copy and direct compute dispatch are supported under `inheritedQueries` (§5.5). | >4 colour attachments, >8 subpasses, partial render-pass/dynamic resolves with clear or depth/stencil, MSAA/multi-subpass input-breadth beyond 1× RGBA8_UNORM, multiview, unsupported resolve modes, secondary conditional/indirect-dispatch/copy-command breadth, dynamic pipeline state beyond the bounded §5.9 set |
-| Pipeline | vertex + fragment SPIR-V → AISA, float vertex attributes (1–4 comps, locations 0–15, per-vertex bindings), static/dynamic viewport/scissor (1..16 slots and per-primitive `ViewportIndex` selection; bounded dynamic-state set in §5.9), `TRIANGLE_LIST`/`TRIANGLE_STRIP`/`TRIANGLE_FAN`/`POINT_LIST`/`LINE_LIST`/`LINE_STRIP` plus `LINE_LIST_WITH_ADJACENCY`/`LINE_STRIP_WITH_ADJACENCY`/`TRIANGLE_LIST_WITH_ADJACENCY`/`TRIANGLE_STRIP_WITH_ADJACENCY` (G6.11 + adjacency, 1×/no cull for points/lines/line adjacency; adjacency accepted without a geometry stage and only the main primitive rasterizes), wide lines `lineWidth` in `[1, 8]` in 1/16-pixel steps for line topologies including adjacency and indexed line-strip restart (width 1 keeps diamond-exit; wider lines are exact fixed-point butt-capped rectangles; limits report `lineWidthRange=[1,8]`, `lineWidthGranularity=1/16`), cull none/front/back (triangles), depth test/write (all 8 compare ops on both host and RTL 1× formats), push constants (offset 0), per-target blend/mask (legacy 9 ROP modes plus bounded Vulkan blend factors 0..18, ADD/SUBTRACT/REVERSE_SUBTRACT/MIN/MAX, constant blend colour/alpha, all 16 logicOp modes and dual-source `SRC1_COLOR`/`SRC1_ALPHA` factors through the default 134-port RTL ROP; also per sample at 4×/8× MSAA), single front=back stencil test/write with all eight compares/ops and read/write masks on D24S8/D32S8/S8_UINT at 1× and D24S8/D32S8 4×/8× MSAA | stippling, MSAA points/lines/line adjacency, wide lines with MSAA, line joins beyond butt caps, dynamic blend/logic/extended-dynamic-state3/rasterizer-discard/vertex-input-layout states beyond the bounded core §5.9 set, geometry/tessellation stages (compute-based staging only, [`geometry-staging.md`](geometry-staging.md); adjacency with tessellation unsupported), stencil on D24/D32_SFLOAT, split front/back stencil state, RGBA32F extended blend/logic |
+| Pipeline | vertex + fragment SPIR-V → AISA, float vertex attributes (1–4 comps, locations 0–15, per-vertex bindings), static/dynamic viewport/scissor (1..16 slots and per-primitive `ViewportIndex` selection; bounded dynamic-state set in §5.9), vertex user `ClipDistance`/`CullDistance` (up to 8 combined planes, clip with edge interpolation and primitive cull), `TRIANGLE_LIST`/`TRIANGLE_STRIP`/`TRIANGLE_FAN`/`POINT_LIST`/`LINE_LIST`/`LINE_STRIP` plus `LINE_LIST_WITH_ADJACENCY`/`LINE_STRIP_WITH_ADJACENCY`/`TRIANGLE_LIST_WITH_ADJACENCY`/`TRIANGLE_STRIP_WITH_ADJACENCY` (G6.11 + adjacency, 1×/no cull for points/lines/line adjacency; adjacency accepted without a geometry stage and only the main primitive rasterizes), wide lines `lineWidth` in `[1, 8]` in 1/16-pixel steps for line topologies including adjacency and indexed line-strip restart (width 1 keeps diamond-exit; wider lines are exact fixed-point butt-capped rectangles; limits report `lineWidthRange=[1,8]`, `lineWidthGranularity=1/16`), cull none/front/back (triangles), depth test/write (all 8 compare ops on both host and RTL 1× formats), push constants (offset 0), per-target blend/mask (legacy 9 ROP modes plus bounded Vulkan blend factors 0..18, ADD/SUBTRACT/REVERSE_SUBTRACT/MIN/MAX, constant blend colour/alpha, all 16 logicOp modes and dual-source `SRC1_COLOR`/`SRC1_ALPHA` factors through the default 134-port RTL ROP; also per sample at 4×/8× MSAA), single front=back stencil test/write with all eight compares/ops and read/write masks on D24S8/D32S8/S8_UINT at 1× and D24S8/D32S8 4×/8× MSAA | stippling, MSAA points/lines/line adjacency, wide lines with MSAA, line joins beyond butt caps, dynamic blend/logic/extended-dynamic-state3/rasterizer-discard/vertex-input-layout states beyond the bounded core §5.9 set, geometry/tessellation stages (compute-based staging only, [`geometry-staging.md`](geometry-staging.md); adjacency with tessellation unsupported), stencil on D24/D32_SFLOAT, split front/back stencil state, RGBA32F extended blend/logic |
 S6.5 extends bounded dynamic pipeline state to viewport, scissor, line width, cull mode, front face, depth test, depth write and depth compare; Batch-15 residual extends the same snapshot path to dynamic stencil test/op/masks/reference, depth bounds, constant depth bias/enable, primitive topology/restart, vertex binding stride and viewport/scissor-with-count forms (remaining blend/logic/extended-dynamic-state3/rasterizer-discard states reject loudly).
-| Shading | straight-line/uniformly-branched vertex & fragment subset, `gl_Position`, `VertexIndex`, location varyings, perspective-correct interpolation | `FragCoord`, flat/integer varyings, clip/cull distance, sampling |
+| Shading | straight-line/uniformly-branched vertex & fragment subset, `gl_Position`, `VertexIndex`, location varyings, vertex `gl_ClipDistance`/`gl_CullDistance`, perspective-correct interpolation | `FragCoord`, flat/integer varyings, fragment clip/cull distance reads, sampling |
 | Readback | `vkCmdCopyImageToBuffer`/`2`, `vkCmdCopyBufferToImage`/`2`, `vkCmdCopyImage`/`2`, `vkCmdCopyBuffer`/`2`, `vkCmdBlitImage`/`2`, `vkCmdResolveImage`/`2` (4×/8×→1× colour, per attachment), mapped image memory; subregions, mips, array layers, 3D z slices, padded row/height pitches, block-aligned partial and full-mip compressed BC1..BC5/ASTC copies and bounded nearest/linear RGBA8 blits | format-converting copies/blits, 2D↔3D copy mixing, copy-transform pNext chains, multisampled copies, depth/stencil copies/resolves, blit formats beyond 4-byte RGBA8, linear blit beyond RGBA8_UNORM, non-block-aligned/misaligned compressed copies, BC6H/BC7 compressed volumes |
 
 The rasterizer does near-plane clipping, perspective divide, viewport transform,

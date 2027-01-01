@@ -905,6 +905,36 @@ namespace spirv_detail {
                                 "never writes it");
                 vertex_viewport_index_output_ = true;
             }
+            if (exec_model_ == ExecutionModelVertex &&
+                clip_distance_declared_) {
+                const bool written = builtin_output_written(
+                    clip_distance_is_member_, clip_distance_var_id_,
+                    clip_distance_member_idx_);
+                if (written) {
+                    if (!env_.has_capability(CapClipDistance))
+                        return fail(error,
+                                    "vertex shader writes gl_ClipDistance "
+                                    "without the SPIR-V ClipDistance "
+                                    "capability");
+                    has_clip_distance_ = true;
+                    uses_clip_distance_ = true;
+                }
+            }
+            if (exec_model_ == ExecutionModelVertex &&
+                cull_distance_declared_) {
+                const bool written = builtin_output_written(
+                    cull_distance_is_member_, cull_distance_var_id_,
+                    cull_distance_member_idx_);
+                if (written) {
+                    if (!env_.has_capability(CapCullDistance))
+                        return fail(error,
+                                    "vertex shader writes gl_CullDistance "
+                                    "without the SPIR-V CullDistance "
+                                    "capability");
+                    has_cull_distance_ = true;
+                    uses_cull_distance_ = true;
+                }
+            }
             if (!finalize_graphics(error)) return false;
         } else if (!has_local_size_literal_ && !has_local_size_id_ &&
                    !has_workgroup_size_builtin_) {
@@ -2115,6 +2145,104 @@ namespace spirv_detail {
         return true;
     }
 
+    bool Frontend::register_clip_cull_output(bool is_clip, uint32_t id,
+                                              bool is_member,
+                                              uint32_t member_idx,
+                                              const Type* pt,
+                                              const std::string& label,
+                                              std::string* error) {
+        const char* bname = is_clip ? "ClipDistance" : "CullDistance";
+        if (!pt || pt->kind != Type::Array || pt->count == 0 ||
+            pt->count > 8) {
+            return fail(error,
+                        std::string("gl_") + bname + " output '" + label +
+                            "' must be an array of 1..8 32-bit floats");
+        }
+        const Type* elem = type_of(pt->elem);
+        if (!elem || elem->kind != Type::Float || elem->width != 32) {
+            return fail(error,
+                        std::string("gl_") + bname + " output '" + label +
+                            "' must be an array of 1..8 32-bit floats");
+        }
+        bool& declared =
+            is_clip ? clip_distance_declared_ : cull_distance_declared_;
+        if (declared) {
+            return fail(error,
+                        std::string("multiple gl_") + bname +
+                            " output declarations are not supported");
+        }
+        const uint32_t other_count =
+            is_clip ? (cull_distance_declared_ ? cull_distance_count_ : 0u)
+                    : (clip_distance_declared_ ? clip_distance_count_ : 0u);
+        if (other_count + pt->count > 8) {
+            return fail(error,
+                        "combined gl_ClipDistance/gl_CullDistance array "
+                        "sizes " + std::to_string(other_count) + " + " +
+                            std::to_string(pt->count) +
+                            " exceed maxCombinedClipAndCullDistances (8)");
+        }
+        declared = true;
+        if (is_clip) {
+            clip_distance_is_member_ = is_member;
+            clip_distance_var_id_ = id;
+            clip_distance_member_idx_ = is_member ? member_idx : 0u;
+            clip_distance_count_ = pt->count;
+        } else {
+            cull_distance_is_member_ = is_member;
+            cull_distance_var_id_ = id;
+            cull_distance_member_idx_ = is_member ? member_idx : 0u;
+            cull_distance_count_ = pt->count;
+        }
+        return true;
+    }
+
+    bool Frontend::builtin_output_written(bool is_member, uint32_t var_id,
+                                          uint32_t member_idx) const {
+        std::set<uint32_t> ptrs;
+        if (!is_member) ptrs.insert(var_id);
+        for (const Function& f : functions_) {
+            for (const Block& b : f.blocks) {
+                for (const Insn& ins : b.insns) {
+                    if ((ins.op == OpAccessChain ||
+                         ins.op == OpInBoundsAccessChain) &&
+                        ins.args.size() >= 4 && ins.args[2] == var_id) {
+                        uint32_t member = 0;
+                        if (is_member && constant_u32(ins.args[3], &member) &&
+                            member == member_idx)
+                            ptrs.insert(ins.args[1]);
+                    }
+                }
+            }
+        }
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (const Function& f : functions_) {
+                for (const Block& b : f.blocks) {
+                    for (const Insn& ins : b.insns) {
+                        if ((ins.op == OpAccessChain ||
+                             ins.op == OpInBoundsAccessChain) &&
+                            ins.args.size() >= 3 &&
+                            ptrs.count(ins.args[2]) != 0) {
+                            if (ptrs.insert(ins.args[1]).second)
+                                changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        for (const Function& f : functions_) {
+            for (const Block& b : f.blocks) {
+                for (const Insn& ins : b.insns) {
+                    if ((ins.op == OpStore || ins.op == OpCopyMemory) &&
+                        ins.args.size() >= 2 && ptrs.count(ins.args[0]) != 0)
+                        return true;
+                }
+            }
+        }
+        return false;
+    }
+
     bool Frontend::prepare_input(uint32_t id, uint32_t type_id, const Type* pt,
                        const Decoration* dec,
                        const std::string& label, std::string* error) {
@@ -2134,6 +2262,24 @@ namespace spirv_detail {
                 return fail(error, "16-bit builtin input '" + label +
                                        "' is not supported by the bounded "
                                        "StorageInputOutput16 subset");
+            }
+            if (builtin == BuiltInClipDistance ||
+                builtin == BuiltInCullDistance) {
+                const char* bname = builtin == BuiltInClipDistance
+                                        ? "ClipDistance"
+                                        : "CullDistance";
+                if (exec_model_ == ExecutionModelFragment) {
+                    return fail(error,
+                                std::string(bname) +
+                                    " fragment input reads are not supported "
+                                    "by the bounded compiler (only "
+                                    "vertex-stage output builtins are "
+                                    "supported)");
+                }
+                return fail(error,
+                            std::string(bname) +
+                                " is a vertex-stage output builtin and "
+                                "cannot be a shader input");
             }
             if (builtin == BuiltInGlobalInvocationId ||
                 builtin == BuiltInLocalInvocationId ||
@@ -2607,6 +2753,33 @@ namespace spirv_detail {
                 has_sample_mask_ = true;
                 return true;
             }
+            if (dec->builtin == BuiltInClipDistance ||
+                dec->builtin == BuiltInCullDistance) {
+                const bool is_clip = dec->builtin == BuiltInClipDistance;
+                const char* bname = is_clip ? "ClipDistance" : "CullDistance";
+                if (exec_model_ != ExecutionModelVertex) {
+                    return fail(error,
+                                std::string(bname) +
+                                    " output is only supported in vertex "
+                                    "shaders (fragment/geometry/tessellation "
+                                    "stages are unsupported)");
+                }
+                if (dec->has_location || dec->has_index) {
+                    return fail(error,
+                                std::string(bname) +
+                                    " output must not carry a Location or "
+                                    "Index decoration");
+                }
+                if (dec->has_flat || dec->has_noperspective ||
+                    dec->has_centroid || dec->has_sample) {
+                    return fail(error,
+                                std::string(bname) +
+                                    " output must not carry an interpolation "
+                                    "qualifier");
+                }
+                return register_clip_cull_output(is_clip, id, false, 0, pt,
+                                                 label, error);
+            }
             if (dec->builtin == BuiltInPointSize) {
                 if (!pt || pt->kind != Type::Float || pt->width != 32)
                     return fail(error,
@@ -2750,7 +2923,9 @@ namespace spirv_detail {
             // block must keep the legacy output layout/stride.
             if (sdit != decorations_.end()) {
                 for (const auto& mb : sdit->second.member_builtins) {
-                    if (mb.second == BuiltInPointSize) {
+                    if (mb.second == BuiltInPosition) {
+                        continue;
+                    } else if (mb.second == BuiltInPointSize) {
                         point_size_declared_ = true;
                         point_size_var_id_ = id;
                         point_size_member_idx_ = mb.first;
@@ -2759,6 +2934,23 @@ namespace spirv_detail {
                                     "ViewportIndex must be a standalone "
                                     "Output variable, not an output-struct "
                                     "member");
+                    } else if (mb.second == BuiltInClipDistance ||
+                               mb.second == BuiltInCullDistance) {
+                        if (mb.first >= pt->members.size())
+                            return fail(error,
+                                        "output struct builtin member index "
+                                        "is out of range");
+                        if (!register_clip_cull_output(
+                                mb.second == BuiltInClipDistance, id, true,
+                                mb.first, type_of(pt->members[mb.first]),
+                                label, error))
+                            return false;
+                    } else {
+                        return fail(error,
+                                    "unsupported vertex output builtin " +
+                                        std::to_string(mb.second) +
+                                        " in gl_PerVertex block '" + label +
+                                        "'");
                     }
                 }
             }
@@ -2794,7 +2986,18 @@ namespace spirv_detail {
             const uint32_t varying_end =
                 varying_base +
                 16 * (output_locations_.empty() ? 0 : max_out_location_ + 1);
-            graphics_out_stride_ = varying_end;
+            clip_distance_offset_ = 0;
+            cull_distance_offset_ = 0;
+            uint32_t stride_end = varying_end;
+            if (has_clip_distance_) {
+                clip_distance_offset_ = stride_end;
+                stride_end += 32u;
+            }
+            if (has_cull_distance_) {
+                cull_distance_offset_ = stride_end;
+                stride_end += 32u;
+            }
+            graphics_out_stride_ = stride_end;
         } else {
             // G6.2e: the RTL/graphics pipeline interpolates at most four
             // non-flat (smooth/noperspective) fragment input locations; flat

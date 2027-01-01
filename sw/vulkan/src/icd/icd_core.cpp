@@ -147,9 +147,12 @@ VkPhysicalDevice_T* physical_device() {
         // nominal timestamp clock), so timestampPeriod is 1.0.
         l.timestampComputeAndGraphics = VK_TRUE;
         l.timestampPeriod = 1.0f;
-        l.maxClipDistances = 0;
-        l.maxCullDistances = 0;
-        l.maxCombinedClipAndCullDistances = 0;
+        // User-defined ClipDistance/CullDistance: up to 8 clip and 8 cull
+        // planes, with at most 8 combined (matching the CTS user_defined
+        // combined limit), implemented on both RefBackend and RTL.
+        l.maxClipDistances = 8;
+        l.maxCullDistances = 8;
+        l.maxCombinedClipAndCullDistances = 8;
         l.discreteQueuePriorities = 2;
         // gl_PointSize is carried from the vertex stage to the rasterizer;
         // the bounded range is 1.0..64.0 in 1/16-pixel steps (largePoints).
@@ -182,6 +185,11 @@ VkPhysicalDevice_T* physical_device() {
         f.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
         f.shaderStorageImageArrayDynamicIndexing = VK_TRUE;
         f.robustBufferAccess = VK_TRUE;
+        // User-defined clip/cull distances are executed by the vertex stage,
+        // host rasterizer and RTL PrimitiveAssembler (pipeline-gated on the
+        // enabled feature bits).
+        f.shaderClipDistance = VK_TRUE;
+        f.shaderCullDistance = VK_TRUE;
         // G6.9b: the occlusion counter is exact (64-bit accumulation), so the
         // precise occlusion-query control flag is supported and advertised.
         f.occlusionQueryPrecise = VK_TRUE;

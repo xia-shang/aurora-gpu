@@ -1,0 +1,11 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform usamplerCube texu;
+layout(set = 0, binding = 1) uniform isamplerCube texi;
+layout(std430, set = 0, binding = 2) writeonly buffer OutU { uvec4 vu[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer OutI { ivec4 vi[]; };
+layout(push_constant) uniform PC { vec3 dir; } pc;
+void main() {
+    vu[0] = textureGather(texu, pc.dir, 1);
+    vi[0] = textureGather(texi, pc.dir, 3);
+}
