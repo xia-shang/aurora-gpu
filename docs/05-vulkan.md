@@ -1676,6 +1676,24 @@ paths.
 
 **Texel buffers.** Bounded core `VkBufferView` + `VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER`/`STORAGE_TEXEL_BUFFER` support is implemented on host RefBackend and RTL SimBackend (`docs/06` §47). Uniform fetch (`samplerBuffer`/`usamplerBuffer`/`isamplerBuffer` + `OpImageFetch`) covers R32_SFLOAT/UINT/SINT; storage read/write (`imageBuffer` + `OpImageRead`/`OpImageWrite`) covers R32_SFLOAT/UINT/SINT, RGBA8_UNORM and RGBA16F, with `OpImageTexelPointer` R32_UINT/SINT integer atomics and scalar R32_SFLOAT float32 load/store/exchange/add/min/max atomics. Format queries advertise `bufferFeatures` uniformly; SPIR-V `OpTypeImage Dim=Buffer` lowers to the existing storage-image descriptor table and guarded `LDG`/`STG`/`ATOM` path with no RTL/MMIO/ISA/backend change. Unsupported formats/usages/operations reject loudly; out-of-range/null R32 fetches return the shared zero-word expansion and writes/atomics are discarded safely.
 
+**Image 2D view of 3D.** `VK_EXT_image_2d_view_of_3d` (spec version 1;
+dependency metadata `(VK_KHR_maintenance1 & VK_KHR_get_physical_device_properties2)
+OR (VK_VERSION_1_1)`) is advertised with `image2DViewOf3D = TRUE` and
+`sampler2DViewOf3D = TRUE` through `vkGetPhysicalDeviceFeatures2`; direct and
+nested device creation gate each boolean independently on the enabled
+extension (`docs/06` §128). `VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT` is
+accepted only on 3D images with the extension and `image2DViewOf3D` enabled
+(1D/2D images, attachment usage without `2D_ARRAY_COMPATIBLE`, and
+feature/extension-off requests reject loudly). Single-mip `VK_IMAGE_VIEW_TYPE_2D`
+views of flagged images (with 2D_ARRAY only when `2D_ARRAY_COMPATIBLE` is also
+set) reuse the existing maintenance1 slice geometry and validation of
+mip/slice ranges, format/aspect/swizzle and usage, with matching
+`vkGetPhysicalDeviceImageFormatProperties`/2 queries. Sampled and combined
+descriptors of flagged 2D views require `sampler2DViewOf3D`; storage remains
+gated on `image2DViewOf3D`, and 2D_ARRAY/descriptor misuse rejects per VUID.
+Existing maintenance1 and `VK_EXT_image_sliced_view_of_3d` 3D storage paths
+are preserved; no RTL/ISA/descriptor/MMIO/ABI change is added.
+
 **Image sliced view of 3D and bounded 3D storage images.**
 `VK_EXT_image_sliced_view_of_3d` (spec version 1; dependency metadata
 `(VK_KHR_maintenance1 & VK_KHR_get_physical_device_properties2) OR
@@ -1964,7 +1982,7 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
 `VK_EXT_mesh_shader`,
