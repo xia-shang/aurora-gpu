@@ -3242,6 +3242,43 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.texture_fetch_lod" ||
+        name == "@aurora.texture_fetch_lod_array" ||
+        name == "@aurora.texture_fetch_lod_3d" ||
+        name == "@aurora.texture_fetch_lod_i32" ||
+        name == "@aurora.texture_fetch_lod_i32_array" ||
+        name == "@aurora.texture_fetch_lod_i32_3d") {
+        // Explicit integer-Lod texel fetch (OpImageFetch Lod): ra+0/1=x/y,
+        // ra+7=layer/z, rb=ra+2=descriptor offset, and imm18 bit 5 + GPR index
+        // names the per-lane signed i32 Lod operand.  The legacy Lod-0 TLD
+        // encoding (imm18 == 0) is unchanged.
+        const bool arr = name == "@aurora.texture_fetch_lod_array" ||
+                         name == "@aurora.texture_fetch_lod_i32_array";
+        const bool vol = name == "@aurora.texture_fetch_lod_3d" ||
+                         name == "@aurora.texture_fetch_lod_i32_3d";
+        int64_t comp = 0;
+        if (!int_arg(arr || vol ? 5 : 4, &comp)) return false;
+        if (comp < 0 || comp > 3)
+            return fail("LLVM backend: TLD component out of range");
+        if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2))
+            return false;
+        if (arr || vol)
+            if (!put_arg(kArrBlock + 7, 3)) return false;
+        if (!put_arg(kArrBlock + 3, arr || vol ? 4 : 3)) return false;
+        if (!put_desc(kArrBlock + 2, 0)) return false;
+        aisa::Instr tex = aisa::make_tld(kArrRd, kArrBlock, kArrBlock + 2);
+        tex.imm18 = 0x20u | static_cast<uint32_t>(kArrBlock + 3);
+        b_.emit(tex);
+        const int out = alloc_regs(1);
+        if (out < 0) return false;
+        b_.emit(aisa::make_mov(out, kArrRd + static_cast<int>(comp)));
+        if (!emit_tex_alias_swap(out, kArrRd, comp, args[0])) {
+            free_regs(out, 1);
+            return false;
+        }
+        vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.texture_sample_array" ||
         name == "@aurora.texture_fetch_array" ||
         name == "@aurora.texture_sample_i32_array" ||

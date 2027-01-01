@@ -2669,12 +2669,35 @@ namespace spirv_detail {
                                 "image operands");
             }
         }
+        // OpImageFetch Lod: constant zero keeps the legacy TLD (mip 0)
+        // encoding exactly.  Nonzero constants and dynamic integer Lod operands
+        // lower to the additive TLD explicit-Lod intrinsic (imm18 bit 5 + GPR
+        // index); out-of-range levels fault loudly in the TMU/RefBackend.
+        bool fetch_lod_nonzero = false;
+        std::string fetch_lod_text;
         if (has_lod) {
-            uint32_t lod = 0;
-            if (!constant_u32(fetch_lod_id, &lod) || lod != 0)
-                return fail(error, "OpImageFetch supports only Lod 0");
+            Emitted lod_val;
+            if (!operand(fetch_lod_id, &lod_val, error)) return false;
+            if (lod_val.is_vector() || lod_val.ty != "i32")
+                return fail(error,
+                            "OpImageFetch Lod operand must be a 32-bit "
+                            "integer scalar");
+            uint32_t lod_bits = 0;
+            if (constant_u32(fetch_lod_id, &lod_bits)) {
+                if (lod_bits != 0u) {
+                    fetch_lod_nonzero = true;
+                    fetch_lod_text = lod_val.text;
+                }
+            } else {
+                fetch_lod_nonzero = true;
+                fetch_lod_text = lod_val.text;
+            }
         }
         if (image.texel_buffer) {
+            if (fetch_lod_nonzero)
+                return fail(error,
+                            "OpImageFetch Lod is not supported for uniform "
+                            "texel buffers (single level)");
             if (!image.uniform_texel)
                 return fail(error,
                             "OpImageFetch requires a uniform texel buffer "
@@ -2783,7 +2806,15 @@ namespace spirv_detail {
                                  image.sampled_signed, "OpImageFetch", error))
             return false;
         std::string ms_sample;
+        if (image.sampled_int && fetch_lod_nonzero)
+            return fail(error,
+                        "integer sampled images support only Lod 0 with "
+                        "nearest filtering (no nonzero/dynamic fetch Lod)");
         if (image.sampled_ms) {
+            if (fetch_lod_nonzero)
+                return fail(error,
+                            "OpImageFetch Lod is not supported for "
+                            "multisampled images (single level)");
             // OpImageFetch on a multisampled image must supply an explicit
             // Sample image operand.
             if (!has_sample)
@@ -2866,6 +2897,27 @@ namespace spirv_detail {
                               image.tex_desc + ", i32 " + cx + ", i32 " +
                               cy + ", i32 " + ms_sample + ", i32 " +
                               std::to_string(c) + ")");
+            } else if (fetch_lod_nonzero) {
+                const std::string ret = int_result ? "i32" : "float";
+                const std::string fn =
+                    volume
+                        ? (int_result
+                               ? "@aurora.texture_fetch_lod_i32_3d"
+                               : "@aurora.texture_fetch_lod_3d")
+                        : (arrayed
+                               ? (int_result
+                                      ? "@aurora.texture_fetch_lod_i32_array"
+                                      : "@aurora.texture_fetch_lod_array")
+                               : (int_result
+                                      ? "@aurora.texture_fetch_lod_i32"
+                                      : "@aurora.texture_fetch_lod"));
+                ce.text = tmp_expr(
+                    "call " + ret + " " + fn + "(i32 " + image.tex_desc +
+                    ", i32 " + cx + ", i32 " + cy +
+                    (volume ? (", i32 " + cz)
+                            : (arrayed ? (", i32 " + layer) : std::string())) +
+                    ", i32 " + fetch_lod_text + ", i32 " +
+                    std::to_string(c) + ")");
             } else if (int_result) {
                 ce.text = tmp_expr(
                     volume

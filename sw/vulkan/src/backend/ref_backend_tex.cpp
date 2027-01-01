@@ -160,6 +160,15 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                          "row size");
         for (uint32_t lane = 0; lane < w.lanes; ++lane) {
             if (!(mask & (1ull << lane))) continue;
+            if ((i.imm18 & 0x20u) != 0) {
+                const int32_t lod = static_cast<int32_t>(
+                    w.r[i.imm18 & 31u][lane]);
+                if (lod != 0)
+                    return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                 "TLD depth/stencil lod " +
+                                     std::to_string(lod) +
+                                     " outside 0..0");
+            }
             const int32_t x = static_cast<int32_t>(w.r[i.ra][lane]);
             const int32_t y =
                 static_cast<int32_t>(w.r[(i.ra + 1) & 31][lane]);
@@ -758,6 +767,18 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             if (op == aisa::tex::TLD) {
                 int32_t x = 0, y = 0;
                 uint32_t z = 0;
+                int32_t lod = 0;
+                if (has_shader_bias)
+                    lod = static_cast<int32_t>(
+                        w.r[shader_bias_reg][lane]);
+                if (lod < 0 || static_cast<uint32_t>(lod) >= g_mips)
+                    return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                 "TLD lod " + std::to_string(lod) +
+                                     " outside 0.." +
+                                     std::to_string(g_mips - 1));
+                const uint32_t lw = g_lw(static_cast<uint32_t>(lod));
+                const uint32_t lh = g_lh(static_cast<uint32_t>(lod));
+                const uint32_t ld = g_ld(static_cast<uint32_t>(lod));
                 if (g_cube) {
                     const uint32_t u_bits = w.r[i.ra][lane];
                     const uint32_t v_bits = w.r[(i.ra + 1) & 31][lane];
@@ -791,7 +812,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                     abi::TEXTURE_CUBE_FACES;
                     }
                     const auto ct = abi::texture_cube_gather_tap(
-                        cc.face, cc.s_q16, cc.t_q16, width,
+                        cc.face, cc.s_q16, cc.t_q16, lw,
                         static_cast<uint32_t>(tap));
                     x = static_cast<int32_t>(ct.x);
                     y = static_cast<int32_t>(ct.y);
@@ -802,7 +823,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                     if (g_volume) {
                         const int32_t zz =
                             static_cast<int32_t>(w.r[(i.ra + 7) & 31][lane]);
-                        if (zz < 0 || static_cast<uint32_t>(zz) >= g_depth) {
+                        if (zz < 0 || static_cast<uint32_t>(zz) >= ld) {
                             return fault(ctx, w, pc, FaultCode::PageFault,
                                          lane, "TLD z outside volume depth");
                         }
@@ -829,15 +850,16 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                         g_cur_sample = static_cast<uint32_t>(ms);
                     }
                     if (x < 0 || y < 0 ||
-                        static_cast<uint32_t>(x) >= width ||
-                        static_cast<uint32_t>(y) >= height) {
+                        static_cast<uint32_t>(x) >= lw ||
+                        static_cast<uint32_t>(y) >= lh) {
                         return fault(ctx, w, pc, FaultCode::PageFault, lane,
                                      "TLD texel outside image");
                     }
                 }
                 uint32_t u[4];
                 int32_t s[4];
-                if (!tap_i64(0, static_cast<uint32_t>(x),
+                if (!tap_i64(static_cast<uint32_t>(lod),
+                             static_cast<uint32_t>(x),
                              static_cast<uint32_t>(y), z, layer, lane, u,
                              s))
                     return false;
@@ -848,7 +870,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                            : u[c];
                 } else {
                     float f[4];
-                    if (!tap_f32(0, static_cast<uint32_t>(x),
+                    if (!tap_f32(static_cast<uint32_t>(lod),
+                                 static_cast<uint32_t>(x),
                                  static_cast<uint32_t>(y), z, layer, lane,
                                  f))
                         return false;
@@ -2368,6 +2391,16 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         if (op == aisa::tex::TLD) {
             int32_t x = 0, y = 0;
             uint32_t z = 0;
+            int32_t lod = 0;
+            if (has_shader_bias)
+                lod = static_cast<int32_t>(w.r[shader_bias_reg][lane]);
+            if (lod < 0 || static_cast<uint32_t>(lod) >= mips)
+                return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                             "TLD lod " + std::to_string(lod) +
+                                 " outside 0.." + std::to_string(mips - 1));
+            const uint32_t lw = level_width(static_cast<uint32_t>(lod));
+            const uint32_t lh = level_height(static_cast<uint32_t>(lod));
+            const uint32_t ld = level_depth(static_cast<uint32_t>(lod));
             if (cube) {
                 const uint32_t u_bits = w.r[i.ra][lane];
                 const uint32_t v_bits = w.r[(i.ra + 1) & 31][lane];
@@ -2403,7 +2436,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                 abi::TEXTURE_CUBE_FACES;
                 }
                 const auto ct = abi::texture_cube_gather_tap(
-                    cc.face, cc.s_q16, cc.t_q16, width,
+                    cc.face, cc.s_q16, cc.t_q16, lw,
                     static_cast<uint32_t>(tap));
                 x = static_cast<int32_t>(ct.x);
                 y = static_cast<int32_t>(ct.y);
@@ -2414,11 +2447,11 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 if (volume) {
                     const int32_t zz = static_cast<int32_t>(
                         w.r[(i.ra + 7) & 31][lane]);
-                    if (zz < 0 || static_cast<uint32_t>(zz) >= depth) {
+                    if (zz < 0 || static_cast<uint32_t>(zz) >= ld) {
                         return fault(ctx, w, pc, FaultCode::PageFault, lane,
                                      "TLD z " + std::to_string(zz) +
                                          " outside 0.." +
-                                         std::to_string(depth - 1));
+                                         std::to_string(ld - 1));
                     }
                     z = static_cast<uint32_t>(zz);
                 } else if (arrayed) {
@@ -2443,18 +2476,19 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                     cur_ms_sample = static_cast<uint32_t>(s);
                 }
                 if (x < 0 || y < 0 ||
-                    static_cast<uint32_t>(x) >= width ||
-                    static_cast<uint32_t>(y) >= height) {
+                    static_cast<uint32_t>(x) >= lw ||
+                    static_cast<uint32_t>(y) >= lh) {
                     return fault(ctx, w, pc, FaultCode::PageFault, lane,
                                  "TLD texel (" + std::to_string(x) + "," +
                                      std::to_string(y) + ") outside " +
-                                     std::to_string(width) + "x" +
-                                     std::to_string(height));
+                                     std::to_string(lw) + "x" +
+                                     std::to_string(lh));
                 }
             }
             if (raw_depth_tld) {
                 uint32_t raw = 0;
-                if (!load_raw(0, static_cast<uint32_t>(x),
+                if (!load_raw(static_cast<uint32_t>(lod),
+                              static_cast<uint32_t>(x),
                               static_cast<uint32_t>(y), lane, layer, &raw))
                     return false;
                 r[0] = raw;
@@ -2463,14 +2497,16 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 r[3] = as_bits(1.0f);
             } else if (astc_hdr_f16) {
                 uint32_t f[4] = {0, 0, 0, 0};
-                if (!load_texel_f32(0, static_cast<uint32_t>(x),
+                if (!load_texel_f32(static_cast<uint32_t>(lod),
+                                    static_cast<uint32_t>(x),
                                     static_cast<uint32_t>(y), lane, layer, f,
                                     z))
                     return false;
                 for (int n = 0; n < 4; ++n) r[n] = f[n];
             } else {
                 uint8_t c[4] = {0, 0, 0, 0};
-                if (!load_texel(0, static_cast<uint32_t>(x),
+                if (!load_texel(static_cast<uint32_t>(lod),
+                                static_cast<uint32_t>(x),
                                 static_cast<uint32_t>(y), lane, layer, c, z))
                     return false;
                 for (int n = 0; n < 4; ++n) r[n] = encode(c[n]);

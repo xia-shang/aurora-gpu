@@ -9748,6 +9748,177 @@ std::vector<uint8_t> make_image_fetch_offset_fixture(uint32_t mask,
     return m.bytes();
 }
 
+// Direct compute fixture for OpImageFetch with an explicit integer Lod
+// operand (constant nonzero or dynamic via a storage-buffer input), used to
+// exercise the TLD explicit-Lod path and its loud rejection matrix.
+struct FetchLodFixtureOpts {
+    uint32_t dim = 1;          // 0=1D, 1=2D, 2=3D, 3=Cube, 5=Buffer
+    bool arrayed = false;
+    bool ms = false;
+    bool integer = false;
+    bool signed_image = false;
+    bool dynamic_lod = false;
+    bool include_lod = true;
+    bool float_lod = false;
+    int32_t const_lod = 2;
+};
+
+std::vector<uint8_t> make_image_fetch_lod_fixture(
+    const FetchLodFixtureOpts& o) {
+    using aurora_spirv13_test::Module;
+    Module m(aurora_spirv13_test::kVersion13);
+    uint32_t id = 1;
+    auto nid = [&]() { return id++; };
+    const uint32_t void_t = nid();
+    const uint32_t fn_t = nid();
+    const uint32_t float_t = nid();
+    const uint32_t int_t = nid();
+    const uint32_t uint_t = nid();
+    const uint32_t scalar_t = o.integer ? (o.signed_image ? int_t : uint_t)
+                                        : float_t;
+    const uint32_t coord_scalar_t = int_t;
+    uint32_t coord_comps = 2;
+    if (o.dim == 5)
+        coord_comps = 1;
+    else if (o.dim == 0)
+        coord_comps = o.arrayed ? 2u : 1u;
+    else if (o.dim == 1)
+        coord_comps = o.arrayed ? 3u : 2u;
+    else if (o.dim == 2)
+        coord_comps = 3u;
+    else if (o.dim == 3)
+        coord_comps = o.arrayed ? 4u : 3u;
+    const uint32_t coord_t = nid();
+    const uint32_t v4_t = nid();
+    const uint32_t rtarr_t = nid();
+    const uint32_t block_t = nid();
+    const uint32_t ptr_block_t = nid();
+    const uint32_t ptr_scalar_t = nid();
+    const uint32_t in_block_t = nid();
+    const uint32_t ptr_in_block_t = nid();
+    const uint32_t ptr_in_int_t = nid();
+    const uint32_t img_t = nid();
+    const uint32_t samp_t = nid();
+    const uint32_t ptr_samp_t = nid();
+    const uint32_t out_var = nid();
+    const uint32_t tex_var = nid();
+    const uint32_t in_var = nid();
+    const uint32_t ci0 = nid();
+    const uint32_t ci1 = nid();
+    const uint32_t ci2 = nid();
+    const uint32_t ci3 = nid();
+    const uint32_t ci4 = nid();
+    uint32_t coord_val = 0;
+    const uint32_t cf = nid();
+    const uint32_t lod_const = nid();
+    const uint32_t mainf = nid();
+    const uint32_t label = nid();
+    const uint32_t sampv = nid();
+    const uint32_t imgv = nid();
+    const uint32_t lodv = nid();
+    const uint32_t res = nid();
+
+    m.ins(17, {1});
+    m.ins(14, {0, 1});
+    std::vector<uint32_t> iface = {out_var, tex_var};
+    if (o.dynamic_lod) iface.push_back(in_var);
+    m.entry_point_vec(5, mainf, "main", iface);
+    m.ins(16, {mainf, 17, 1, 1, 1});
+    m.ins(71, {rtarr_t, 6, 4});       // ArrayStride 4
+    m.ins(71, {block_t, 2});          // Block
+    m.ins(72, {block_t, 0, 35, 0});   // Offset 0
+    m.ins(71, {out_var, 34, 0});
+    m.ins(71, {out_var, 33, 0});
+    m.ins(71, {tex_var, 34, 0});
+    m.ins(71, {tex_var, 33, 1});
+    if (o.dynamic_lod) {
+        m.ins(71, {in_block_t, 2});
+        m.ins(72, {in_block_t, 0, 35, 0});
+        m.ins(71, {in_var, 34, 0});
+        m.ins(71, {in_var, 33, 2});
+    }
+    m.ins(19, {void_t});
+    m.ins(33, {fn_t, void_t});
+    m.ins(22, {float_t, 32});
+    m.ins(21, {int_t, 32, 1});
+    m.ins(21, {uint_t, 32, 0});
+    if (coord_comps == 1)
+        m.ins(21, {coord_t, 32, 1});
+    else
+        m.ins(23, {coord_t, coord_scalar_t, coord_comps});
+    m.ins(23, {v4_t, scalar_t, 4});
+    m.ins(25, {img_t, scalar_t, o.dim, 0u, o.arrayed ? 1u : 0u,
+               o.ms ? 1u : 0u, 1u, 0u});
+    m.ins(27, {samp_t, img_t});
+    m.ins(32, {ptr_samp_t, 0, samp_t});
+    m.ins(43, {int_t, ci0, 0});
+    m.ins(43, {int_t, ci1, 1});
+    m.ins(43, {int_t, ci2, 2});
+    m.ins(43, {int_t, ci3, 3});
+    m.ins(43, {int_t, ci4, 4});
+    if (coord_comps == 1) {
+        coord_val = ci0;
+    } else {
+        coord_val = nid();
+        std::vector<uint32_t> ca = {coord_t, coord_val};
+        for (uint32_t k = 0; k < coord_comps; ++k) ca.push_back(ci0);
+        m.ins(44, ca);
+    }
+    m.ins(28, {rtarr_t, scalar_t, ci4});
+    m.ins(30, {block_t, rtarr_t});
+    m.ins(32, {ptr_block_t, 12, block_t});
+    m.ins(32, {ptr_scalar_t, 12, scalar_t});
+    if (o.dynamic_lod) {
+        m.ins(30, {in_block_t, int_t});
+        m.ins(32, {ptr_in_block_t, 12, in_block_t});
+        m.ins(32, {ptr_in_int_t, 12, int_t});
+    }
+    m.ins(59, {ptr_samp_t, tex_var, 0});
+    m.ins(59, {ptr_block_t, out_var, 12});
+    if (o.dynamic_lod) m.ins(59, {ptr_in_block_t, in_var, 12});
+    m.ins(43, {float_t, cf, 0x3f800000u});
+    if (o.include_lod) {
+        if (o.float_lod)
+            m.ins(43, {float_t, lod_const, 0x3f800000u});
+        else
+            m.ins(43, {int_t, lod_const,
+                       static_cast<uint32_t>(o.const_lod)});
+    }
+    m.ins(54, {void_t, mainf, 0, fn_t});
+    m.ins(248, {label});
+    m.ins(61, {samp_t, sampv, tex_var});
+    m.ins(100, {img_t, imgv, sampv});
+    uint32_t lod_id = lod_const;
+    if (o.dynamic_lod) {
+        const uint32_t p = nid();
+        m.ins(65, {ptr_in_int_t, p, in_var, ci0});
+        m.ins(61, {int_t, lodv, p});
+        lod_id = lodv;
+    }
+    std::vector<uint32_t> a = {v4_t, res, imgv, coord_val};
+    uint32_t mask = 0;
+    if (o.include_lod) mask |= 0x2u;
+    if (o.ms) mask |= 0x40u;
+    if (mask != 0) {
+        a.push_back(mask);
+        if (o.include_lod) a.push_back(lod_id);
+        if (o.ms) a.push_back(ci0);
+    }
+    m.ins(95, a);
+    const uint32_t idxs[4] = {ci0, ci1, ci2, ci3};
+    for (uint32_t c = 0; c < 4; ++c) {
+        const uint32_t x = nid();
+        m.ins(81, {scalar_t, x, res, c});
+        const uint32_t p = nid();
+        m.ins(65, {ptr_scalar_t, p, out_var, idxs[0], idxs[c]});
+        m.ins(62, {p, x});
+    }
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(id);
+    return m.bytes();
+}
+
 aurora::LlvmCompileResult llvm_compile_blob(const std::vector<uint8_t>& blob) {
     return aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
 }
@@ -13060,6 +13231,283 @@ void test_image_gather() {
                 "border execution and negative matrix ok\n");
 }
 
+void test_image_fetch_lod() {
+    // OpImageFetch with constant nonzero and dynamic Lod lowers through the
+    // additive TLD explicit-Lod intrinsic (imm18 bit 5 + GPR index) while the
+    // legacy Lod 0 / omitted Lod encoding stays byte-identical.
+    auto has_tld_lod_imm = [](const aurora::CompileResult& cr) {
+        for (uint64_t w : cr.code) {
+            const aurora::aisa::Instr in =
+                aurora::aisa::Instr::decode(w);
+            if (in.cls == aurora::aisa::CLS_TEX &&
+                in.op_base() == aurora::aisa::tex::TLD &&
+                (in.imm18 & 0x20u) != 0)
+                return true;
+        }
+        return false;
+    };
+    struct ShapeCase {
+        const char* label;
+        FetchLodFixtureOpts opts;
+        const char* want_intr;
+    };
+    FetchLodFixtureOpts p2d;
+    FetchLodFixtureOpts p2da;
+    p2da.arrayed = true;
+    FetchLodFixtureOpts p3d;
+    p3d.dim = 2;
+    FetchLodFixtureOpts p1d;
+    p1d.dim = 0;
+    FetchLodFixtureOpts p1da;
+    p1da.dim = 0;
+    p1da.arrayed = true;
+    FetchLodFixtureOpts pdyn;
+    pdyn.dynamic_lod = true;
+    ShapeCase positives[] = {
+        {"2D const Lod 2", p2d, "@aurora.texture_fetch_lod"},
+        {"2D dynamic Lod", pdyn, "@aurora.texture_fetch_lod"},
+        {"2D array const Lod 2", p2da, "@aurora.texture_fetch_lod_array"},
+        {"3D const Lod 2", p3d, "@aurora.texture_fetch_lod_3d"},
+        {"1D const Lod 2", p1d, "@aurora.texture_fetch_lod"},
+        {"1D array const Lod 2", p1da, "@aurora.texture_fetch_lod_array"},
+    };
+    for (const ShapeCase& c : positives) {
+        auto lr = llvm_compile_blob(make_image_fetch_lod_fixture(c.opts));
+        CHECK(lr.result.ok, (std::string(c.label) + ": " +
+                             lr.result.error).c_str());
+        if (!lr.result.ok) continue;
+        CHECK(lr.spirv_ir.find(std::string("call float ") + c.want_intr +
+                               "(") != std::string::npos,
+              (std::string(c.label) + " intrinsic").c_str());
+        CHECK(lr.result.listing.find("TLD") != std::string::npos,
+              (std::string(c.label) + " lowers to TLD").c_str());
+        CHECK(has_tld_lod_imm(lr.result),
+              (std::string(c.label) + " sets TLD imm18 Lod").c_str());
+    }
+    // Legacy Lod 0 and omitted Lod do not use the _lod intrinsic or imm18.
+    {
+        FetchLodFixtureOpts z;
+        z.const_lod = 0;
+        auto lr = llvm_compile_blob(make_image_fetch_lod_fixture(z));
+        CHECK(lr.result.ok, ("fetch Lod 0: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.spirv_ir.find("call float @aurora.texture_fetch(i32 ") !=
+                      std::string::npos,
+                  "fetch Lod 0 keeps legacy @aurora.texture_fetch");
+            CHECK(lr.spirv_ir.find(
+                      "call float @aurora.texture_fetch_lod(") ==
+                      std::string::npos,
+                  "fetch Lod 0 does not emit the _lod intrinsic");
+            CHECK(!has_tld_lod_imm(lr.result),
+                  "fetch Lod 0 keeps TLD imm18 zero");
+        }
+        FetchLodFixtureOpts none;
+        none.include_lod = false;
+        lr = llvm_compile_blob(make_image_fetch_lod_fixture(none));
+        CHECK(lr.result.ok, ("fetch omitted Lod: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.spirv_ir.find(
+                      "call float @aurora.texture_fetch(i32 ") !=
+                      std::string::npos &&
+                      lr.spirv_ir.find(
+                          "call float @aurora.texture_fetch_lod(") ==
+                          std::string::npos &&
+                      !has_tld_lod_imm(lr.result),
+                  "fetch omitted Lod keeps the legacy encoding");
+        }
+    }
+    // Loud diagnostic rejects for shapes that cannot truthfully select a
+    // nonzero mip level under the bounded descriptor contract.
+    struct NegativeCase {
+        const char* label;
+        FetchLodFixtureOpts opts;
+        const char* needle;
+    };
+    FetchLodFixtureOpts int_c;
+    int_c.integer = true;
+    int_c.const_lod = 1;
+    FetchLodFixtureOpts int_d;
+    int_d.integer = true;
+    int_d.dynamic_lod = true;
+    FetchLodFixtureOpts cube;
+    cube.dim = 3;
+    cube.const_lod = 1;
+    FetchLodFixtureOpts tbuf;
+    tbuf.dim = 5;
+    tbuf.const_lod = 1;
+    FetchLodFixtureOpts ms;
+    ms.ms = true;
+    ms.const_lod = 1;
+    FetchLodFixtureOpts flod;
+    flod.float_lod = true;
+    flod.const_lod = 1;
+    NegativeCase negatives[] = {
+        {"integer constant fetch Lod rejected", int_c,
+         "integer sampled images support only Lod 0"},
+        {"integer dynamic fetch Lod rejected", int_d,
+         "integer sampled images support only Lod 0"},
+        {"cube fetch Lod rejected", cube, "cube images"},
+        {"texel buffer fetch Lod rejected", tbuf,
+         "uniform texel buffers"},
+        {"multisampled fetch Lod rejected", ms, "multisampled images"},
+        {"float fetch Lod operand rejected", flod,
+         "32-bit integer scalar"},
+    };
+    for (const NegativeCase& n : negatives) {
+        auto lr = llvm_compile_blob(make_image_fetch_lod_fixture(n.opts));
+        CHECK(!lr.result.ok, n.label);
+        CHECK(lr.result.error.find(n.needle) != std::string::npos,
+              (std::string(n.label) + ": " + lr.result.error).c_str());
+    }
+
+    // End-to-end RefBackend execution on a packed 4-mip RGBA8 descriptor
+    // through both the legacy TLD path (format 0) and the generic VkFormat
+    // magic path (VK_FORMAT_R8G8B8A8_UNORM = 37, the path CTS uses for
+    // RGBA16F).  Fetched texels are distinct per level so wrong mip/offset
+    // selection cannot pass.
+    auto run_fetch = [&](const aurora::CompileResult& cr, bool dynamic,
+                         int32_t lod, uint32_t fmt_word,
+                         bool expect_fault, uint32_t want[4],
+                         std::string* fault_msg) -> bool {
+        constexpr uint32_t kW = 8, kH = 8;
+        constexpr uint32_t kMips = 4;
+        const uint32_t level_w[kMips] = {8, 4, 2, 1};
+        const uint32_t level_h[kMips] = {8, 4, 2, 1};
+        const uint32_t level_pitch[kMips] = {32, 16, 8, 4};
+        std::vector<uint8_t> imgbytes(512, 0);
+        uint32_t off = 0;
+        for (uint32_t l = 0; l < kMips; ++l) {
+            for (uint32_t y = 0; y < level_h[l]; ++y) {
+                for (uint32_t x = 0; x < level_w[l]; ++x) {
+                    const uint32_t p = off + y * level_pitch[l] + x * 4;
+                    imgbytes[p + 0] =
+                        static_cast<uint8_t>(10 + l * 50 + x * 3);
+                    imgbytes[p + 1] =
+                        static_cast<uint8_t>(20 + l * 40 + y * 2);
+                    imgbytes[p + 2] = static_cast<uint8_t>(30 + l * 30);
+                    imgbytes[p + 3] = static_cast<uint8_t>(200 + l * 10);
+                }
+            }
+            off += level_pitch[l] * level_h[l];
+        }
+        aurora::Memory mem;
+        std::string err;
+        const uint64_t img = mem.allocate(imgbytes.size(), 16, &err);
+        const uint64_t out = mem.allocate(64, 16, &err);
+        const uint64_t in = dynamic ? mem.allocate(16, 16, &err) : 0;
+        if (!img || !out || (dynamic && !in)) return false;
+        if (!mem.write(img, imgbytes.data(), imgbytes.size(), &err))
+            return false;
+        std::vector<uint8_t> zero(64, 0);
+        if (!mem.write(out, zero.data(), zero.size(), &err)) return false;
+        if (dynamic) {
+            const int32_t lodv = lod;
+            if (!mem.write(in, &lodv, 4, &err)) return false;
+        }
+        std::map<std::pair<uint32_t, uint32_t>, uint64_t> addrs;
+        uint32_t tex_bank = 0;
+        for (const auto& b : cr.bindings) {
+            addrs[{b.set, b.binding}] = b.binding == 1
+                                             ? img
+                                             : (b.binding == 2 ? in : out);
+            if (b.kind == aurora::BindingSlot::Kind::SampledImage)
+                tex_bank = b.const_bank_offset;
+        }
+        aurora::Kernel k = make_kernel(cr, 1, addrs, {});
+        const uint32_t td =
+            aurora::abi::texture_descriptor_offset(tex_bank);
+        put_u64(k.constants, td + aurora::abi::TEXTURE_TEXEL_BASE, img);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_WIDTH, kW);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_HEIGHT, kH);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_ROW_PITCH, 32);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_FILTER, 0);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_ADDRESS_U, 0);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_ADDRESS_V, 0);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_FORMAT, fmt_word);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_MIP_COUNT, kMips);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_MIP_STRIDE, 0);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_FLAGS, 0);
+        auto backend = aurora::make_ref_backend();
+        const aurora::DispatchResult r = backend->dispatch(k, mem);
+        if (expect_fault) {
+            if (r.ok) return false;
+            if (fault_msg) *fault_msg = r.fault.message;
+            return true;
+        }
+        if (!r.ok) {
+            if (fault_msg) *fault_msg = r.fault.message;
+            return false;
+        }
+        std::vector<uint8_t> got(64, 0);
+        if (!mem.read(out, got.data(), got.size(), &err)) return false;
+        for (uint32_t c = 0; c < 4; ++c) {
+            float f = 0.0f;
+            std::memcpy(&f, got.data() + c * 4, 4);
+            const float wantf =
+                static_cast<float>(want[c]) / 255.0f;
+            if (!(std::fabs(f - wantf) <= 1e-6f)) return false;
+        }
+        return true;
+    };
+    auto level_want = [](uint32_t lod, uint32_t w[4]) {
+        w[0] = 10 + lod * 50;
+        w[1] = 20 + lod * 40;
+        w[2] = 30 + lod * 30;
+        w[3] = 200 + lod * 10;
+    };
+    {
+        FetchLodFixtureOpts c;
+        c.const_lod = 2;
+        auto lr = llvm_compile_blob(make_image_fetch_lod_fixture(c));
+        CHECK(lr.result.ok, ("fetch const Lod exec compile: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            uint32_t want[4];
+            level_want(2, want);
+            std::string msg;
+            for (uint32_t fmt : {0u, 0x40000000u | 37u}) {
+                const bool ok = run_fetch(lr.result, false, 0, fmt, false,
+                                          want, &msg);
+                CHECK(ok, ("fetch const Lod 2 RefBackend fmt " +
+                           std::to_string(fmt) + ": " + msg).c_str());
+            }
+        }
+    }
+    {
+        FetchLodFixtureOpts d;
+        d.dynamic_lod = true;
+        auto lr = llvm_compile_blob(make_image_fetch_lod_fixture(d));
+        CHECK(lr.result.ok, ("fetch dynamic Lod exec compile: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            for (int32_t lod : {1, 3}) {
+                uint32_t want[4];
+                level_want(static_cast<uint32_t>(lod), want);
+                std::string msg;
+                for (uint32_t fmt : {0u, 0x40000000u | 37u}) {
+                    const bool ok = run_fetch(lr.result, true, lod, fmt,
+                                              false, want, &msg);
+                    CHECK(ok, ("fetch dynamic Lod " + std::to_string(lod) +
+                               " RefBackend fmt " + std::to_string(fmt) +
+                               ": " + msg).c_str());
+                }
+            }
+            std::string msg;
+            for (int32_t lod : {4, -1}) {
+                const bool ok = run_fetch(lr.result, true, lod, 0, true,
+                                          nullptr, &msg);
+                CHECK(ok && msg.find("TLD lod") != std::string::npos,
+                      ("fetch dynamic Lod " + std::to_string(lod) +
+                       " faults loudly: " + msg).c_str());
+            }
+        }
+    }
+    std::printf("  image fetch Lod/LLVM: const/dynamic 2D/array/3D/1D TLD, "
+                "RefBackend legacy+magic execution, integer/cube/texel-buffer/"
+                "MS negatives ok\n");
+}
+
 void test_image_offsets_and_projection() {
     // Projected sampling opcode family (color implicit/explicit Lod and Dref
     // implicit) compiles through the existing TEX/TXL/TEX.GRAD path.
@@ -13642,6 +14090,7 @@ int main() {
     test_draw_parameters();
     test_image_queries_and_log2();
     test_image_offsets_and_projection();
+    test_image_fetch_lod();
     test_fragment_outputs();
     test_half_matrix_pack_pressure();
     test_pressure_vector_store_scalarize();

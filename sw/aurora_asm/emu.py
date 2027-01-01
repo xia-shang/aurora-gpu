@@ -1968,9 +1968,10 @@ class _Sim:
 
         This is the normative model the RTL TB and the raw-kernel differential
         compare against.  The descriptor lives in the constant bank; texels
-        live in flat device memory.  TLD always fetches mip 0 with integer
-        coordinates; TEX uses the descriptor LOD bias; TXL takes an explicit
-        LOD from ra+2.  RGBA8 UNORM/sRGB, RGBA8 UINT/SINT (nearest only) and
+        live in flat device memory.  TLD fetches an integer coordinate texel
+        at mip 0 by default or at the per-lane signed integer Lod named by
+        imm18 bit 5 + GPR index (out-of-range Lod faults code 3); TEX uses the
+        descriptor LOD bias; TXL takes an explicit LOD from ra+2.  RGBA8 UNORM/sRGB, RGBA8 UINT/SINT (nearest only) and
         BC1..BC5 block-compressed formats are supported; CLAMP_TO_EDGE,
         REPEAT, MIRRORED_REPEAT and CLAMP_TO_BORDER (three border colours) are
         the address modes.  Depth compare (all eight VkCompareOp values) and
@@ -3058,6 +3059,17 @@ class _Sim:
             if tld:
                 x = y = 0
                 z = 0
+                lod = 0
+                if has_shader_bias:
+                    lod = isa.sign_extend(
+                        self._read_reg(warp, lane, shader_bias_reg, False),
+                        32)
+                if lod < 0 or lod >= mips:
+                    raise _Fault(FaultCode.PAGE_FAULT,
+                                 f"TLD lod {lod} outside 0..{mips - 1}",
+                                 lane)
+                lw, lh = level_dims(lod)
+                ld = level_depth(lod) if volume else 1
                 if cube:
                     u_bits = (self._read_reg(warp, lane, inst.ra,
                                              inst.ra_uni) & MASK32)
@@ -3086,11 +3098,11 @@ class _Sim:
                                          f"{cube_index} outside 0.."
                                          f"{cube_count - 1}", lane)
                         cube_base = cube_index * 6
-                    x0 = (cube_sq * width - 32768) // 65536
-                    y0 = (cube_tq * width - 32768) // 65536
+                    x0 = (cube_sq * lw - 32768) // 65536
+                    y0 = (cube_tq * lw - 32768) // 65536
                     ddx, ddy = ((0, 1), (1, 1), (1, 0), (0, 0))[tap]
                     nf, mx, my = cube_seamless_tap(
-                        face, x0 + ddx, y0 + ddy, width)
+                        face, x0 + ddx, y0 + ddy, lw)
                     x, y = mx, my
                     layer = cube_base + nf
                 else:
@@ -3103,9 +3115,9 @@ class _Sim:
                         z = isa.sign_extend(
                             self._read_reg(warp, lane, inst.ra + 7,
                                            inst.ra_uni), 32)
-                        if z < 0 or z >= depth:
+                        if z < 0 or z >= ld:
                             raise _Fault(FaultCode.PAGE_FAULT,
-                                         f"TLD z {z} outside 0..{depth - 1}",
+                                         f"TLD z {z} outside 0..{ld - 1}",
                                          lane)
                     elif arrayed:
                         layer = isa.sign_extend(
@@ -3123,15 +3135,15 @@ class _Sim:
                             raise _Fault(FaultCode.PAGE_FAULT,
                                          f"TLD sample index {cur_ms_sample} "
                                          f"outside 0..{ms_samples - 1}", lane)
-                    if x < 0 or y < 0 or x >= width or y >= height:
+                    if x < 0 or y < 0 or x >= lw or y >= lh:
                         raise _Fault(FaultCode.PAGE_FAULT,
                                      f"TLD texel ({x},{y}) outside "
-                                     f"{width}x{height}", lane)
+                                     f"{lw}x{lh}", lane)
                 if raw_depth_tld:
-                    raw = texel_raw(0, x, y, lane, layer, z)
+                    raw = texel_raw(lod, x, y, lane, layer, z)
                     out = [raw, 0, 0, _f32_bits(1.0)]
                 else:
-                    c = texel(0, x, y, lane, layer, z)
+                    c = texel(lod, x, y, lane, layer, z)
                     if astc_hdr_f16:
                         out = [astc.half_to_f32_bits(v) for v in c]
                     else:

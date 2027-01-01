@@ -291,7 +291,8 @@ enum : uint8_t {
     TEX = 0,       // filtered 2D sample (nearest/linear per descriptor)
     TXL = 1,       // sample with explicit LOD
     TXB = 2,       // sample with bias
-    TLD = 3,       // texel fetch (integer coords, no filter)
+    TLD = 3,       // texel fetch (integer coords, no filter); optional imm18
+                   // bit5+reg names a per-lane signed i32 mip Lod
     TXQ = 4,       // query size/levels
     TEX_1D = 5,    // 1-D sample
     TEX_GRAD = 6,  // sample with gradients

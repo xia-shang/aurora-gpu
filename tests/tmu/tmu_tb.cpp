@@ -439,7 +439,8 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
                                            uint32_t layerBits = 0,
                                            uint32_t zBits = 0,
                                            uint32_t dxwBits = 0,
-                                           uint32_t dywBits = 0) {
+                                           uint32_t dywBits = 0,
+                                           uint32_t tldLodBits = 0) {
   const uint32_t mips = d.mipCount <= 1 ? 1 : d.mipCount;
   (void)bilinear;
   // Filter word: legacy 0/1 shares min/mag; split bit 8 + bits 0/1 select
@@ -553,8 +554,8 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     if (bpp == 2) return mem[p] | (static_cast<uint32_t>(mem[p + 1]) << 8);
     return mem32(p);
   };
-  auto fetch_f16 = [&](uint32_t x, uint32_t y) {
-    Level l = levelOf(d, 0, layer);
+  auto fetch_f16 = [&](uint32_t x, uint32_t y, uint32_t mip = 0) {
+    Level l = levelOf(d, mip, layer);
     const uint64_t p = l.base +
         static_cast<uint64_t>(y / bh) * l.pitch +
         static_cast<uint64_t>(x / bw) * 16u;
@@ -573,15 +574,21 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
         aurora::tex::astc_half_to_f32(c.a)};
   };
   if (op == 3) {
+    const int32_t tldLodI = static_cast<int32_t>(tldLodBits);
+    if (tldLodI < 0 || static_cast<uint32_t>(tldLodI) >= mips)
+      return {0, 0, 0, 0};
+    const uint32_t tldMip = static_cast<uint32_t>(tldLodI);
     if (hdr_f16) {
+      if (tldMip != 0) return {0, 0, 0, 0};
       const uint32_t x = static_cast<uint32_t>(static_cast<int32_t>(uBits));
       const uint32_t y = static_cast<uint32_t>(static_cast<int32_t>(vBits));
-      return fetch_f16(x, y);
+      return fetch_f16(x, y, tldMip);
     }
     uint32_t z = 0;
     if (volume) {
+      const Level lv = levelOf(d, tldMip, 0);
       if (static_cast<int32_t>(layerBits) < 0 ||
-          static_cast<int32_t>(layerBits) >= static_cast<int32_t>(volDepth))
+          static_cast<int32_t>(layerBits) >= static_cast<int32_t>(lv.d))
         return {0, 0, 0, 0};
       z = layerBits;
     }
@@ -597,8 +604,9 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
         if (r != 0 && ((r < 0) != (b < 0))) --q;
         return q;
       };
-      const int64_t sx = static_cast<int64_t>(cubeQu) * d.width;
-      const int64_t sy = static_cast<int64_t>(cubeQv) * d.width;
+      const uint32_t cubeLw = std::max(1u, d.width >> tldMip);
+      const int64_t sx = static_cast<int64_t>(cubeQu) * cubeLw;
+      const int64_t sy = static_cast<int64_t>(cubeQv) * cubeLw;
       const int64_t x0 = floor_div(sx - 32768, 65536);
       const int64_t y0 = floor_div(sy - 32768, 65536);
       const int32_t dxs[4] = {0, 1, 1, 0};
@@ -608,7 +616,7 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
               ? static_cast<uint32_t>(static_cast<int32_t>(layerBits)) * 6u
               : 0u;
       const CubeTap ct = cubeSeamlessTap(cubeFaceMapped, x0 + dxs[tap],
-                                         y0 + dys[tap], d.width);
+                                         y0 + dys[tap], cubeLw);
       x = ct.x;
       y = ct.y;
       layer = cubeBase + ct.face;
@@ -618,10 +626,10 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     }
     if (cmp && d.format == 15) {
       // Bounded B1 raw-depth TLD: channel 0 is the raw D32 word.
-      const uint32_t raw = fetch_raw(0, x, y, layer, z);
+      const uint32_t raw = fetch_raw(tldMip, x, y, layer, z);
       return {raw, 0, 0, f2b(1.0f)};
     }
-    auto c = fetch(0, x, y, layer, z);
+    auto c = fetch(tldMip, x, y, layer, z);
     return {encode(c[0]), encode(c[1]), encode(c[2]), encode(c[3])};
   }
   float u, v, w = 0.0f;
@@ -1071,6 +1079,7 @@ static uint32_t *bregs[32];
 static uint32_t *aregs[32];
 static uint32_t *layregs[32];
 static uint32_t *zregs[32];
+static uint32_t *breqs[32];
 
 #define PTRS(name, field)                                                   \
   do {                                                                      \
@@ -1110,6 +1119,7 @@ static void initPointers() {
   PTRS(aregs, resp_bits_a);
   PTRS(layregs, req_bits_layer);
   PTRS(zregs, req_bits_z);
+  PTRS(breqs, req_bits_bias);
 }
 
 struct Sample {
@@ -1133,7 +1143,8 @@ static Sample runTmu(bool tld, uint64_t descAddr, uint32_t mask,
                      const uint32_t *z = nullptr,
                      bool cubeGrad = false,
                      const uint32_t *dxw = nullptr,
-                     const uint32_t *dyw = nullptr) {
+                     const uint32_t *dyw = nullptr,
+                     const uint32_t *tldLod = nullptr) {
   dut->io_req_valid = 1;
   dut->io_req_bits_tld = tld;
   dut->io_req_bits_txl = txl;
@@ -1155,6 +1166,7 @@ static Sample runTmu(bool tld, uint64_t descAddr, uint32_t mask,
     *dywregs[l] = dyw ? dyw[l] : 0;
     *layregs[l] = layer ? layer[l] : 0;
     *zregs[l] = z ? z[l] : 0;
+    *breqs[l] = tldLod ? tldLod[l] : 0;
   }
   dut->io_resp_ready = 1;
   bool fired = false;
@@ -1183,6 +1195,7 @@ static Sample runTmu(bool tld, uint64_t descAddr, uint32_t mask,
         *dywregs[l] = dyw ? dyw[l] : 0;
         *layregs[l] = layer ? layer[l] : 0;
         *zregs[l] = z ? z[l] : 0;
+        *breqs[l] = tldLod ? tldLod[l] : 0;
       }
     } else {
       dut->io_req_valid = 0;
@@ -1243,9 +1256,11 @@ static void runModelCase(const char *name, const Desc &d, bool tld,
                          const uint32_t *z = nullptr,
                          bool cubeGrad = false,
                          const uint32_t *dxw = nullptr,
-                         const uint32_t *dyw = nullptr) {
+                         const uint32_t *dyw = nullptr,
+                         const uint32_t *tldLod = nullptr) {
   Sample got = runTmu(tld, 0x900, mask, u, v, 200000, txl, lod, dref,
-                      grad, dxu, dxv, dyu, dyv, layer, z, cubeGrad, dxw, dyw);
+                      grad, dxu, dxv, dyu, dyv, layer, z, cubeGrad, dxw, dyw,
+                      tldLod);
   check(!got.fault, name);
   const int op = tld ? 3 : (txl ? 1 : (cubeGrad ? 9 : (grad ? 6 : 0)));
   bool all = true;
@@ -1256,7 +1271,8 @@ static void runModelCase(const char *name, const Desc &d, bool tld,
                             dxu ? dxu[l] : 0, dxv ? dxv[l] : 0,
                             dyu ? dyu[l] : 0, dyv ? dyv[l] : 0,
                             layer ? layer[l] : 0, z ? z[l] : 0,
-                            dxw ? dxw[l] : 0, dyw ? dyw[l] : 0);
+                            dxw ? dxw[l] : 0, dyw ? dyw[l] : 0,
+                            tldLod ? tldLod[l] : 0);
     if (got.r[l] != want[0] || got.g[l] != want[1] ||
         got.b[l] != want[2] || got.a[l] != want[3]) {
       std::printf("FAIL %s lane %d: got (%08x %08x %08x %08x) want "
@@ -1597,6 +1613,35 @@ int main(int argc, char **argv) {
   }
   runModelCase("TXL nearest mip selection", dm, false, false, 0x3ff, u, v,
                true, lodBits);
+
+  // TLD explicit integer mip selection via the imm18/req.bias Lod operand.
+  // All lanes fetch level 0..3 at (0,0); distinct per-level colours prove the
+  // selected level, address base and dimension bounds.  Out-of-range Lod
+  // (4 and -1) faults code 3.
+  {
+    uint32_t tldLodBits[32]{};
+    uint32_t tldU[32]{}, tldV[32]{};
+    for (int l = 0; l < 32; l++) {
+      tldLodBits[l] = static_cast<uint32_t>(l % 4);
+      tldU[l] = 0;
+      tldV[l] = 0;
+    }
+    runModelCase("TLD explicit mip selection", dm, true, false, 0xffffffffu,
+                 tldU, tldV, false, nullptr, nullptr, false, nullptr, nullptr,
+                 nullptr, nullptr, nullptr, nullptr, false, nullptr, nullptr,
+                 tldLodBits);
+    uint32_t badLod[32]{};
+    badLod[0] = 4;
+    Sample hi = runTmu(true, 0x900, 0x1, tldU, tldV, 200000, false, nullptr,
+                       nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                       nullptr, nullptr, false, nullptr, nullptr, badLod);
+    check(hi.fault && hi.code == 3, "TLD Lod 4 of 4 faults code 3");
+    badLod[0] = 0xffffffffu;
+    Sample lo = runTmu(true, 0x900, 0x1, tldU, tldV, 200000, false, nullptr,
+                       nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                       nullptr, nullptr, false, nullptr, nullptr, badLod);
+    check(lo.fault && lo.code == 3, "TLD Lod -1 faults code 3");
+  }
 
   Desc dmt = dm;
   dmt.filter = 1; dmt.flags = 2u | (15u << 23);  // trilinear

@@ -271,8 +271,10 @@ class TexReq(c: AuroraConfig) extends Bundle {
   val dref = Vec(c.lanes, UInt(32.W))
   /** Compare reference for the TEX.CUBE (opcode 9) encoding in rc. */
   val drefRc = Vec(c.lanes, UInt(32.W))
-  /** Optional implicit-LOD shader Bias operand (F32 bits per lane) carried
-    * by TEX.GRAD imm18 bit5=present, bits4..0=GPR index.  Zero when absent. */
+  /** Optional imm18 GPR operand (F32 bits per lane): implicit-LOD shader
+    * Bias for TEX/TEX.GRAD, and signed i32 explicit mip Lod for TLD
+    * (OpImageFetch Lod).  Carried by imm18 bit5=present, bits4..0=GPR index.
+    * Zero when absent (legacy TLD mip-0 behavior / zero bias). */
   val bias = Vec(c.lanes, UInt(32.W))
   /** Array-layer / volume-W coordinate: F32 bits for TEX/TXL/TEX.GRAD or
     * signed i32 for TLD, supplied per lane in AISA operand ra+7 when the
@@ -2291,10 +2293,22 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val cubeTapBits = reqReg.lod(nextLane(4, 0))
   val cubeTapValid = cubeTapBits <= 3.U
   val cubeTapSel = cubeTapBits(1, 0)
+  // TLD explicit integer mip level (OpImageFetch Lod): imm18 bit 5 + GPR
+  // index is already carried per lane in reqReg.bias (the TEX implicit-LOD
+  // shader bias slot).  TLD interprets those 32 bits as a signed i32 Lod;
+  // absent imm18 reads zero (legacy mip-0 behavior).  Out-of-range levels
+  // fault code 3; the selected level supplies the fetch address and bounds.
+  val tldLodBits = reqReg.bias(nextLane(4, 0)).asSInt
+  val tldLodValid = tldLodBits >= 0.S &&
+    tldLodBits < texMips.pad(33).asSInt
+  val tldLevel = Mux(tldLodValid, tldLodBits(3, 0), 0.U(4.W))
+  val tldW = mipW(tldLevel)
+  val tldH = mipH(tldLevel)
+  val tldD = mipD(tldLevel)
   val cubeQuS = cubeQu.pad(20).asSInt
   val cubeQvS = cubeQv.pad(20).asSInt
-  val cubeSx = (cubeQuS * texWidth.pad(20).asSInt).pad(52)
-  val cubeSy = (cubeQvS * texHeight.pad(20).asSInt).pad(52)
+  val cubeSx = (cubeQuS * tldW.pad(20).asSInt).pad(52)
+  val cubeSy = (cubeQvS * tldH.pad(20).asSInt).pad(52)
   val cubeFx0 = (cubeSx - 32768.S(52.W)) >> 16
   val cubeFy0 = (cubeSy - 32768.S(52.W)) >> 16
   val cubeTapDx = Mux(cubeTapSel === 1.U || cubeTapSel === 2.U, 1.S(52.W),
@@ -2336,8 +2350,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val tldY = vBitsLane.asSInt
   val tldZ = layerBits.asSInt
   val tldOob = tldX < 0.S || tldY < 0.S ||
-    tldX >= texWidth.pad(33).asSInt || tldY >= texHeight.pad(33).asSInt ||
-    (texVolume && (tldZ < 0.S || tldZ >= texDepth.pad(33).asSInt))
+    tldX >= tldW.pad(33).asSInt || tldY >= tldH.pad(33).asSInt ||
+    (texVolume && (tldZ < 0.S || tldZ >= tldD.pad(33).asSInt))
   val msSampleS = layerBits.asSInt
   val msSampleValid = msSampleS >= 0.S &&
     msSampleS < texSamples.pad(33).asSInt
@@ -2987,6 +3001,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
         respFaultCode := 3.U
         respFaultLane := nextLane
         state := sResp
+      }.elsewhen(reqReg.tld && !tldLodValid) {
+        respFault := true.B
+        respFaultCode := 3.U
+        respFaultLane := nextLane
+        state := sResp
       }.elsewhen(reqReg.tld && texCube && !cubeTapValid) {
         respFault := true.B
         respFaultCode := 1.U
@@ -3050,13 +3069,15 @@ class TextureUnit(c: AuroraConfig) extends Module {
         tapIdx := 0.U
         passIdx := 0.U
         when(reqReg.tld) {
-          curLevel := 0.U
-          curBase := mipBaseFor(0.U, rawLayerSel)
-          if (c.textureMmu) { curBase64.get := mipBaseFor64(0.U, rawLayerSel) }
-          curW := texWidth
-          curH := texHeight
-          curPitch := texRowPitch
-          curSlice := mipSliceV(0)
+          curLevel := tldLevel
+          curBase := mipBaseFor(tldLevel, rawLayerSel)
+          if (c.textureMmu) {
+            curBase64.get := mipBaseFor64(tldLevel, rawLayerSel)
+          }
+          curW := tldW
+          curH := tldH
+          curPitch := mipPitchV(tldLevel)
+          curSlice := mipSliceV(tldLevel)
           mipLo := 0.U
           mipHi := 0.U
           mipFrac := 0.U
