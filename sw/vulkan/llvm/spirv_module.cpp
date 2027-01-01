@@ -125,7 +125,13 @@ const CapabilityName kCapabilityNames[] = {
     {6019, "DotProduct"},
     {6022, "CooperativeMatrixKHR"},
     {6026, "GroupNonUniformRotateKHR"},
+    {5404, "AtomicFloat16VectorNV"},
+    {5612, "AtomicFloat32MinMaxEXT"},
+    {5613, "AtomicFloat64MinMaxEXT"},
+    {5616, "AtomicFloat16MinMaxEXT"},
     {6033, "AtomicFloat32AddEXT"},
+    {6034, "AtomicFloat64AddEXT"},
+    {6095, "AtomicFloat16AddEXT"},
 };
 
 // Capabilities accepted by the bounded Aurora front-end.  Capabilities that
@@ -203,6 +209,7 @@ bool capability_supported(uint32_t cap) {
         case 6019:  // DotProduct
         case 6022:  // CooperativeMatrixKHR
         case 6026:  // GroupNonUniformRotateKHR
+        case 5612:  // AtomicFloat32MinMaxEXT
         case 6033:  // AtomicFloat32AddEXT
             return true;
         default:
@@ -235,6 +242,7 @@ const char* const kSupportedExtensions[] = {
     "SPV_EXT_demote_to_helper_invocation",
     "SPV_KHR_demote_to_helper_invocation",
     "SPV_EXT_shader_atomic_float_add",
+    "SPV_EXT_shader_atomic_float_min_max",
     "SPV_EXT_shader_viewport_index_layer",
     "SPV_EXT_descriptor_indexing",
     "SPV_KHR_no_integer_wrap_decoration",

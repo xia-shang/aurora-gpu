@@ -522,6 +522,19 @@ struct CompileResult {
     // operations on storage/physical buffers versus Workgroup memory.
     bool uses_int64_buffer_atomics = false;
     bool uses_int64_shared_atomics = false;
+    // VK_EXT_shader_atomic_float / VK_EXT_shader_atomic_float2 feature
+    // gating: scalar binary32 atomic load/store/exchange, add and min/max
+    // per storage class.  float16/float64/vector/sparse forms never set
+    // these bits because they are rejected at compile time.
+    bool uses_float32_buffer_atomics = false;
+    bool uses_float32_buffer_atomic_add = false;
+    bool uses_float32_buffer_atomic_minmax = false;
+    bool uses_float32_shared_atomics = false;
+    bool uses_float32_shared_atomic_add = false;
+    bool uses_float32_shared_atomic_minmax = false;
+    bool uses_float32_image_atomics = false;
+    bool uses_float32_image_atomic_add = false;
+    bool uses_float32_image_atomic_minmax = false;
     // Vulkan 1.2 / VK_KHR_vulkan_memory_model: shader declares the Vulkan
     // memory model (OpMemoryModel Vulkan, VulkanMemoryModel capability or
     // SPV_KHR_vulkan_memory_model extension).

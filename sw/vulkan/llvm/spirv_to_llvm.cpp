@@ -48,6 +48,18 @@ namespace spirv_detail {
         r.uses_float16_capability = storage16_.float16_cap;
         r.uses_int64_buffer_atomics = uses_int64_buffer_atomics_;
         r.uses_int64_shared_atomics = uses_int64_shared_atomics_;
+        r.uses_float32_buffer_atomics = uses_float32_buffer_atomics_;
+        r.uses_float32_buffer_atomic_add = uses_float32_buffer_atomic_add_;
+        r.uses_float32_buffer_atomic_minmax =
+            uses_float32_buffer_atomic_minmax_;
+        r.uses_float32_shared_atomics = uses_float32_shared_atomics_;
+        r.uses_float32_shared_atomic_add = uses_float32_shared_atomic_add_;
+        r.uses_float32_shared_atomic_minmax =
+            uses_float32_shared_atomic_minmax_;
+        r.uses_float32_image_atomics = uses_float32_image_atomics_;
+        r.uses_float32_image_atomic_add = uses_float32_image_atomic_add_;
+        r.uses_float32_image_atomic_minmax =
+            uses_float32_image_atomic_minmax_;
         r.uses_vulkan_memory_model = uses_vulkan_memory_model_;
 
         r.requires_shader_draw_parameters =

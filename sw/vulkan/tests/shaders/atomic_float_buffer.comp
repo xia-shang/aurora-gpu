@@ -1,0 +1,19 @@
+#version 450
+// Minimal scalar binary32 buffer atomics used for ICD extension/feature
+// gating tests (buffer load/store/exchange, add and min/max all present).
+#extension GL_EXT_shader_atomic_float : require
+#extension GL_EXT_shader_atomic_float2 : require
+
+layout(local_size_x = 32) in;
+
+layout(std430, set = 0, binding = 0) buffer D { float f[]; } d;
+layout(std430, set = 0, binding = 1) buffer O { float o[]; } outb;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    float a = atomicAdd(d.f[gid], 1.0);
+    float b = atomicExchange(d.f[32u + gid], float(gid));
+    float c = atomicMin(d.f[64u + gid], 0.0);
+    float e = atomicMax(d.f[96u + gid], 100.0);
+    outb.o[gid] = a + b + c + e;
+}

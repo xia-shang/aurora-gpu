@@ -24,7 +24,7 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | Divergence / reconvergence | **Working (G2.4b)** | control-sensitive uniformity analysis on the optimized LLVM IR (a phi after a divergent merge is lane-varying even when every operand is uniform); structured non-uniform branches lower to AISA v2 `BSSY`/`BSYNC`, per-lane loop exits to `PBREAK`; nested-if/else, per-lane break and uniform-constant-phi differential vectors run on RefBackend and the RTL sim |
 | Graphics | **Working** | triangle, depth-tested cube, `graphics_pipeline` test, vertex/fragment staging ABI; `discard`/`OpKill`, `FragCoord`, `FrontFacing`, flat/integer varyings, bounded `OpDPdx`/`OpDPdy`/`OpFwidth` |
 | Sampled images | **Working (G6 host increment)** | `sampler2D` `texture()`/`texelFetch()` lowered to class-5 `TEX`/`TLD`; nearest/linear, clamp/repeat, LOD 0; `texture_sampling` + textured cube |
-| Storage images | **Working (G5 compute increment + G5.4/G5.4.2 array breadth + S6.1 format/atomic breadth + Batch-15 R2 narrow breadth)** | Seventeen bounded formats: `rgba8`/`rgba8ui`/`rgba8i`/`r32ui`/`r32i`/`r32f`/`rgba16f`/`rgba16ui`/`rgba16i` plus the narrow storage-only group `r8ui`/`r8i`/`r16ui`/`r16i`/`r16f`/`rg16ui`/`rg16i`/`rg16f`; fixed/runtime `image2D` descriptor arrays, `imageLoad`/`imageStore`/`imageSize` lowered to guarded predicated `LDG`/`STG`/`LDC` plus `@aurora.storage_image_*[_array]`; RGBA8_UINT/SINT byte unpack/sign-extend and saturating pack; R32_UINT eight unsigned and R32_SINT nine signed (`ADD/SUB/MIN/MAX/AND/OR/XOR/EXCH/CAS`) image atomics with matching signed result types; R8/R16/RG16 scalar/packed loads use `LDG.U8/S8/U16/S16` and stores use two guarded existing 32-bit `ATOM` AND/OR operations on the aligned containing word (4-byte-multiple image size required); unsigned selectors on signed format, narrow/RGBA8/RGBA16F atomics and other formats reject loudly; `storage_images`/`robust_descriptor`/`storage_images_rtl`/`storage_images_r32_rtl`/`g5_residual_*` exact byte/word comparison |
+| Storage images | **Working (G5 compute increment + G5.4/G5.4.2 array breadth + S6.1 format/atomic breadth + Batch-15 R2 narrow breadth)** | Seventeen bounded formats: `rgba8`/`rgba8ui`/`rgba8i`/`r32ui`/`r32i`/`r32f`/`rgba16f`/`rgba16ui`/`rgba16i` plus the narrow storage-only group `r8ui`/`r8i`/`r16ui`/`r16i`/`r16f`/`rg16ui`/`rg16i`/`rg16f`; fixed/runtime `image2D` descriptor arrays, `imageLoad`/`imageStore`/`imageSize` lowered to guarded predicated `LDG`/`STG`/`LDC` plus `@aurora.storage_image_*[_array]`; RGBA8_UINT/SINT byte unpack/sign-extend and saturating pack; R32_UINT eight unsigned and R32_SINT nine signed (`ADD/SUB/MIN/MAX/AND/OR/XOR/EXCH/CAS`) image atomics with matching signed result types, plus scalar R32_SFLOAT float32 load/store/exchange/add/min/max image atomics; R8/R16/RG16 scalar/packed loads use `LDG.U8/S8/U16/S16` and stores use two guarded existing 32-bit `ATOM` AND/OR operations on the aligned containing word (4-byte-multiple image size required); unsigned selectors on signed format, narrow/RGBA8/RGBA16F and float16/float64/vector/sparse float atomics and other formats reject loudly; `storage_images`/`robust_descriptor`/`storage_images_rtl`/`storage_images_r32_rtl`/`g5_residual_*` exact byte/word comparison |
 | Uniform buffer blocks | **Working (Batch-15 R1)** | compute `StorageClass Uniform` + `Block` structs lower read-only through the constant-bank `{base,size}` slot and scalar/vector `LDC` loads; static and non-zero 16-byte-aligned dynamic offsets, `robustBufferAccess` all-or-nothing and `robustBufferAccess2` per-component guards exact; stores to uniform blocks, missing `Block`, descriptor-kind mismatch and misaligned dynamic offsets reject loudly; `g5_residual_host`/`g5_residual_rtl` |
 | Generic buffer device address (`buffer_reference`) | **Working (G5.xb + S6.3, RefBackend + RTL SimBackend)** | `OpConvertUToPtr`/`OpConvertPtrToU`/`OpBitcast` map to 64-bit `inttoptr`/`ptrtoint` register pairs even in narrow-address mode; `PhysicalStorageBuffer` scalar/vector loads/stores lower to `LDG`/`STG` (including `.U64`/`.128`) with dynamic `OpAccessChain` indices using `IMAD.WIDE`; S6.3 adds `OpPtrAccessChain`/`OpInBoundsPtrAccessChain` (pending constant offsets folded into compares/round-trips), pointer compare/diff (`icmp eq/ne`/word-scaled difference), i64 address `phi` + `inttoptr` for pointer loops, and guarded 32/64-bit `@aurora.atomic_i32/i64` on `PhysicalStorageBuffer` (`BSSY`/`TRAP` null/misaligned guard, barrier sequencing); every physical access keeps the existing-word range/alignment guard against `BDA_VALID_BASE`/`BDA_VALID_LIMIT`; `bda_graphs.comp`/`bda_atomics.comp`/`bda_ptr_ops.spvasm` execute on both backends | misaligned constant offsets, null/misaligned BDA atomics, BDA graphics pipelines and `PhysicalStorageBuffer` atomics outside 32/64-bit scalar forms reject loudly; no per-allocation remap or full generic BDA claim |
 | Robust buffer access / null descriptors | **Working (G5.4 + S6.4)** | `CompileOptions::robust_buffer_access` guards every storage-buffer load/store/atomic with `offset <= range && range - offset >= size` (`@aurora.buffer_range`/`buffer_array_range`, pointer `select` to `@aurora.null_load_ptr`/`null_store_ptr` scratch addresses); scalar/64-bit accesses are all-or-nothing; `CompileOptions::robust_buffer_access2` scalarises 128-bit vector loads/stores into four guarded 32-bit components (per-component OOB zero/discard, partial 24-byte vector range exact); OOB/null reads zero, stores/atomics discard/return zero; sampled-image descriptor arrays select base+index*48 with null fallback; ICD advertises `VK_EXT_robustness2` `nullDescriptor`/`robustBufferAccess2`/`robustImageAccess2` (extension required) and core `robustImageAccess` with per-format OOB storage-image zero/discard | separate-sampler arrays, image arrays outside 2..32, runtime arrays without a layout bound and unsupported descriptor/format combinations rejected; `robustBufferAccess2` covers storage buffers and read-only uniform blocks (Batch-15 R1) |
@@ -333,8 +333,23 @@ Executed and tested (all through the LLVM path):
   Volatile/MakeAvailable/MakeVisible or contradictory order bits are rejected.
   `ATOM` is used for `StorageBuffer` and `PhysicalStorageBuffer` pointers with
   the BDA range/alignment guard, and `ATOMS` for `Workgroup` pointers.
-  `OpAtomicFlagTestAndSet`/`OpAtomicFlagClear`, 8/16-bit, 16-byte and
-  floating-point atomics remain loud rejections;
+  `OpAtomicFlagTestAndSet`/`OpAtomicFlagClear`, 8/16-bit and 16-byte
+  atomics remain loud rejections; scalar binary32 floating-point atomics
+  (`VK_EXT_shader_atomic_float` / `VK_EXT_shader_atomic_float2`) add
+  `OpAtomicExchange`/`OpAtomicLoad`/`OpAtomicStore` on float pointers and
+  `OpAtomicFAddEXT` (capability 6033, `SPV_EXT_shader_atomic_float_add`) /
+  `OpAtomicFMinEXT`/`OpAtomicFMaxEXT` (capability 5612,
+  `SPV_EXT_shader_atomic_float_min_max`) on StorageBuffer, Workgroup,
+  PhysicalStorageBuffer and scalar R32_SFLOAT image/buffer texels.  Add/min/
+  max emit an internal alwaysinline helper containing a bitwise-compare CAS
+  loop over the existing 32-bit integer `@aurora.atomic_i32` (or
+  `@aurora.storage_image_atomic[_array]`) selector with FPU `FADD`/`FMIN`/
+  `FMAX` and `bitcast`; exchange uses selector `EXCH` and float load/store use
+  the existing guarded 32-bit load/store paths.  Compiler metadata records
+  per-storage-class atomics/add/minmax feature use for ICD pipeline gating.
+  There is no `OpAtomicFExchangeEXT` opcode in the pinned SPIR-V headers;
+  float exchange is `OpAtomicExchange`.  Float16/float64/vector/sparse forms
+  and unsupported float capability declarations remain loud rejections;
 - subgroup operations (compute, wave32): `subgroupElect`, `subgroupAll/Any/
   AllEqual`, `subgroupBallot` and the ballot bit/count/find operations,
   `subgroupBroadcast/BroadcastFirst`, `subgroupShuffle/Xor/Up/Down`, the quad
@@ -428,14 +443,18 @@ Executed and tested (all through the LLVM path):
   intrinsics, which select each descriptor field with bounded
   `LDC`+`SETP.EQ`+predicated `MOV`; an out-of-range index selects the
   zero-extent null descriptor.  `OpImageTexelPointer` (sample=0) and image
-  atomics are lowered only for R32_UINT (`ADD/UMIN/UMAX/AND/OR/XOR/EXCH/CAS`)
-  and R32_SINT (`ADD/SUB/SMIN/SMAX/AND/OR/XOR/EXCH/CAS`, `ATOM.*.S32`, result
-  signedness must match the format); Batch-15 R2 adds `R8ui`/`R8i`/
-  `R16ui`/`R16i`/`R16f`/`Rg16ui`/`Rg16i`/`Rg16f` narrow storage-only formats
-  with predicated narrow loads and guarded 32-bit AND/OR atomic word RMW
-  stores (4-byte-multiple image byte size); `OpImageQuerySizeLod`/`Levels`/`Samples`,
-  narrow/RGBA8/RGBA16F atomics, mismatched signed/unsigned image atomics and
-  other texel formats are rejected with a diagnostic;
+  atomics are lowered for R32_UINT (`ADD/UMIN/UMAX/AND/OR/XOR/EXCH/CAS`),
+  R32_SINT (`ADD/SUB/SMIN/SMAX/AND/OR/XOR/EXCH/CAS`, `ATOM.*.S32`, result
+  signedness must match the format) and scalar R32_SFLOAT (float32
+  `OpAtomicExchange`/`OpAtomicLoad`/`OpAtomicStore`/`OpAtomicFAddEXT`/
+  `OpAtomicFMinEXT`/`OpAtomicFMaxEXT`, lowered through `ATOM.EXCH`/CAS plus
+  FPU `FADD`/`FMIN`/`FMAX` and guarded `LDG`/`STG.U32` bitcasts); Batch-15 R2
+  adds `R8ui`/`R8i`/`R16ui`/`R16i`/`R16f`/`Rg16ui`/`Rg16i`/`Rg16f` narrow
+  storage-only formats with predicated narrow loads and guarded 32-bit AND/OR
+  atomic word RMW stores (4-byte-multiple image byte size);
+  `OpImageQuerySizeLod`/`Levels`/`Samples`, narrow/RGBA8/RGBA16F and
+  float16/float64/vector/sparse float atomics, mismatched signed/unsigned
+  image atomics and other texel formats are rejected with a diagnostic;
 - runtime descriptor arrays and dynamic offsets (G5.4.2): an
   `OpTypeRuntimeArray` descriptor variable takes its bounded length from
   `CompileOptions::binding_counts` (the pipeline-layout `descriptorCount`);
@@ -661,14 +680,16 @@ std430.  64-bit graphics stage I/O, `Float64` conversions, vector `OpPhi` and
 Explicitly rejected with a diagnostic (no partial lowering):
 
 - SPIR-V capabilities outside the shader subset (e.g. `Kernel`);
-- atomics outside the supported integer forms: `OpAtomicFlag*`, 8/16-bit
-  widths, 16-byte widths and floating-point atomics (32/64-bit
-  `ATOM`/`ATOMS`/`RED` cover RMW selectors plus
-  `OpAtomicLoad`/`Store`/`IIncrement`/`IDecrement`/weak CAS);
+- atomics outside the supported forms: `OpAtomicFlag*`, 8/16-bit widths,
+  16-byte widths and floating-point atomics other than scalar binary32
+  (float16/float64/vector/sparse, unsupported float capabilities; 32/64-bit
+  `ATOM`/`ATOMS`/`RED` cover integer RMW selectors plus
+  `OpAtomicLoad`/`Store`/`IIncrement`/`IDecrement`/weak CAS, and scalar
+  float32 load/store/exchange/add/min/max lower through CAS/EXCH + FPU);
 - specialization-constant `OpExecutionModeId` and `OpSpecConstantOp` outside
   scalar bool/32/64-bit-int folded ops, mipmapped sampling, storage-image
-  atomics beyond R32_UINT/R32_SINT and storage-image formats outside the
-  seventeen-format matrix, lane-varying `OpSwitch`, and the
+  atomics beyond R32_UINT/R32_SINT/R32_SFLOAT and storage-image formats outside
+  the seventeen-format matrix, lane-varying `OpSwitch`, and the
   deferred 64-bit forms listed above
   (saturating/128-bit results, 16-byte atomics, 64-bit graphics stage I/O,
   `Float64` conversions, vector `OpPhi`, unstructured i64 CFG);
@@ -960,8 +981,11 @@ These are instruction counts and functional checks, not performance claims.
    implemented.  Integer RMW atomics plus
    `OpAtomicLoad`/`OpAtomicStore`/`IIncrement`/`IDecrement`/weak CAS are
    implemented for storage/workgroup/PhysicalStorageBuffer pointers;
-   `OpAtomicFlag*`, floating-point atomics, 16-byte atomics and non-Physical
-   pointer-graph forms remain deferred/rejected.  BDA
+   `OpAtomicFlag*`, float16/float64/vector/sparse floating-point atomics,
+   16-byte atomics and non-Physical pointer-graph forms remain
+   deferred/rejected; scalar binary32 `OpAtomicExchange`/`Load`/`Store`/
+   `OpAtomicFAddEXT`/`FMinEXT`/`FMaxEXT` are implemented through the
+   32-bit integer CAS/EXCH path with FPU operations.  BDA
    `OpPtrAccessChain`/`OpPtrEqual`/`OpPtrDiff`, pointer select/phi and scoped
    barrier lowering landed in Batch-14 K2/K3; `shaderInt16` and the
    nine-format storage-image matrix landed in K1/K4; Batch-15 R2 adds the

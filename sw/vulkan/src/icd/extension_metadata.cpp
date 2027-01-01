@@ -80,6 +80,8 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_KHR_spirv_1_4", 1},
     {"VK_EXT_pipeline_protected_access", 1},
     {"VK_EXT_primitive_topology_list_restart", 1},
+    {"VK_EXT_shader_atomic_float", 1},
+    {"VK_EXT_shader_atomic_float2", 1},
 };
 const ExtensionEntry kInstanceExtensions[] = {
     {"VK_KHR_get_physical_device_properties2", 2},
@@ -242,6 +244,11 @@ const DepAtom kDepAtoms[] = {
     // VK_EXT_primitive_topology_list_restart: (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_get_physical_device_properties2", 0u, true},
     {"VK_VERSION_1_1", 0x00401000u, false},
+    // VK_EXT_shader_atomic_float: (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_KHR_get_physical_device_properties2", 0u, true},
+    {"VK_VERSION_1_1", 0x00401000u, false},
+    // VK_EXT_shader_atomic_float2: VK_EXT_shader_atomic_float
+    {"VK_EXT_shader_atomic_float", 0u, false},
 };
 const DepTerm kDepTerms[] = {
     {0, 1},  // VK_KHR_get_physical_device_properties2
@@ -353,6 +360,9 @@ const DepTerm kDepTerms[] = {
     {122, 1},  // VK_KHR_get_physical_device_properties2
     {122, 1},  // VK_KHR_get_physical_device_properties2
     {123, 1},  // VK_VERSION_1_1
+    {124, 1},  // VK_KHR_get_physical_device_properties2
+    {125, 1},  // VK_VERSION_1_1
+    {126, 1},  // VK_EXT_shader_atomic_float
 };
 const DepExtension kDepExtensions[] = {
     {"VK_EXT_color_write_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
@@ -413,6 +423,8 @@ const DepExtension kDepExtensions[] = {
     {"VK_KHR_spirv_1_4", 103, 2},  // (VK_VERSION_1_1 AND VK_KHR_shader_float_controls) OR (VK_VERSION_1_2)
     {"VK_EXT_pipeline_protected_access", 105, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_primitive_topology_list_restart", 107, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_EXT_shader_atomic_float", 109, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_EXT_shader_atomic_float2", 111, 1},  // VK_EXT_shader_atomic_float
 };
 
 struct CommandEntry {

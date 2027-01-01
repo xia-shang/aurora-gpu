@@ -114,6 +114,18 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
     r.uses_float16_capability = fe.uses_float16_capability;
     r.uses_int64_buffer_atomics = fe.uses_int64_buffer_atomics;
     r.uses_int64_shared_atomics = fe.uses_int64_shared_atomics;
+    r.uses_float32_buffer_atomics = fe.uses_float32_buffer_atomics;
+    r.uses_float32_buffer_atomic_add = fe.uses_float32_buffer_atomic_add;
+    r.uses_float32_buffer_atomic_minmax =
+        fe.uses_float32_buffer_atomic_minmax;
+    r.uses_float32_shared_atomics = fe.uses_float32_shared_atomics;
+    r.uses_float32_shared_atomic_add = fe.uses_float32_shared_atomic_add;
+    r.uses_float32_shared_atomic_minmax =
+        fe.uses_float32_shared_atomic_minmax;
+    r.uses_float32_image_atomics = fe.uses_float32_image_atomics;
+    r.uses_float32_image_atomic_add = fe.uses_float32_image_atomic_add;
+    r.uses_float32_image_atomic_minmax =
+        fe.uses_float32_image_atomic_minmax;
     r.uses_vulkan_memory_model = fe.uses_vulkan_memory_model;
 
     r.requires_shader_draw_parameters = fe.requires_shader_draw_parameters;

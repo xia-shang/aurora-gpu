@@ -10,6 +10,30 @@ namespace spirv_detail {
     bool Frontend::atomic_extra(const Insn& ins, std::string* error) {
         const uint16_t op = ins.op;
         if (op == OpAtomicCompareExchangeWeak) return atomic(ins, error);
+        if (op == OpAtomicLoad || op == OpAtomicStore) {
+            bool float_atomic = false;
+            if (op == OpAtomicLoad) {
+                const Type* rt = ins.args.empty()
+                                     ? nullptr
+                                     : type_of(ins.args[0]);
+                if (rt && (rt->kind == Type::Float ||
+                           (rt->kind == Type::Vector && rt->elem &&
+                            type_of(rt->elem) &&
+                            type_of(rt->elem)->kind == Type::Float)))
+                    float_atomic = true;
+            } else if (!ins.args.empty()) {
+                auto pit = ptrs_.find(ins.args[0]);
+                if (pit != ptrs_.end()) {
+                    const Type* pt = type_of(pit->second.cur_type);
+                    if (pt && (pt->kind == Type::Float ||
+                               (pt->kind == Type::Vector && pt->elem &&
+                                type_of(pt->elem) &&
+                                type_of(pt->elem)->kind == Type::Float)))
+                        float_atomic = true;
+                }
+            }
+            if (float_atomic) return atomic_float(ins, error);
+        }
         if (op == OpAtomicFlagTestAndSet || op == OpAtomicFlagClear)
             return fail(error,
                         "SPIR-V atomic flag opcode " + std::to_string(op) +
@@ -229,6 +253,17 @@ namespace spirv_detail {
 
     bool Frontend::atomic(const Insn& ins, std::string* error) {
         const uint16_t op = ins.op;
+        if (op == OpAtomicFAddEXT || op == OpAtomicFMinEXT ||
+            op == OpAtomicFMaxEXT)
+            return atomic_float(ins, error);
+        if (op == OpAtomicExchange && !ins.args.empty()) {
+            const Type* rt = type_of(ins.args[0]);
+            if (rt && (rt->kind == Type::Float ||
+                       (rt->kind == Type::Vector && rt->elem &&
+                        type_of(rt->elem) &&
+                        type_of(rt->elem)->kind == Type::Float)))
+                return atomic_float(ins, error);
+        }
         bool cas = false;
         uint32_t selector = 0;
         bool is_signed = false;
@@ -540,6 +575,442 @@ namespace spirv_detail {
         e.uniform = false;
         e.text = result;
         values_[result_id] = e;
+        return true;
+    }
+
+    void Frontend::note_float32_atomic_use(uint16_t op, const Ptr& p) {
+        const bool add = op == OpAtomicFAddEXT;
+        const bool minmax =
+            op == OpAtomicFMinEXT || op == OpAtomicFMaxEXT;
+        switch (p.space) {
+            case Ptr::Space::Storage:
+            case Ptr::Space::Physical:
+                if (add)
+                    uses_float32_buffer_atomic_add_ = true;
+                else if (minmax)
+                    uses_float32_buffer_atomic_minmax_ = true;
+                else
+                    uses_float32_buffer_atomics_ = true;
+                break;
+            case Ptr::Space::Shared:
+                if (add)
+                    uses_float32_shared_atomic_add_ = true;
+                else if (minmax)
+                    uses_float32_shared_atomic_minmax_ = true;
+                else
+                    uses_float32_shared_atomics_ = true;
+                break;
+            case Ptr::Space::ImageTexel:
+                if (add)
+                    uses_float32_image_atomic_add_ = true;
+                else if (minmax)
+                    uses_float32_image_atomic_minmax_ = true;
+                else
+                    uses_float32_image_atomics_ = true;
+                break;
+            default:
+                break;
+        }
+    }
+
+    // Emit an internal alwaysinline helper containing the CAS retry loop for
+    // a single R32_SFLOAT image atomic.  The descriptor selector, array
+    // metadata, scope and semantics are embedded as constants; only the
+    // coordinate/index/value are passed as arguments so alwaysinline can
+    // substitute caller SSA values without splitting the caller's block
+    // (preserving SPIR-V OpPhi predecessor labels).
+    std::string Frontend::make_fatomic_image_helper(uint16_t op,
+                                                    const Ptr& p) {
+        const std::string fn =
+            "__aurora_fatomic_img" + std::to_string(float_atomic_counter_++);
+        std::ostringstream h;
+        const bool arr = p.storage_array;
+        if (arr) {
+            h << "define internal i32 @" << fn
+              << "(i32 %idx, i32 %x, i32 %y, i32 %val) alwaysinline {\n"
+                 "entry:\n"
+                 "  br label %loop\n"
+                 "loop:\n"
+                 "  %guess = phi i32 [ 0, %entry ], [ %old, %loop ]\n"
+                 "  %gf = bitcast i32 %guess to float\n"
+                 "  %vf = bitcast i32 %val to float\n";
+        } else {
+            h << "define internal i32 @" << fn
+              << "(i32 %x, i32 %y, i32 %val) alwaysinline {\n"
+                 "entry:\n"
+                 "  br label %loop\n"
+                 "loop:\n"
+                 "  %guess = phi i32 [ 0, %entry ], [ %old, %loop ]\n"
+                 "  %gf = bitcast i32 %guess to float\n"
+                 "  %vf = bitcast i32 %val to float\n";
+        }
+        if (op == OpAtomicFAddEXT) {
+            h << "  %res = fadd float %gf, %vf\n";
+        } else if (op == OpAtomicFMinEXT) {
+            h << "  %res = call float @aurora.fmin(float %gf, float %vf)\n";
+        } else {
+            h << "  %res = call float @aurora.fmax(float %gf, float %vf)\n";
+        }
+        h << "  %next = bitcast float %res to i32\n";
+        if (arr) {
+            h << "  %old = call i32 @aurora.storage_image_atomic_array(i32 "
+              << p.storage_desc << ", i32 " << p.storage_array_count
+              << ", i32 %idx, i32 %x, i32 %y, i32 %next, i32 %guess, i32 7, "
+                 "i32 4)\n";
+        } else {
+            h << "  %old = call i32 @aurora.storage_image_atomic(i32 "
+              << p.storage_desc
+              << ", i32 %x, i32 %y, i32 %next, i32 %guess, i32 7, i32 4)\n";
+        }
+        h << "  %done = icmp eq i32 %old, %guess\n"
+             "  br i1 %done, label %exit, label %loop\n"
+             "exit:\n"
+             "  ret i32 %old\n"
+             "}\n\n";
+        deferred_functions_ += h.str();
+        return fn;
+    }
+
+    bool Frontend::atomic_float(const Insn& ins, std::string* error) {
+        const uint16_t op = ins.op;
+        const bool is_load = op == OpAtomicLoad;
+        const bool is_store = op == OpAtomicStore;
+        const bool is_exchange = op == OpAtomicExchange;
+        const bool is_fadd = op == OpAtomicFAddEXT;
+        const bool is_fmin = op == OpAtomicFMinEXT;
+        const bool is_fmax = op == OpAtomicFMaxEXT;
+        if (!is_load && !is_store && !is_exchange && !is_fadd && !is_fmin &&
+            !is_fmax)
+            return fail(error,
+                        "SPIR-V opcode " + std::to_string(op) +
+                            " is not a supported scalar float32 atomic "
+                            "(OpAtomicExchange, OpAtomicLoad, OpAtomicStore, "
+                            "OpAtomicFAddEXT, OpAtomicFMinEXT and "
+                            "OpAtomicFMaxEXT only)");
+        if (is_fadd && !env_.has_capability(CapAtomicFloat32AddEXT))
+            return fail(error,
+                        "OpAtomicFAddEXT requires SPIR-V capability "
+                        "AtomicFloat32AddEXT");
+        if ((is_fmin || is_fmax) &&
+            !env_.has_capability(CapAtomicFloat32MinMaxEXT))
+            return fail(error,
+                        "OpAtomicFMinEXT/OpAtomicFMaxEXT require SPIR-V "
+                        "capability AtomicFloat32MinMaxEXT");
+        const size_t expected = is_load ? 5u : (is_store ? 4u : 6u);
+        if (ins.args.size() != expected)
+            return fail(error,
+                        "malformed floating-point atomic instruction "
+                        "(expected " +
+                            std::to_string(expected) + " operands)");
+
+        auto check_scope = [&](uint32_t scope) -> bool {
+            if (scope != ScopeDevice && scope != ScopeWorkgroup &&
+                scope != ScopeSubgroup && scope != ScopeInvocation)
+                return fail(error,
+                            "atomic scope " + std::to_string(scope) +
+                                " is not supported (Device, Workgroup, "
+                                "Subgroup and Invocation are subsumed by the "
+                                "device-scope AISA atomic; CrossDevice/"
+                                "QueueFamily are not)");
+            return true;
+        };
+        // kind: 0 = read-modify-write, 1 = atomic load, 2 = atomic store.
+        auto check_semantics = [&](uint32_t sem, int kind) -> bool {
+            if ((sem & ~kSemanticsOrderMask) != 0)
+                return fail(error,
+                            "atomic memory semantics " +
+                                std::to_string(sem) +
+                                " use flags outside Acquire/Release/"
+                                "AcquireRelease/SequentiallyConsistent");
+            const uint32_t ord = sem & kSemanticsOrderMask;
+            if (ord != 0 && (ord & (ord - 1)) != 0)
+                return fail(error,
+                            "atomic memory semantics " +
+                                std::to_string(sem) +
+                                " set more than one ordering flag");
+            if (kind == 1 && (ord == 0x4u || ord == 0x8u))
+                return fail(error,
+                            "atomic load semantics cannot include Release or "
+                            "AcquireRelease");
+            if (kind == 2 && (ord == 0x2u || ord == 0x8u))
+                return fail(error,
+                            "atomic store semantics cannot include Acquire or "
+                            "AcquireRelease");
+            return true;
+        };
+        auto fail_float_type = [&](const Type* t, const char* what) -> bool {
+            if (t && t->kind == Type::Vector)
+                return fail(error,
+                            std::string("vector floating-point atomics are "
+                                        "not supported (") +
+                                what +
+                                " must be scalar binary32; float16/float64/"
+                                "vector and sparse forms are rejected)");
+            if (t && t->kind == Type::Float &&
+                (t->width == 16 || t->width == 64))
+                return fail(error,
+                            std::string(t->width == 16 ? "float16" : "float64") +
+                                " floating-point atomics are not supported (" +
+                                what +
+                                " must be scalar binary32; float16/float64/"
+                                "vector and sparse forms are rejected)");
+            return fail(error,
+                        std::string(what) +
+                            " must be a scalar 32-bit float (float16/"
+                            "float64/vector and sparse floating-point atomics "
+                            "are not supported)");
+        };
+
+        const uint32_t ptr_id = ins.args[is_store ? 0 : 2];
+        auto pit = ptrs_.find(ptr_id);
+        if (pit == ptrs_.end())
+            return fail(error, "atomic operand is not a pointer");
+        Ptr p = pit->second;
+        const Type* pt = type_of(p.cur_type);
+        const Type* rt = is_store ? nullptr : type_of(ins.args[0]);
+
+        if (is_load || is_store) {
+            if (is_load && (!rt || rt->kind != Type::Float || rt->width != 32))
+                return fail_float_type(rt, "OpAtomicLoad result type");
+            if (!pt || pt->kind != Type::Float || pt->width != 32)
+                return fail_float_type(pt, "floating-point atomic pointer "
+                                           "element type");
+            uint32_t scope = 0, sem = 0;
+            if (is_load) {
+                if (!constant_u32(ins.args[3], &scope) ||
+                    !constant_u32(ins.args[4], &sem))
+                    return fail(error,
+                                "OpAtomicLoad scope/semantics must be "
+                                "constants");
+                if (!check_scope(scope) ||
+                    !check_semantics(sem, 1))
+                    return false;
+            } else {
+                if (!constant_u32(ins.args[1], &scope) ||
+                    !constant_u32(ins.args[2], &sem))
+                    return fail(error,
+                                "OpAtomicStore scope/semantics must be "
+                                "constants");
+                if (!check_scope(scope) ||
+                    !check_semantics(sem, 2))
+                    return false;
+                Emitted value;
+                if (!operand(ins.args[3], &value, error)) return false;
+                if (value.is_vector() || value.ty != "float")
+                    return fail(error,
+                                "OpAtomicStore float value must be a scalar "
+                                "32-bit float");
+            }
+            if (p.space == Ptr::Space::ImageTexel) {
+                if (p.storage_format !=
+                    aurora::BindingSlot::StorageFormat::R32Sfloat)
+                    return fail(error,
+                                "floating-point image atomics are bounded to "
+                                "R32_SFLOAT `layout(r32f)` storage images/"
+                                "texel buffers; other storage-image formats "
+                                "are not supported");
+                note_float32_atomic_use(op, p);
+                if (is_load) {
+                    const std::string word = tmp_expr(
+                        p.storage_array
+                            ? "call i32 @aurora.storage_image_load_u32_array("
+                              "i32 " +
+                                  std::to_string(p.storage_desc) + ", i32 " +
+                                  std::to_string(p.storage_array_count) +
+                                  ", i32 " + p.storage_array_index + ", i32 " +
+                                  p.texel_x + ", i32 " + p.texel_y + ")"
+                            : "call i32 @aurora.storage_image_load_u32(i32 " +
+                                  std::to_string(p.storage_desc) + ", i32 " +
+                                  p.texel_x + ", i32 " + p.texel_y + ")");
+                    Emitted e;
+                    e.ty = "float";
+                    e.uniform = false;
+                    e.text = tmp_expr("bitcast i32 " + word + " to float");
+                    values_[ins.args[1]] = e;
+                } else {
+                    has_storage_side_effects_ = true;
+                    Emitted value;
+                    if (!operand(ins.args[3], &value, error)) return false;
+                    const std::string bits =
+                        tmp_expr("bitcast float " + value.text + " to i32");
+                    emit_line(
+                        p.storage_array
+                            ? "call void @aurora.storage_image_store_u32_"
+                              "array(i32 " +
+                                  std::to_string(p.storage_desc) + ", i32 " +
+                                  std::to_string(p.storage_array_count) +
+                                  ", i32 " + p.storage_array_index + ", i32 " +
+                                  p.texel_x + ", i32 " + p.texel_y + ", i32 " +
+                                  bits + ")"
+                            : "call void @aurora.storage_image_store_u32("
+                              "i32 " +
+                                  std::to_string(p.storage_desc) + ", i32 " +
+                                  p.texel_x + ", i32 " + p.texel_y + ", i32 " +
+                                  bits + ")");
+                }
+                return true;
+            }
+            if (p.space == Ptr::Space::Storage &&
+                p.storage == StorageUniform)
+                return fail(error,
+                            "floating-point atomics on a uniform block are "
+                            "not allowed (uniform blocks are read-only)");
+            if (p.space == Ptr::Space::InlineUniform)
+                return fail(error,
+                            "floating-point atomics on an inline uniform "
+                            "block are not allowed (uniform blocks are "
+                            "read-only)");
+            if (p.space != Ptr::Space::Storage &&
+                p.space != Ptr::Space::Shared &&
+                p.space != Ptr::Space::Physical)
+                return fail(error,
+                            "floating-point atomics require a StorageBuffer, "
+                            "Workgroup or PhysicalStorageBuffer pointer");
+            if (p.const_offset % 4 != 0)
+                return fail(error,
+                            "floating-point atomic address is not 4-byte "
+                            "aligned (constant offset " +
+                                std::to_string(p.const_offset) + ")");
+            note_float32_atomic_use(op, p);
+            if (is_load) {
+                Insn ld;
+                ld.op = OpLoad;
+                ld.args = {ins.args[0], ins.args[1], ptr_id};
+                return load(ld, error);
+            }
+            if (p.space == Ptr::Space::Storage ||
+                p.space == Ptr::Space::Physical)
+                has_storage_side_effects_ = true;
+            Insn st;
+            st.op = OpStore;
+            st.args = {ptr_id, ins.args[3]};
+            return store(st, error);
+        }
+
+        // RMW floating-point atomics: exchange / add / min / max.
+        if (!rt)
+            return fail(error,
+                        "floating-point atomic has an unknown result type");
+        if (rt->kind != Type::Float || rt->width != 32)
+            return fail_float_type(rt, "floating-point atomic result type");
+        if (!pt || pt->kind != Type::Float || pt->width != 32)
+            return fail_float_type(pt, "floating-point atomic pointer "
+                                       "element type");
+        uint32_t scope = 0, sem = 0;
+        if (!constant_u32(ins.args[3], &scope) ||
+            !constant_u32(ins.args[4], &sem))
+            return fail(error,
+                        "atomic memory scope/semantics must be constants");
+        if (!check_scope(scope) || !check_semantics(sem, 0))
+            return false;
+        Emitted value;
+        if (!operand(ins.args[5], &value, error)) return false;
+        if (value.is_vector() || value.ty != "float")
+            return fail(error,
+                        "floating-point atomic operand must be a scalar "
+                        "32-bit float");
+
+        if (p.space == Ptr::Space::ImageTexel) {
+            if (p.storage_format !=
+                aurora::BindingSlot::StorageFormat::R32Sfloat)
+                return fail(error,
+                            "floating-point image atomics are bounded to "
+                            "R32_SFLOAT `layout(r32f)` storage images/texel "
+                            "buffers; other storage-image formats are not "
+                            "supported");
+            has_storage_side_effects_ = true;
+            note_float32_atomic_use(op, p);
+            const std::string bits =
+                tmp_expr("bitcast float " + value.text + " to i32");
+            std::string old_bits;
+            if (is_exchange) {
+                old_bits = tmp_expr(
+                    p.storage_array
+                        ? "call i32 @aurora.storage_image_atomic_array(i32 " +
+                              std::to_string(p.storage_desc) + ", i32 " +
+                              std::to_string(p.storage_array_count) +
+                              ", i32 " + p.storage_array_index + ", i32 " +
+                              p.texel_x + ", i32 " + p.texel_y + ", i32 " +
+                              bits + ", i32 0, i32 6, i32 4)"
+                        : "call i32 @aurora.storage_image_atomic(i32 " +
+                              std::to_string(p.storage_desc) + ", i32 " +
+                              p.texel_x + ", i32 " + p.texel_y + ", i32 " +
+                              bits + ", i32 0, i32 6, i32 4)");
+            } else {
+                const std::string fn = make_fatomic_image_helper(op, p);
+                old_bits = tmp_expr(
+                    p.storage_array
+                        ? "call i32 @" + fn + "(i32 " +
+                              p.storage_array_index + ", i32 " + p.texel_x +
+                              ", i32 " + p.texel_y + ", i32 " + bits + ")"
+                        : "call i32 @" + fn + "(i32 " + p.texel_x + ", i32 " +
+                              p.texel_y + ", i32 " + bits + ")");
+            }
+            Emitted e;
+            e.ty = "float";
+            e.uniform = false;
+            e.text = tmp_expr("bitcast i32 " + old_bits + " to float");
+            values_[ins.args[1]] = e;
+            return true;
+        }
+        if (p.space == Ptr::Space::Storage && p.storage == StorageUniform)
+            return fail(error,
+                        "floating-point atomics on a uniform block are not "
+                        "allowed (uniform blocks are read-only)");
+        if (p.space == Ptr::Space::InlineUniform)
+            return fail(error,
+                        "floating-point atomics on an inline uniform block "
+                        "are not allowed (uniform blocks are read-only)");
+        if (p.space != Ptr::Space::Storage &&
+            p.space != Ptr::Space::Shared &&
+            p.space != Ptr::Space::Physical)
+            return fail(error,
+                        "floating-point atomics require a StorageBuffer, "
+                        "Workgroup or PhysicalStorageBuffer pointer");
+        if (p.const_offset % 4 != 0)
+            return fail(error,
+                        "floating-point atomic address is not 4-byte aligned "
+                        "(constant offset " +
+                            std::to_string(p.const_offset) + ")");
+        if (p.space == Ptr::Space::Storage ||
+            p.space == Ptr::Space::Physical)
+            has_storage_side_effects_ = true;
+        note_float32_atomic_use(op, p);
+        Ptr q = p;
+        ensure_base(&q);
+        flush_ptr(&q);
+        if (q.llvm.empty())
+            return fail(error, "atomic pointer has no base");
+        std::string atomic_ptr;
+        std::string atomic_ok;
+        if (!robust_guard_ptr(q, 4, true, &atomic_ptr, &atomic_ok))
+            return false;
+        const std::string bits =
+            tmp_expr("bitcast float " + value.text + " to i32");
+        std::string old_bits;
+        if (is_exchange) {
+            old_bits = tmp_expr(
+                "call i32 @aurora.atomic_i32(ptr " + atomic_ptr + ", i32 " +
+                bits + ", i32 0, i32 6, i32 4, i32 " +
+                std::to_string(scope) + ", i32 " + std::to_string(sem) +
+                ")");
+        } else {
+            const char* fn = is_fadd  ? "@__aurora_fatomic_add"
+                             : is_fmin ? "@__aurora_fatomic_min"
+                                       : "@__aurora_fatomic_max";
+            old_bits = tmp_expr(
+                std::string("call i32 ") + fn + "(ptr " + atomic_ptr +
+                ", i32 " + bits + ", i32 " + std::to_string(scope) +
+                ", i32 " + std::to_string(sem) + ")");
+        }
+        if (!atomic_ok.empty())
+            old_bits = tmp_expr("select i1 " + atomic_ok + ", i32 " +
+                                old_bits + ", i32 0");
+        Emitted e;
+        e.ty = "float";
+        e.uniform = false;
+        e.text = tmp_expr("bitcast i32 " + old_bits + " to float");
+        values_[ins.args[1]] = e;
         return true;
     }
 

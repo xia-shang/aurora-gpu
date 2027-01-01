@@ -2245,6 +2245,19 @@ struct VkDevice_T {
     // gated on the matching enabled feature.
     bool shader_buffer_int64_atomics = false;
     bool shader_shared_int64_atomics = false;
+    // VK_EXT_shader_atomic_float / VK_EXT_shader_atomic_float2 enabled
+    // features.  Only the scalar float32 slice (load/store/exchange, add and
+    // min/max per storage class) is implemented; float16/float64/sparse bits
+    // stay false and are refused at device creation.
+    bool shader_buffer_float32_atomics = false;
+    bool shader_buffer_float32_atomic_add = false;
+    bool shader_buffer_float32_atomic_minmax = false;
+    bool shader_shared_float32_atomics = false;
+    bool shader_shared_float32_atomic_add = false;
+    bool shader_shared_float32_atomic_minmax = false;
+    bool shader_image_float32_atomics = false;
+    bool shader_image_float32_atomic_add = false;
+    bool shader_image_float32_atomic_minmax = false;
     // VK_KHR_shader_subgroup_rotate features enabled at device creation.
     bool shader_subgroup_rotate = false;
     bool shader_subgroup_rotate_clustered = false;

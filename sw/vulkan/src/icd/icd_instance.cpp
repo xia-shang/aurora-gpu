@@ -1107,6 +1107,33 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->shaderSharedInt64Atomics = VK_TRUE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+                if (find_device_extension("VK_EXT_shader_atomic_float")) {
+                    f->shaderBufferFloat32Atomics = VK_TRUE;
+                    f->shaderBufferFloat32AtomicAdd = VK_TRUE;
+                    f->shaderSharedFloat32Atomics = VK_TRUE;
+                    f->shaderSharedFloat32AtomicAdd = VK_TRUE;
+                    f->shaderImageFloat32Atomics = VK_TRUE;
+                    f->shaderImageFloat32AtomicAdd = VK_TRUE;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT;
+                if (find_device_extension("VK_EXT_shader_atomic_float2")) {
+                    f->shaderBufferFloat32AtomicMinMax = VK_TRUE;
+                    f->shaderSharedFloat32AtomicMinMax = VK_TRUE;
+                    f->shaderImageFloat32AtomicMinMax = VK_TRUE;
+                }
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES: {
                 auto* f = reinterpret_cast<VkPhysicalDeviceScalarBlockLayoutFeatures*>(s);
                 std::memset(f, 0, sizeof *f);

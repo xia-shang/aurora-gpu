@@ -3468,12 +3468,14 @@ namespace spirv_detail {
                         "OpImageTexelPointer result must be an Image "
                         "storage-class pointer");
         const Type* et = type_of(rt->elem);
-        if (!et || et->kind != Type::Int || et->width != 32)
+        if (!et || !((et->kind == Type::Int && et->width == 32) ||
+                     (et->kind == Type::Float && et->width == 32)))
             return fail(error,
-                        "OpImageTexelPointer result must point to a 32-bit "
-                        "integer texel (floating-point RGBA8/RGBA16F/R32F "
-                        "and 64-bit image atomics are not supported; image "
-                        "atomics are bounded to R32_UINT and R32_SINT)");
+                        "OpImageTexelPointer/atomic operations require a "
+                        "32-bit scalar integer or float32 texel; "
+                        "floating-point float16/float64/vector and 64-bit "
+                        "image atomics are not supported and image atomics "
+                        "are bounded to scalar R32_UINT/R32_SINT/R32_SFLOAT");
         auto pit = ptrs_.find(ins.args[2]);
         const bool texel_buffer =
             pit != ptrs_.end() &&
@@ -3496,14 +3498,22 @@ namespace spirv_detail {
         const bool is_r32s =
             p.storage_format ==
             aurora::BindingSlot::StorageFormat::R32Sint;
-        if ((!is_r32u && !is_r32s) ||
-            (is_r32u && et->is_signed) || (is_r32s && !et->is_signed))
+        const bool is_r32f =
+            p.storage_format ==
+            aurora::BindingSlot::StorageFormat::R32Sfloat;
+        const bool fmt_ok =
+            (et->kind == Type::Int && et->width == 32 &&
+             ((is_r32u && !et->is_signed) || (is_r32s && et->is_signed))) ||
+            (et->kind == Type::Float && et->width == 32 && is_r32f);
+        if (!fmt_ok)
             return fail(error,
-                        "OpImageTexelPointer/atomic operations require an "
-                        "R32_UINT `uimage2D` or R32_SINT `iimage2D` matching "
-                        "the sampled integer signedness; other storage-image "
-                        "formats and signedness mixtures do not support "
-                        "image atomics");
+                        "OpImageTexelPointer/atomic operations require "
+                        "R32_UINT `uimage2D`, R32_SINT `iimage2D` or "
+                        "R32_SFLOAT `image2D` matching the sampled scalar "
+                        "type; other storage-image formats (including "
+                        "RGBA8/RGBA16F), float16/float64/vector forms and "
+                        "signedness mixtures are not supported (image "
+                        "atomics are bounded to scalar R32 formats)");
         Emitted coord;
         if (!operand(ins.args[3], &coord, error)) return false;
         {

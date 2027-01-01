@@ -526,8 +526,8 @@ const FormatDesc* find_format(VkFormat format) {
             {32}, {0}, 4, SAIM | BLSR | COAT | BLDS | STIM | STIA,
             VERT | UTEX | STEX | STEXA);
         add(VK_FORMAT_R32_SFLOAT, NumericType::SFLOAT, SpecialLayout::None,
-            {32}, {0}, 4, SAIM | BLSR | COAT | BLDS | STIM,
-            VERT | UTEX | STEX);
+            {32}, {0}, 4, SAIM | BLSR | COAT | BLDS | STIM | STIA,
+            VERT | UTEX | STEX | STEXA);
         add(VK_FORMAT_R32G32_UINT, NumericType::UINT, SpecialLayout::None,
             {32, 32}, {0, 32}, 8, SAIM | BLSR | COAT | BLDS | STIM,
             VERT | UTEX | STEX);

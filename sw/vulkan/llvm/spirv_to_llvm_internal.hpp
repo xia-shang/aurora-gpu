@@ -234,6 +234,9 @@ enum SpvOp : uint16_t {
     OpAtomicXor = 242,
     OpAtomicFlagTestAndSet = 318,
     OpAtomicFlagClear = 319,
+    OpAtomicFMinEXT = 5614,
+    OpAtomicFMaxEXT = 5615,
+    OpAtomicFAddEXT = 6035,
     OpPhi = 245,
     OpLoopMerge = 246,
     OpSelectionMerge = 247,
@@ -1668,6 +1671,17 @@ private:
 
     bool atomic(const Insn& ins, std::string* error);
 
+    // Scalar float32 atomics (VK_EXT_shader_atomic_float / float2):
+    // OpAtomicFAddEXT / FMinEXT / FMaxEXT lower through a 32-bit integer
+    // CAS loop helper using the existing @aurora.atomic_i32 ATOM path;
+    // float OpAtomicExchange maps to selector EXCH and float load/store map
+    // to the existing guarded load/store paths.  Only scalar binary32 on
+    // storage buffer, Workgroup and R32_SFLOAT image/buffer texels is
+    // accepted; float16/float64/vector/sparse forms fail loudly.
+    bool atomic_float(const Insn& ins, std::string* error);
+    void note_float32_atomic_use(uint16_t op, const Ptr& p);
+    std::string make_fatomic_image_helper(uint16_t op, const Ptr& p);
+
     // ----- 64-bit bitfield / bit-manipulation / extended arithmetic --------
     bool bitfield_insn(const Insn& ins, std::string* error);
 
@@ -2136,6 +2150,17 @@ private:
     bool uses_image_gather_extended_ = false;
     bool uses_clip_distance_ = false;
     bool uses_cull_distance_ = false;
+    bool uses_float32_buffer_atomics_ = false;
+    bool uses_float32_buffer_atomic_add_ = false;
+    bool uses_float32_buffer_atomic_minmax_ = false;
+    bool uses_float32_shared_atomics_ = false;
+    bool uses_float32_shared_atomic_add_ = false;
+    bool uses_float32_shared_atomic_minmax_ = false;
+    bool uses_float32_image_atomics_ = false;
+    bool uses_float32_image_atomic_add_ = false;
+    bool uses_float32_image_atomic_minmax_ = false;
+    uint32_t float_atomic_counter_ = 0;
+    std::string deferred_functions_;
     bool declared_vertex_index_ = false;
     bool declared_instance_index_ = false;
     bool declared_base_vertex_ = false;

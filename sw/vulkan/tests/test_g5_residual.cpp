@@ -1509,8 +1509,9 @@ bool check_feature_matrix(Ctx& ctx) {
     };
     EXPECT(has("VK_KHR_shader_subgroup_extended_types"),
            "VK_KHR_shader_subgroup_extended_types advertised");
-    EXPECT(!has("VK_EXT_shader_atomic_float"),
-           "VK_EXT_shader_atomic_float remains absent");
+    EXPECT(has("VK_EXT_shader_atomic_float") &&
+               has("VK_EXT_shader_atomic_float2"),
+           "VK_EXT_shader_atomic_float/2 bounded float32 atomics advertised");
     VkPhysicalDevice16BitStorageFeatures s16{};
     s16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
     VkPhysicalDevice8BitStorageFeatures s8{};

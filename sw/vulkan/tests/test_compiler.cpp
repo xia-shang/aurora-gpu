@@ -2195,6 +2195,85 @@ void test_storage_input_output_16() {
     std::printf("  storage_input_output_16: metadata/layout + negatives ok\n");
 }
 
+// Bounded scalar float32 atomics (VK_EXT_shader_atomic_float / float2):
+// metadata, feature flags and CAS/exchange/FADD/FMIN/FMAX lowering.
+void test_atomic_float_meta() {
+    {
+        const std::string path =
+            std::string(AURORA_SPV_DIR) + "/atomic_float.spv";
+        aurora::CompileResult cr = compile_file(path);
+        CHECK(cr.ok, ("atomic_float.spv: " + error_text(cr)).c_str());
+        if (cr.ok) {
+            CHECK(cr.bindings.size() == 3, "atomic_float binding count");
+            if (cr.bindings.size() == 3) {
+                CHECK(cr.bindings[0].kind == aurora::BindingSlot::Kind::Buffer &&
+                          cr.bindings[1].kind ==
+                              aurora::BindingSlot::Kind::Buffer &&
+                          cr.bindings[2].kind ==
+                              aurora::BindingSlot::Kind::StorageImage &&
+                          cr.bindings[2].storage_format ==
+                              aurora::BindingSlot::StorageFormat::R32Sfloat,
+                      "atomic_float binding kinds/R32_SFLOAT metadata");
+            }
+            CHECK(cr.uses_float32_buffer_atomics &&
+                      cr.uses_float32_buffer_atomic_add &&
+                      cr.uses_float32_buffer_atomic_minmax &&
+                      cr.uses_float32_shared_atomics &&
+                      cr.uses_float32_shared_atomic_add &&
+                      cr.uses_float32_shared_atomic_minmax &&
+                      cr.uses_float32_image_atomics &&
+                      cr.uses_float32_image_atomic_add &&
+                      cr.uses_float32_image_atomic_minmax,
+                  "atomic_float feature metadata records all used f32 ops");
+            CHECK(cr.listing.find("ATOM.CAS.U32") != std::string::npos &&
+                      cr.listing.find("ATOM.EXCH.U32") != std::string::npos &&
+                      cr.listing.find("FADD") != std::string::npos &&
+                      cr.listing.find("FMIN") != std::string::npos &&
+                      cr.listing.find("FMAX") != std::string::npos,
+                  "atomic_float lowers via existing ATOM CAS/EXCH + FPU");
+            CHECK(cr.listing.find("F2F") == std::string::npos,
+                  "atomic_float avoids RTL-unsupported F2F");
+        }
+    }
+    {
+        const std::string path =
+            std::string(AURORA_SPV_DIR) + "/atomic_float_buffer.spv";
+        aurora::CompileResult cr = compile_file(path);
+        CHECK(cr.ok,
+              ("atomic_float_buffer.spv: " + error_text(cr)).c_str());
+        if (cr.ok) {
+            CHECK(cr.uses_float32_buffer_atomics &&
+                      cr.uses_float32_buffer_atomic_add &&
+                      cr.uses_float32_buffer_atomic_minmax,
+                  "buffer-only float atomic metadata");
+            CHECK(!cr.uses_float32_shared_atomics &&
+                      !cr.uses_float32_shared_atomic_add &&
+                      !cr.uses_float32_shared_atomic_minmax &&
+                      !cr.uses_float32_image_atomics &&
+                      !cr.uses_float32_image_atomic_add &&
+                      !cr.uses_float32_image_atomic_minmax,
+                  "buffer-only float atomic metadata leaves other classes off");
+        }
+    }
+    // Existing RGBA8/RGBA16F float image atomics stay loud negatives (the
+    // bounded float image slice is R32_SFLOAT only).
+    {
+        const std::vector<uint8_t> bad = read_file(
+            std::string(AURORA_SPV_DIR) +
+            "/storage_image_rgba16f_float_atomic.spv");
+        if (!bad.empty()) {
+            aurora::CompileResult cr =
+                aurora::compile_spirv(bad.data(), bad.size());
+            CHECK(!cr.ok, "RGBA16F float image atomic still rejected");
+            CHECK(cr.error.find("R32_UINT") != std::string::npos &&
+                      cr.error.find("atomics") != std::string::npos &&
+                      cr.error.find("not supported") != std::string::npos,
+                  "RGBA16F float atomic diagnostic names bounded R32 slice");
+        }
+    }
+    std::printf("  atomic_float: metadata/flags/lowering + negatives ok\n");
+}
+
 int main() {
     std::printf("test_compiler: demo shaders from %s\n", AURORA_SPV_DIR);
     test_vecadd();
@@ -2207,6 +2286,7 @@ int main() {
     test_runtime_descriptor_arrays();
     test_storage_image_r32();
     test_storage_image_g5xc();
+    test_atomic_float_meta();
     test_storage_image_1d();
     test_texel_buffers();
     test_viewport_index();

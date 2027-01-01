@@ -219,6 +219,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_KHR_driver_properties",
         "VK_KHR_shader_atomic_int64",
         "VK_KHR_spirv_1_4",
+        "VK_EXT_shader_atomic_float",
+        "VK_EXT_shader_atomic_float2",
     };
     for (const char* name : required) {
         const bool found = has_extension(exts, name);
@@ -227,7 +229,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     }
     const char* absent[] = {
         "VK_EXT_subgroup_size_control",
-        "VK_EXT_shader_atomic_float",
+        "VK_EXT_transform_feedback",
         "VK_KHR_shader_subgroup_clustered",
         "VK_KHR_cooperative_matrix",
     };
@@ -529,7 +531,7 @@ bool test_device_validation(Ctx& ctx) {
                    VK_ERROR_FEATURE_NOT_PRESENT,
                "unsupported core feature refused");
         if (d) vkDestroyDevice(d, nullptr);
-        const char* bad_ext[] = {"VK_EXT_shader_atomic_float"};
+        const char* bad_ext[] = {"VK_EXT_mesh_shader"};
         dci.pEnabledFeatures = nullptr;
         dci.enabledExtensionCount = 1;
         dci.ppEnabledExtensionNames = bad_ext;
@@ -1669,8 +1671,8 @@ bool test_format_matrix(Ctx& ctx) {
            kTexelBufs | VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT);
     expect(VK_FORMAT_R32_SFLOAT,
            kColorAttach | kBlitSrc | kBlitDst | kTransfer | kSampled |
-               kStorage,
-           "R32_SFLOAT feature matrix", kTexelBufs);
+               kStorage | kStorageAtomic,
+           "R32_SFLOAT feature matrix", kTexelBufs | kTexelAtomic);
     for (VkFormat f : {VK_FORMAT_R8_UINT, VK_FORMAT_R8_SINT,
                        VK_FORMAT_R16_UINT, VK_FORMAT_R16_SINT})
         expect(f, kColorAttach | kBlitSrc | kBlitDst | kTransfer | kSampled |

@@ -114,6 +114,21 @@ semantics. Candidate families:
   2D-array/cube `base_level` (baseMipLevel > 0) view restrictions, sparse
   variants and AMD bias/LOD variants.  Candidate cases only until a pinned
   dEQP run records results;
+- `dEQP-VK.glsl.atomic_operations.{add,exchange,min,max}_float32_compute{,_shared}`
+  — bounded scalar float32 compute atomics for the advertised
+  `VK_EXT_shader_atomic_float` / `VK_EXT_shader_atomic_float2` features:
+  proposed candidate leaves are
+  `add_float32_compute`, `add_float32_compute_shared`,
+  `exchange_float32_compute`, `exchange_float32_compute_shared`,
+  `min_float32_compute`, `min_float32_compute_shared`,
+  `max_float32_compute`, `max_float32_compute_shared`
+  (the local `vk-default/glsl.txt` also lists `*_compute_reference`,
+  vertex/fragment/geometry/tessellation/mesh/task and float16/float64
+  variants; only the 8 scalar float32 compute/compute_shared leaves are
+  proposed for this bounded slice, and the `*_compute_reference` leaves stay
+  out until their exact contract is checked against a pinned dEQP build).
+  These are candidate cases only until a pinned dEQP run records results and
+  are not added to the checked-in tracked list; no CTS pass is claimed.
 - `dEQP-VK.synchronization.*` — only the timeline/synchronization2 cases that
   match the advertised feature set.
 

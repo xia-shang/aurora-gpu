@@ -343,7 +343,7 @@ add_custom_target(shader_llm_features ALL
   DEPENDS "${DEMO_SPV_DIR}/llm_features.spv")
 
 # GLSL.std.450 breadth kernels (float and integer).
-foreach(shader glsl_math glsl_math_rtl glsl_int glsl_ops glsl_vector_ops glsl_vec_index glsl_rtl_ops uniform_switch switch nonuniform_switch atomic atomic64 atomic64_breadth int64_alu int64_wide int64_mem int64_shared vec128_mem int64_ops int64_vec)
+foreach(shader glsl_math glsl_math_rtl glsl_int glsl_ops glsl_vector_ops glsl_vec_index glsl_rtl_ops uniform_switch switch nonuniform_switch atomic atomic_float_buffer atomic64 atomic64_breadth int64_alu int64_wide int64_mem int64_shared vec128_mem int64_ops int64_vec)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -1263,6 +1263,7 @@ endforeach()
 foreach(shader storage_image storage_image_bad_format storage_image_robust
         storage_image_rtl storage_image_r32 storage_image_r32_bad_format
         storage_image_r32sint storage_image_r32sint_atomic
+        atomic_float
         storage_image_rgba16f storage_image_rgba16f_float_atomic
         storage_image_rgba8_float_atomic storage_image_rgba8_uint storage_image_rgba8_sint storage_alias
         storage_image_matrix_a1 storage_image_matrix_a2
@@ -1824,6 +1825,7 @@ add_dependencies(test_compiler shader_vecadd shader_saxpy shader_shared_rotate
   shader_dynamic_offsets shader_storage_image shader_storage_image_rtl
   shader_storage_image_r32 shader_storage_image_r32_bad_format
   shader_storage_image_r32sint shader_storage_image_r32sint_atomic
+  shader_atomic_float shader_atomic_float_buffer
   shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
   shader_storage_image_rgba8_float_atomic shader_storage_image_rgba8_uint
   shader_storage_image_rgba8_sint
@@ -1909,6 +1911,7 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_storage_image_robust shader_storage_image_r32
   shader_storage_image_r32_bad_format
   shader_storage_image_r32sint shader_storage_image_r32sint_atomic
+  shader_atomic_float shader_atomic_float_buffer
   shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
   shader_storage_image_rgba8_float_atomic shader_storage_image_rgba8_uint
   shader_storage_image_rgba8_sint
@@ -2030,7 +2033,8 @@ target_compile_definitions(test_extensions PRIVATE
 add_dependencies(test_extensions shader_atomic64 shader_subgroup_rotate
   shader_subgroup_rotate_basic shader_subgroup_rotate_cluster_basic
   shader_image_gather shader_image_gather_basic shader_image_gather_cube
-  shader_image_gather_cube_array)
+  shader_image_gather_cube_array
+  shader_atomic_float shader_atomic_float_buffer)
 add_test(NAME llm_extensions COMMAND test_extensions)
 
 add_executable(test_timeline tests/test_timeline.cpp)
@@ -2997,6 +3001,7 @@ target_compile_definitions(test_storage_images PRIVATE
 add_dependencies(test_storage_images shader_storage_image_rtl
   shader_storage_image_r32 shader_storage_image_r32_bad_format
   shader_storage_image_r32sint shader_storage_image_r32sint_atomic
+  shader_atomic_float shader_atomic_float_buffer
   shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
   shader_storage_image_rgba8_float_atomic shader_storage_image_rgba8_uint
   shader_storage_image_rgba8_sint)
@@ -3525,6 +3530,7 @@ add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_storage_image shader_storage_image_rtl shader_descriptor_indexing
   shader_storage_image_r32 shader_storage_image_r32_bad_format
   shader_storage_image_r32sint shader_storage_image_r32sint_atomic
+  shader_atomic_float shader_atomic_float_buffer
   shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
   shader_storage_image_rgba8_float_atomic shader_storage_image_rgba8_uint
   shader_storage_image_rgba8_sint shader_int16_ops

@@ -243,6 +243,46 @@ bool validate_vulkan12_shader_features(VkDevice_T* d,
         *error = VK_ERROR_FEATURE_NOT_PRESENT;
         return false;
     }
+    struct FloatAtomicGate {
+        bool used;
+        bool enabled;
+        const char* feature;
+    };
+    const FloatAtomicGate float_gates[] = {
+        {cr.uses_float32_buffer_atomics, d->shader_buffer_float32_atomics,
+         "shaderBufferFloat32Atomics (VK_EXT_shader_atomic_float)"},
+        {cr.uses_float32_buffer_atomic_add,
+         d->shader_buffer_float32_atomic_add,
+         "shaderBufferFloat32AtomicAdd (VK_EXT_shader_atomic_float)"},
+        {cr.uses_float32_buffer_atomic_minmax,
+         d->shader_buffer_float32_atomic_minmax,
+         "shaderBufferFloat32AtomicMinMax (VK_EXT_shader_atomic_float2)"},
+        {cr.uses_float32_shared_atomics, d->shader_shared_float32_atomics,
+         "shaderSharedFloat32Atomics (VK_EXT_shader_atomic_float)"},
+        {cr.uses_float32_shared_atomic_add,
+         d->shader_shared_float32_atomic_add,
+         "shaderSharedFloat32AtomicAdd (VK_EXT_shader_atomic_float)"},
+        {cr.uses_float32_shared_atomic_minmax,
+         d->shader_shared_float32_atomic_minmax,
+         "shaderSharedFloat32AtomicMinMax (VK_EXT_shader_atomic_float2)"},
+        {cr.uses_float32_image_atomics, d->shader_image_float32_atomics,
+         "shaderImageFloat32Atomics (VK_EXT_shader_atomic_float)"},
+        {cr.uses_float32_image_atomic_add,
+         d->shader_image_float32_atomic_add,
+         "shaderImageFloat32AtomicAdd (VK_EXT_shader_atomic_float)"},
+        {cr.uses_float32_image_atomic_minmax,
+         d->shader_image_float32_atomic_minmax,
+         "shaderImageFloat32AtomicMinMax (VK_EXT_shader_atomic_float2)"},
+    };
+    for (const FloatAtomicGate& gate : float_gates) {
+        if (gate.used && !gate.enabled) {
+            ICD_ERROR("%s: %s stage '%s' uses scalar float32 atomics that "
+                      "require the %s feature to be enabled at device "
+                      "creation", api, stage, entry_point, gate.feature);
+            *error = VK_ERROR_FEATURE_NOT_PRESENT;
+            return false;
+        }
+    }
     return true;
 }
 

@@ -1,0 +1,62 @@
+#version 450
+// Scalar binary32 floating-point atomics (VK_EXT_shader_atomic_float and
+// VK_EXT_shader_atomic_float2): storage-buffer, Workgroup and R32_SFLOAT
+// storage-image add/exchange/min/max.  One 32-lane workgroup operates on
+// disjoint per-lane slots so every observed pre-update value is
+// deterministic; contended shared slots verify final add/min/max results.
+#extension GL_EXT_shader_atomic_float : require
+#extension GL_EXT_shader_atomic_float2 : require
+
+layout(local_size_x = 32) in;
+
+layout(std430, set = 0, binding = 0) buffer D { float f[]; } d;
+layout(std430, set = 0, binding = 1) buffer O { float o[]; } outb;
+layout(r32f, set = 0, binding = 2) uniform image2D img;
+
+shared float s_arr[32];
+shared float s_add;
+shared float s_min;
+shared float s_max;
+shared float s_exch;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+
+    // Storage-buffer atomics on per-lane slots.
+    outb.o[gid] = atomicAdd(d.f[gid], 1.5);
+    outb.o[32u + gid] = atomicExchange(d.f[32u + gid], -float(gid) - 0.25);
+    outb.o[64u + gid] = atomicMin(d.f[64u + gid], -float(gid) + 0.5);
+    outb.o[96u + gid] = atomicMax(d.f[96u + gid], float(gid) - 0.5);
+
+    // Workgroup shared atomics: disjoint array slots plus contended scalars.
+    s_arr[gid] = float(gid) * 0.5;
+    if (gid == 0u) {
+        s_add = 1.5;
+        s_min = 1000.0;
+        s_max = -1000.0;
+        s_exch = 7.25;
+    }
+    barrier();
+    outb.o[256u + gid] = atomicAdd(s_arr[gid], 2.0);
+    atomicAdd(s_add, 0.5);
+    atomicMin(s_min, -float(gid));
+    atomicMax(s_max, float(gid));
+    atomicExchange(s_exch, 3.5);
+    barrier();
+    if (gid == 0u) {
+        outb.o[288u] = s_add;
+        outb.o[289u] = s_min;
+        outb.o[290u] = s_max;
+        outb.o[291u] = s_arr[0];
+        outb.o[292u] = s_exch;
+    }
+
+    // R32_SFLOAT storage-image atomics on one texel per lane and row.
+    outb.o[128u + gid] = imageAtomicAdd(img, ivec2(gid, 0), 1.5);
+    outb.o[160u + gid] =
+        imageAtomicExchange(img, ivec2(gid, 1), -float(gid) - 0.25);
+    outb.o[192u + gid] =
+        imageAtomicMin(img, ivec2(gid, 2), -float(gid) + 0.5);
+    outb.o[224u + gid] =
+        imageAtomicMax(img, ivec2(gid, 3), float(gid) - 0.5);
+}

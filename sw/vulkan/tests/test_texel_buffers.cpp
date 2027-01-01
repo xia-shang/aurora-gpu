@@ -512,8 +512,8 @@ bool test_format_queries_and_views(Ctx& ctx) {
         VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
     const VkFormatFeatureFlags kV = VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
     VkFormatProperties p = fmt(VK_FORMAT_R32_SFLOAT);
-    EXPECT(p.bufferFeatures == (kU | kS | kV),
-           "R32_SFLOAT bufferFeatures = uniform+storage texel+vertex");
+    EXPECT(p.bufferFeatures == (kU | kS | kA | kV),
+           "R32_SFLOAT bufferFeatures = uniform+storage+atomic texel+vertex");
     p = fmt(VK_FORMAT_R32_UINT);
     EXPECT(p.bufferFeatures == (kU | kS | kA | kV),
            "R32_UINT bufferFeatures = uniform+storage+atomic texel+vertex");

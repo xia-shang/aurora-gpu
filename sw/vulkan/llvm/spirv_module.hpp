@@ -117,7 +117,13 @@ enum SpirvCapabilityId : uint32_t {
     CapDotProductInput4x8BitPacked = 6018,
     CapDotProduct = 6019,
     CapCooperativeMatrixKHR = 6022,
+    CapAtomicFloat16VectorNV = 5404,
+    CapAtomicFloat32MinMaxEXT = 5612,
+    CapAtomicFloat64MinMaxEXT = 5613,
+    CapAtomicFloat16MinMaxEXT = 5616,
     CapAtomicFloat32AddEXT = 6033,
+    CapAtomicFloat64AddEXT = 6034,
+    CapAtomicFloat16AddEXT = 6095,
 };
 
 // Incremental SPIR-V environment: capabilities/extensions/memory model are

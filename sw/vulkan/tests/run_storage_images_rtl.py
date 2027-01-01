@@ -4,8 +4,9 @@
 Runs ``test_storage_images`` on the host RefBackend and on the Verilator RTL
 SimBackend with ``AURORA_VK_STORAGE_OUT`` set.  The executable validates the
 independent CPU model for R32_UINT load/store + all eight image atomics,
-R32_SINT load/store/imageSize, and RGBA16F exact f16<->f32 load/store
-conversions, plus the format/usage/atomic negative matrices and
+R32_SINT load/store/imageSize, RGBA16F exact f16<->f32 load/store
+conversions, and R32_SFLOAT scalar float32 buffer/shared/image
+add/exchange/min/max atomics, plus the format/usage/atomic negative matrices and
 descriptor-format mismatches.  This driver requires both runs to pass,
 exercises real one-warp kernels on the RTL model, and requires the byte-exact
 concatenated image/buffer dumps (R32_UINT dst+atom+output, R32_SINT dst+output,
@@ -27,8 +28,10 @@ TIMEOUT = 3600
 # R32_SINT load/store (8x4 dst image + 320-word output) = 1408 bytes;
 # R32_SINT atomics (two 8x4 images + 608-word output) = 2688 bytes;
 # RGBA8_UINT/SINT (8x4 dst image + 320-word output each) = 1408 bytes each;
-# RGBA16F (8x4 dst image + 320-word output) = 1536 bytes.
-DUMP_BYTES = 2880 + 1408 + 2688 + 1408 + 1408 + 1536
+# RGBA16F (8x4 dst image + 320-word output) = 1536 bytes;
+# R32_SFLOAT float atomics (32x4 image 512 + 128-float data 512 + 293-float
+# output 1172) = 2196 bytes.
+DUMP_BYTES = 2880 + 1408 + 2688 + 1408 + 1408 + 1536 + 2196
 
 
 def skip(message: str) -> "None":
@@ -112,6 +115,8 @@ def main() -> int:
             "lanes exact",
             "RGBA16F storage images: load/store conversions + imageSize "
             "x 32 lanes exact",
+            "R32_SFLOAT float atomics: buffer/shared/image "
+            "add/exchange/min/max x 32 lanes exact",
             "compute pipeline for 'main' rejected",
             "storage image descriptor format mismatch",
         ):
@@ -120,15 +125,15 @@ def main() -> int:
     if "aurora-sim: kernel" not in rtl_log:
         failures.append("RTL run did not dispatch a kernel")
 
-    # One 64x1 RGBA8 baseline plus six 32x1 bounded-format kernels
+    # One 64x1 RGBA8 baseline plus seven 32x1 bounded-format kernels
     # (R32_UINT, R32_SINT load/store, R32_SINT atomics, RGBA8_UINT,
-    # RGBA8_SINT, RGBA16F).
+    # RGBA8_SINT, RGBA16F, R32_SFLOAT float atomics).
     kernels = re.findall(
         r"aurora-sim: kernel '[^']*': 1 workgroup\(s\) x (\d+) "
         r"thread\(s\), cycles=(\d+)", rtl_log)
     cycles32 = [cyc for threads, cyc in kernels if threads == "32"]
     cycles64 = [cyc for threads, cyc in kernels if threads == "64"]
-    if len(cycles32) < 6 or not cycles64:
+    if len(cycles32) < 7 or not cycles64:
         failures.append(
             "RTL run did not execute every storage-image kernel")
     else:

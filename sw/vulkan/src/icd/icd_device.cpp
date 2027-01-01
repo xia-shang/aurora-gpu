@@ -267,6 +267,15 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool shader_int16_requested = false;
     bool shader_buffer_int64_atomics_requested = false;
     bool shader_shared_int64_atomics_requested = false;
+    bool shader_buffer_float32_atomics_requested = false;
+    bool shader_buffer_float32_atomic_add_requested = false;
+    bool shader_buffer_float32_atomic_minmax_requested = false;
+    bool shader_shared_float32_atomics_requested = false;
+    bool shader_shared_float32_atomic_add_requested = false;
+    bool shader_shared_float32_atomic_minmax_requested = false;
+    bool shader_image_float32_atomics_requested = false;
+    bool shader_image_float32_atomic_add_requested = false;
+    bool shader_image_float32_atomic_minmax_requested = false;
     bool shader_subgroup_rotate_requested = false;
     bool shader_subgroup_rotate_clustered_requested = false;
     bool shader_image_gather_extended_requested = false;
@@ -1148,6 +1157,88 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     shader_shared_int64_atomics_requested = true;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceShaderAtomicFloatFeaturesEXT*>(s);
+                if (f->shaderBufferFloat64Atomics ||
+                    f->shaderBufferFloat64AtomicAdd ||
+                    f->shaderSharedFloat64Atomics ||
+                    f->shaderSharedFloat64AtomicAdd ||
+                    f->sparseImageFloat32Atomics ||
+                    f->sparseImageFloat32AtomicAdd) {
+                    ICD_ERROR("vkCreateDevice: VK_EXT_shader_atomic_float "
+                              "float64/sparse feature bits are not supported "
+                              "(only scalar float32 buffer/shared/image "
+                              "load/store/exchange/add are implemented)");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                const bool any =
+                    f->shaderBufferFloat32Atomics ||
+                    f->shaderBufferFloat32AtomicAdd ||
+                    f->shaderSharedFloat32Atomics ||
+                    f->shaderSharedFloat32AtomicAdd ||
+                    f->shaderImageFloat32Atomics ||
+                    f->shaderImageFloat32AtomicAdd;
+                if (any && enabled_ext_names.count(
+                               "VK_EXT_shader_atomic_float") == 0) {
+                    ICD_ERROR("vkCreateDevice: VK_EXT_shader_atomic_float "
+                              "features require the "
+                              "VK_EXT_shader_atomic_float extension to be "
+                              "enabled");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->shaderBufferFloat32Atomics)
+                    shader_buffer_float32_atomics_requested = true;
+                if (f->shaderBufferFloat32AtomicAdd)
+                    shader_buffer_float32_atomic_add_requested = true;
+                if (f->shaderSharedFloat32Atomics)
+                    shader_shared_float32_atomics_requested = true;
+                if (f->shaderSharedFloat32AtomicAdd)
+                    shader_shared_float32_atomic_add_requested = true;
+                if (f->shaderImageFloat32Atomics)
+                    shader_image_float32_atomics_requested = true;
+                if (f->shaderImageFloat32AtomicAdd)
+                    shader_image_float32_atomic_add_requested = true;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT*>(s);
+                if (f->shaderBufferFloat16Atomics ||
+                    f->shaderBufferFloat16AtomicAdd ||
+                    f->shaderBufferFloat16AtomicMinMax ||
+                    f->shaderSharedFloat16Atomics ||
+                    f->shaderSharedFloat16AtomicAdd ||
+                    f->shaderSharedFloat16AtomicMinMax ||
+                    f->shaderBufferFloat64AtomicMinMax ||
+                    f->shaderSharedFloat64AtomicMinMax ||
+                    f->sparseImageFloat32AtomicMinMax) {
+                    ICD_ERROR("vkCreateDevice: VK_EXT_shader_atomic_float2 "
+                              "float16/float64/sparse feature bits are not "
+                              "supported (only scalar float32 min/max on "
+                              "buffer/shared/image memory is implemented)");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                const bool any =
+                    f->shaderBufferFloat32AtomicMinMax ||
+                    f->shaderSharedFloat32AtomicMinMax ||
+                    f->shaderImageFloat32AtomicMinMax;
+                if (any && enabled_ext_names.count(
+                               "VK_EXT_shader_atomic_float2") == 0) {
+                    ICD_ERROR("vkCreateDevice: VK_EXT_shader_atomic_float2 "
+                              "features require the "
+                              "VK_EXT_shader_atomic_float2 extension to be "
+                              "enabled");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->shaderBufferFloat32AtomicMinMax)
+                    shader_buffer_float32_atomic_minmax_requested = true;
+                if (f->shaderSharedFloat32AtomicMinMax)
+                    shader_shared_float32_atomic_minmax_requested = true;
+                if (f->shaderImageFloat32AtomicMinMax)
+                    shader_image_float32_atomic_minmax_requested = true;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceScalarBlockLayoutFeatures*>(s);
                 if (!feature_gating_ok(
@@ -1856,6 +1947,24 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         shader_buffer_int64_atomics_requested;
     dev->shader_shared_int64_atomics =
         shader_shared_int64_atomics_requested;
+    dev->shader_buffer_float32_atomics =
+        shader_buffer_float32_atomics_requested;
+    dev->shader_buffer_float32_atomic_add =
+        shader_buffer_float32_atomic_add_requested;
+    dev->shader_buffer_float32_atomic_minmax =
+        shader_buffer_float32_atomic_minmax_requested;
+    dev->shader_shared_float32_atomics =
+        shader_shared_float32_atomics_requested;
+    dev->shader_shared_float32_atomic_add =
+        shader_shared_float32_atomic_add_requested;
+    dev->shader_shared_float32_atomic_minmax =
+        shader_shared_float32_atomic_minmax_requested;
+    dev->shader_image_float32_atomics =
+        shader_image_float32_atomics_requested;
+    dev->shader_image_float32_atomic_add =
+        shader_image_float32_atomic_add_requested;
+    dev->shader_image_float32_atomic_minmax =
+        shader_image_float32_atomic_minmax_requested;
     dev->shader_subgroup_rotate = shader_subgroup_rotate_requested;
     dev->shader_subgroup_rotate_clustered =
         shader_subgroup_rotate_clustered_requested;

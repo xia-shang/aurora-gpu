@@ -4308,6 +4308,10 @@ namespace spirv_detail {
             case OpAtomicFlagTestAndSet:
             case OpAtomicFlagClear:
                 return guarded_atomic(ins, true, error);
+            case OpAtomicFAddEXT:
+            case OpAtomicFMinEXT:
+            case OpAtomicFMaxEXT:
+                return guarded_atomic(ins, false, error);
             case OpPhi: {
                 if (ins.args.size() < 3 || (ins.args.size() - 2) % 2 != 0)
                     return fail(error, "malformed OpPhi");

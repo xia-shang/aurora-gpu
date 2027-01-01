@@ -895,6 +895,77 @@ namespace spirv_detail {
             os_ << decl << "\n";
         }
         os_ << "\n";
+        // Scalar float32 atomic RMW helpers: a bitwise-compare CAS loop over
+        // the existing 32-bit integer atomic intrinsic.  The helpers are
+        // internal alwaysinline and removed by globaldce when unused, so
+        // shaders without float atomics keep byte-identical code.  Opt
+        // inlines them before the AISA backend, preserving constants and
+        // structured control flow/phis in the caller.
+        bool uses_fatom_add = false, uses_fatom_min = false,
+             uses_fatom_max = false;
+        for (const Function& f : functions_) {
+            for (const Block& b : f.blocks) {
+                for (const Insn& ins : b.insns) {
+                    if (ins.op == OpAtomicFAddEXT) uses_fatom_add = true;
+                    if (ins.op == OpAtomicFMinEXT) uses_fatom_min = true;
+                    if (ins.op == OpAtomicFMaxEXT) uses_fatom_max = true;
+                }
+            }
+        }
+        auto emit_fatom_helper = [&](const char* name, const char* opname,
+                                     const char* call_expr) {
+            if (std::strcmp(name, "__aurora_fatomic_add") == 0) {
+                os_ << "define internal i32 @" << name
+                    << "(ptr %p, i32 %val, i32 %scope, i32 %sem) "
+                       "alwaysinline {\n"
+                       "entry:\n"
+                       "  br label %loop\n"
+                       "loop:\n"
+                       "  %guess = phi i32 [ 0, %entry ], "
+                       "[ %old, %loop ]\n"
+                       "  %gf = bitcast i32 %guess to float\n"
+                       "  %vf = bitcast i32 %val to float\n"
+                       "  %res = fadd float %gf, %vf\n"
+                       "  %next = bitcast float %res to i32\n"
+                       "  %old = call i32 @aurora.atomic_i32(ptr %p, i32 "
+                       "%next, i32 %guess, i32 7, i32 4, i32 %scope, i32 "
+                       "%sem)\n"
+                       "  %done = icmp eq i32 %old, %guess\n"
+                       "  br i1 %done, label %exit, label %loop\n"
+                       "exit:\n"
+                       "  ret i32 %old\n"
+                       "}\n\n";
+            } else {
+                os_ << "define internal i32 @" << name
+                    << "(ptr %p, i32 %val, i32 %scope, i32 %sem) "
+                       "alwaysinline {\n"
+                       "entry:\n"
+                       "  br label %loop\n"
+                       "loop:\n"
+                       "  %guess = phi i32 [ 0, %entry ], "
+                       "[ %old, %loop ]\n"
+                       "  %gf = bitcast i32 %guess to float\n"
+                       "  %vf = bitcast i32 %val to float\n"
+                       "  %res = call float " << call_expr
+                    << "(float %gf, float %vf)\n"
+                       "  %next = bitcast float %res to i32\n"
+                       "  %old = call i32 @aurora.atomic_i32(ptr %p, i32 "
+                       "%next, i32 %guess, i32 7, i32 4, i32 %scope, i32 "
+                       "%sem)\n"
+                       "  %done = icmp eq i32 %old, %guess\n"
+                       "  br i1 %done, label %exit, label %loop\n"
+                       "exit:\n"
+                       "  ret i32 %old\n"
+                       "}\n\n";
+            }
+            (void)opname;
+        };
+        if (uses_fatom_add)
+            emit_fatom_helper("__aurora_fatomic_add", "add", "");
+        if (uses_fatom_min)
+            emit_fatom_helper("__aurora_fatomic_min", "min", "@aurora.fmin");
+        if (uses_fatom_max)
+            emit_fatom_helper("__aurora_fatomic_max", "max", "@aurora.fmax");
         // Helper functions first (in any order; calls may be forward).
         for (const Function& f : functions_) {
             if (f.id == entry_id_) continue;
@@ -906,6 +977,7 @@ namespace spirv_detail {
             if (f.id != entry_id_) continue;
             if (!emit_function(f, true, error)) return false;
         }
+        if (!deferred_functions_.empty()) os_ << deferred_functions_;
         return true;
     }
 
@@ -1795,6 +1867,9 @@ namespace spirv_detail {
             case OpAtomicAnd:
             case OpAtomicOr:
             case OpAtomicXor:
+            case OpAtomicFAddEXT:
+            case OpAtomicFMinEXT:
+            case OpAtomicFMaxEXT:
             case OpAtomicFlagTestAndSet:
             case OpGroupNonUniformElect:
             case OpGroupNonUniformAll:
@@ -1905,6 +1980,21 @@ namespace spirv_detail {
     // the result reads as a floating constant ("1" would be an integer
     // literal).
     std::string Frontend::float_literal_bits(uint32_t bits) {
+        const uint32_t exp = (bits >> 23) & 0xFFu;
+        if (exp == 0xFFu) {
+            // LLVM textual IR accepts exact hexadecimal double literals for
+            // float constants; map binary32 inf/NaN to the equivalent
+            // binary64 bit pattern (preserving sign and payload) so NaN and
+            // infinity constants do not print as invalid "nan"/"inf" tokens.
+            const uint64_t dbits =
+                (static_cast<uint64_t>(bits >> 31) << 63) |
+                (static_cast<uint64_t>(0x7FFu) << 52) |
+                (static_cast<uint64_t>(bits & 0x7FFFFFu) << 29);
+            char hbuf[32];
+            std::snprintf(hbuf, sizeof hbuf, "0x%016llx",
+                          static_cast<unsigned long long>(dbits));
+            return std::string(hbuf);
+        }
         float f;
         std::memcpy(&f, &bits, 4);
         char buf[64];

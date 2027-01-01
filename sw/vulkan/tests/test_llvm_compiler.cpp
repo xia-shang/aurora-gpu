@@ -13142,6 +13142,244 @@ void test_image_offsets_and_projection() {
     std::printf("  image offset/projection: positive/negative matrix ok\n");
 }
 
+// Minimal SPIR-V module for scalar float32 atomic opcodes on a single
+// storage-buffer float slot.  op: 227 load, 228 store, 229 exchange,
+// 6035 FAddEXT, 5614 FMinEXT, 5615 FMaxEXT.  variant 0 = scalar f32,
+// 1 = vec2 f32 result type, 2 = f16 result type; extra_cap injects an
+// additional capability declaration for rejection tests.
+std::vector<uint8_t> atomic_float_spirv(uint16_t op, uint32_t initbits,
+                                        uint32_t argbits, bool add_cap,
+                                        bool minmax_cap, int variant = 0,
+                                        uint32_t extra_cap = 0) {
+    (void)initbits;
+    std::vector<uint32_t> w;
+    auto ins = [&](uint16_t opc, std::initializer_list<uint32_t> args) {
+        w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | opc);
+        w.insert(w.end(), args.begin(), args.end());
+    };
+    w = {0x07230203u, 0x00010000u, 0u, 64u, 0u};
+    ins(17, {1});  // Shader
+    if (add_cap) ins(17, {6033});
+    if (minmax_cap) ins(17, {5612});
+    if (variant == 2) ins(17, {9});  // Float16
+    if (extra_cap) ins(17, {extra_cap});
+    ins(14, {0, 1});
+    ins(15, {5, 16, 0x6e69616du, 0u, 14});
+    ins(16, {16, 17, 1, 1, 1});
+    ins(71, {8, 2});  // Block
+    ins(72, {8, 0, 35, 0});
+    ins(72, {8, 1, 35, 4});
+    ins(71, {14, 34, 0});
+    ins(71, {14, 33, 0});
+    ins(19, {1});
+    ins(33, {2, 1});
+    ins(21, {3, 32, 0});
+    ins(21, {4, 32, 1});
+    ins(22, {5, 32});
+    ins(30, {8, 5, 5});
+    ins(32, {9, 12, 8});
+    ins(32, {10, 12, 5});
+    ins(43, {3, 11, 0});
+    ins(43, {3, 12, 1});
+    ins(43, {4, 13, 0});
+    ins(43, {4, 14, 0});
+    ins(43, {3, 15, 1});
+    ins(43, {3, 18, 0});
+    ins(43, {5, 17, argbits});
+    uint32_t result_ty = 5;
+    if (variant == 1) {
+        ins(23, {30, 5, 2});
+        result_ty = 30;
+    } else if (variant == 2) {
+        ins(22, {30, 16});
+        result_ty = 30;
+    }
+    ins(59, {9, 14, 12});
+    ins(54, {1, 16, 0, 2});
+    ins(248, {20});
+    ins(65, {10, 21, 14, 13});
+    ins(65, {10, 22, 14, 15});
+    if (op == 227) {
+        ins(227, {result_ty, 23, 21, 15, 18});
+        ins(62, {22, 23});
+    } else if (op == 228) {
+        ins(61, {5, 23, 21});
+        ins(228, {22, 15, 18, 23});
+    } else {
+        ins(op, {result_ty, 23, 21, 15, 18, 17});
+        ins(62, {22, 23});
+    }
+    ins(253, {});
+    ins(56, {});
+    std::vector<uint8_t> bytes(w.size() * 4);
+    std::memcpy(bytes.data(), w.data(), bytes.size());
+    return bytes;
+}
+
+bool run_atomic_float_case(uint16_t op, uint32_t initbits, uint32_t argbits,
+                           uint32_t expect0, uint32_t expect1,
+                           const char* label, bool add_cap, bool minmax_cap) {
+    const std::vector<uint8_t> blob =
+        atomic_float_spirv(op, initbits, argbits, add_cap, minmax_cap);
+    aurora::LlvmCompileResult lr =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+    CHECK(lr.result.ok, (std::string(label) + ": " + lr.result.error).c_str());
+    if (!lr.result.ok) return false;
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t buf = mem.allocate(64, 16, &err);
+    uint32_t init[2] = {initbits, 0};
+    CHECK(mem.write(buf, init, sizeof init, &err), label);
+    aurora::Kernel k = make_kernel(lr.result, 1, {{{0, 0}, buf}}, {});
+    auto backend = aurora::make_ref_backend();
+    const aurora::DispatchResult r = backend->dispatch(k, mem);
+    CHECK(r.ok, (std::string(label) + ": " + r.fault.message).c_str());
+    if (!r.ok) return false;
+    uint32_t got[2] = {0, 0};
+    CHECK(mem.read(buf, got, sizeof got, &err), label);
+    CHECK(got[0] == expect0 && got[1] == expect1, label);
+    const bool plain = op == 227 || op == 228 || op == 229;
+    CHECK(lr.result.uses_float32_buffer_atomics == plain &&
+              lr.result.uses_float32_buffer_atomic_add ==
+                  (op == 6035) &&
+              lr.result.uses_float32_buffer_atomic_minmax ==
+                  (op == 5614 || op == 5615),
+          (std::string(label) + " feature metadata").c_str());
+    return got[0] == expect0 && got[1] == expect1;
+}
+
+void test_atomic_float() {
+    auto bits = [](float f) {
+        uint32_t b = 0;
+        std::memcpy(&b, &f, 4);
+        return b;
+    };
+    run_atomic_float_case(229, bits(1.5f), bits(2.25f), bits(2.25f),
+                          bits(1.5f), "OpAtomicExchange float exchange",
+                          false, false);
+    run_atomic_float_case(227, bits(1.5f), 0, bits(1.5f), bits(1.5f),
+                          "OpAtomicLoad float load", false, false);
+    run_atomic_float_case(228, bits(1.5f), 0, bits(1.5f), bits(1.5f),
+                          "OpAtomicStore float store", false, false);
+    run_atomic_float_case(6035, bits(1.5f), bits(2.25f), bits(3.75f),
+                          bits(1.5f), "OpAtomicFAddEXT float add", true,
+                          false);
+    run_atomic_float_case(5614, bits(1.5f), bits(-2.0f), bits(-2.0f),
+                          bits(1.5f), "OpAtomicFMinEXT float min", false,
+                          true);
+    run_atomic_float_case(5615, bits(1.5f), bits(-2.0f), bits(1.5f),
+                          bits(1.5f), "OpAtomicFMaxEXT float max", false,
+                          true);
+    // Signed-zero and NaN contract of min/max: IEEE minimumNumber/
+    // maximumNumber matching the AISA FPU FMIN/FMAX semantics.
+    run_atomic_float_case(5614, 0x00000000u, 0x80000000u, 0x80000000u,
+                          0x00000000u, "OpAtomicFMinEXT +0/-0", false, true);
+    run_atomic_float_case(5615, 0x80000000u, 0x00000000u, 0x00000000u,
+                          0x80000000u, "OpAtomicFMaxEXT -0/+0", false, true);
+    run_atomic_float_case(5614, 0x7fc00001u, bits(2.0f), bits(2.0f),
+                          0x7fc00001u, "OpAtomicFMinEXT NaN old", false,
+                          true);
+    run_atomic_float_case(5615, bits(2.0f), 0x7fc00001u, bits(2.0f),
+                          bits(2.0f), "OpAtomicFMaxEXT NaN value", false,
+                          true);
+    // Missing capability declarations are rejected loudly.
+    {
+        const std::vector<uint8_t> blob =
+            atomic_float_spirv(6035, bits(1.5f), bits(2.25f), false, false);
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(!lr.result.ok, "OpAtomicFAddEXT requires AtomicFloat32AddEXT");
+        CHECK(lr.result.error.find("AtomicFloat32AddEXT") !=
+                  std::string::npos,
+              "missing AtomicFloat32AddEXT diagnostic");
+    }
+    {
+        const std::vector<uint8_t> blob =
+            atomic_float_spirv(5614, bits(1.5f), bits(2.0f), false, false);
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(!lr.result.ok,
+              "OpAtomicFMinEXT requires AtomicFloat32MinMaxEXT");
+        CHECK(lr.result.error.find("AtomicFloat32MinMaxEXT") !=
+                  std::string::npos,
+              "missing AtomicFloat32MinMaxEXT diagnostic");
+    }
+    // Float16/float64/vector forms are rejected loudly.
+    {
+        const std::vector<uint8_t> blob =
+            atomic_float_spirv(6035, bits(1.5f), bits(2.25f), true, false, 1);
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(!lr.result.ok, "vector float atomic rejected loudly");
+        CHECK(lr.result.error.find("vector floating-point atomics") !=
+                  std::string::npos,
+              "vector float atomic diagnostic");
+    }
+    {
+        const std::vector<uint8_t> blob =
+            atomic_float_spirv(6035, bits(1.5f), bits(2.25f), true, false, 2);
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(!lr.result.ok, "float16 atomic rejected loudly");
+        CHECK(lr.result.error.find("float16") != std::string::npos,
+              "float16 atomic diagnostic");
+    }
+    // Unsupported float64/float16 atomic capabilities/extensions fail loudly.
+    for (uint32_t cap : {6034u, 5613u, 6095u, 5404u}) {
+        const std::vector<uint8_t> blob = atomic_float_spirv(
+            229, bits(1.5f), bits(2.0f), false, false, 0, cap);
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(!lr.result.ok,
+              ("unsupported float atomic capability " + std::to_string(cap) +
+               " rejected")
+                  .c_str());
+        CHECK(lr.result.error.find("is not supported") != std::string::npos,
+              "unsupported float capability diagnostic");
+    }
+    // Full scalar f32 shader metadata + existing AISA instruction lowering.
+    {
+        const std::vector<uint8_t> blob =
+            read_file(shader("atomic_float.spv"));
+        CHECK(!blob.empty(), "atomic_float.spv present");
+        if (!blob.empty()) {
+            aurora::LlvmCompileResult lr =
+                aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+            CHECK(lr.result.ok,
+                  ("atomic_float compile: " + lr.result.error).c_str());
+            if (lr.result.ok) {
+                CHECK(lr.result.bindings.size() == 3 &&
+                          lr.result.bindings[2].storage_format ==
+                              aurora::BindingSlot::StorageFormat::R32Sfloat,
+                      "atomic_float records R32_SFLOAT image binding");
+                CHECK(lr.result.uses_float32_buffer_atomics &&
+                          lr.result.uses_float32_buffer_atomic_add &&
+                          lr.result.uses_float32_buffer_atomic_minmax &&
+                          lr.result.uses_float32_shared_atomics &&
+                          lr.result.uses_float32_shared_atomic_add &&
+                          lr.result.uses_float32_shared_atomic_minmax &&
+                          lr.result.uses_float32_image_atomics &&
+                          lr.result.uses_float32_image_atomic_add &&
+                          lr.result.uses_float32_image_atomic_minmax,
+                      "atomic_float records all used float32 feature bits");
+                CHECK(lr.result.listing.find("ATOM.CAS.U32") !=
+                          std::string::npos &&
+                          lr.result.listing.find("ATOM.EXCH.U32") !=
+                              std::string::npos &&
+                          lr.result.listing.find("FADD") !=
+                              std::string::npos &&
+                          lr.result.listing.find("FMIN") !=
+                              std::string::npos &&
+                          lr.result.listing.find("FMAX") !=
+                              std::string::npos,
+                      "atomic_float lowers to ATOM CAS/EXCH + FPU");
+            }
+        }
+    }
+    std::printf("  atomic_float: CAS loop/load/store/exchange + IEEE min/max "
+                "+ negatives ok\n");
+}
+
 int main() {
     const std::string opt = [] {
         std::string p;
@@ -13186,6 +13424,7 @@ int main() {
     test_i1_phi();
     test_atomic_isub();
     test_atomic_load_store_extra();
+    test_atomic_float();
     test_int16_breadth();
     test_storage16_type_ext();
     test_storage16_switch_phi();

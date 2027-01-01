@@ -1076,7 +1076,7 @@ void test_format_negatives(Ctx& ctx) {
         destroy_image(ctx, &img);
     }
     const VkFormat fmts[] = {
-        VK_FORMAT_R32_SFLOAT, VK_FORMAT_R16G16B16A16_UINT,
+        VK_FORMAT_R16G16B16A16_UINT,
         VK_FORMAT_R16G16B16A16_SINT,
     };
     for (VkFormat f : fmts) {
@@ -1133,12 +1133,18 @@ void test_format_negatives(Ctx& ctx) {
                "format").c_str());
         destroy_image(ctx, &bad);
     }
-    // R32_SINT atomic feature query must now be true.
+    // R32_SINT and R32_SFLOAT atomic feature queries must be true.
     VkFormatProperties fp{};
     vkGetPhysicalDeviceFormatProperties(ctx.phys, VK_FORMAT_R32_SINT, &fp);
     EXPECT((fp.linearTilingFeatures &
             VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT) != 0,
            "R32_SINT atomic feature advertised");
+    vkGetPhysicalDeviceFormatProperties(ctx.phys, VK_FORMAT_R32_SFLOAT, &fp);
+    EXPECT((fp.linearTilingFeatures &
+            VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT) != 0 &&
+               (fp.bufferFeatures &
+                VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_ATOMIC_BIT) != 0,
+           "R32_SFLOAT image/texel atomic feature advertised");
 
     // Barrier layout transition to an unsupported layout is rejected and
     // leaves the tracked live layout GENERAL so a subsequent storage dispatch

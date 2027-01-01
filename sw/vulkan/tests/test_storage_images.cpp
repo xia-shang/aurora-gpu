@@ -16,6 +16,7 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -106,11 +107,32 @@ struct Ctx {
         enabled.shaderStorageImageExtendedFormats = VK_TRUE;
         enabled.fragmentStoresAndAtomics = VK_TRUE;
         enabled.vertexPipelineStoresAndAtomics = VK_TRUE;
+        VkPhysicalDeviceShaderAtomicFloatFeaturesEXT atomic_f32{};
+        atomic_f32.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+        atomic_f32.shaderBufferFloat32Atomics = VK_TRUE;
+        atomic_f32.shaderBufferFloat32AtomicAdd = VK_TRUE;
+        atomic_f32.shaderSharedFloat32Atomics = VK_TRUE;
+        atomic_f32.shaderSharedFloat32AtomicAdd = VK_TRUE;
+        atomic_f32.shaderImageFloat32Atomics = VK_TRUE;
+        atomic_f32.shaderImageFloat32AtomicAdd = VK_TRUE;
+        VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT atomic_f32_2{};
+        atomic_f32_2.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT;
+        atomic_f32_2.shaderBufferFloat32AtomicMinMax = VK_TRUE;
+        atomic_f32_2.shaderSharedFloat32AtomicMinMax = VK_TRUE;
+        atomic_f32_2.shaderImageFloat32AtomicMinMax = VK_TRUE;
+        atomic_f32.pNext = &atomic_f32_2;
+        const char* atomic_exts[] = {"VK_EXT_shader_atomic_float",
+                                     "VK_EXT_shader_atomic_float2"};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.pEnabledFeatures = &enabled;
+        dci.enabledExtensionCount = 2;
+        dci.ppEnabledExtensionNames = atomic_exts;
+        dci.pNext = &atomic_f32;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
         VkCommandPoolCreateInfo pci{};
@@ -2152,6 +2174,240 @@ void test_rgba16f_descriptor_mismatch() {
            "RGBA16F mismatch context leaves no live objects");
 }
 
+// Scalar binary32 floating-point atomics: storage-buffer, Workgroup and
+// R32_SFLOAT storage-image add/exchange/min/max against an independent CPU
+// model.  Every input is a finite exact binary32 value so bit-exact results
+// are deterministic on RefBackend and RTL.
+constexpr uint32_t kFatW = 32;
+constexpr uint32_t kFatH = 4;
+constexpr uint32_t kFatLanes = 32;
+constexpr size_t kFatImageBytes = kFatW * kFatH * 4;
+constexpr size_t kFatDataFloats = 128;
+constexpr size_t kFatDataBytes = kFatDataFloats * 4;
+constexpr size_t kFatOutFloats = 293;
+constexpr size_t kFatOutBytes = kFatOutFloats * 4;
+
+uint32_t f32_bits(float f) {
+    uint32_t b = 0;
+    std::memcpy(&b, &f, 4);
+    return b;
+}
+float bits_f32(uint32_t b) {
+    float f = 0.0f;
+    std::memcpy(&f, &b, 4);
+    return f;
+}
+uint32_t f32_add_bits(uint32_t a, uint32_t b) {
+    return f32_bits(bits_f32(a) + bits_f32(b));
+}
+uint32_t f32_min_bits(uint32_t a_bits, uint32_t b_bits) {
+    const float a = bits_f32(a_bits);
+    const float b = bits_f32(b_bits);
+    if (std::isnan(a)) return b_bits;
+    if (std::isnan(b)) return a_bits;
+    const bool az = (a_bits & 0x7FFFFFFFu) == 0;
+    const bool bz = (b_bits & 0x7FFFFFFFu) == 0;
+    if (az && bz)
+        return ((a_bits | b_bits) & 0x80000000u) ? 0x80000000u : 0u;
+    return (a < b) ? a_bits : b_bits;
+}
+uint32_t f32_max_bits(uint32_t a_bits, uint32_t b_bits) {
+    const float a = bits_f32(a_bits);
+    const float b = bits_f32(b_bits);
+    if (std::isnan(a)) return b_bits;
+    if (std::isnan(b)) return a_bits;
+    const bool az = (a_bits & 0x7FFFFFFFu) == 0;
+    const bool bz = (b_bits & 0x7FFFFFFFu) == 0;
+    if (az && bz)
+        return ((a_bits & b_bits) & 0x80000000u) ? 0x80000000u : 0u;
+    return (a > b) ? a_bits : b_bits;
+}
+
+bool test_r32f_float_atomics(Ctx& ctx) {
+    const std::string spv =
+        std::string(AURORA_SPV_DIR) + "/atomic_float.spv";
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(ctx.phys, VK_FORMAT_R32_SFLOAT, &fp);
+    EXPECT((fp.linearTilingFeatures &
+            VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT) != 0,
+           "R32_SFLOAT storage-image atomic feature advertised");
+    EXPECT((fp.bufferFeatures &
+            VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_ATOMIC_BIT) != 0,
+           "R32_SFLOAT storage-texel atomic feature advertised");
+
+    Image img{};
+    Buffer data{}, out{}, upload{}, readback{};
+    bool setup = true;
+    setup = setup &&
+            create_image(ctx, kFatW, kFatH, VK_FORMAT_R32_SFLOAT, usage, 1,
+                         &img) == VK_SUCCESS;
+    setup = setup &&
+            make_buffer(ctx, kFatImageBytes,
+                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &upload);
+    setup = setup &&
+            make_buffer(ctx, kFatImageBytes,
+                        VK_BUFFER_USAGE_TRANSFER_DST_BIT, &readback);
+    setup = setup &&
+            make_buffer(ctx, kFatDataBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                        &data);
+    setup = setup &&
+            make_buffer(ctx, kFatOutBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                        &out);
+    EXPECT(setup, "R32_SFLOAT float atomic resources created");
+    if (!setup) return false;
+
+    std::vector<uint32_t> init_img(kFatW * kFatH, 0);
+    std::vector<uint32_t> init_data(kFatDataFloats, 0);
+    for (uint32_t x = 0; x < kFatLanes; ++x) {
+        init_img[x + 0 * kFatW] = f32_bits(1.0f + float(x) * 0.25f);
+        init_img[x + 1 * kFatW] = f32_bits(3.0f - float(x) * 0.125f);
+        init_img[x + 2 * kFatW] = f32_bits(8.0f - float(x) * 0.5f);
+        init_img[x + 3 * kFatW] = f32_bits(-3.0f + float(x) * 0.25f);
+        init_data[x] = f32_bits(1.0f + float(x) * 0.25f);
+        init_data[32 + x] = f32_bits(3.0f - float(x) * 0.125f);
+        init_data[64 + x] = f32_bits(8.0f - float(x) * 0.5f);
+        init_data[96 + x] = f32_bits(-3.0f + float(x) * 0.25f);
+    }
+    std::memcpy(upload.mapped, init_img.data(), kFatImageBytes);
+    std::memcpy(data.mapped, init_data.data(), kFatDataBytes);
+    std::memset(out.mapped, 0, kFatOutBytes);
+    std::memset(readback.mapped, 0, kFatImageBytes);
+
+    bool upload_ok = vkResetCommandBuffer(ctx.cb, 0) == VK_SUCCESS;
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    upload_ok = upload_ok && vkBeginCommandBuffer(ctx.cb, &bi) == VK_SUCCESS;
+    if (upload_ok) {
+        barrier(ctx.cb, img.image, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkBufferImageCopy r{};
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.imageExtent = {kFatW, kFatH, 1};
+        vkCmdCopyBufferToImage(ctx.cb, upload.buffer, img.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+        barrier(ctx.cb, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        upload_ok = upload_ok && vkEndCommandBuffer(ctx.cb) == VK_SUCCESS;
+    }
+    EXPECT(upload_ok && submit(ctx), "R32_SFLOAT atomic upload submitted");
+    Pipeline pipe{};
+    const bool pipe_ok = create_pipeline_with_types(
+        ctx, &pipe,
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+        spv);
+    EXPECT(pipe_ok, "R32_SFLOAT float atomic pipeline created");
+    bool dispatch_ok = pipe_ok;
+    if (pipe_ok) {
+        write_storage_buffer(ctx, pipe, 0, data.buffer, kFatDataBytes);
+        write_storage_buffer(ctx, pipe, 1, out.buffer, kFatOutBytes);
+        write_storage(ctx, pipe, 2, img.view);
+        dispatch_ok = dispatch_only(ctx, pipe);
+    }
+    EXPECT(dispatch_ok, "R32_SFLOAT float atomic dispatch succeeded");
+
+    bool rb_ok = vkResetCommandBuffer(ctx.cb, 0) == VK_SUCCESS;
+    if (rb_ok) rb_ok = vkBeginCommandBuffer(ctx.cb, &bi) == VK_SUCCESS;
+    if (rb_ok) {
+        barrier(ctx.cb, img.image, VK_IMAGE_LAYOUT_GENERAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        VkBufferImageCopy r{};
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.imageExtent = {kFatW, kFatH, 1};
+        vkCmdCopyImageToBuffer(ctx.cb, img.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               readback.buffer, 1, &r);
+        rb_ok = rb_ok && vkEndCommandBuffer(ctx.cb) == VK_SUCCESS;
+    }
+    EXPECT(rb_ok && submit(ctx), "R32_SFLOAT atomic readback submitted");
+
+    if (dispatch_ok && rb_ok && pipe_ok) {
+        const uint32_t* got_data =
+            static_cast<const uint32_t*>(data.mapped);
+        const uint32_t* got_out = static_cast<const uint32_t*>(out.mapped);
+        const uint32_t* got_img =
+            static_cast<const uint32_t*>(readback.mapped);
+        std::vector<uint32_t> exp_data = init_data;
+        std::vector<uint32_t> exp_img = init_img;
+        std::vector<uint32_t> exp_out(kFatOutFloats, 0);
+        for (uint32_t x = 0; x < kFatLanes; ++x) {
+            const float fx = float(x);
+            // Storage buffer.
+            exp_out[x] = exp_data[x];
+            exp_data[x] = f32_add_bits(exp_data[x], f32_bits(1.5f));
+            exp_out[32 + x] = exp_data[32 + x];
+            exp_data[32 + x] = f32_bits(-fx - 0.25f);
+            exp_out[64 + x] = exp_data[64 + x];
+            exp_data[64 + x] =
+                f32_min_bits(exp_data[64 + x], f32_bits(-fx + 0.5f));
+            exp_out[96 + x] = exp_data[96 + x];
+            exp_data[96 + x] =
+                f32_max_bits(exp_data[96 + x], f32_bits(fx - 0.5f));
+            // Storage image.
+            const size_t add_i = x + 0 * kFatW;
+            const size_t ex_i = x + 1 * kFatW;
+            const size_t min_i = x + 2 * kFatW;
+            const size_t max_i = x + 3 * kFatW;
+            exp_out[128 + x] = exp_img[add_i];
+            exp_img[add_i] = f32_add_bits(exp_img[add_i], f32_bits(1.5f));
+            exp_out[160 + x] = exp_img[ex_i];
+            exp_img[ex_i] = f32_bits(-fx - 0.25f);
+            exp_out[192 + x] = exp_img[min_i];
+            exp_img[min_i] =
+                f32_min_bits(exp_img[min_i], f32_bits(-fx + 0.5f));
+            exp_out[224 + x] = exp_img[max_i];
+            exp_img[max_i] =
+                f32_max_bits(exp_img[max_i], f32_bits(fx - 0.5f));
+            // Shared array slot (initial x*0.5, add 2.0).
+            exp_out[256 + x] = f32_bits(fx * 0.5f);
+        }
+        exp_out[288] = f32_bits(1.5f + 32.0f * 0.5f);
+        exp_out[289] = f32_bits(-31.0f);
+        exp_out[290] = f32_bits(31.0f);
+        exp_out[291] = f32_bits(2.0f);
+        exp_out[292] = f32_bits(3.5f);
+        int bad = 0;
+        for (size_t i = 0; i < kFatDataFloats; ++i)
+            if (got_data[i] != exp_data[i]) ++bad;
+        for (size_t i = 0; i < kFatW * kFatH; ++i)
+            if (got_img[i] != exp_img[i]) ++bad;
+        for (size_t i = 0; i < kFatOutFloats; ++i)
+            if (got_out[i] != exp_out[i]) ++bad;
+        EXPECT(bad == 0, ("R32_SFLOAT float atomic model mismatches: " +
+                          std::to_string(bad)).c_str());
+        if (bad == 0)
+            std::printf("  R32_SFLOAT float atomics: buffer/shared/image "
+                        "add/exchange/min/max x %u lanes exact\n",
+                        kFatLanes);
+        if (const char* dump = std::getenv("AURORA_VK_STORAGE_OUT")) {
+            if (dump[0]) {
+                std::ofstream f(dump, std::ios::binary | std::ios::app);
+                f.write(reinterpret_cast<const char*>(readback.mapped),
+                        kFatImageBytes);
+                f.write(reinterpret_cast<const char*>(data.mapped),
+                        kFatDataBytes);
+                f.write(reinterpret_cast<const char*>(out.mapped),
+                        kFatOutBytes);
+                EXPECT(f.good(), "R32_SFLOAT float atomic dump appended");
+            }
+        }
+    }
+    destroy_pipeline(ctx, &pipe);
+    destroy_image(ctx, &img);
+    destroy_buffer(ctx, &upload);
+    destroy_buffer(ctx, &readback);
+    destroy_buffer(ctx, &data);
+    destroy_buffer(ctx, &out);
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -2279,6 +2535,7 @@ int main() {
     ok = test_rgba8_int_storage_images(ctx, false) && ok;
     ok = test_rgba8_int_storage_images(ctx, true) && ok;
     ok = test_rgba16f_storage_images(ctx) && ok;
+    ok = test_r32f_float_atomics(ctx) && ok;
 
     // ---- negative: STORAGE_IMAGE descriptor over a non-STORAGE image ----
     {

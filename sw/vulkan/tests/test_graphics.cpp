@@ -9811,10 +9811,12 @@ bool test_state_breadth(GfxContext& ctx) {
         EXPECT(found_multi, "VK_EXT_multi_draw advertised");
         EXPECT(has("VK_KHR_shader_subgroup_extended_types") &&
                    has("VK_KHR_variable_pointers") &&
-                   !has("VK_EXT_shader_atomic_float") &&
+                   has("VK_EXT_shader_atomic_float") &&
+                   has("VK_EXT_shader_atomic_float2") &&
                    !has("VK_EXT_subgroup_size_control"),
-               "bounded subgroup extended types and variable pointers "
-               "advertised; unsupported shader extensions stay unadvertised");
+               "bounded subgroup extended types, variable pointers and "
+               "scalar float32 atomics advertised; unsupported shader "
+               "extensions stay unadvertised");
         VkPhysicalDeviceMultiDrawFeaturesEXT mf{};
         mf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT;
         VkPhysicalDeviceMultiDrawPropertiesEXT mp{};
@@ -9886,7 +9888,6 @@ bool test_state_breadth(GfxContext& ctx) {
         const char* bad_exts[] = {
             "VK_EXT_mesh_shader",
             "VK_EXT_subgroup_size_control",
-            "VK_EXT_shader_atomic_float",
             "VK_EXT_transform_feedback",
         };
         for (const char* ext : bad_exts) {

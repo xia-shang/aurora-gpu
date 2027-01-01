@@ -61,12 +61,14 @@ std::vector<uint32_t> read_spv(const char* name) {
     return words;
 }
 
-// Creates a two-storage-buffer compute pipeline from a shader module.
-VkResult create_atomic_compute_pipeline(VkDevice dev,
-                                        const std::vector<uint32_t>& spv,
-                                        VkPipeline* out) {
+// Creates a compute pipeline whose descriptor set layout mirrors the
+// supplied binding types.
+VkResult create_typed_compute_pipeline(VkDevice dev,
+                                       const std::vector<uint32_t>& spv,
+                                       const std::vector<VkDescriptorType>& types,
+                                       VkPipeline* out) {
     *out = VK_NULL_HANDLE;
-    if (spv.empty()) return VK_ERROR_INITIALIZATION_FAILED;
+    if (spv.empty() || types.empty()) return VK_ERROR_INITIALIZATION_FAILED;
     VkShaderModuleCreateInfo smi{};
     smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     smi.codeSize = spv.size() * sizeof(uint32_t);
@@ -74,17 +76,17 @@ VkResult create_atomic_compute_pipeline(VkDevice dev,
     VkShaderModule mod = VK_NULL_HANDLE;
     VkResult r = vkCreateShaderModule(dev, &smi, nullptr, &mod);
     if (r != VK_SUCCESS) return r;
-    VkDescriptorSetLayoutBinding bindings[2]{};
-    for (uint32_t i = 0; i < 2; ++i) {
+    std::vector<VkDescriptorSetLayoutBinding> bindings(types.size());
+    for (uint32_t i = 0; i < types.size(); ++i) {
         bindings[i].binding = i;
-        bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[i].descriptorType = types[i];
         bindings[i].descriptorCount = 1;
         bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
     VkDescriptorSetLayoutCreateInfo dli{};
     dli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dli.bindingCount = 2;
-    dli.pBindings = bindings;
+    dli.bindingCount = static_cast<uint32_t>(bindings.size());
+    dli.pBindings = bindings.data();
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     r = vkCreateDescriptorSetLayout(dev, &dli, nullptr, &dsl);
     if (r != VK_SUCCESS) {
@@ -114,6 +116,17 @@ VkResult create_atomic_compute_pipeline(VkDevice dev,
     vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
     vkDestroyShaderModule(dev, mod, nullptr);
     return r;
+}
+
+// Creates a two-storage-buffer compute pipeline from a shader module.
+VkResult create_atomic_compute_pipeline(VkDevice dev,
+                                        const std::vector<uint32_t>& spv,
+                                        VkPipeline* out) {
+    return create_typed_compute_pipeline(
+        dev, spv,
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+        out);
 }
 
 // Creates a compute pipeline for the bounded gather shaders: one combined
@@ -210,6 +223,8 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_spirv_1_4",
     "VK_EXT_pipeline_protected_access",
     "VK_EXT_primitive_topology_list_restart",
+    "VK_EXT_shader_atomic_float",
+    "VK_EXT_shader_atomic_float2",
 };
 
 }  // namespace
@@ -288,6 +303,11 @@ int main(int argc, char** argv) {
                "variable subgroup size control is not advertised");
         EXPECT(has_extension(exts, "VK_EXT_primitive_topology_list_restart"),
                "list-topology primitive restart is advertised");
+        EXPECT(has_extension(exts, "VK_EXT_shader_atomic_float") &&
+                   has_extension(exts, "VK_EXT_shader_atomic_float2"),
+               "bounded scalar float32 atomic extensions are advertised");
+        EXPECT(!has_extension(exts, "VK_EXT_transform_feedback"),
+               "unsupported transform-feedback extension stays unadvertised");
         std::printf("  device extensions: %u advertised\n", n);
     }
 
@@ -500,6 +520,48 @@ int main(int argc, char** argv) {
                    a64.shaderBufferInt64Atomics == VK_TRUE &&
                    a64.shaderSharedInt64Atomics == VK_TRUE,
                "Vulkan 1.2/KHR 64-bit atomic features advertised");
+    }
+    // VK_EXT_shader_atomic_float / VK_EXT_shader_atomic_float2 feature query:
+    // only the scalar float32 bits are advertised; float16/float64/sparse
+    // bits stay false.
+    {
+        VkPhysicalDeviceShaderAtomicFloatFeaturesEXT fa{};
+        fa.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+        VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT fa2{};
+        fa2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &fa;
+        fa.pNext = &fa2;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(fa.shaderBufferFloat32Atomics == VK_TRUE &&
+                   fa.shaderBufferFloat32AtomicAdd == VK_TRUE &&
+                   fa.shaderSharedFloat32Atomics == VK_TRUE &&
+                   fa.shaderSharedFloat32AtomicAdd == VK_TRUE &&
+                   fa.shaderImageFloat32Atomics == VK_TRUE &&
+                   fa.shaderImageFloat32AtomicAdd == VK_TRUE,
+               "float32 buffer/shared/image load/store/exchange/add features advertised");
+        EXPECT(fa.shaderBufferFloat64Atomics == VK_FALSE &&
+                   fa.shaderBufferFloat64AtomicAdd == VK_FALSE &&
+                   fa.shaderSharedFloat64Atomics == VK_FALSE &&
+                   fa.shaderSharedFloat64AtomicAdd == VK_FALSE &&
+                   fa.sparseImageFloat32Atomics == VK_FALSE &&
+                   fa.sparseImageFloat32AtomicAdd == VK_FALSE,
+               "float64/sparse float atomic feature bits stay false");
+        EXPECT(fa2.shaderBufferFloat32AtomicMinMax == VK_TRUE &&
+                   fa2.shaderSharedFloat32AtomicMinMax == VK_TRUE &&
+                   fa2.shaderImageFloat32AtomicMinMax == VK_TRUE,
+               "float32 buffer/shared/image min/max features advertised");
+        EXPECT(fa2.shaderBufferFloat16Atomics == VK_FALSE &&
+                   fa2.shaderBufferFloat16AtomicAdd == VK_FALSE &&
+                   fa2.shaderBufferFloat16AtomicMinMax == VK_FALSE &&
+                   fa2.shaderSharedFloat16Atomics == VK_FALSE &&
+                   fa2.shaderSharedFloat16AtomicAdd == VK_FALSE &&
+                   fa2.shaderSharedFloat16AtomicMinMax == VK_FALSE &&
+                   fa2.shaderBufferFloat64AtomicMinMax == VK_FALSE &&
+                   fa2.shaderSharedFloat64AtomicMinMax == VK_FALSE &&
+                   fa2.sparseImageFloat32AtomicMinMax == VK_FALSE,
+               "float16/float64/sparse float2 feature bits stay false");
     }
     // Aggregate feature structs must be filled without truncating the chain.
     {
@@ -754,6 +816,19 @@ int main(int argc, char** argv) {
     plr.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT;
     plr.primitiveTopologyListRestart = VK_TRUE;
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT fa{};
+    fa.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+    fa.shaderBufferFloat32Atomics = VK_TRUE;
+    fa.shaderBufferFloat32AtomicAdd = VK_TRUE;
+    fa.shaderSharedFloat32Atomics = VK_TRUE;
+    fa.shaderSharedFloat32AtomicAdd = VK_TRUE;
+    fa.shaderImageFloat32Atomics = VK_TRUE;
+    fa.shaderImageFloat32AtomicAdd = VK_TRUE;
+    VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT fa2{};
+    fa2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT;
+    fa2.shaderBufferFloat32AtomicMinMax = VK_TRUE;
+    fa2.shaderSharedFloat32AtomicMinMax = VK_TRUE;
+    fa2.shaderImageFloat32AtomicMinMax = VK_TRUE;
     base.features.vertexPipelineStoresAndAtomics = VK_TRUE;
     base.pNext = &f16i8;
     f16i8.pNext = &s16;
@@ -772,7 +847,9 @@ int main(int argc, char** argv) {
     term.pNext = &zinit;
     zinit.pNext = &a64;
     a64.pNext = &rotate;
-    rotate.pNext = &plr;
+    rotate.pNext = &fa;
+    fa.pNext = &fa2;
+    fa2.pNext = &plr;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
@@ -816,6 +893,135 @@ int main(int argc, char** argv) {
                    "64-bit atomic pipeline rejected without enabled feature");
             vkDestroyDevice(no_atomic, nullptr);
         }
+    }
+
+    // VK_EXT_shader_atomic_float / float2 feature gating: the enabled
+    // device accepts both scalar float32 kernels; devices missing the
+    // extension, all features, or individual min/max/add features reject the
+    // matching pipeline loudly.
+    {
+        const std::vector<uint32_t> fb = read_spv("atomic_float_buffer.spv");
+        const std::vector<uint32_t> full = read_spv("atomic_float.spv");
+        EXPECT(!fb.empty() && !full.empty(),
+               "atomic_float SPIR-V modules available for gating tests");
+        VkPipeline p_ok = VK_NULL_HANDLE;
+        VkResult rr = create_atomic_compute_pipeline(dev, fb, &p_ok);
+        EXPECT(rr == VK_SUCCESS && p_ok != VK_NULL_HANDLE,
+               "float32 buffer atomic pipeline accepted with features");
+        if (p_ok) vkDestroyPipeline(dev, p_ok, nullptr);
+        p_ok = VK_NULL_HANDLE;
+        rr = create_typed_compute_pipeline(
+            dev, full,
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+             VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+             VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+            &p_ok);
+        EXPECT(rr == VK_SUCCESS && p_ok != VK_NULL_HANDLE,
+               "float32 buffer/shared/image atomic pipeline accepted");
+        if (p_ok) vkDestroyPipeline(dev, p_ok, nullptr);
+
+        // No atomic-float extensions/features enabled -> loud rejection.
+        VkDevice no_fa = VK_NULL_HANDLE;
+        VkDeviceCreateInfo dneg = dci;
+        dneg.pNext = nullptr;
+        dneg.enabledExtensionCount = 0;
+        dneg.ppEnabledExtensionNames = nullptr;
+        EXPECT(vkCreateDevice(phys, &dneg, nullptr, &no_fa) == VK_SUCCESS,
+               "device without float atomic features created");
+        if (no_fa) {
+            VkPipeline bad = VK_NULL_HANDLE;
+            const VkResult br =
+                create_atomic_compute_pipeline(no_fa, fb, &bad);
+            EXPECT(br == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   "float32 buffer atomic pipeline rejected without features");
+            vkDestroyDevice(no_fa, nullptr);
+        }
+
+        // Only buffer add/minmax/atomics enabled: the full shader also uses
+        // shared and image atomics and must reject on the missing features.
+        VkDevice partial = VK_NULL_HANDLE;
+        VkDeviceCreateInfo dpart = dci;
+        VkPhysicalDeviceShaderAtomicFloatFeaturesEXT pfa{};
+        pfa.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+        pfa.shaderBufferFloat32Atomics = VK_TRUE;
+        pfa.shaderBufferFloat32AtomicAdd = VK_TRUE;
+        VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT pfa2{};
+        pfa2.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT;
+        pfa2.shaderBufferFloat32AtomicMinMax = VK_TRUE;
+        pfa.pNext = &pfa2;
+        dpart.pNext = &pfa;
+        const char* part_ext[] = {"VK_EXT_shader_atomic_float",
+                                  "VK_EXT_shader_atomic_float2"};
+        dpart.enabledExtensionCount = 2;
+        dpart.ppEnabledExtensionNames = part_ext;
+        EXPECT(vkCreateDevice(phys, &dpart, nullptr, &partial) == VK_SUCCESS,
+               "partially-enabled float atomic device created");
+        if (partial) {
+            VkPipeline okbuf = VK_NULL_HANDLE;
+            const VkResult obr =
+                create_atomic_compute_pipeline(partial, fb, &okbuf);
+            EXPECT(obr == VK_SUCCESS && okbuf != VK_NULL_HANDLE,
+                   "buffer-only float atomic pipeline accepted when enabled");
+            if (okbuf) vkDestroyPipeline(partial, okbuf, nullptr);
+            VkPipeline bad = VK_NULL_HANDLE;
+            const VkResult br = create_typed_compute_pipeline(
+                partial, full,
+                {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+                &bad);
+            EXPECT(br == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   "shared/image float atomic shader rejected without "
+                   "shared/image features");
+            vkDestroyDevice(partial, nullptr);
+        }
+
+        // Feature bits requested without enabling the extension are refused.
+        VkDevice bad_ext = VK_NULL_HANDLE;
+        VkDeviceCreateInfo dnoext = dci;
+        VkPhysicalDeviceShaderAtomicFloatFeaturesEXT efa{};
+        efa.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+        efa.shaderBufferFloat32Atomics = VK_TRUE;
+        dnoext.pNext = &efa;
+        dnoext.enabledExtensionCount = 0;
+        dnoext.ppEnabledExtensionNames = nullptr;
+        EXPECT(vkCreateDevice(phys, &dnoext, nullptr, &bad_ext) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "float32 atomic feature without extension refused");
+        if (bad_ext) vkDestroyDevice(bad_ext, nullptr);
+
+        // float2 alone fails the extension dependency on atomic_float.
+        const char* only_f2[] = {"VK_EXT_shader_atomic_float2"};
+        VkDevice d_f2 = VK_NULL_HANDLE;
+        VkDeviceCreateInfo df2 = dci;
+        df2.pNext = nullptr;
+        df2.enabledExtensionCount = 1;
+        df2.ppEnabledExtensionNames = only_f2;
+        EXPECT(vkCreateDevice(phys, &df2, nullptr, &d_f2) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "VK_EXT_shader_atomic_float2 alone refused without float");
+        if (d_f2) vkDestroyDevice(d_f2, nullptr);
+
+        // Unsupported float64/sparse feature bits fail loudly.
+        VkDevice d_f64 = VK_NULL_HANDLE;
+        VkDeviceCreateInfo df64 = dci;
+        VkPhysicalDeviceShaderAtomicFloatFeaturesEXT nfa{};
+        nfa.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+        nfa.shaderBufferFloat64AtomicAdd = VK_TRUE;
+        df64.pNext = &nfa;
+        df64.enabledExtensionCount = 1;
+        const char* float_ext[] = {"VK_EXT_shader_atomic_float"};
+        df64.ppEnabledExtensionNames = float_ext;
+        EXPECT(vkCreateDevice(phys, &df64, nullptr, &d_f64) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "unsupported float64 atomic feature bit refused");
+        if (d_f64) vkDestroyDevice(d_f64, nullptr);
     }
 
     // VK_KHR_shader_subgroup_rotate feature gating: the enabled device

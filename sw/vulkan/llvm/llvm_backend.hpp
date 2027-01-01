@@ -44,6 +44,15 @@ struct FrontendResult {
     bool uses_float16_capability = false;
     bool uses_int64_buffer_atomics = false;
     bool uses_int64_shared_atomics = false;
+    bool uses_float32_buffer_atomics = false;
+    bool uses_float32_buffer_atomic_add = false;
+    bool uses_float32_buffer_atomic_minmax = false;
+    bool uses_float32_shared_atomics = false;
+    bool uses_float32_shared_atomic_add = false;
+    bool uses_float32_shared_atomic_minmax = false;
+    bool uses_float32_image_atomics = false;
+    bool uses_float32_image_atomic_add = false;
+    bool uses_float32_image_atomic_minmax = false;
     bool uses_vulkan_memory_model = false;
 
     // Shader declares DrawParameters capability or the
