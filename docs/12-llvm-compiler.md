@@ -609,6 +609,19 @@ backends. Vertex/fragment use, divergent `OpSwitch`, unsupported divergent
 loop/continue shapes, unstructured/irreducible CFG and >8 nested regions are
 rejected loudly.
 
+`VK_KHR_shader_expect_assume` (spec 1, properties2/1.1 dependency) is
+advertised with `shaderExpectAssume`; the front end accepts
+`SPV_KHR_expect_assume`, capability `ExpectAssumeKHR` (5629), and the hint
+instructions `OpAssumeTrueKHR` (5630) and `OpExpectKHR` (5631) with
+extension/capability, result/operand type, arity and placement validation.
+`OpExpectKHR` lowers to an identity copy of its `Value` operand and
+`OpAssumeTrueKHR` is ignored as a non-observable hint, leaving AISA words
+byte-identical to the same shader without the hints. The compiler records
+`CompileResult::uses_shader_expect_assume` and
+`CompileResult::uses_shader_expect_assume_extension`; pipeline creation gates
+the extension declaration on the enabled extension and the capability on the
+enabled feature. The hints are not consumed by LLVM optimization.
+
 Clustered/partitioned subgroup operations (`OpCapability
 GroupNonUniformClustered`, `ClusteredReduce`, partitioned forms), non-Subgroup
 scopes, subgroup use in vertex/fragment shaders, and 64-bit subgroup

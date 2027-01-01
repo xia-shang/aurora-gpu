@@ -1165,6 +1165,26 @@ cache-hit claim; without the flag it rejects loudly. Existing shader-module
 and pipeline paths are unchanged on both RefBackend and RTL SimBackend; no
 RTL/ISA/MMIO/ABI change is added.
 
+**Subpass merge feedback.** `VK_EXT_subpass_merge_feedback` (spec version 2;
+dependency metadata `(VK_KHR_get_physical_device_properties2) OR
+(VK_VERSION_1_1)`) is advertised (`docs/06` §135) with
+`subpassMergeFeedback = TRUE` and direct/nested feature gating. The
+spec-defined pNext chains are accepted only on render-pass-2 structures:
+`VkRenderPassCreationControlEXT` on `VkRenderPassCreateInfo2` or
+`VkSubpassDescription2`, `VkRenderPassCreationFeedbackCreateInfoEXT` on
+`VkRenderPassCreateInfo2`, and `VkRenderPassSubpassFeedbackCreateInfoEXT` on
+`VkSubpassDescription2` (legacy `vkCreateRenderPass` rejects them), with
+extension/feature gating, boolean validation, duplicate/unknown/cyclic-chain
+and null-output rejection. Because this synchronous implementation executes
+subpasses separately and never merges them, render-pass feedback reports the
+actual `postMergeSubpassCount` and subpass feedback reports
+`DISALLOWED_EXT` when render-pass/subpass control disallows merging,
+`NOT_MERGED_SINGLE_SUBPASS_EXT` for a single-subpass pass,
+`NOT_MERGED_UNSPECIFIED_EXT` otherwise, and the original `postMergeIndex`;
+`MERGED_EXT` is never claimed. Existing multi-subpass execution, preserve
+lists and RefBackend/RTL byte-exact behavior are unchanged; no RTL/ISA/MMIO/
+ABI change is added.
+
 **Image robustness extension.** `VK_EXT_image_robustness` (spec version 1;
 dependency metadata `(VK_KHR_get_physical_device_properties2) OR
 (VK_VERSION_1_1)`) is advertised on the default Vulkan 1.3 and forced 1.1
@@ -2007,6 +2027,22 @@ compute dispatch with the mode produces the full-wave subgroup result). No
 ISA, RTL, MMIO or ABI change is added; vertex/fragment use and unsupported
 divergent control-flow shapes reject loudly.
 
+**Shader expect/assume.** `VK_KHR_shader_expect_assume` (spec version 1;
+dependency metadata `(VK_KHR_get_physical_device_properties2) OR
+(VK_VERSION_1_1)`) is advertised (`docs/06` §136) with
+`shaderExpectAssume = TRUE` and direct/nested feature gating. The SPIR-V front
+end accepts `OpExtension "SPV_KHR_expect_assume"`, capability
+`ExpectAssumeKHR` (5629), `OpAssumeTrueKHR` (5630) and `OpExpectKHR` (5631),
+validating extension/capability dependencies, scalar/vector integer or
+Boolean result types, operand types/arity and function placement. `OpExpectKHR`
+is lowered to an identity copy of its `Value` operand and `OpAssumeTrueKHR` is
+treated as a non-observable hint, so AISA matches the same shader without the
+hints byte-for-byte; no `llvm.expect`/`llvm.assume` optimization is claimed.
+The compiler records capability (`uses_shader_expect_assume`) and extension
+declaration (`uses_shader_expect_assume_extension`) metadata, and pipeline
+creation gates on the enabled extension/feature. Both backends execute the
+resulting kernels unchanged; no ISA/RTL/MMIO/ABI change is added.
+
 **8-bit stage interface gating.** Vulkan `VUID-RuntimeSpirv-None-10980`
 unconditionally forbids 8-bit integer (and floating-point) elements in SPIR-V
 `Input`/`Output` storage classes; declaring the `Int8` capability or enabling
@@ -2107,7 +2143,7 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
 `VK_EXT_mesh_shader`,
