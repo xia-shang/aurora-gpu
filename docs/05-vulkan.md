@@ -1458,27 +1458,37 @@ matrix.  Exact results are in [`06-verification.md`](06-verification.md).
 ### 5.9 Bounded dynamic state, multi-draw and query breadth (G5 S6.5)
 
 **Dynamic state.** `VkPipelineDynamicStateCreateInfo` accepts the bounded
-core plus `VK_EXT_extended_dynamic_state`/`2`/`3` and
-`VK_EXT_color_write_enable` subset at pipeline creation: `VIEWPORT`, `SCISSOR`, `LINE_WIDTH`,
+core plus `VK_EXT_extended_dynamic_state`/`2`/`3`,
+`VK_EXT_color_write_enable`, `VK_EXT_vertex_input_dynamic_state` and
+`VK_EXT_vertex_attribute_divisor` subset at pipeline creation: `VIEWPORT`, `SCISSOR`, `LINE_WIDTH`,
 `VIEWPORT_WITH_COUNT`, `SCISSOR_WITH_COUNT`, `CULL_MODE`, `FRONT_FACE`,
 `DEPTH_TEST_ENABLE`, `DEPTH_WRITE_ENABLE`, `DEPTH_COMPARE_OP`,
 `DEPTH_BOUNDS_TEST_ENABLE`, `DEPTH_BOUNDS`, `DEPTH_BIAS_ENABLE`,
 `DEPTH_BIAS`, `STENCIL_TEST_ENABLE`, `STENCIL_OP`,
 `STENCIL_COMPARE_MASK`, `STENCIL_WRITE_MASK`, `STENCIL_REFERENCE`,
 `PRIMITIVE_TOPOLOGY`, `PRIMITIVE_RESTART_ENABLE`,
-`VERTEX_INPUT_BINDING_STRIDE`, `DEPTH_CLAMP_ENABLE`, `POLYGON_MODE`,
-`RASTERIZER_DISCARD_ENABLE`, `LOGIC_OP`, `PATCH_CONTROL_POINTS`,
+`VERTEX_INPUT_BINDING_STRIDE`, `VERTEX_INPUT_EXT`, `DEPTH_CLAMP_ENABLE`, `POLYGON_MODE`,
+`RASTERIZER_DISCARD_ENABLE`, `LOGIC_OP`, `BLEND_CONSTANTS`, `PATCH_CONTROL_POINTS`,
 `SAMPLE_MASK`, `ALPHA_TO_COVERAGE_ENABLE`, `ALPHA_TO_ONE_ENABLE`,
 `COLOR_WRITE_ENABLE`, `COLOR_WRITE_MASK`, `BLEND_ENABLE`, `BLEND_OP`,
 `SRC_COLOR_BLEND_FACTOR`, `DST_COLOR_BLEND_FACTOR`, `SRC_ALPHA_BLEND_FACTOR`,
 `DST_ALPHA_BLEND_FACTOR` and `PROVOKING_VERTEX_MODE` (feature query truthfully
-reports EDS1/EDS2 bits, EDS3 supported bits and `colorWriteEnable`, with
-patch-control-points and unsupported EDS3 features false/rejected loudly).
-Static viewport/scissor state may be omitted for states declared dynamic; every
-other dynamic state (for example `BLEND_CONSTANTS` or unsupported EDS3 forms
+reports EDS1/EDS2 bits, EDS3 supported bits, `colorWriteEnable` and
+`vertexInputDynamicState`, with patch-control-points and unsupported EDS3
+features false/rejected loudly). `VK_EXT_vertex_input_dynamic_state` (spec 2)
+is advertised with dependency metadata and device-create feature gating:
+`vkCmdSetVertexInputEXT` validates counts/ranges/binding uniqueness/rates/
+strides/divisors/attribute locations/formats/offsets atomically, pipelines may
+omit `pVertexInputState` or request `VK_DYNAMIC_STATE_VERTEX_INPUT_EXT`,
+shader-input coverage is checked at draw time from captured snapshots, and
+state resets on command-buffer reset/begin/pool reset; bounded 16
+bindings/16 attributes/32-bit vertex format rules still reject `pSizes`/robust
+vertex fetch and out-of-bounds vertex fetches loudly.
+Static viewport/scissor/vertex-input state may be omitted for states declared dynamic; every
+other dynamic state (for example unsupported EDS3 forms
 such as sample-location/rasterization-sample/tessellation-domain-origin/
 conservative-mode/extra-primitive/depth-clip/line-rasterization/viewport-
-swizzle/coverage/shading-rate and non-stride vertex-input layout forms) is
+swizzle/coverage/shading-rate and unsupported vertex-input forms) is
 rejected at pipeline creation with `VK_ERROR_FEATURE_NOT_PRESENT` and a loud
 diagnostic.  Duplicate or conflated entries (`VIEWPORT` with
 `VIEWPORT_WITH_COUNT`, repeated enums) are rejected.
@@ -1490,8 +1500,10 @@ The commands `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdSetLineWidth`,
 `vkCmdSetStencilTestEnable`, `vkCmdSetStencilOp`,
 `vkCmdSetStencilCompareMask`, `vkCmdSetStencilWriteMask`,
 `vkCmdSetStencilReference`, `vkCmdSetPrimitiveTopology`,
-`vkCmdSetPrimitiveRestartEnable` and `vkCmdBindVertexBuffers2` validate their
-arguments and store the latest value in the command buffer.  Bounded rules:
+`vkCmdSetPrimitiveRestartEnable`, `vkCmdSetBlendConstants`,
+`vkCmdSetLogicOpEXT`, `vkCmdSetColorWriteMaskEXT`, `vkCmdSetVertexInputEXT`
+and `vkCmdBindVertexBuffers2` validate their arguments and store the latest
+value in the command buffer.  Bounded rules:
 viewport/scissor/count forms accept exactly one entry at index 0; line width
 is `[1,8]` on the advertised 1/16-pixel grid; depth bounds require finite
 `0 <= min <= max <= 1`; depth bias supports finite constant and slope
