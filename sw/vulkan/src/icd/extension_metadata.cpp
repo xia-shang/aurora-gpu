@@ -82,6 +82,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_primitive_topology_list_restart", 1},
     {"VK_EXT_shader_atomic_float", 1},
     {"VK_EXT_shader_atomic_float2", 1},
+    {"VK_EXT_shader_viewport_index_layer", 1},
 };
 const ExtensionEntry kInstanceExtensions[] = {
     {"VK_KHR_get_physical_device_properties2", 2},

@@ -223,7 +223,7 @@ ray tracing, video, or display engine.
 | `maxComputeSharedMemorySize` | 32768 | `smemBytes` |
 | `maxImageDimension2D` | 4096 | linear images, no tiling |
 | `maxFramebufferWidth/Height` | 4096 | rasterizer target |
-| `maxFramebufferLayers` | 256 | non-multiview 2D/2D_ARRAY layered framebuffers/dynamic rendering: multi-layer loads/stores/clears/resolves with per-view base layer; draws without shader Layer output target relative layer 0 (shaderOutputLayer remains unadvertised) |
+| `maxFramebufferLayers` | 256 | non-multiview 2D/2D_ARRAY layered framebuffers/dynamic rendering: multi-layer loads/stores/clears/resolves with per-view base layer; vertex `BuiltIn Layer` output routes primitives to the selected relative layer (out-of-range deterministically discarded) when `shaderOutputLayer`/`VK_EXT_shader_viewport_index_layer` is enabled, otherwise draws target relative layer 0 |
 | `maxDrawIndirectCount` | 65535 | Vulkan 1.2 minimum; loop over the existing direct-draw path |
 | `maxMultiDrawCount` (`VK_EXT_multi_draw`) | 64 | bounded host-array loop over the existing direct-draw path; `drawCount > 64` and malformed stride/pointer rejected loudly |
 | `maxVertexAttribDivisor` (`VK_EXT_vertex_attribute_divisor`) | 65535 | Vulkan 1.2 minimum; per-instance step rate implemented by the input assembler |
@@ -245,8 +245,8 @@ Implemented `VkPhysicalDeviceFeatures` include
 `shaderResourceMinLod`, `fragmentStoresAndAtomics`,
 `vertexPipelineStoresAndAtomics`, `depthClamp`, `depthBiasClamp`,
 `fillModeNonSolid`, `largePoints`, `independentBlend`, `dualSrcBlend`,
-`logicOp`, `multiViewport`, `shaderOutputViewportIndex` and
-`shaderClipDistance`/`shaderCullDistance` (each within the bounded host/RTL subset
+`logicOp`, `multiViewport`, `shaderOutputViewportIndex`, `shaderOutputLayer`,
+`imageCubeArray` and `shaderClipDistance`/`shaderCullDistance` (each within the bounded host/RTL subset
 documented below; unsupported combinations reject loudly). Vulkan 1.2/1.3
 features include `shaderBufferInt64Atomics`/`shaderSharedInt64Atomics`
 (`VK_KHR_shader_atomic_int64`), `hostQueryReset`, `privateData`,
@@ -1588,17 +1588,24 @@ default weighted-average behavior.
 **Imageless framebuffers.** `VK_KHR_imageless_framebuffer` / core `imagelessFramebuffer` is implemented on host RefBackend and RTL SimBackend (`docs/06` §59): imageless `VkFramebufferCreateInfo` flag/attachment-info validation, `VkRenderPassAttachmentBeginInfo` view resolution and validation at render-pass begin, per-instance view-set snapshots for clear/depth-stencil/MRT/MSAA/input/resolve/secondary paths and reuse with different view sets. Exact framebuffer-dimension image info, zero create flags and supported view formats remain bounded requirements with loud rejection otherwise.
 
 **Multi-viewport and ViewportIndex.** Core Vulkan 1.2 `shaderOutputViewportIndex`
-is implemented on host RefBackend and default RTL SimBackend (`docs/06` §48):
-vertex `BuiltIn ViewportIndex` selects viewport/scissor slots `0..15` per
-primitive using the provoking vertex across static and dynamic
-viewport/scissor state (including `*_WITH_COUNT`); out-of-range indices
-deterministically discard the primitive. `VK_EXT_shader_viewport_index_layer`
-is not advertised because the extension exposes both ViewportIndex and Layer
-outputs and `shaderOutputLayer` remains unimplemented (truthful feature query
-reports only `shaderOutputViewportIndex`). Fragment builtins, declaration-only
-outputs and layer output are rejected loudly; the path propagates through
-guarded RTL/backend/script changes without altering the default block ABI or
-contracts.
+and `shaderOutputLayer` are implemented on host RefBackend and default RTL
+SimBackend (`docs/06` §48/§97): vertex `BuiltIn ViewportIndex` selects
+viewport/scissor slots `0..15` per primitive using the provoking vertex across
+static and dynamic viewport/scissor state (including `*_WITH_COUNT`);
+out-of-range indices deterministically discard the primitive. `VK_EXT_shader_viewport_index_layer`
+is advertised: enabling the extension sets both shader-output features, and
+pipelines gate on them. Vertex `BuiltIn Layer` output (32-bit signed scalar,
+written, standalone, with `ShaderLayer` or `ShaderViewportIndexLayerEXT`
+capability) routes fragments to the relative framebuffer layer within the
+render-pass/dynamic `layerCount`, stages fragment `BuiltIn Layer` reads, and
+discards out-of-range layers (`<0` or `>= layerCount`, valid per Vulkan
+undefined framebuffer results). Layer output combined with multiview
+`viewMask`/subpass masks, fragment/geometry/tessellation Layer forms,
+declaration-only/undeclared/unwritten outputs reject loudly; RTL SimBackend
+orchestrates per-layer RTL ROP jobs and rejects `EarlyFragmentTests` with a
+shader Layer plus D32 scratch depth combinations (D16/X8_D24/D24S8/S8 direct
+paths supported). The optional 16-byte vertex output slot preserves existing
+Position/PointSize/ViewportIndex layouts, with no new RTL block port/ABI.
 
 **User-defined clip/cull distances.** Core `shaderClipDistance` and
 `shaderCullDistance` are advertised with `maxClipDistances=8`,
@@ -2135,9 +2142,9 @@ Vulkan 1.2 minimum `65535` with host positive/negative coverage
 `conformance_host`, `indirect_*`, `graphics_pipeline`, plus `atomic64` CTS
 probes). Remaining 1.2 gaps include the full Vulkan memory model, larger
 update-after-bind descriptor limits/remaining descriptor-indexing feature
-bits, and several optional features (`bufferDeviceAddressCaptureReplay`,
-`shaderOutputLayer`, and the remaining descriptor-indexing/Vulkan memory-model
-1.2 feature bits). Non-multiview layered framebuffers (`maxFramebufferLayers =
+bits, and several optional features (`bufferDeviceAddressCaptureReplay` and
+the remaining descriptor-indexing/Vulkan memory-model 1.2 feature bits).
+Non-multiview layered framebuffers (`maxFramebufferLayers =
 256`) are supported for 2D/2D_ARRAY attachments with per-layer clears,
 `vkCmdClearAttachments`, colour and depth/stencil resolve loops,
 `baseArrayLayer`-offset attachments and default relative-layer-0 draws;
@@ -2207,9 +2214,11 @@ loops cover all layers (and reach every multiview view-mask layer with the
 correct per-layer offsets). Framebuffers with `layers > 256`, dynamic
 `layerCount` 0/over-limit/underlying-view-shortfall and layered dynamic
 rendering with secondary command buffers reject loudly. `shaderOutputLayer`
-remains false, `VK_EXT_shader_viewport_index_layer` stays unadvertised, and
-pre-rasterization vertex/geometry `Layer` output rejects loudly; per-primitive
-layer selection is not claimed. See `docs/06-verification.md` §82.
+and `VK_EXT_shader_viewport_index_layer` are advertised; vertex
+`BuiltIn Layer` output selects the relative framebuffer layer per primitive
+(out-of-range discarded), fragment `BuiltIn Layer` reads the primitive's
+selected layer, and geometry/tessellation Layer output remains rejected
+loudly. See `docs/06-verification.md` §82/§97.
 
 ## 8.104 Truthful advertisement cleanup and non-semantic info
 

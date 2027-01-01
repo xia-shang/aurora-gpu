@@ -128,6 +128,12 @@ namespace spirv_detail {
             r.graphics.has_viewport_index = vertex_viewport_index_output_;
             r.graphics.viewport_index_offset =
                 vertex_viewport_index_output_ ? viewport_index_offset_ : 0u;
+            r.graphics.has_layer = vertex_layer_output_;
+            r.graphics.layer_offset =
+                vertex_layer_output_ ? layer_offset_ : 0u;
+            r.graphics.has_layer_input = uses_layer_input_;
+            r.graphics.layer_input_offset =
+                uses_layer_input_ ? layer_input_offset_ : 0u;
             r.graphics.has_clip_distance = has_clip_distance_;
             r.graphics.clip_distance_count = has_clip_distance_
                                                  ? clip_distance_count_

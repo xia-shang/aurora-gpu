@@ -708,10 +708,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->scalarBlockLayout = VK_TRUE;
                 f->uniformBufferStandardLayout = VK_TRUE;
                 // Vertex-stage SPIR-V BuiltIn ViewportIndex output selects
-                // the viewport/scissor slot per primitive on both backends.
-                // Layer output stays unadvertised/rejected loudly.
+                // the viewport/scissor slot per primitive and BuiltIn Layer
+                // output routes fragments to the selected framebuffer layer
+                // on both backends.  Both bits are also exposed through
+                // VK_EXT_shader_viewport_index_layer for pre-1.2 profiles.
                 f->shaderOutputViewportIndex = VK_TRUE;
-                f->shaderOutputLayer = VK_FALSE;
+                f->shaderOutputLayer = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {

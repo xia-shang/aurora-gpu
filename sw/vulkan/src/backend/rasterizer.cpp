@@ -596,6 +596,10 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                  "combined";
         return false;
     }
+    if (config.layer_count > 256u) {
+        *error = "layer_count must be 0 (disabled) or 1..256";
+        return false;
+    }
     const double eps = static_cast<double>(config.w_epsilon);
     if (eps <= 0.0) {
         *error = "near-plane epsilon must be positive";
@@ -717,6 +721,25 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             sx1 = sx0 + static_cast<int64_t>(ts.width);
             sy1 = sy0 + static_cast<int64_t>(ts.height);
         }
+        int32_t prim_layer = 0;
+        if (config.layer_count != 0) {
+            uint32_t prov = 0;
+            if (config.prim_kind == 0)
+                prov = config.provoking_last ? 2u : 0u;
+            else if (config.prim_kind == 2)
+                prov = config.provoking_last ? 1u : 0u;
+            if (!config.provoking_slot.empty())
+                prov = config.provoking_slot[t];
+            const int32_t raw_layer = vertices[t * 3 + prov].layer;
+            if (raw_layer < 0 ||
+                static_cast<uint32_t>(raw_layer) >= config.layer_count) {
+                // Out-of-range BuiltIn Layer values leave the framebuffer
+                // undefined in Vulkan; discard the primitive deterministically.
+                local.culled++;
+                continue;
+            }
+            prim_layer = raw_layer;
+        }
         if (vp.height == 0.0) continue;
         const int64_t clip_x0 = std::max<int64_t>(0, sx0);
         const int64_t clip_y0 = std::max<int64_t>(0, sy0);
@@ -823,6 +846,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                     RasterSampleInfo info;
                     info.coverage_mask = 1;
                     info.depth[0] = fdepth;
+                    info.layer = prim_layer;
                     sample_info->push_back(info);
                 }
                 local.fragments++;
@@ -1239,6 +1263,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                         info.depth[0] = fd;
                         info.depth_slope =
                             static_cast<float>(tri_slope);
+                        info.layer = prim_layer;
                         sample_info->push_back(info);
                     }
                     local.fragments++;
@@ -1587,6 +1612,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                                 }
                                 info.depth_slope =
                                     static_cast<float>(tri_slope);
+                                info.layer = prim_layer;
                                 sample_info->push_back(info);
                             }
                             local.fragments++;
@@ -1699,6 +1725,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                                 static_cast<float>(sample_depth[s]);
                         info.depth_slope =
                             static_cast<float>(tri_slope);
+                        info.layer = prim_layer;
                         sample_info->push_back(info);
                     }
                     local.fragments++;

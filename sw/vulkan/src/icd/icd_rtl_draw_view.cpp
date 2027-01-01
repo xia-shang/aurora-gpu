@@ -1018,6 +1018,10 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
     }
     const uint32_t vcount = din.staged_count;
     const uint32_t instances = cmd.instance_count;
+    uint32_t draw_layer_count = cmd.layer_count;
+    if (!cmd.dynamic_rendering && cmd.framebuffer)
+        draw_layer_count = cmd.framebuffer->layers;
+    if (draw_layer_count == 0) draw_layer_count = 1;
     const uint32_t vblock = p->vertex_kernel.launch.block[0]
                                 ? p->vertex_kernel.launch.block[0]
                                 : 64;
@@ -1161,6 +1165,11 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                     int32_t vp_index = 0;
                     std::memcpy(&vp_index, rec + vi.viewport_index_offset, 4);
                     rv.viewport_index = vp_index;
+                }
+                if (vi.has_layer) {
+                    int32_t layer = 0;
+                    std::memcpy(&layer, rec + vi.layer_offset, 4);
+                    rv.layer = layer;
                 }
                 if (vi.has_clip_distance) {
                     for (uint32_t p = 0;
@@ -1346,6 +1355,14 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
     }
     cfg.clip_distance_count = vi.has_clip_distance ? vi.clip_distance_count : 0;
     cfg.cull_distance_count = vi.has_cull_distance ? vi.cull_distance_count : 0;
+    if (vi.has_layer) {
+        if (draw_layer_count == 0 || draw_layer_count > 256) {
+            *error = "vkCmdDraw: shader Layer output requires a framebuffer "
+                     "layer count of 1..256";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        cfg.layer_count = draw_layer_count;
+    }
     cfg.provoking_last = p->graphics.provoking_last;
     cfg.provoking_slot = std::move(host_provoking_slot);
     std::vector<uint32_t> varying_offsets;
@@ -1410,6 +1427,13 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                  "fragment input record";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if (fi.has_layer_input &&
+        (fi.layer_input_offset < 32 || (fi.layer_input_offset % 4) != 0 ||
+         fi.layer_input_offset + 16u > frag_stride)) {
+        *error = "vkCmdDraw: Layer input staging does not fit the fragment "
+                 "input record";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     // G6.2d: the host rasterizer consumes the same derivative offsets the RTL
     // rasterizer emits. The supported set is the first two non-flat inputs,
     // matching the RTL staging ABI; anything else fails loudly.
@@ -1467,20 +1491,29 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
-    float* depth_pixels = nullptr;
+    uint8_t* depth_pixels_base = nullptr;
     if (depth_image) {
-        uint8_t* dbase = image_pixels(device, depth_image, &err);
-        if (!dbase) {
+        depth_pixels_base = image_pixels(device, depth_image, &err);
+        if (!depth_pixels_base) {
             *error = "depth attachment: " + err;
             return VK_ERROR_DEVICE_LOST;
         }
-        const uint64_t dlayer_off =
-            target.depth_view
-                ? image_view_layer_offset(target.depth_view, cmd.view_index)
-                : image_subresource_offset(depth_image, cmd.view_index, 0);
-        dbase += dlayer_off;
-        depth_pixels = reinterpret_cast<float*>(dbase);
     }
+    auto fragment_layer = [&](uint32_t i) -> uint32_t {
+        if (vi.has_layer && i < sample_info.size())
+            return static_cast<uint32_t>(sample_info[i].layer);
+        return cmd.view_index;
+    };
+    auto layer_byte_offset = [&](VkImageView_T* view, VkImage_T* image,
+                                 uint32_t layer) -> uint64_t {
+        return view ? image_view_layer_offset(view, layer)
+                    : image_subresource_offset(image, layer, 0);
+    };
+    auto depth_ptr_for_layer = [&](uint32_t layer) -> uint8_t* {
+        if (!depth_image || !depth_pixels_base) return nullptr;
+        return depth_pixels_base +
+               layer_byte_offset(target.depth_view, depth_image, layer);
+    };
     const bool host_depth32 = depth_format == 2;
     const bool host_depth16 = depth_format == 4;
     auto host_depth_raw = [host_depth32, host_depth16](float v) -> uint32_t {
@@ -1551,7 +1584,8 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
         auto early_sample_passes = [&](uint32_t x, uint32_t y, float depth,
                                        uint32_t sample_index,
                                        uint32_t sample_count,
-                                       int32_t bias_units) -> bool {
+                                       int32_t bias_units,
+                                       uint8_t* depth_bytes) -> bool {
             if (p->graphics.depth_clamp_enable) {
                 if (depth < 0.0f) depth = 0.0f;
                 if (depth > 1.0f) depth = 1.0f;
@@ -1571,7 +1605,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                 static_cast<uint32_t>(early_st.failOp),
                 static_cast<uint32_t>(early_st.depthFailOp),
                 static_cast<uint32_t>(early_st.passOp), x, y, depth,
-                reinterpret_cast<uint8_t*>(depth_pixels), &host_gfx,
+                depth_bytes, &host_gfx,
                 0, 0, sample_index, sample_count, &target.color_formats,
                 &color_row_pitches, depth_row_pitch);
         };
@@ -1594,11 +1628,14 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                 return VK_ERROR_DEVICE_LOST;
             }
             const int32_t bias_units = fragment_bias_units(i);
+            uint8_t* frag_depth_bytes =
+                depth_ptr_for_layer(fragment_layer(i));
             if (target.samples == 1) {
                 if ((p->graphics.sample_mask & 1u) == 0) continue;
                 float depth = 0.0f;
                 std::memcpy(&depth, rec + 8, 4);
-                if (!early_sample_passes(x, y, depth, 0, 1, bias_units))
+                if (!early_sample_passes(x, y, depth, 0, 1, bias_units,
+                                         frag_depth_bytes))
                     continue;
                 if (query_active) ++query_count;
                 kept_samples.push_back(sample_info[i]);
@@ -1611,7 +1648,8 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                 for (uint32_t s = 0; s < target.samples; ++s) {
                     if ((coverage & (1u << s)) == 0) continue;
                     if (!early_sample_passes(x, y, sample_info[i].depth[s],
-                                             s, target.samples, bias_units))
+                                             s, target.samples, bias_units,
+                                             frag_depth_bytes))
                         continue;
                     pass_mask |= 1u << s;
                     if (query_active) ++query_count;
@@ -1641,13 +1679,21 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
             ((stats.fragments + fblock - 1) / fblock) * fblock;
         std::vector<uint8_t> fin(static_cast<size_t>(fpad) * frag_stride, 0);
         std::memcpy(fin.data(), fragments.data(), fragments.size());
-        for (uint32_t fi = 0; fi < stats.fragments; ++fi) {
-            const int32_t bias_units = fragment_bias_units(fi);
+        for (uint32_t fi_idx = 0; fi_idx < stats.fragments; ++fi_idx) {
+            if (fi.has_layer_input) {
+                const int32_t layer =
+                    static_cast<int32_t>(fragment_layer(fi_idx));
+                std::memcpy(fin.data() +
+                                static_cast<size_t>(fi_idx) * frag_stride +
+                                fi.layer_input_offset,
+                            &layer, 4);
+            }
+            const int32_t bias_units = fragment_bias_units(fi_idx);
             const double bias_norm =
                 normalized_depth_bias(bias_units, depth_format);
             if (bias_norm == 0.0) continue;
             uint8_t* frec =
-                fin.data() + static_cast<size_t>(fi) * frag_stride;
+                fin.data() + static_cast<size_t>(fi_idx) * frag_stride;
             float d = 0.0f;
             std::memcpy(&d, frec + 8, 4);
             d = static_cast<float>(d + bias_norm);
@@ -1738,17 +1784,10 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                                  ": " + err;
                         return VK_ERROR_DEVICE_LOST;
                     }
-                    const uint32_t clayer =
-                        target.color_views[t]
-                            ? target.color_views[t]->base_array_layer +
-                                  cmd.view_index
-                            : cmd.view_index;
+                    const uint32_t clayer = fragment_layer(i);
                     const uint64_t clayer_off =
-                        target.color_views[t]
-                            ? image_view_layer_offset(target.color_views[t],
-                                                      cmd.view_index)
-                            : image_subresource_offset(target.colors[t],
-                                                       clayer, 0);
+                        layer_byte_offset(target.color_views[t],
+                                          target.colors[t], clayer);
                     color_ptrs.push_back(cbase + clayer_off);
                     const uint32_t slot = color_slot(t);
                     float c[4] = {0, 0, 0, 0};
@@ -1796,7 +1835,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                     static_cast<uint32_t>(st.failOp),
                     static_cast<uint32_t>(st.depthFailOp),
                     static_cast<uint32_t>(st.passOp), x, y, depth,
-                    reinterpret_cast<uint8_t*>(depth_pixels), &host_gfx,
+                    depth_ptr_for_layer(fragment_layer(i)), &host_gfx,
                     src1_word0, src1_word1, 0, 1, &target.color_formats,
                     &color_row_pitches, depth_row_pitch);
                 if (passed && !fi.early_fragment_tests) ++query_count;
@@ -1842,11 +1881,9 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                         return VK_ERROR_DEVICE_LOST;
                     }
                     const uint64_t clayer_off =
-                        target.color_views[t]
-                            ? image_view_layer_offset(target.color_views[t],
-                                                      cmd.view_index)
-                            : image_subresource_offset(target.colors[t],
-                                                       cmd.view_index, 0);
+                        layer_byte_offset(target.color_views[t],
+                                          target.colors[t],
+                                          fragment_layer(i));
                     cp += clayer_off;
                     sample_color_ptrs[t] = cp;
                     const uint32_t slot = color_slot(t);
@@ -1881,13 +1918,13 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                             aurora_icd_alias::swap_rb_mask(masks[t]);
                 }
                 const bool late = !fi.early_fragment_tests;
+                uint8_t* const depth_bytes =
+                    depth_ptr_for_layer(fragment_layer(i));
                 const bool depth_active =
-                    late && depth_pixels &&
+                    late && depth_bytes &&
                     (effective_depth_test || effective_depth_write);
                 const bool stencil_active =
-                    late && depth_pixels && effective_stencil;
-                uint8_t* const depth_bytes =
-                    reinterpret_cast<uint8_t*>(depth_pixels);
+                    late && depth_bytes && effective_stencil;
                 const VkStencilOpState& st_state = p->graphics.stencil;
                 const int32_t frag_bias_units = fragment_bias_units(i);
                 for (uint32_t s = 0; s < samples; ++s) {
@@ -1901,7 +1938,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                     uint32_t src_raw = 0, dst_raw = 0, packed_word = 0;
                     uint8_t stencil_val = 0;
                     size_t sample_byte = 0;
-                    if (depth_pixels && (depth_active || stencil_active)) {
+                    if (depth_bytes && (depth_active || stencil_active)) {
                         const size_t sample_bpp =
                             depth_format == 2 ? 8 : 4;
                         sample_byte =
@@ -1984,7 +2021,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                         }
                     }
                     if (!(depth_ok && stencil_ok)) continue;
-                    if (depth_pixels && depth_active &&
+                    if (depth_bytes && depth_active &&
                         effective_depth_write) {
                         if (depth_format == 0) {
                             const float out_depth = depth_from_24(src_raw);

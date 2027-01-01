@@ -905,6 +905,29 @@ namespace spirv_detail {
                                 "never writes it");
                 vertex_viewport_index_output_ = true;
             }
+            if (exec_model_ == ExecutionModelVertex && layer_declared_) {
+                // Vertex-stage BuiltIn Layer output: like ViewportIndex the
+                // declaration must actually be written; a declaration-only
+                // interface cannot select a layer and is rejected loudly.
+                bool written = false;
+                for (const Function& f : functions_)
+                    for (const Block& b : f.blocks)
+                        for (const Insn& ins : b.insns)
+                            if (ins.op == OpStore && ins.args.size() >= 2 &&
+                                ins.args[0] == layer_var_id_)
+                                written = true;
+                if (!written)
+                    return fail(error,
+                                "vertex shader declares gl_Layer but never "
+                                "writes it");
+                if (!env_.has_capability(CapShaderLayer) &&
+                    !env_.has_capability(CapShaderViewportIndexLayerEXT))
+                    return fail(error,
+                                "vertex gl_Layer output requires the SPIR-V "
+                                "ShaderLayer or "
+                                "ShaderViewportIndexLayerEXT capability");
+                vertex_layer_output_ = true;
+            }
             if (exec_model_ == ExecutionModelVertex &&
                 clip_distance_declared_) {
                 const bool written = builtin_output_written(
@@ -2470,20 +2493,28 @@ namespace spirv_detail {
                             "(it is an output builtin)");
             }
             if (builtin == BuiltInLayer) {
-                // Fragment input Layer is the selected layer of the primitive.
-                // The bounded subset has no pre-rasterization Layer output, so
-                // the selected layer is the current view index in a multiview
-                // pass and 0 otherwise (Vulkan interface rules).
+                // Fragment input Layer is the selected layer of the primitive:
+                // the vertex shader's Layer output, the current view index in
+                // a multiview pass, or 0.  Vertex-stage Layer is an output
+                // builtin handled in the output path below.
                 if (exec_model_ != ExecutionModelFragment)
                     return fail(error,
-                                "Layer output requires the shaderOutputLayer "
-                                "feature (not implemented); only the fragment "
-                                "Layer input is supported");
+                                "Layer input is only supported in fragment "
+                                "shaders (vertex Layer is an output builtin)");
                 if (!pt || pt->kind != Type::Int || pt->width != 32)
                     return fail(error,
                                 "Layer must be a scalar 32-bit integer");
+                if (dec->has_location || dec->has_index)
+                    return fail(error,
+                                "Layer must not carry a Location/Index "
+                                "decoration (a builtin cannot alias a "
+                                "location)");
+                if (uses_layer_input_)
+                    return fail(error,
+                                "multiple fragment Layer declarations are "
+                                "not supported");
                 input_builtins_[id] = builtin;
-                uses_view_index_ = true;
+                uses_layer_input_ = true;
                 return true;
             }
             if (builtin == BuiltInPointCoord) {
@@ -2739,11 +2770,21 @@ namespace spirv_detail {
                 has_frag_depth_ = true;
                 return true;
             }
-            if (dec->builtin == BuiltInLayer)
-                return fail(error,
-                            "Layer output requires the shaderOutputLayer "
-                            "feature (VK_EXT_shader_viewport_layer_array), "
-                            "which is not advertised");
+            if (dec->builtin == BuiltInLayer) {
+                if (exec_model_ != ExecutionModelVertex)
+                    return fail(error,
+                                "Layer output is only supported in vertex "
+                                "shaders (geometry/tessellation and fragment "
+                                "outputs are unsupported)");
+                if (!pt || pt->kind != Type::Int || pt->width != 32)
+                    return fail(error,
+                                "gl_Layer must be a 32-bit integer scalar");
+                if (layer_declared_)
+                    return fail(error, "multiple gl_Layer outputs");
+                layer_declared_ = true;
+                layer_var_id_ = id;
+                return true;
+            }
             if (dec->builtin == BuiltInSampleMask) {
                 if (exec_model_ != ExecutionModelFragment)
                     return fail(error,
@@ -2936,6 +2977,10 @@ namespace spirv_detail {
                                     "ViewportIndex must be a standalone "
                                     "Output variable, not an output-struct "
                                     "member");
+                    } else if (mb.second == BuiltInLayer) {
+                        return fail(error,
+                                    "Layer must be a standalone Output "
+                                    "variable, not an output-struct member");
                     } else if (mb.second == BuiltInClipDistance ||
                                mb.second == BuiltInCullDistance) {
                         if (mb.first >= pt->members.size())
@@ -2979,10 +3024,16 @@ namespace spirv_detail {
                 input_locations_.empty() ? 0 : 16 * (max_in_location_ + 1);
             const uint32_t builtin_slots =
                 (vertex_point_size_output_ ? 1u : 0u) +
-                (vertex_viewport_index_output_ ? 1u : 0u);
+                (vertex_viewport_index_output_ ? 1u : 0u) +
+                (vertex_layer_output_ ? 1u : 0u);
             viewport_index_offset_ =
                 vertex_viewport_index_output_
                     ? (vertex_point_size_output_ ? 32u : 16u)
+                    : 0u;
+            layer_offset_ =
+                vertex_layer_output_
+                    ? (16u + (vertex_point_size_output_ ? 16u : 0u) +
+                       (vertex_viewport_index_output_ ? 16u : 0u))
                     : 0u;
             const uint32_t varying_base = 16u + 16u * builtin_slots;
             const uint32_t varying_end =
@@ -3038,6 +3089,12 @@ namespace spirv_detail {
                 builtin_cursor += 16;
             } else {
                 point_coord_offset_ = 0;
+            }
+            if (uses_layer_input_) {
+                layer_input_offset_ = builtin_cursor;
+                builtin_cursor += 16;
+            } else {
+                layer_input_offset_ = 0;
             }
             graphics_in_stride_ = builtin_cursor;
             // Colour outputs occupy 16*location; a shader with outputs at

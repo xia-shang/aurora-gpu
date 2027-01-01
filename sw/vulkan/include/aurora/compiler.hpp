@@ -411,6 +411,13 @@ struct GraphicsInfo {
     // primitives leave the block zeroed (the Vulkan value is undefined).
     bool has_point_coord = false;
     uint32_t point_coord_offset = 0;
+    // Fragment shader reads BuiltIn Layer (gl_Layer): the fragment input
+    // record ends with a 16-byte block at `layer_input_offset`:
+    // +0 i32 selected framebuffer layer, +4..+15 zero padding.  The ICD
+    // stages the vertex shader's Layer output for the primitive (or the
+    // multiview view index when no shader writes Layer).
+    bool has_layer_input = false;
+    uint32_t layer_input_offset = 0;
     // Vertex shader writes gl_PointSize (BuiltIn PointSize).  The float
     // point size lives in its own 16-byte slot at point_size_offset; vertex
     // varyings start after it at 32 + 16*location (otherwise they start at
@@ -427,6 +434,16 @@ struct GraphicsInfo {
     // scissor slot; out-of-range indices discard the primitive.
     bool has_viewport_index = false;
     uint32_t viewport_index_offset = 0;
+    // Vertex shader writes gl_Layer (BuiltIn Layer, shaderOutputLayer).
+    // The signed 32-bit layer lives in its own 16-byte slot after Position,
+    // any PointSize slot and any ViewportIndex slot:
+    //   16 + 16*has_point_size + 16*has_viewport_index.
+    // Vertex varyings start after every optional builtin slot:
+    //   16 + 16*has_point_size + 16*has_viewport_index + 16*has_layer.
+    // The provoking vertex's layer selects the framebuffer layer for the
+    // primitive; layers outside [0, framebuffer layers) discard the primitive.
+    bool has_layer = false;
+    uint32_t layer_offset = 0;
     // Vertex shader writes user clip/cull distances (BuiltIn ClipDistance /
     // CullDistance arrays of 32-bit float, length 1..8, combined <= 8).
     // When present, each block occupies a 32-byte (8-float) region after all
@@ -478,8 +495,9 @@ struct GraphicsInfo {
     // per-stage ranges.
     uint32_t push_constant_access_offset = 0;
     uint32_t push_constant_access_end = 0;
-    // Shader reads BuiltIn ViewIndex or Layer (SPV_KHR_multiview); Vulkan
-    // requires the device multiview feature to be enabled.
+    // Shader reads BuiltIn ViewIndex (SPV_KHR_multiview); Vulkan requires
+    // the device multiview feature to be enabled.  Fragment BuiltIn Layer
+    // input is reported separately in has_layer_input/layer_input_offset.
     bool uses_view_index = false;
     // Vertex shader reads Vulkan 1.1 shaderDrawParameters BuiltIns
     // (BaseVertex, BaseInstance and/or DrawIndex).  The device must enable

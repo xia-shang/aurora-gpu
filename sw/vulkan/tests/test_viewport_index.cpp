@@ -218,8 +218,9 @@ struct Ctx {
     }
 };
 
-VkResult create_device_probe(bool multi_viewport, bool vp_index,
-                             bool layer, VkDevice* out) {
+VkResult create_device_probe_full(bool multi_viewport, bool vp_index,
+                                  bool layer, bool enable_ext,
+                                  VkDevice* out) {
     *out = VK_NULL_HANDLE;
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{};
@@ -236,12 +237,23 @@ VkResult create_device_probe(bool multi_viewport, bool vp_index,
     f2.features.multiViewport = multi_viewport ? VK_TRUE : VK_FALSE;
     f2.features.largePoints = VK_TRUE;
     f2.pNext = &f12;
+    const char* exts[] = {"VK_EXT_shader_viewport_index_layer"};
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.pNext = &f2;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
+    if (enable_ext) {
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = exts;
+    }
     return vkCreateDevice(g_phys, &dci, nullptr, out);
+}
+
+VkResult create_device_probe(bool multi_viewport, bool vp_index,
+                             bool layer, VkDevice* out) {
+    return create_device_probe_full(multi_viewport, vp_index, layer, false,
+                                    out);
 }
 
 bool make_target(Ctx& c, Target* out) {
@@ -600,9 +612,8 @@ bool test_contract() {
         if (std::strcmp(e.extensionName,
                         "VK_EXT_shader_viewport_index_layer") == 0)
             has_ext = true;
-    EXPECT(!has_ext,
-           "VK_EXT_shader_viewport_index_layer not advertised (Layer "
-           "unsupported; extension requires both features)");
+    EXPECT(has_ext,
+           "VK_EXT_shader_viewport_index_layer advertised with both features");
 
     VkPhysicalDeviceVulkan12Features f12{};
     f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -612,8 +623,8 @@ bool test_contract() {
     vkGetPhysicalDeviceFeatures2(g_phys, &f2);
     EXPECT(f12.shaderOutputViewportIndex == VK_TRUE,
            "Vulkan 1.2 shaderOutputViewportIndex advertised");
-    EXPECT(f12.shaderOutputLayer == VK_FALSE,
-           "Vulkan 1.2 shaderOutputLayer remains unadvertised");
+    EXPECT(f12.shaderOutputLayer == VK_TRUE,
+           "Vulkan 1.2 shaderOutputLayer advertised");
     EXPECT(f2.features.multiViewport == VK_TRUE,
            "multiViewport remains advertised");
 
@@ -623,14 +634,32 @@ bool test_contract() {
            "device enables core Vulkan 1.2 shaderOutputViewportIndex");
     if (d) vkDestroyDevice(d, nullptr);
     d = VK_NULL_HANDLE;
-    EXPECT(create_device_probe(true, true, true, &d) != VK_SUCCESS &&
-               d == VK_NULL_HANDLE,
-           "shaderOutputLayer request rejected loudly");
+    EXPECT(create_device_probe(true, true, true, &d) == VK_SUCCESS &&
+               d != VK_NULL_HANDLE,
+           "device enables core Vulkan 1.2 shaderOutputLayer");
+    if (d) vkDestroyDevice(d, nullptr);
+    d = VK_NULL_HANDLE;
+    EXPECT(create_device_probe(true, false, true, &d) == VK_SUCCESS &&
+               d != VK_NULL_HANDLE,
+           "device enables shaderOutputLayer without shaderOutputViewportIndex");
+    if (d) vkDestroyDevice(d, nullptr);
+    d = VK_NULL_HANDLE;
+    EXPECT(create_device_probe_full(true, false, false, true, &d) ==
+               VK_SUCCESS &&
+               d != VK_NULL_HANDLE,
+           "VK_EXT_shader_viewport_index_layer enables both features");
+    if (d) vkDestroyDevice(d, nullptr);
+    d = VK_NULL_HANDLE;
+    EXPECT(create_device_probe_full(false, false, false, true, &d) ==
+               VK_SUCCESS &&
+               d != VK_NULL_HANDLE,
+           "extension enablement does not require multiViewport at device "
+           "creation (extension requires the advertised feature)");
+    if (d) vkDestroyDevice(d, nullptr);
     d = VK_NULL_HANDLE;
     EXPECT(create_device_probe(true, false, false, &d) == VK_SUCCESS &&
                d != VK_NULL_HANDLE,
-           "device without shaderOutputViewportIndex created for negative "
-           "pipeline tests");
+           "device without shader outputs created for negative pipeline tests");
     if (d) vkDestroyDevice(d, nullptr);
     return true;
 }
@@ -694,7 +723,16 @@ bool test_negative_pipelines() {
                   "vertex ViewportIndex declaration without write rejected");
     expect_reject(AURORA_SPV_DIR "/multiview_layer.vert.spv",
                   AURORA_SPV_DIR "/core_rast.frag.spv",
-                  "gl_Layer output stays rejected with ViewportIndex enabled");
+                  "gl_Layer output rejected without shaderOutputLayer");
+    expect_reject(AURORA_SPV_DIR "/layer_unwritten_vert.spv",
+                  AURORA_SPV_DIR "/core_rast.frag.spv",
+                  "vertex Layer declaration without write rejected");
+    expect_reject(AURORA_SPV_DIR "/layer_nocap_vert.spv",
+                  AURORA_SPV_DIR "/core_rast.frag.spv",
+                  "vertex Layer output without ShaderLayer capability rejected");
+    expect_reject(AURORA_SPV_DIR "/core_rast.vert.spv",
+                  AURORA_SPV_DIR "/layer_frag_out.spv",
+                  "fragment Layer output rejected loudly");
     destroy_target(c, t);
     c.destroy();
     return true;
@@ -933,6 +971,38 @@ bool test_rendering(const std::string& outdir) {
         } else {
             ok = false;
         }
+    }
+
+    // 7: VK_EXT_shader_viewport_index_layer device (extension name only,
+    // no Vulkan 1.2 feature bits) renders a vertex Layer output through the
+    // pre-1.2 SPV_EXT ShaderViewportIndexLayerEXT capability shader.
+    {
+        VkDevice ext_dev = VK_NULL_HANDLE;
+        VK_CHECK(create_device_probe_full(true, false, false, true, &ext_dev));
+        Ctx ec;
+        ec.attach(ext_dev);
+        Target et;
+        make_target(ec, &et);
+        PipeDesc d;
+        d.vs_path = AURORA_SPV_DIR "/layer_ext.vert.spv";
+        VkPipeline p = VK_NULL_HANDLE;
+        VkResult r = make_pipeline(ec, et.rp, d, &p);
+        EXPECT(r == VK_SUCCESS, "extension-only device Layer pipeline created");
+        if (r == VK_SUCCESS) {
+            std::vector<Vtx> v;
+            append_quad(v, 0, 1, 0, 0);
+            std::vector<uint8_t> px =
+                draw_quad_prims(ec, et, p, v, {}, nullptr, 0, nullptr, 0);
+            std::vector<Cell> cells = {
+                {0, 0, kW, kH, 0, 255, 0, 255}};
+            ok = check_cells(px, cells, "layer_ext", true) && ok;
+            write_dump(outdir, "layer_ext.bin", px);
+            vkDestroyPipeline(ec.device, p, nullptr);
+        } else {
+            ok = false;
+        }
+        destroy_target(ec, et);
+        ec.destroy();
     }
 
     destroy_target(c, t);

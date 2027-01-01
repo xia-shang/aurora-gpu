@@ -2276,11 +2276,12 @@ struct VkDevice_T {
     // declaring OpMemoryModel Vulkan or SPV_KHR_vulkan_memory_model are
     // rejected loudly until the memory model is claimed.
     bool vulkan_memory_model = false;
-    // Core Vulkan 1.2 shaderOutputViewportIndex feature enabled at device
-    // creation.  VK_EXT_shader_viewport_index_layer is not advertised because
-    // the extension exposes both ViewportIndex and Layer outputs and Layer is
-    // not implemented (CTS feature/extension consistency requires both bits).
+    // Core Vulkan 1.2 shaderOutputViewportIndex / shaderOutputLayer features
+    // enabled at device creation (or via VK_EXT_shader_viewport_index_layer,
+    // which is equivalent to enabling both).  Vertex-stage ViewportIndex and
+    // Layer outputs are implemented on host RefBackend and RTL SimBackend.
     bool shader_output_viewport_index = false;
+    bool shader_output_layer = false;
     // Core Vulkan 1.1 shaderDrawParameters (promoted
     // VK_KHR_shader_draw_parameters): gl_BaseVertex/gl_BaseInstance/
     // gl_DrawIndex vertex inputs.

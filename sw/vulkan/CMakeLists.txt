@@ -1838,6 +1838,8 @@ add_dependencies(test_compiler shader_vecadd shader_saxpy shader_shared_rotate
   shader_viewport_index_vert shader_viewport_index_ext_vert
   shader_viewport_index_pointsize_vert shader_viewport_index_frag_in
   shader_vp_index_frag_out shader_vp_index_unwritten_vert
+  shader_layer_vert shader_layer_ext_vert shader_layer_pointsize_vert
+  shader_layer_frag_out shader_layer_unwritten_vert shader_layer_nocap_vert
   shader_primitive_id_vert shader_primitive_id_instanced_vert
   shader_primitive_id_frag shader_primitive_id_layout_frag
   shader_primitive_id_bad_vert shader_primitive_id_bad_compute
@@ -2112,7 +2114,60 @@ add_custom_command(
   VERBATIM)
 add_custom_target(shader_viewport_index_frag_in ALL
   DEPENDS "${DEMO_SPV_DIR}/viewport_index_frag_in.frag.spv")
-foreach(shader vp_index_frag_out vp_index_unwritten_vert)
+# Vertex-stage BuiltIn Layer output (shaderOutputLayer /
+# VK_EXT_shader_viewport_index_layer) shaders.
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/layer.vert.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.2
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/layer.vert"
+          -o "${DEMO_SPV_DIR}/layer.vert.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/layer.vert"
+  COMMENT "glslangValidator layer.vert (vulkan1.2)"
+  VERBATIM)
+add_custom_target(shader_layer_vert ALL
+  DEPENDS "${DEMO_SPV_DIR}/layer.vert.spv")
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/layer_ext.vert.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/layer.vert"
+          -o "${DEMO_SPV_DIR}/layer_ext.vert.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/layer.vert"
+  COMMENT "glslangValidator layer.vert (vulkan1.1 EXT capability)"
+  VERBATIM)
+add_custom_target(shader_layer_ext_vert ALL
+  DEPENDS "${DEMO_SPV_DIR}/layer_ext.vert.spv")
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/layer_pointsize.vert.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.2
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/layer_pointsize.vert"
+          -o "${DEMO_SPV_DIR}/layer_pointsize.vert.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/layer_pointsize.vert"
+  COMMENT "glslangValidator layer_pointsize.vert (vulkan1.2)"
+  VERBATIM)
+add_custom_target(shader_layer_pointsize_vert ALL
+  DEPENDS "${DEMO_SPV_DIR}/layer_pointsize.vert.spv")
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/layer_indexed.vert.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.2
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/layer_indexed.vert"
+          -o "${DEMO_SPV_DIR}/layer_indexed.vert.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/layer_indexed.vert"
+  COMMENT "glslangValidator layer_indexed.vert (vulkan1.2)"
+  VERBATIM)
+add_custom_target(shader_layer_indexed_vert ALL
+  DEPENDS "${DEMO_SPV_DIR}/layer_indexed.vert.spv")
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/layer_read.frag.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.2
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/layer_read.frag"
+          -o "${DEMO_SPV_DIR}/layer_read.frag.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/layer_read.frag"
+  COMMENT "glslangValidator layer_read.frag (vulkan1.2)"
+  VERBATIM)
+add_custom_target(shader_layer_read_frag ALL
+  DEPENDS "${DEMO_SPV_DIR}/layer_read.frag.spv")
+foreach(shader vp_index_frag_out vp_index_unwritten_vert
+        layer_frag_out layer_unwritten_vert layer_nocap_vert)
   if(SPIRV_AS)
     add_custom_command(
       OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
@@ -2120,7 +2175,7 @@ foreach(shader vp_index_frag_out vp_index_unwritten_vert)
               "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
               -o "${DEMO_SPV_DIR}/${shader}.spv"
       DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
-      COMMENT "spirv-as ${shader}.spvasm (negative ViewportIndex)"
+      COMMENT "spirv-as ${shader}.spvasm (negative graphics builtin)"
       VERBATIM)
     add_custom_target(shader_${shader} ALL
       DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
@@ -2155,7 +2210,8 @@ target_compile_definitions(test_multiview PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_multiview shader_multiview_vert shader_multiview_frag
                  shader_multiview_input_frag shader_multiview_msaa_vert
-                 shader_multiview_msaa_frag shader_multiview_layer_vert)
+                 shader_multiview_msaa_frag shader_multiview_layer_vert
+                 shader_layer_indexed_vert shader_layer_read_frag)
 add_test(NAME multiview_host COMMAND test_multiview)
 
 add_executable(test_viewport_index tests/test_viewport_index.cpp)
@@ -2168,7 +2224,9 @@ add_dependencies(test_viewport_index shader_viewport_index_vert
   shader_viewport_index_pointsize_vert
   shader_core_rast_frag shader_core_rast_vert
   shader_viewport_index_frag_in shader_vp_index_frag_out
-  shader_vp_index_unwritten_vert shader_multiview_layer_vert)
+  shader_vp_index_unwritten_vert shader_multiview_layer_vert
+  shader_layer_vert shader_layer_ext_vert shader_layer_pointsize_vert
+  shader_layer_frag_out shader_layer_unwritten_vert shader_layer_nocap_vert)
 add_test(NAME viewport_index_host COMMAND test_viewport_index)
 
 # Core shaderClipDistance / shaderCullDistance shaders and differential test.

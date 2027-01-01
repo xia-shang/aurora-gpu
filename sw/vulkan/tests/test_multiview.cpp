@@ -6,8 +6,9 @@
 // multi-subpass view masks, multi-view input attachments, 4x RGBA32F
 // multiview MSAA with render-pass and explicit array resolves, feature/property
 // reporting, view offsets/correlation masks, maxMultiviewInstanceIndex, and
-// loud rejection of unsupported geometry/tessellation multiview, Layer
-// outputs, invalid masks, too-small array views and 8x RGBA32F MSAA.
+// loud rejection of unsupported geometry/tessellation multiview, multiview
+// Layer outputs, invalid masks, too-small array views and 8x RGBA32F MSAA,
+// plus vertex-stage BuiltIn Layer output routing into base-layer-offset views.
 #include <vulkan/vulkan.h>
 
 #include <cmath>
@@ -92,10 +93,15 @@ struct Ctx {
         VkPhysicalDeviceMultiviewFeatures mv{};
         mv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
         mv.multiview = enable_multiview ? VK_TRUE : VK_FALSE;
+        VkPhysicalDeviceVulkan12Features v12{};
+        v12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        v12.shaderOutputViewportIndex = VK_TRUE;
+        v12.shaderOutputLayer = VK_TRUE;
         VkPhysicalDeviceDynamicRenderingFeatures dr{};
         dr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
         dr.dynamicRendering = VK_TRUE;
-        mv.pNext = &dr;
+        v12.pNext = &dr;
+        mv.pNext = &v12;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &mv;
@@ -1629,6 +1635,183 @@ bool run_layered_non_multiview_cases(Ctx& ctx, VkShaderModule vs,
     return true;
 }
 
+bool check_shader_layer_pixels(const std::vector<uint8_t>& data,
+                               const char* label) {
+    for (uint32_t img_layer = 0; img_layer < 5; ++img_layer) {
+        uint8_t want[4];
+        if (img_layer == 0) {
+            want[0] = want[1] = want[2] = want[3] = 0xEE;
+        } else {
+            const uint32_t rel = img_layer - 1;
+            want[0] = static_cast<uint8_t>(std::lround(rel * 0.25 * 255.0));
+            want[1] = 128;
+            want[2] =
+                static_cast<uint8_t>(std::lround(rel / 8.0 * 255.0));
+            want[3] = 255;
+        }
+        for (uint32_t i = 0; i < kW * kH; ++i) {
+            const uint8_t* p = data.data() + img_layer * kLayerBytes + i * 4;
+            if (std::abs(int(p[0]) - int(want[0])) > 1 ||
+                std::abs(int(p[1]) - int(want[1])) > 1 ||
+                std::abs(int(p[2]) - int(want[2])) > 1 ||
+                std::abs(int(p[3]) - int(want[3])) > 1) {
+                std::fprintf(stderr,
+                             "FAIL: shader %s layer %u px %u = "
+                             "%u,%u,%u,%u expected %u,%u,%u,%u\n",
+                             label, img_layer, i, p[0], p[1], p[2], p[3],
+                             want[0], want[1], want[2], want[3]);
+                ++g_failures;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Vertex-stage BuiltIn Layer output routes fragments to the selected relative
+// framebuffer layer through a baseArrayLayer-offset 2D_ARRAY view, discards
+// out-of-range layer values, and supplies the selected layer to the fragment
+// gl_Layer input.
+bool run_shader_layer_cases(Ctx& ctx) {
+    Image color{};
+    if (!make_array_image(
+            ctx, &color, VK_FORMAT_R8G8B8A8_UNORM, 5,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT))
+        return false;
+    VkImageView base_view = VK_NULL_HANDLE;
+    if (!make_base_layer_view(ctx, color, 1, 4, &base_view)) {
+        destroy_image(ctx, &color);
+        return false;
+    }
+    VkShaderModule vs = load_module(
+        ctx, std::string(AURORA_SPV_DIR) + "/layer_indexed.vert.spv");
+    VkShaderModule fs = load_module(
+        ctx, std::string(AURORA_SPV_DIR) + "/layer_read.frag.spv");
+    if (!vs || !fs) {
+        if (vs) vkDestroyShaderModule(ctx.device, vs, nullptr);
+        if (fs) vkDestroyShaderModule(ctx.device, fs, nullptr);
+        vkDestroyImageView(ctx.device, base_view, nullptr);
+        destroy_image(ctx, &color);
+        return false;
+    }
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    VkPipeline pipe_rp = VK_NULL_HANDLE;
+    VkPipeline pipe_dyn = VK_NULL_HANDLE;
+    bool ok = make_layout(ctx, &layout);
+    if (ok)
+        ok = create_renderpass(ctx, {0}, false, false, false, nullptr, 0, 0,
+                               &rp);
+    if (ok) {
+        VkFramebufferCreateInfo fbi{};
+        fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbi.renderPass = rp;
+        fbi.attachmentCount = 1;
+        fbi.pAttachments = &base_view;
+        fbi.width = kW;
+        fbi.height = kH;
+        fbi.layers = 4;
+        ok = vkCreateFramebuffer(ctx.device, &fbi, nullptr, &fb) == VK_SUCCESS;
+    }
+    if (ok)
+        ok = make_pipeline(ctx, layout, vs, fs, rp, 0, 0, &pipe_rp,
+                           VK_SAMPLE_COUNT_1_BIT,
+                           VK_FORMAT_R8G8B8A8_UNORM, false);
+    if (ok)
+        ok = make_pipeline(ctx, layout, vs, fs, VK_NULL_HANDLE, 0, 0,
+                           &pipe_dyn, VK_SAMPLE_COUNT_1_BIT,
+                           VK_FORMAT_R8G8B8A8_UNORM, false);
+    if (!ok) {
+        if (pipe_dyn) vkDestroyPipeline(ctx.device, pipe_dyn, nullptr);
+        if (pipe_rp) vkDestroyPipeline(ctx.device, pipe_rp, nullptr);
+        if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+        vkDestroyShaderModule(ctx.device, vs, nullptr);
+        vkDestroyShaderModule(ctx.device, fs, nullptr);
+        vkDestroyImageView(ctx.device, base_view, nullptr);
+        destroy_image(ctx, &color);
+        return false;
+    }
+
+    // Render-pass case (loadOp CLEAR on every relative framebuffer layer).
+    ok = fill_image(ctx, color, 0xEE);
+    if (ok) ok = begin_cb(ctx);
+    if (ok) {
+        VkClearValue cv{};
+        cv.color.float32[0] = 0.25f;
+        cv.color.float32[1] = 0.5f;
+        cv.color.float32[2] = 0.75f;
+        cv.color.float32[3] = 1.0f;
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rp;
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, {kW, kH}};
+        rbi.clearValueCount = 1;
+        rbi.pClearValues = &cv;
+        vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_rp);
+        vkCmdDraw(ctx.cb, 36, 1, 0, 0);
+        vkCmdEndRenderPass(ctx.cb);
+        ok = submit(ctx);
+    }
+    std::vector<uint8_t> data;
+    if (ok) ok = read_layers(ctx, color, &data);
+    if (ok) ok = check_shader_layer_pixels(data, "renderpass");
+    if (ok)
+        ok = dump_file("AURORA_VK_MULTIVIEW_OUT", "layer_renderpass.bin",
+                       data);
+
+    // Dynamic-rendering case with layerCount=4 on the same base-layer view.
+    if (ok) ok = fill_image(ctx, color, 0xEE);
+    if (ok) ok = begin_cb(ctx);
+    if (ok) {
+        VkRenderingAttachmentInfo ca{};
+        ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        ca.imageView = base_view;
+        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ca.clearValue.color.float32[0] = 0.25f;
+        ca.clearValue.color.float32[1] = 0.5f;
+        ca.clearValue.color.float32[2] = 0.75f;
+        ca.clearValue.color.float32[3] = 1.0f;
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = {{0, 0}, {kW, kH}};
+        ri.layerCount = 4;
+        ri.viewMask = 0;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca;
+        vkCmdBeginRendering(ctx.cb, &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_dyn);
+        vkCmdDraw(ctx.cb, 36, 1, 0, 0);
+        vkCmdEndRendering(ctx.cb);
+        ok = submit(ctx);
+    }
+    data.clear();
+    if (ok) ok = read_layers(ctx, color, &data);
+    if (ok) ok = check_shader_layer_pixels(data, "dynamic");
+    if (ok)
+        ok = dump_file("AURORA_VK_MULTIVIEW_OUT", "layer_dynamic.bin", data);
+
+    if (pipe_dyn) vkDestroyPipeline(ctx.device, pipe_dyn, nullptr);
+    if (pipe_rp) vkDestroyPipeline(ctx.device, pipe_rp, nullptr);
+    if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+    if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    vkDestroyShaderModule(ctx.device, vs, nullptr);
+    vkDestroyShaderModule(ctx.device, fs, nullptr);
+    vkDestroyImageView(ctx.device, base_view, nullptr);
+    destroy_image(ctx, &color);
+    return ok;
+}
+
 bool test_features(Ctx& ctx) {
     VkPhysicalDeviceMultiviewFeatures mv{};
     mv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
@@ -2096,7 +2279,7 @@ bool test_negative(Ctx& ctx, Ctx& no_mv, const Image& color,
                "2-view render pass for Layer test created");
         VkPipeline p = VK_NULL_HANDLE;
         EXPECT(!make_pipeline(ctx, b.layout, layer_vs, fs, rp, 0, 0, &p),
-               "vertex Layer output rejected as shaderOutputLayer unsupported");
+               "vertex Layer output rejected with multiview or missing feature");
         if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
         if (layer_vs) vkDestroyShaderModule(ctx.device, layer_vs, nullptr);
         vkDestroyPipelineLayout(ctx.device, b.layout, nullptr);
@@ -2169,6 +2352,8 @@ int main() {
            "multiview input attachments read per-view array layers");
     EXPECT(run_layered_non_multiview_cases(ctx, vs, fs),
            "layered non-multiview render-pass/dynamic draw/clear and negatives");
+    EXPECT(run_shader_layer_cases(ctx),
+           "shader Layer output render-pass/dynamic routing and discards");
 
     Ctx no_mv;
     if (!no_mv.init(false)) return 1;

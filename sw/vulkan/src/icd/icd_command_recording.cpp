@@ -698,6 +698,8 @@ void capture_draw_target(VkCommandBuffer_T* cb, Cmd* c) {
                              : 1u;
     } else if (c->render_pass && c->subpass < c->render_pass->subpasses.size()) {
         c->view_mask = c->render_pass->subpasses[c->subpass].view_mask;
+        if (VkFramebuffer_T* fb = recording_framebuffer(cb))
+            c->layer_count = fb->layers;
     }
 }
 

@@ -1741,6 +1741,80 @@ void test_viewport_index() {
     std::printf("  viewport_index: metadata/layout + negative builtin matrix ok\n");
 }
 
+// Vertex-stage BuiltIn Layer output (shaderOutputLayer) metadata/layout and
+// negative declaration/stage matrix.
+void test_layer_output() {
+    const auto check_vertex_meta = [&](const char* file, bool point_size,
+                                       bool viewport_index,
+                                       uint32_t layer_off,
+                                       uint32_t out_stride) {
+        const std::string path = std::string(AURORA_SPV_DIR) + "/" + file;
+        aurora::CompileResult cr = compile_file(path);
+        CHECK(cr.ok, (std::string(file) + ": " + error_text(cr)).c_str());
+        if (!cr.ok) return;
+        CHECK(cr.graphics.stage == aurora::GraphicsInfo::Vertex,
+              (std::string(file) + ": vertex metadata").c_str());
+        CHECK(cr.graphics.has_layer,
+              (std::string(file) + ": has_layer").c_str());
+        CHECK(cr.graphics.layer_offset == layer_off,
+              (std::string(file) + ": layer offset").c_str());
+        CHECK(cr.graphics.has_point_size == point_size,
+              (std::string(file) + ": has_point_size").c_str());
+        CHECK(cr.graphics.has_viewport_index == viewport_index,
+              (std::string(file) + ": has_viewport_index").c_str());
+        CHECK(cr.graphics.output_stride == out_stride,
+              (std::string(file) + ": output record stride").c_str());
+        CHECK(!cr.code.empty(), (std::string(file) + ": AISA emitted").c_str());
+    };
+    check_vertex_meta("layer.vert.spv", false, false, 16, 48);
+    check_vertex_meta("layer_ext.vert.spv", false, false, 16, 48);
+    check_vertex_meta("layer_pointsize.vert.spv", true, true, 48, 80);
+    {
+        const std::string path =
+            std::string(AURORA_SPV_DIR) + "/layer_read.frag.spv";
+        aurora::CompileResult cr = compile_file(path);
+        CHECK(cr.ok, ("layer_read.frag: " + error_text(cr)).c_str());
+        if (cr.ok) {
+            CHECK(cr.graphics.stage == aurora::GraphicsInfo::Fragment,
+                  "layer_read.frag stage");
+            CHECK(cr.graphics.has_layer_input &&
+                      cr.graphics.layer_input_offset == 48 &&
+                      cr.graphics.input_stride == 64,
+                  "layer_read.frag layer input block layout");
+            CHECK(!cr.graphics.uses_view_index,
+                  "fragment Layer input does not set uses_view_index");
+        }
+    }
+    {
+        const std::string path =
+            std::string(AURORA_SPV_DIR) + "/layer_frag_out.spv";
+        aurora::CompileResult cr = compile_file(path);
+        CHECK(!cr.ok, "fragment Layer output rejected");
+        CHECK(cr.error.find("Layer") != std::string::npos &&
+                  cr.error.find("vertex shaders") != std::string::npos,
+              "fragment Layer output diagnostic");
+    }
+    {
+        const std::string path =
+            std::string(AURORA_SPV_DIR) + "/layer_unwritten_vert.spv";
+        aurora::CompileResult cr = compile_file(path);
+        CHECK(!cr.ok, "unwritten vertex Layer rejected");
+        CHECK(cr.error.find("gl_Layer") != std::string::npos &&
+                  cr.error.find("never writes") != std::string::npos,
+              "unwritten vertex Layer diagnostic");
+    }
+    {
+        const std::string path =
+            std::string(AURORA_SPV_DIR) + "/layer_nocap_vert.spv";
+        aurora::CompileResult cr = compile_file(path);
+        CHECK(!cr.ok, "vertex Layer without capability rejected");
+        CHECK(cr.error.find("ShaderLayer") != std::string::npos ||
+                  cr.error.find("capability") != std::string::npos,
+              "vertex Layer capability diagnostic");
+    }
+    std::printf("  layer_output: metadata/layout + negative builtin matrix ok\n");
+}
+
 // Bounded fragment BuiltIn PrimitiveId (gl_PrimitiveID) layout + negative
 // declaration/stage matrix.
 void test_primitive_id() {
@@ -2290,6 +2364,7 @@ int main() {
     test_storage_image_1d();
     test_texel_buffers();
     test_viewport_index();
+    test_layer_output();
     test_primitive_id();
     test_draw_parameters();
     test_storage_input_output_16();

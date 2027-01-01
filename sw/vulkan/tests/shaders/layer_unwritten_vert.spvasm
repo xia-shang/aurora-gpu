@@ -1,0 +1,32 @@
+; Negative SPIR-V: Vertex shader declares BuiltIn Layer output but never
+; writes it; the compiler must reject instead of using layer 0.
+               OpCapability Shader
+               OpCapability ShaderLayer
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %pervertex_var %layer %pos
+               OpDecorate %layer BuiltIn Layer
+               OpDecorate %pervertex Block
+               OpMemberDecorate %pervertex 0 BuiltIn Position
+               OpDecorate %pos Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+  %pervertex = OpTypeStruct %v4float
+%_ptr_Output_pervertex = OpTypePointer Output %pervertex
+  %pervertex_var = OpVariable %_ptr_Output_pervertex Output
+        %int = OpTypeInt 32 1
+%_ptr_Output_int = OpTypePointer Output %int
+      %layer = OpVariable %_ptr_Output_int Output
+%_ptr_Input_v4float = OpTypePointer Input %v4float
+        %pos = OpVariable %_ptr_Input_v4float Input
+       %uint = OpTypeInt 32 0
+     %uint_0 = OpConstant %uint 0
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+        %val = OpLoad %v4float %pos
+       %ptr = OpAccessChain %_ptr_Output_v4float %pervertex_var %uint_0
+               OpStore %ptr %val
+               OpReturn
+               OpFunctionEnd

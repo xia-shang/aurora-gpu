@@ -6,8 +6,9 @@ SimBackend.  The test covers extension/feature enumeration and device
 enablement, loud validation gating (missing shaderOutputViewportIndex,
 fragment ViewportIndex input/output, declaration-only vertex output), static
 and dynamic viewport/scissor slot arrays, per-primitive provoking-vertex
-ViewportIndex selection, out-of-range primitive discard and all 16 slots on
-both backends.  Every positive colour target must be byte-identical and the
+ViewportIndex selection, out-of-range primitive discard, all 16 slots, and
+the VK_EXT_shader_viewport_index_layer device path with vertex BuiltIn Layer
+output on both backends.  Every positive colour target must be byte-identical and the
 RTL run must execute the real draw/raster/shade/ROP path.
 
 Usage: run_viewport_index_rtl.py <test_viewport_index> <icd.json> <outdir>
@@ -29,6 +30,7 @@ CASES = (
     "slots16.bin",
     "pointsize_slots.bin",
     "dynamic_count.bin",
+    "layer_ext.bin",
 )
 
 

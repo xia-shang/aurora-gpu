@@ -2158,6 +2158,8 @@ private:
     bool has_storage_side_effects_ = false;
     uint32_t depth_relation_ = 0;
     bool uses_view_index_ = false;
+    bool uses_layer_input_ = false;
+    uint32_t layer_input_offset_ = 0;
     bool has_draw_parameters_cap_ = false;
     bool has_device_group_cap_ = false;
     bool uses_shader_draw_parameters_ = false;
@@ -2204,6 +2206,10 @@ private:
     uint32_t viewport_index_var_id_ = 0;
     bool vertex_viewport_index_output_ = false;
     uint32_t viewport_index_offset_ = 0;
+    bool layer_declared_ = false;
+    uint32_t layer_var_id_ = 0;
+    bool vertex_layer_output_ = false;
+    uint32_t layer_offset_ = 0;
     bool has_clip_distance_ = false;
     uint32_t clip_distance_offset_ = 0;
     bool has_cull_distance_ = false;

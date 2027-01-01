@@ -251,6 +251,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool logic_op_enabled = false;
     bool multi_viewport_enabled = false;
     bool shader_output_viewport_index_requested = false;
+    bool shader_output_layer_requested = false;
     bool shader_draw_parameters_requested = false;
     bool v11_feature_struct_present = false;
     bool v11_shader_draw_parameters = false;
@@ -651,12 +652,15 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed.scalarBlockLayout = VK_TRUE;
                 allowed.uniformBufferStandardLayout = VK_TRUE;
                 allowed.shaderOutputViewportIndex = VK_TRUE;
+                allowed.shaderOutputLayer = VK_TRUE;
                 allowed.imagelessFramebuffer = VK_TRUE;
                 if (f->scalarBlockLayout) scalar_block_layout_enabled = true;
                 if (f->uniformBufferStandardLayout)
                     uniform_buffer_standard_layout_enabled = true;
                 if (f->shaderOutputViewportIndex)
                     shader_output_viewport_index_requested = true;
+                if (f->shaderOutputLayer)
+                    shader_output_layer_requested = true;
                 if (f->imagelessFramebuffer) {
                     bool ext_enabled = false;
                     for (uint32_t i = 0;
@@ -1987,8 +1991,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->shader_cull_distance = shader_cull_distance_requested;
     dev->shader_resource_min_lod = shader_resource_min_lod_requested;
     dev->image_cube_array = image_cube_array_requested;
+    const bool viewport_layer_ext_enabled =
+        enabled_ext_names.count("VK_EXT_shader_viewport_index_layer") != 0;
     dev->shader_output_viewport_index =
-        shader_output_viewport_index_requested;
+        shader_output_viewport_index_requested ||
+        viewport_layer_ext_enabled;
+    dev->shader_output_layer =
+        shader_output_layer_requested || viewport_layer_ext_enabled;
     dev->external_memory =
         core_1_1_instance || external_memory_ext_enabled;
     dev->external_memory_fd = external_memory_fd_ext_enabled;

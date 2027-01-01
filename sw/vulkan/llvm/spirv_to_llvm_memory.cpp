@@ -1709,6 +1709,25 @@ namespace spirv_detail {
                 values_[result_id] = e;
                 return true;
             }
+            if (p.builtin == BuiltInLayer) {
+                if (rt->kind != Type::Int || rt->width != 32)
+                    return fail(error,
+                                "Layer must load as a 32-bit integer");
+                if (p.component != 0)
+                    return fail(error, "Layer is a scalar builtin");
+                if (layer_input_offset_ == 0)
+                    return fail(error,
+                                "fragment Layer staging block is missing");
+                const std::string sp = tmp_expr(
+                    "call ptr @aurora.stage_in(i32 " +
+                    std::to_string(layer_input_offset_) + ")");
+                Emitted e;
+                e.ty = "i32";
+                e.uniform = false;
+                e.text = tmp_expr("load i32, ptr " + sp + ", align 4");
+                values_[result_id] = e;
+                return true;
+            }
             if (p.builtin == BuiltInSampleId) {
                 if (rt->kind != Type::Int || rt->width != 32)
                     return fail(error, "SampleId must load as i32");

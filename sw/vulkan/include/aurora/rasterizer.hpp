@@ -166,6 +166,14 @@ struct RasterConfig {
     // combined <= 8).  Zero keeps the legacy path byte/cycle-identical.
     uint32_t clip_distance_count = 0;
     uint32_t cull_distance_count = 0;
+    // Vertex-stage BuiltIn Layer output (shaderOutputLayer).  Zero disables
+    // per-primitive layer selection (the legacy path).  A non-zero value is
+    // the framebuffer layer count: the provoking vertex's `layer` selects the
+    // output layer and primitives whose layer is outside [0, layer_count)
+    // are discarded (Vulkan leaves their framebuffer values undefined; this
+    // implementation deterministically discards them).  The selected layer is
+    // reported per fragment through RasterSampleInfo::layer.
+    uint32_t layer_count = 0;
 };
 
 struct RasterVertex {
@@ -178,6 +186,11 @@ struct RasterVertex {
     // negative or >= the slot count discards the primitive (the Vulkan spec
     // leaves out-of-range primitive values undefined).
     int32_t viewport_index = 0;
+    // Per-vertex BuiltIn Layer output (shaderOutputLayer).  The provoking
+    // vertex's value selects the framebuffer layer when RasterConfig::
+    // layer_count is non-zero; negative or >= layer_count discards the
+    // primitive.  Ignored when layer_count is zero.
+    int32_t layer = 0;
     // 4 floats per varying slot, in the order the caller passes
     // `varying_offsets` to rasterize_triangle_list().
     std::vector<float> vary;
@@ -218,6 +231,9 @@ struct RasterSampleInfo {
     // triangle in framebuffer space (Vulkan viewport depth [0,1] per pixel).
     // Zero for point/line primitives.
     float depth_slope = 0.0f;
+    // Selected framebuffer layer for this fragment (BuiltIn Layer output);
+    // always zero when RasterConfig::layer_count is zero.
+    int32_t layer = 0;
 };
 
 // The fixed 4x sample positions in pixel space (x, y), with (0,0) at the

@@ -267,10 +267,11 @@ std::vector<VkRect2D> effective_scissors(const Cmd& cmd) {
 // and return a non-negative origin plus a possibly zero extent.
 
 // First varying location in the vertex-shader output record after the
-// optional gl_PointSize and gl_ViewportIndex 16-byte slots.
+// optional gl_PointSize, gl_ViewportIndex and gl_Layer 16-byte slots.
 uint32_t vertex_varying_base(const aurora::GraphicsInfo& vi) {
     return 16u + (vi.has_point_size ? 16u : 0u) +
-           (vi.has_viewport_index ? 16u : 0u);
+           (vi.has_viewport_index ? 16u : 0u) +
+           (vi.has_layer ? 16u : 0u);
 }
 
 const aurora::StageVarying* find_stage_varying(

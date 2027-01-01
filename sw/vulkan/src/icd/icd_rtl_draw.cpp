@@ -368,6 +368,16 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     }
     if (!validate_16bit_varyings(vi, fi, error))
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    const bool shader_layer = vi.has_layer;
+    uint32_t rtl_layer_count = cmd.layer_count;
+    if (!cmd.dynamic_rendering && cmd.framebuffer)
+        rtl_layer_count = cmd.framebuffer->layers;
+    if (rtl_layer_count == 0) rtl_layer_count = 1;
+    if (shader_layer && (rtl_layer_count == 0 || rtl_layer_count > 256)) {
+        *error = "vkCmdDraw: shader Layer output requires a framebuffer "
+                 "layer count of 1..256";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
 
     std::string err;
     DrawInputs din;
@@ -627,6 +637,13 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
          fi.point_coord_offset + 16u > fs_stride)) {
         *error = "vkCmdDraw: point coordinate staging does not fit the "
                  "fragment input record";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (fi.has_layer_input &&
+        (fi.layer_input_offset < 32 || (fi.layer_input_offset % 4) != 0 ||
+         fi.layer_input_offset + 16u > fs_stride)) {
+        *error = "vkCmdDraw: Layer input staging does not fit the fragment "
+                 "input record";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     const uint32_t fout_stride = fi.output_stride ? fi.output_stride : 16;
@@ -1136,6 +1153,18 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // varying locations) cannot be compacted at a different stride without
     // losing that extension, so they defer early-Z/Hi-Z loudly to late-Z.
     const bool early_tests = fi.early_fragment_tests;
+    if (shader_layer && early_tests) {
+        *error = "vkCmdDraw: EarlyFragmentTests with vertex gl_Layer output "
+                 "is not supported on the RTL backend (use RefBackend)";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (shader_layer && depth_image != nullptr &&
+        (depth_format == 0 || depth_format == 2)) {
+        *error = "vkCmdDraw: vertex gl_Layer output with D32_SFLOAT or "
+                 "D32_SFLOAT_S8_UINT depth on the RTL backend is not "
+                 "supported (use D24_UNORM_S8_UINT or RefBackend)";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     const bool early_tests_test_enabled =
         depth_image != nullptr &&
         (depth_test_used || stencil_used);
@@ -1155,7 +1184,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         ez_test_enabled && ez_allowed &&
         stencil_early_z_safe && !fi.has_derivatives && !rtl_interp3 &&
         !noteq_depth_write_deferred && !alpha_early_z_unsafe &&
-        rtl_graphics_early_z();
+        !shader_layer && rtl_graphics_early_z();
     if (early_tests) {
         if (msaa) {
             *error = "vkCmdDraw: RTL EarlyFragmentTests at 4x/8x MSAA is not "
@@ -1428,6 +1457,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
 
     // ---- host glue: interpolated depth and varyings, compaction -----------
     std::vector<uint8_t> kept(static_cast<size_t>(produced) * rop_stride);
+    std::vector<uint32_t> kept_layers;
+    kept_layers.reserve(produced);
     std::vector<uint8_t> fin_data(static_cast<size_t>(fs_slots) * fs_stride, 0);
     uint32_t kept_count = 0;
     for (uint32_t i = 0; i < produced; ++i) {
@@ -1481,6 +1512,23 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                 din.indices[prim_pos[k]];
             return static_cast<uint32_t>(eff - din.base_vertex);
         };
+        uint32_t frag_layer = rtl_view_index;
+        if (shader_layer) {
+            const uint8_t prov_slot =
+                rj.provoking_last ? din.provoking_last[local_prim]
+                                  : din.provoking_first[local_prim];
+            const size_t pvtx =
+                static_cast<size_t>(frag_inst) * vpadded +
+                prim_slot(prov_slot);
+            int32_t raw_layer = 0;
+            std::memcpy(&raw_layer,
+                        vdata.data() + pvtx * out_stride + vi.layer_offset,
+                        4);
+            if (raw_layer < 0 ||
+                static_cast<uint32_t>(raw_layer) >= rtl_layer_count)
+                continue;
+            frag_layer = static_cast<uint32_t>(raw_layer);
+        }
         // The RTL rasterizer owns coverage and now also interpolates the
         // 24-bit viewport depth and up to four non-flat varying blocks (blocks
         // 0/1 in line 0, blocks 2/3 in the final extension line). The host
@@ -1651,6 +1699,15 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             const int32_t prim_id = static_cast<int32_t>(local_prim);
             std::memcpy(fin_rec + fi.primitive_id_offset, &prim_id, 4);
         }
+        if (fi.has_layer_input) {
+            if (fi.layer_input_offset + 16u > fs_stride) {
+                *error = "vkCmdDraw: Layer input staging does not fit the "
+                         "fragment input record";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const int32_t layer_value = static_cast<int32_t>(frag_layer);
+            std::memcpy(fin_rec + fi.layer_input_offset, &layer_value, 4);
+        }
         if (fi.has_point_coord) {
             if (fi.point_coord_offset + 16u > fs_stride) {
                 *error = "vkCmdDraw: point coordinate staging does not fit "
@@ -1810,6 +1867,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                 }
             }
         }
+        kept_layers.push_back(frag_layer);
         ++kept_count;
     }
 
@@ -1897,7 +1955,9 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // fragments before the ROP sees them, exactly like the host reference
     // ROP does.
     std::vector<uint8_t> visible;
+    std::vector<uint32_t> visible_layers;
     visible.reserve(static_cast<size_t>(kept_count) * rop_stride);
+    visible_layers.reserve(kept_count);
     uint32_t visible_count = 0;
     for (uint32_t i = 0; i < kept_count; ++i) {
         const uint8_t* crec = colors.data() + static_cast<size_t>(i) * fout_stride;
@@ -2004,29 +2064,54 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             std::memcpy(dst_rec + 48, &sw0, 4);
             std::memcpy(dst_rec + 52, &sw1, 4);
         }
+        visible_layers.push_back(kept_layers[i]);
         ++visible_count;
     }
-    if (visible_count == 0) {
-        if (!device->memory.write(count_buf.base, &visible_count, 4, &err)) {
+    if (!shader_layer) {
+        if (visible_count == 0) {
+            if (!device->memory.write(count_buf.base, &visible_count, 4,
+                                      &err)) {
+                *error = "RTL fragment colour staging: " + err;
+                return VK_ERROR_DEVICE_LOST;
+            }
+        } else if (!device->memory.write(frag_buf.base, visible.data(),
+                                         visible.size(), &err) ||
+                   !device->memory.write(count_buf.base, &visible_count, 4,
+                                         &err)) {
             *error = "RTL fragment colour staging: " + err;
             return VK_ERROR_DEVICE_LOST;
         }
-    } else if (!device->memory.write(frag_buf.base, visible.data(),
-                                     visible.size(), &err) ||
-               !device->memory.write(count_buf.base, &visible_count, 4,
-                                     &err)) {
-        *error = "RTL fragment colour staging: " + err;
-        return VK_ERROR_DEVICE_LOST;
     }
 
     // ---- ROP on the RTL: formats, blend, stencil, depth and write mask ----
+    auto color_addr_for_layer = [&](uint32_t t, uint32_t layer) -> uint64_t {
+        VkImage_T* img = target.colors[t];
+        VkImageView_T* cv = t < target.color_views.size()
+                                ? target.color_views[t]
+                                : nullptr;
+        const uint64_t off =
+            cv ? image_view_layer_offset(cv, layer)
+               : image_subresource_offset(img, layer, 0);
+        return img->device_address + off;
+    };
+    auto depth_layer_off_for = [&](uint32_t layer) -> uint64_t {
+        if (!depth_image) return 0;
+        return target.depth_view
+                   ? image_view_layer_offset(target.depth_view, layer)
+                   : image_subresource_offset(target.depth, layer, 0);
+    };
+    const bool late_tests = !early_tests;
+    uint64_t rop_passed_total = 0;
+    uint64_t rop_cycles_total = 0;
+    auto run_layer_rop = [&](uint32_t layer) -> VkResult {
+    const uint64_t layer_depth_off = depth_layer_off_for(layer);
     aurora::RopJob rj2;
     rj2.fragment_base = frag_buf.base;
     rj2.count_addr = count_buf.base;
-    rj2.color_base = color_count > 0 ? rtl_color_device_addr(0) : 0;
+    rj2.color_base =
+        color_count > 0 ? color_addr_for_layer(0, layer) : 0;
     rj2.width = rop_width;
     rj2.height = rop_height;
-    const bool late_tests = !early_tests;
     rj2.depth_enable =
         late_tests && depth_test_used && depth_image != nullptr;
     rj2.depth_write = late_tests && depth_test_used &&
@@ -2040,10 +2125,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj2.color_format = color_format;
     rj2.color_count = color_count;
     const uint64_t mrt_bases[4] = {
-        color_count > 0 ? rtl_color_device_addr(0) : 0,
-        color_count > 1 ? rtl_color_device_addr(1) : 0,
-        color_count > 2 ? rtl_color_device_addr(2) : 0,
-        color_count > 3 ? rtl_color_device_addr(3) : 0};
+        color_count > 0 ? color_addr_for_layer(0, layer) : 0,
+        color_count > 1 ? color_addr_for_layer(1, layer) : 0,
+        color_count > 2 ? color_addr_for_layer(2, layer) : 0,
+        color_count > 3 ? color_addr_for_layer(3, layer) : 0};
     rj2.color_base1 = mrt_bases[1];
     rj2.color_base2 = mrt_bases[2];
     rj2.color_base3 = mrt_bases[3];
@@ -2135,14 +2220,14 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         if (depth_format == 1 || depth_format == 3 || depth_format == 4) {
             // Packed D24S8, D16 and X8_D24 are the ROP's native layouts:
             // operate in place on the attachment image.
-            rj2.depth_base = depth_image->device_address + rtl_depth_layer_off;
+            rj2.depth_base = depth_image->device_address + layer_depth_off;
         } else if (depth_format == 2) {
             rj2.depth_base = depth_scratch.base;
             rj2.stencil_base = stencil_scratch.base;
         } else if (depth_format == 5) {
             rj2.depth_base = 0;
             rj2.stencil_base =
-                depth_image->device_address + rtl_depth_layer_off;
+                depth_image->device_address + layer_depth_off;
         } else {
             rj2.depth_base = depth_scratch.base;
         }
@@ -2179,7 +2264,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         auto resolve_layer_addr = [&](VkImageView_T* rv) -> uint64_t {
             if (!rv || !rv->image) return 0;
             return rv->image->device_address +
-                   image_view_layer_offset(rv, rtl_view_index);
+                   image_view_layer_offset(rv, layer);
         };
         const uint64_t resolve_bases[4] = {
             resolve_layer_addr(rvs[0]),
@@ -2198,6 +2283,52 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     if (!rop_result.ok) {
         *error = "RTL ROP: " + rop_result.fault.message;
         return VK_ERROR_DEVICE_LOST;
+    }
+    rop_passed_total += rop_result.passed;
+    rop_cycles_total += rop_result.cycles;
+    return VK_SUCCESS;
+    };
+    if (!shader_layer) {
+        VkResult rr = run_layer_rop(rtl_view_index);
+        if (rr != VK_SUCCESS) return rr;
+    } else if (visible_count == 0) {
+        if (!device->memory.write(count_buf.base, &visible_count, 4, &err)) {
+            *error = "RTL fragment colour staging: " + err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        VkResult rr = run_layer_rop(rtl_view_index);
+        if (rr != VK_SUCCESS) return rr;
+    } else {
+        // Per-primitive Layer output can address several framebuffer layers
+        // in one draw.  The RTL ROP job has one layer base per dispatch, so
+        // route fragments to deterministic per-layer ROP jobs (ascending layer
+        // order; fragments within each layer keep raster/shade order).  Every
+        // pixel write, blend and depth/stencil test still executes in the RTL
+        // ROP, matching the multiview per-view broadcast in execute_draw().
+        for (uint32_t layer = 0; layer < rtl_layer_count; ++layer) {
+            std::vector<uint32_t> picks;
+            for (uint32_t i = 0; i < visible_count; ++i)
+                if (visible_layers[i] == layer) picks.push_back(i);
+            if (picks.empty()) continue;
+            std::vector<uint8_t> layer_records(
+                picks.size() * static_cast<size_t>(rop_stride));
+            for (size_t k = 0; k < picks.size(); ++k)
+                std::memcpy(
+                    layer_records.data() + k * rop_stride,
+                    visible.data() +
+                        static_cast<size_t>(picks[k]) * rop_stride,
+                    rop_stride);
+            const uint32_t layer_count = static_cast<uint32_t>(picks.size());
+            if (!device->memory.write(frag_buf.base, layer_records.data(),
+                                      layer_records.size(), &err) ||
+                !device->memory.write(count_buf.base, &layer_count, 4,
+                                      &err)) {
+                *error = "RTL fragment colour staging: " + err;
+                return VK_ERROR_DEVICE_LOST;
+            }
+            VkResult rr = run_layer_rop(layer);
+            if (rr != VK_SUCCESS) return rr;
+        }
     }
 
     // ---- dequantise the RTL depth/stencil buffers back into the image ------
@@ -2256,12 +2387,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  "hiz_l2_tiles=%llu hiz_l2_rejected=%llu "
                  "hiz_levels=%llu\n",
                  vcount, assembled_tris, total_input_tris, kept_count,
-                 static_cast<unsigned long long>(rop_result.passed),
+                 static_cast<unsigned long long>(rop_passed_total),
                  static_cast<unsigned long long>(vs_result.cycles),
                  static_cast<unsigned long long>(raster_result.cycles),
                  static_cast<unsigned long long>(shade_result.cycles),
                  invocations,
-                 static_cast<unsigned long long>(rop_result.cycles),
+                 static_cast<unsigned long long>(rop_cycles_total),
                  early_z_used ? "on" : "off",
                  static_cast<unsigned long long>(ez_tested),
                  static_cast<unsigned long long>(ez_rejected),

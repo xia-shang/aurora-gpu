@@ -1636,6 +1636,11 @@ namespace spirv_detail {
                         base = viewport_index_offset_;
                     } else if (odit != decorations_.end() &&
                                odit->second.has_builtin &&
+                               odit->second.builtin == BuiltInLayer) {
+                        p.builtin = BuiltInLayer;
+                        base = layer_offset_;
+                    } else if (odit != decorations_.end() &&
+                               odit->second.has_builtin &&
                                odit->second.builtin == BuiltInClipDistance) {
                         p.builtin = BuiltInClipDistance;
                         base = clip_distance_offset_;
@@ -1671,6 +1676,7 @@ namespace spirv_detail {
                             base = 16u +
                                    (vertex_point_size_output_ ? 16u : 0u) +
                                    (vertex_viewport_index_output_ ? 16u : 0u) +
+                                   (vertex_layer_output_ ? 16u : 0u) +
                                    16 * loc;
                         } else if (odit != decorations_.end() &&
                                    odit->second.has_index &&

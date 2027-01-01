@@ -842,6 +842,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         bool pipeline_has_depth = false;
         const VkPipelineCreationFeedbackCreateInfo* feedback = nullptr;
         uint32_t pipeline_view_mask = 0;
+        if (!dynamic_pipeline && rp && ci.subpass < rp->subpasses.size())
+            pipeline_view_mask = rp->subpasses[ci.subpass].view_mask;
         if (dynamic_pipeline) {
             const VkPipelineRenderingCreateInfo* ri = nullptr;
             bool pnext_ok = true;
@@ -2839,8 +2841,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         if ((vcr.graphics.uses_view_index ||
              fcr.graphics.uses_view_index) &&
             !d->multiview) {
-            ICD_ERROR("vkCreateGraphicsPipelines: shader reads gl_ViewIndex/"
-                      "gl_Layer but the multiview feature is not enabled");
+            ICD_ERROR("vkCreateGraphicsPipelines: shader reads gl_ViewIndex "
+                      "but the multiview feature is not enabled");
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
@@ -2855,6 +2857,20 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             ICD_ERROR("vkCreateGraphicsPipelines: vertex shader "
                       "gl_ViewportIndex output requires the "
                       "shaderOutputViewportIndex feature to be enabled");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (vcr.graphics.has_layer && !d->shader_output_layer) {
+            ICD_ERROR("vkCreateGraphicsPipelines: vertex shader gl_Layer "
+                      "output requires the shaderOutputLayer feature to be "
+                      "enabled");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (vcr.graphics.has_layer && pipeline_view_mask != 0) {
+            ICD_ERROR("vkCreateGraphicsPipelines: gl_Layer output in the "
+                      "pipeline interface is not allowed with a non-zero "
+                      "multiview viewMask 0x%x", pipeline_view_mask);
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
