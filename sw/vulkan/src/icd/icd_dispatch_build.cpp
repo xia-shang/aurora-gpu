@@ -2365,14 +2365,6 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     return VK_ERROR_FORMAT_NOT_SUPPORTED;
                 }
                 if (depth_input) {
-                    if (device->backend &&
-                        device->backend->rtl_graphics()) {
-                        *error = "depth/stencil input-attachment reads are "
-                                 "supported only on the RefBackend host path "
-                                 "(the RTL TMU has depth-compare formats "
-                                 "only, not depth/stencil aspect fetch)";
-                        return VK_ERROR_FEATURE_NOT_PRESENT;
-                    }
                     // Select the aspect returned to OpImageRead.  A view
                     // that exposes both aspects falls back to the single
                     // aspect selected by VkRenderPassInputAttachmentAspect*.
@@ -2391,9 +2383,28 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                                       ? VK_IMAGE_ASPECT_DEPTH_BIT
                                       : VK_IMAGE_ASPECT_STENCIL_BIT;
                     }
-                    format |= (sel & VK_IMAGE_ASPECT_STENCIL_BIT)
-                                  ? aurora::abi::TEXTURE_FORMAT_INPUT_STENCIL
-                                  : aurora::abi::TEXTURE_FORMAT_INPUT_DEPTH;
+                    if (device->backend &&
+                        device->backend->rtl_graphics()) {
+                        // The RTL TMU decodes the bounded depth/stencil
+                        // input aspects through additive descriptor IDs
+                        // (TLD-only, linear image layout).
+                        if (!aurora_renderpass::
+                                input_attachment_rtl_depth_format(
+                                    in_fmt, sel, &format)) {
+                            *error = "depth/stencil input-attachment format " +
+                                     std::to_string(
+                                         static_cast<int>(in_fmt)) +
+                                     " aspect has no bounded RTL TMU "
+                                     "encoding";
+                            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+                        }
+                    } else {
+                        format |= (sel & VK_IMAGE_ASPECT_STENCIL_BIT)
+                                      ? aurora::abi::
+                                            TEXTURE_FORMAT_INPUT_STENCIL
+                                      : aurora::abi::
+                                            TEXTURE_FORMAT_INPUT_DEPTH;
+                    }
                 }
                 const uint32_t mip_word = 1u;  // one level, no layers
                 const uint32_t flags = 0;      // nearest, clamp, no compare

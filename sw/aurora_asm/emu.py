@@ -260,6 +260,26 @@ def _f32_bits(value: float) -> int:
     except OverflowError:
         return 0x7F800000 if value > 0 else 0xFF800000
 
+
+def _unorm_raw_to_f32_bits(raw: int, bits: int) -> int:
+    """Exact raw UNORM integer -> IEEE-754 binary32 bits (RNE), matching
+    the RTL TMU and RefBackend float(raw)/float(max) contract."""
+    maxv = (1 << bits) - 1
+    if raw == 0:
+        return 0
+    if raw >= maxv:
+        return 0x3F800000
+    msb = raw.bit_length() - 1
+    sh = 23 + bits - msb
+    num = raw << sh
+    q, rem = divmod(num, maxv)
+    twice = rem << 1
+    if twice > maxv or (twice == maxv and (q & 1)):
+        q += 1
+    frac = q & 0x7FFFFF
+    exp = 127 + msb - bits
+    return (exp << 23) | frac
+
 _LOG2_Q16_TABLE = [
     0, 736, 1466, 2190, 2909, 3623, 4331, 5034, 5732, 6425, 7112, 7795,
     8473, 9146, 9814, 10477, 11136, 11791, 12440, 13086, 13727, 14363, 14996, 15624,
@@ -2069,7 +2089,13 @@ class _Sim:
         else:
             bw = bh = 4
         depth_fmt = 12 <= fmt <= 15
-        bpp = 1 if fmt == 12 else (2 if fmt in (13, 14) else 4)
+        input_ds_fmt = 117 <= fmt <= 124
+        input_stencil = fmt in (120, 122, 124)
+        if input_ds_fmt:
+            bpp = (1 if fmt == 120 else 2 if fmt == 117 else
+                   8 if fmt in (123, 124) else 4)
+        else:
+            bpp = 1 if fmt == 12 else (2 if fmt in (13, 14) else 4)
         compare_flag = bool(flags & (1 << 6))
         compare = compare_flag and depth_fmt
         # Bits 16..17 carry the sampler reduction mode when compare is
@@ -2117,14 +2143,15 @@ class _Sim:
                          f"width={width} "
                          f"height={height} wrapU={wrap_u} wrapV={wrap_v}; "
                          "1..4096, wrap 0..4)")
-        if fmt > 91 or 60 <= fmt <= 63:
+        if (fmt > 91 and not input_ds_fmt) or 60 <= fmt <= 63:
             extra = (" (BC6/BC7 IDs 92..95 are outside the bounded subset)"
                      if 92 <= fmt <= 95 else "")
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX format {fmt} is not supported{extra} "
                          "(RGBA8_UNORM/SRGB/UINT/SINT, BC1..BC5, R8/R16/D16/"
                          "D32, ASTC LDR 16..59, ASTC HDR RGBA16F 2D 64..77, "
-                         "ASTC HDR RGBA16F 2D-slice volumes 78..91; "
+                         "ASTC HDR RGBA16F 2D-slice volumes 78..91, bounded "
+                         "depth/stencil input aspects 117..124; "
                          "60..63 reserved)")
         if hdr_profile and (not astc_fmt or (fmt & 1) != 0):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
@@ -2159,6 +2186,16 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX BC base/pitch/mip stride must be aligned to "
                          f"{block_bytes} bytes")
+        if input_ds_fmt and (
+                not tld or flags != 0 or mip_count != 1 or
+                layer_count_raw != 0 or layer_stride_mode or
+                mip_stride != 0 or filter_word != 0 or wrap_u != 0 or
+                wrap_v != 0 or swizzle_word != 0 or pitch % bpp != 0 or
+                base % bpp != 0):
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "TEX depth/stencil input descriptor requires a "
+                         "TLD fetch with canonical one-mip 1x descriptor "
+                         "fields and an aligned linear layout")
         if integer and (any_linear or (flags & 0x3) or aniso_code != 0):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX integer formats need nearest filtering, nearest "
@@ -3158,7 +3195,35 @@ class _Sim:
                         raise _Fault(FaultCode.PAGE_FAULT,
                                      f"TLD texel ({x},{y}) outside "
                                      f"{lw}x{lh}", lane)
-                if raw_depth_tld:
+                if input_ds_fmt:
+                    addr = texel_addr(lod, x, y, layer, z)
+                    if addr < 0 or addr + bpp > len(self.memory):
+                        raise _Fault(
+                            FaultCode.PAGE_FAULT,
+                            f"TEX depth/stencil input texel ({x},{y}) is "
+                            "outside memory", lane)
+                    if fmt == 120:
+                        out = [self.memory[addr], 0, 0, 1]
+                    elif fmt == 122:
+                        out = [self.memory[addr + 3], 0, 0, 1]
+                    elif fmt == 124:
+                        out = [self.memory[addr + 4], 0, 0, 1]
+                    elif fmt == 117:
+                        raw = int.from_bytes(
+                            self.memory[addr:addr + 2], "little")
+                        out = [_unorm_raw_to_f32_bits(raw, 16), 0, 0,
+                               0x3F800000]
+                    elif fmt in (118, 123):
+                        raw = int.from_bytes(
+                            self.memory[addr:addr + 4], "little")
+                        out = [raw, 0, 0, 0x3F800000]
+                    else:
+                        raw = (int.from_bytes(
+                            self.memory[addr:addr + 4], "little") &
+                            0xFFFFFF)
+                        out = [_unorm_raw_to_f32_bits(raw, 24), 0, 0,
+                               0x3F800000]
+                elif raw_depth_tld:
                     raw = texel_raw(lod, x, y, lane, layer, z)
                     out = [raw, 0, 0, _f32_bits(1.0)]
                 else:

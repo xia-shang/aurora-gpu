@@ -2186,10 +2186,9 @@ void test_maintenance2_input_aspect(Ctx& c) {
                   "stencil aspect reference on D32 rejected");
 
     // A depth view with DEPTH aspect is accepted by descriptor writes for
-    // INPUT_ATTACHMENT (the host RefBackend reads depth/stencil input
-    // attachments through the bounded TEX path; the RTL SimBackend rejects
-    // that descriptor path loudly at draw time because its TMU has only
-    // depth-compare formats).
+    // INPUT_ATTACHMENT (both RefBackend and the RTL SimBackend execute the
+    // bounded depth/stencil input-attachment TLD path; unsupported formats
+    // or aspects still reject loudly at descriptor/draw validation).
     {
         Image dimg = c.make_image(
             VK_IMAGE_TYPE_2D, VK_FORMAT_D24_UNORM_S8_UINT, {8, 8, 1}, 1, 1,

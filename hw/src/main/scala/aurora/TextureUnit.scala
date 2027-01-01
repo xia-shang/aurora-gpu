@@ -823,8 +823,15 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val texIsInt = RegInit(false.B)
   val texSignedInt = RegInit(false.B)
   val texBorderMode = RegInit(0.U(2.W))
-  /** Bytes per texel of the sampled format (1 for R8, 2 for R16/D16). */
-  val texBpp = RegInit(4.U(3.W))
+  /** Bytes per texel of the sampled format (1/2/4/8 for the supported
+    * uncompressed formats, including the bounded depth/stencil input
+    * layouts). */
+  val texBpp = RegInit(4.U(4.W))
+  /** Bounded RTL depth/stencil input-attachment read (additive format IDs
+    * 120..127): TLD-only decode of the selected aspect from the linear
+    * depth/stencil image layout, matching the RefBackend semantics. */
+  val texDepthInput = RegInit(false.B)
+  val texInputStencil = RegInit(false.B)
   val texMips = Reg(UInt(4.W))
   val texMipStride = Reg(UInt(32.W))
   val texLayerStrideMode = RegInit(false.B)
@@ -953,6 +960,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val tapAddrReg = Reg(UInt(64.W))
   /** Raw D32 depth word captured by the bounded B1 compare+TLD path. */
   val tldRawDepth = RegInit(0.U(32.W))
+  /** Decoded RGBA words for a bounded depth/stencil input-attachment TLD. */
+  val tldInputR = RegInit(0.U(32.W))
+  val tldInputG = RegInit(0.U(32.W))
+  val tldInputB = RegInit(0.U(32.W))
+  val tldInputA = RegInit(0.U(32.W))
 
   // Fetched texel colours (8-bit) for the current lane.
   val cR = Reg(Vec(32, UInt(8.W)))
@@ -990,6 +1002,36 @@ class TextureUnit(c: AuroraConfig) extends Module {
     (java.lang.Float.floatToRawIntBits(v.toFloat / 255.0f).toLong & 0xffffffffL)
       .U(32.W)
   })
+
+  /** Exact raw UNORM integer in 0..2^bits-1 -> IEEE-754 binary32 bits
+    * (round-to-nearest-even).  Matches C++ static_cast<float>(raw) /
+    * static_cast<float>(max) bit-for-bit for 16- and 24-bit depth. */
+  def rawUnormToF32(raw: UInt, bits: Int): UInt = {
+    val maxVal = ((1 << bits) - 1).U(32.W)
+    val rawW = raw.pad(32) & maxVal
+    val msb = Wire(UInt(5.W))
+    msb := 0.U
+    for (i <- 1 until bits) {
+      when(rawW(i)) { msb := i.U }
+    }
+    val sh = (23 + bits).U(6.W) - msb.pad(6)
+    val num = rawW.pad(72) << sh
+    val den = maxVal.pad(72)
+    val q = num / den
+    val rem = num % den
+    val twice = rem(24, 0) << 1
+    val denLow = den(24, 0).pad(26)
+    val qR = q(24, 0)
+    val roundUp = (twice > denLow) ||
+      ((twice === denLow) && qR(0))
+    val qAdj = Mux(roundUp, (qR + 1.U)(24, 0), qR)
+    val frac = qAdj(22, 0)
+    val exp = (127.U(8.W) + msb.pad(8) - bits.U(8.W))(7, 0)
+    val normal = Cat(0.U(1.W), exp, frac)
+    val zero = rawW === 0.U
+    val one = rawW >= maxVal
+    Mux(zero, 0.U(32.W), Mux(one, "h3f800000".U(32.W), normal))
+  }
 
   // Canonical sRGB8 -> linear F32 ROM (IEC 61966-2-1).  The literals are
   // shared with sw/aurora_asm/srgb.py and sw/vulkan/src/backend/srgb_lut.h
@@ -2493,8 +2535,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
     else None
   val curTapBpp = Mux(texYcbcr,
     Mux(curTapIsChroma,
-      Mux(texYcbcr3Plane, texYcbcrBps.pad(3),
-        (texYcbcrBps << 1).pad(3)), texYcbcrBps.pad(3)), texBpp)
+      Mux(texYcbcr3Plane, texYcbcrBps.pad(4),
+        (texYcbcrBps << 1).pad(4)), texYcbcrBps.pad(4)), texBpp)
   val ycbcrChromaW = Mux(texYcbcrXSub, (texWidth >> 1).pad(32), texWidth)
   val ycbcrChromaGeoPitch = Mux(texYcbcr3Plane, ycbcrChromaW,
     (ycbcrChromaW << 1)(31, 0))
@@ -2558,6 +2600,32 @@ class TextureUnit(c: AuroraConfig) extends Module {
 
   def cacheWordOf(line: UInt): UInt =
     (line >> (curTapAddr(5, 2) * 32.U))(31, 0)
+
+  /** Decode the bounded depth/stencil input-attachment TLD result from the
+    * fetched 64-byte cache line.  Stencil aspects return the raw 8-bit value
+    * in R with A=1 as an integer texel; depth aspects return the normalized
+    * F32 depth in R with G=B=0 and A=1.0, matching the RefBackend contract. */
+  def inputDepthStencilLine(line: UInt):
+      (UInt, UInt, UInt, UInt) = {
+    val word = cacheWordOf(line)
+    val nextWordIdx = curTapAddr(5, 2).pad(5) + 1.U
+    val nextWord = (line >> (nextWordIdx * 32.U))(31, 0)
+    val half = (word >> (curTapAddr(1) * 16.U))(15, 0)
+    val byteSel = (word >> (curTapAddr(1, 0) * 8.U))(7, 0)
+    val d16 = rawUnormToF32(half, 16)
+    val d24 = rawUnormToF32(word(23, 0), 24)
+    val r = MuxLookup(texFormat, 0.U(32.W))(Seq(
+      120.U -> d16,
+      121.U -> word,
+      122.U -> d24,
+      123.U -> Cat(0.U(24.W), byteSel),
+      124.U -> d24,
+      125.U -> Cat(0.U(24.W), word(31, 24)),
+      126.U -> word,
+      127.U -> Cat(0.U(24.W), nextWord(7, 0))))
+    val a = Mux(texInputStencil, 1.U(32.W), "h3f800000".U(32.W))
+    (r, 0.U(32.W), 0.U(32.W), a)
+  }
 
   def laneRef(lane5: UInt): UInt =
     Mux(reqReg.grad && texCube && texCompare, reqReg.drefRc(lane5),
@@ -2675,6 +2743,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
   // Decode the current tap's block once (shared hit/response path).
   val decodeStateHit = state === sTapAddr || state === sTapCache
   val decodeLine = Mux(decodeStateHit, cacheHitLine, cacheRespLine)
+  val (inputDecR, inputDecG, inputDecB, inputDecA) =
+    inputDepthStencilLine(decodeLine)
   val decodeBlock16 = block16(decodeLine, curTapAddr)
   val decodeBlock8 = block8(decodeLine, curTapAddr)
   val (decR16, decG16, decB16, decA16, decBad) =
@@ -2945,10 +3015,16 @@ class TextureUnit(c: AuroraConfig) extends Module {
         !ycbcrModelOk || !ycbcrSwzOk ||
         (base(5, 0) =/= 0.U) || reqReg.tld || reqReg.cubeGrad ||
         (if (c.textureMmu) extMode === 1.U else false.B))
-      val bpp = Mux(ycbcrFormat, ycbcrBps.pad(3),
-        MuxLookup(format, 4.U(3.W))(Seq(
-          12.U -> 1.U(3.W), 13.U -> 2.U(3.W), 14.U -> 2.U(3.W),
-          15.U -> 4.U(3.W))))
+      val inputDepthStencilFmt = format >= 120.U && format <= 127.U
+      val inputStencilFmt = format === 123.U || format === 125.U ||
+        format === 127.U
+      val bpp = Mux(ycbcrFormat, ycbcrBps.pad(4),
+        MuxLookup(format, 4.U(4.W))(Seq(
+          12.U -> 1.U(4.W), 13.U -> 2.U(4.W), 14.U -> 2.U(4.W),
+          15.U -> 4.U(4.W),
+          120.U -> 2.U(4.W), 121.U -> 4.U(4.W), 122.U -> 4.U(4.W),
+          123.U -> 1.U(4.W), 124.U -> 4.U(4.W), 125.U -> 4.U(4.W),
+          126.U -> 8.U(4.W), 127.U -> 8.U(4.W))))
       val rowBlocks = MuxLookup(blkW, (width + 3.U) >> 2)(Seq(
         4.U -> ((width + 3.U) >> 2),
         5.U -> ((width + 4.U) / 5.U),
@@ -2973,9 +3049,20 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val bad = width === 0.U || height === 0.U || width > 4096.U ||
         height > 4096.U || rowPitch < rowBytes || filterBad ||
         addressUWord(15, 8).orR || addressUWord(31, 28).orR ||
-        swizzleBad || wrapU > 4.U || wrapV > 4.U || format > 119.U ||
+        swizzleBad || wrapU > 4.U || wrapV > 4.U || format > 127.U ||
         (format >= 60.U && format <= 63.U) ||
         (format >= 92.U && format <= 95.U) ||
+        // Bounded depth/stencil input-attachment reads: TLD fetch at mip 0,
+        // layer 0, nearest/clamp identity addressing, linear image layout
+        // stride aligned to the texel size.  Aspect decode is in
+        // inputDepthStencilLine.
+        (inputDepthStencilFmt &&
+          (!reqReg.tld || flags =/= 0.U || mipCountRaw =/= 1.U ||
+           layerCountRaw =/= 0.U || layerStrideMode || mipStride =/= 0.U ||
+           filter =/= 0.U || wrapU =/= 0.U || wrapV =/= 0.U ||
+           swizzleWord =/= 0.U ||
+           (rowPitch & (bpp.pad(32) - 1.U)) =/= 0.U ||
+           (base(2, 0).pad(32) & (bpp.pad(32) - 1.U)) =/= 0.U)) ||
         ycbcrBad ||
         // 0 RGBA8_UNORM, 1 RGBA8_SRGB, 2/3 RGBA8 integer, 4..11 BC1..BC5,
         // 12..15 depth/R formats, 16..43 standard ASTC LDR footprints,
@@ -3057,8 +3144,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
       texBlockW := blkW
       texBlockH := blkH
       texBlockBytes := blockBytes
-      texIsInt := integer
+      texIsInt := integer || (inputDepthStencilFmt && inputStencilFmt)
       texSignedInt := format === 3.U
+      texDepthInput := inputDepthStencilFmt
+      texInputStencil := inputStencilFmt
       texBorderMode := flags(3, 2)
       texBpp := bpp
       texMips := mips
@@ -3339,6 +3428,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
           when(reqReg.tld && texCompare && texFormat === 15.U) {
             tldRawDepth := depthRawLine(cacheHitLine)
           }
+          when(texDepthInput) {
+            tldInputR := inputDecR
+            tldInputG := inputDecG
+            tldInputB := inputDecB
+            tldInputA := inputDecA
+          }
           when((tapIdx +& 1.U) === tapCount) {
             state := sBlend
           }.otherwise {
@@ -3371,6 +3466,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
           cHA(tapIdx) := decA16
           when(reqReg.tld && texCompare && texFormat === 15.U) {
             tldRawDepth := depthRawLine(rline)
+          }
+          when(texDepthInput) {
+            tldInputR := inputDecR
+            tldInputG := inputDecG
+            tldInputB := inputDecB
+            tldInputA := inputDecA
           }
           when((tapIdx +& 1.U) === tapCount) {
             state := sBlend
@@ -3547,10 +3648,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
           Mux(texAstcF16, AstcDecode.halfToF32(cHA(0)), encode(fa)))
         val (outR1, outG1, outB1, outA1) =
           swizzleOut(outR0, outG0, outB0, outA0)
-        outR(laneCur(4, 0)) := outR1
-        outG(laneCur(4, 0)) := outG1
-        outB(laneCur(4, 0)) := outB1
-        outA(laneCur(4, 0)) := outA1
+        outR(laneCur(4, 0)) := Mux(texDepthInput, tldInputR, outR1)
+        outG(laneCur(4, 0)) := Mux(texDepthInput, tldInputG, outG1)
+        outB(laneCur(4, 0)) := Mux(texDepthInput, tldInputB, outB1)
+        outA(laneCur(4, 0)) := Mux(texDepthInput, tldInputA, outA1)
         laneCur := laneCur + 1.U
         state := sLane
       }
@@ -3623,6 +3724,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
           cHA(tapIdx) := decA16
           when(reqReg.tld && texCompare && texFormat === 15.U) {
             tldRawDepth := depthRawLine(cacheHitLine)
+          }
+          when(texDepthInput) {
+            tldInputR := inputDecR
+            tldInputG := inputDecG
+            tldInputB := inputDecB
+            tldInputA := inputDecA
           }
           when((tapIdx +& 1.U) === tapCount) {
             state := sBlend

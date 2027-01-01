@@ -153,7 +153,11 @@ static uint32_t hdr_f16_format(uint32_t std_fmt) {
   return 64u + (std_fmt - 16u) / 2u;
 }
 static bool is_depth(uint32_t fmt) { return fmt >= 12 && fmt <= 15; }
+static bool is_input_ds(uint32_t fmt) { return fmt >= 120 && fmt <= 127; }
 static uint32_t fmt_bpp(uint32_t fmt) {
+  if (fmt == 123) return 1;
+  if (fmt == 120) return 2;
+  if (fmt == 126 || fmt == 127) return 8;
   return fmt == 12 ? 1 : (fmt == 13 || fmt == 14) ? 2 : 4;
 }
 static uint32_t aniso_n(const Desc &d) { return 1u << ((d.flags >> 4) & 3u); }
@@ -580,6 +584,28 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
         aurora::tex::astc_half_to_f32(c.a)};
   };
   if (op == 3) {
+    if (is_input_ds(d.format)) {
+      const uint32_t x = static_cast<uint32_t>(static_cast<int32_t>(uBits));
+      const uint32_t y = static_cast<uint32_t>(static_cast<int32_t>(vBits));
+      if (x >= d.width || y >= d.height) return {0, 0, 0, 0};
+      Level lv = levelOf(d, 0, 0);
+      const uint64_t p = lv.base + static_cast<uint64_t>(y) * lv.pitch +
+                         static_cast<uint64_t>(x) * bpp;
+      if (d.format == 123) return {mem[p], 0, 0, 1};
+      if (d.format == 125) return {mem[p + 3], 0, 0, 1};
+      if (d.format == 127) return {mem[p + 4], 0, 0, 1};
+      uint32_t r = 0;
+      if (d.format == 120) {
+        const uint32_t raw = mem[p] | (static_cast<uint32_t>(mem[p + 1]) << 8);
+        r = f2b(raw / 65535.0f);
+      } else if (d.format == 121 || d.format == 126) {
+        r = mem32(p);
+      } else {  // 122 X8_D24 depth / 124 D24S8 depth
+        const uint32_t raw = mem32(p) & 0xffffffu;
+        r = f2b(raw / 16777215.0f);
+      }
+      return {r, 0, 0, f2b(1.0f)};
+    }
     const int32_t tldLodI = static_cast<int32_t>(tldLodBits);
     if (tldLodI < 0 || static_cast<uint32_t>(tldLodI) >= mips)
       return {0, 0, 0, 0};
@@ -2931,6 +2957,201 @@ int main(int argc, char **argv) {
       runModelCase("D32 array compare raw-depth TLD", dtlda, true, false,
                    0xff, tx, ty, false, nullptr, refs, false, nullptr,
                    nullptr, nullptr, nullptr, layers);
+    }
+
+    // Bounded RTL depth/stencil input-attachment TLD decode (additive format
+    // IDs 120..127): D16/D32/X8D24/D24S8/D32S8 depth and S8/D24S8/D32S8
+    // stencil aspects match the RefBackend linear-layout contract.
+    {
+      uint32_t tx[32]{}, ty[32]{};
+      for (int l = 0; l < 16; l++) {
+        tx[l] = static_cast<uint32_t>(l % 4);
+        ty[l] = static_cast<uint32_t>(l / 4);
+      }
+      const uint64_t dsBase = 0xb0000;
+      auto set_px = [&](uint64_t p, const uint8_t *bytes, uint32_t n) {
+        for (uint32_t i = 0; i < n; i++) mem[p + i] = bytes[i];
+      };
+      // D16_UNORM depth.
+      for (uint32_t y = 0; y < 4; y++)
+        for (uint32_t x = 0; x < 4; x++) {
+          const uint32_t i = y * 4 + x;
+          const uint16_t raw = static_cast<uint16_t>(
+              i == 0 ? 0 : i == 1 ? 1 : i == 2 ? 0xffff :
+              i == 3 ? 0x8000 : (0x1234u + i * 0x1111u) & 0xffffu);
+          const uint64_t p = dsBase + y * 8 + x * 2;
+          mem[p] = raw & 0xff;
+          mem[p + 1] = raw >> 8;
+        }
+      {
+        Desc d; d.base = dsBase; d.width = 4; d.height = 4; d.pitch = 8;
+        d.filter = 0; d.wrapU = 0; d.wrapV = 0;
+        d.format = 120; d.mipCount = 1; d.flags = 0; d.layerCount = 0;
+        writeDesc(0x900, d);
+        pulseInvalidate();
+        runModelCase("input D16 depth TLD", d, true, false, 0xffff, tx, ty);
+      }
+      // D32_SFLOAT depth.
+      for (uint32_t y = 0; y < 4; y++)
+        for (uint32_t x = 0; x < 4; x++) {
+          const uint32_t i = y * 4 + x;
+          const uint32_t bits =
+              i == 0 ? f2b(0.0f) : i == 1 ? f2b(1.0f) :
+              i == 2 ? f2b(0.25f) : i == 3 ? f2b(0.33333334f) :
+              i == 4 ? 0x7fc00000u : f2b(0.01f * i);
+          put32(dsBase + y * 16 + x * 4, bits);
+        }
+      {
+        Desc d; d.base = dsBase; d.width = 4; d.height = 4; d.pitch = 16;
+        d.filter = 0; d.wrapU = 0; d.wrapV = 0;
+        d.format = 121; d.mipCount = 1; d.flags = 0; d.layerCount = 0;
+        writeDesc(0x900, d);
+        pulseInvalidate();
+        runModelCase("input D32 depth TLD", d, true, false, 0xffff, tx, ty);
+      }
+      // X8_D24_UNORM_PACK32 depth (top byte ignored).
+      for (uint32_t y = 0; y < 4; y++)
+        for (uint32_t x = 0; x < 4; x++) {
+          const uint32_t i = y * 4 + x;
+          const uint32_t d24 =
+              i == 0 ? 0u : i == 1 ? 0xffffffu :
+              i == 2 ? 0x800000u : (0x012345u + i * 0x020305u) & 0xffffffu;
+          put32(dsBase + y * 16 + x * 4,
+                (0xa5u << 24) | d24);
+        }
+      {
+        Desc d; d.base = dsBase; d.width = 4; d.height = 4; d.pitch = 16;
+        d.filter = 0; d.wrapU = 0; d.wrapV = 0;
+        d.format = 122; d.mipCount = 1; d.flags = 0; d.layerCount = 0;
+        writeDesc(0x900, d);
+        pulseInvalidate();
+        runModelCase("input X8D24 depth TLD", d, true, false, 0xffff, tx, ty);
+      }
+      // S8_UINT stencil (raw 8-bit integer, alpha 1).
+      for (uint32_t y = 0; y < 4; y++)
+        for (uint32_t x = 0; x < 4; x++) {
+          const uint32_t i = y * 4 + x;
+          mem[dsBase + y * 4 + x] = static_cast<uint8_t>(
+              i == 0 ? 0 : i == 1 ? 255 : (i * 17 + 3) & 0xff);
+        }
+      {
+        Desc d; d.base = dsBase; d.width = 4; d.height = 4; d.pitch = 4;
+        d.filter = 0; d.wrapU = 0; d.wrapV = 0;
+        d.format = 123; d.mipCount = 1; d.flags = 0; d.layerCount = 0;
+        writeDesc(0x900, d);
+        pulseInvalidate();
+        runModelCase("input S8 stencil TLD", d, true, false, 0xffff, tx, ty);
+      }
+      // D24_UNORM_S8_UINT packed depth+stencil aspects.
+      for (uint32_t y = 0; y < 4; y++)
+        for (uint32_t x = 0; x < 4; x++) {
+          const uint32_t i = y * 4 + x;
+          const uint32_t d24 = (0x040201u * (i + 1)) & 0xffffffu;
+          const uint32_t st = (i * 19 + 7) & 0xffu;
+          put32(dsBase + y * 16 + x * 4, (st << 24) | d24);
+        }
+      {
+        Desc d; d.base = dsBase; d.width = 4; d.height = 4; d.pitch = 16;
+        d.filter = 0; d.wrapU = 0; d.wrapV = 0;
+        d.format = 124; d.mipCount = 1; d.flags = 0; d.layerCount = 0;
+        writeDesc(0x900, d);
+        pulseInvalidate();
+        runModelCase("input D24S8 depth TLD", d, true, false, 0xffff, tx,
+                     ty);
+        d.format = 125;
+        writeDesc(0x900, d);
+        pulseInvalidate();
+        runModelCase("input D24S8 stencil TLD", d, true, false, 0xffff, tx,
+                     ty);
+      }
+      // D32_SFLOAT_S8_UINT interleaved 8-byte depth+stencil aspects.
+      for (uint32_t y = 0; y < 4; y++)
+        for (uint32_t x = 0; x < 4; x++) {
+          const uint32_t i = y * 4 + x;
+          const uint64_t p = dsBase + y * 32 + x * 8;
+          put32(p, i == 0 ? 0u : i == 1 ? 0x3f800000u :
+                    f2b(0.0625f * i));
+          mem[p + 4] = static_cast<uint8_t>((i * 23 + 5) & 0xff);
+          for (uint32_t z = 5; z < 8; z++) mem[p + z] = 0x5a;
+        }
+      {
+        Desc d; d.base = dsBase; d.width = 4; d.height = 4; d.pitch = 32;
+        d.filter = 0; d.wrapU = 0; d.wrapV = 0;
+        d.format = 126; d.mipCount = 1; d.flags = 0; d.layerCount = 0;
+        writeDesc(0x900, d);
+        pulseInvalidate();
+        runModelCase("input D32S8 depth TLD", d, true, false, 0xffff, tx,
+                     ty);
+        d.format = 127;
+        writeDesc(0x900, d);
+        pulseInvalidate();
+        runModelCase("input D32S8 stencil TLD", d, true, false, 0xffff, tx,
+                     ty);
+      }
+      // Unsupported forms stay loud (TLD-only, canonical one-mip 1x
+      // descriptor, aligned linear layout).
+      Desc base;
+      base.base = dsBase; base.width = 4; base.height = 4; base.pitch = 8;
+      base.filter = 0; base.wrapU = 0; base.wrapV = 0;
+      base.format = 120; base.mipCount = 1; base.flags = 0;
+      base.layerCount = 0;
+      struct DsBad { Desc d; bool tld; const char *what; };
+      DsBad ds_bads[] = {
+          {base, false, "input D16 descriptor rejects TEX"},
+          {base, false, "input D16 descriptor rejects TXL"},
+          {base, false, "input D16 descriptor rejects GRAD"},
+      };
+      for (size_t bi = 0; bi < sizeof(ds_bads) / sizeof(ds_bads[0]); bi++) {
+        Desc d = ds_bads[bi].d;
+        writeDesc(0x900, d);
+        pulseInvalidate();
+        Sample r = runTmu(ds_bads[bi].tld, 0x900, 0x1, tx, ty, 200000,
+                          bi == 1, nullptr, nullptr, bi == 2);
+        check(r.fault && r.code == 1, ds_bads[bi].what);
+      }
+      {
+        Desc d = base;
+        d.flags = 1u << 6;
+        writeDesc(0x900, d);
+        pulseInvalidate();
+        Sample r = runTmu(true, 0x900, 0x1, tx, ty);
+        check(r.fault && r.code == 1, "input D16 non-zero flags fault");
+        d = base; d.mipCount = 2;
+        writeDesc(0x900, d);
+        pulseInvalidate();
+        r = runTmu(true, 0x900, 0x1, tx, ty);
+        check(r.fault && r.code == 1, "input D16 mip count 2 fault");
+        d = base; d.layerCount = 4;
+        writeDesc(0x900, d);
+        pulseInvalidate();
+        r = runTmu(true, 0x900, 0x1, tx, ty);
+        check(r.fault && r.code == 1, "input D16 layer count 4 fault");
+        d = base; d.filter = 1;
+        writeDesc(0x900, d);
+        pulseInvalidate();
+        r = runTmu(true, 0x900, 0x1, tx, ty);
+        check(r.fault && r.code == 1, "input D16 linear filter fault");
+        d = base; d.wrapU = 1;
+        writeDesc(0x900, d);
+        pulseInvalidate();
+        r = runTmu(true, 0x900, 0x1, tx, ty);
+        check(r.fault && r.code == 1, "input D16 repeat wrap fault");
+        d = base; d.base = dsBase + 1;
+        writeDesc(0x900, d);
+        pulseInvalidate();
+        r = runTmu(true, 0x900, 0x1, tx, ty);
+        check(r.fault && r.code == 1, "input D16 unaligned base fault");
+        d = base; d.pitch = 6;
+        writeDesc(0x900, d);
+        pulseInvalidate();
+        r = runTmu(true, 0x900, 0x1, tx, ty);
+        check(r.fault && r.code == 1, "input D16 unaligned row pitch fault");
+        d = base; d.format = 128;
+        writeDesc(0x900, d);
+        pulseInvalidate();
+        r = runTmu(true, 0x900, 0x1, tx, ty);
+        check(r.fault && r.code == 1, "format ID above 127 fault");
+      }
     }
 
     // CLAMP_TO_BORDER interaction: compare against the border depth.
@@ -5427,12 +5648,12 @@ int main(int argc, char **argv) {
       check(s.fault && s.code == 1, "ycbcr high-bit TLD rejected");
     }
     Desc badFmt = bad;
-    badFmt.format = 120;
+    badFmt.format = 128;
     writeDesc(0x900, badFmt);
     pulseInvalidate();
     {
       Sample s = runTmu(false, 0x900, 0x1, zeroU, zeroV);
-      check(s.fault && s.code == 1, "ycbcr format ID above 119 rejected");
+      check(s.fault && s.code == 1, "format ID above 127 rejected");
     }
   }
   std::printf("tmu-tb summary: cycles=%llu mem=%llu insts=%u tlds=%u "

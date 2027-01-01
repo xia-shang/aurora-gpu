@@ -70,6 +70,45 @@ inline bool input_attachment_tex_format(VkFormat format, uint32_t* out) {
     return true;
 }
 
+// Map a bounded depth/stencil input-attachment view and selected aspect to
+// the additive RTL TMU descriptor format ID.  Unsupported format/aspect
+// combinations return false so the draw fails loudly instead of running an
+// illegal descriptor.
+inline bool input_attachment_rtl_depth_format(VkFormat format,
+                                               VkImageAspectFlags aspect,
+                                               uint32_t* out) {
+    const bool depth = (aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+    const bool stencil = (aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+    if (depth == stencil) return false;  // exactly one aspect
+    uint32_t v = 0;
+    switch (format) {
+        case VK_FORMAT_D16_UNORM:
+            v = depth ? aurora::abi::TEXTURE_FORMAT_INPUT_D16_DEPTH : 0;
+            break;
+        case VK_FORMAT_D32_SFLOAT:
+            v = depth ? aurora::abi::TEXTURE_FORMAT_INPUT_D32_DEPTH : 0;
+            break;
+        case VK_FORMAT_X8_D24_UNORM_PACK32:
+            v = depth ? aurora::abi::TEXTURE_FORMAT_INPUT_X8D24_DEPTH : 0;
+            break;
+        case VK_FORMAT_S8_UINT:
+            v = stencil ? aurora::abi::TEXTURE_FORMAT_INPUT_S8_STENCIL : 0;
+            break;
+        case VK_FORMAT_D24_UNORM_S8_UINT:
+            v = depth ? aurora::abi::TEXTURE_FORMAT_INPUT_D24S8_DEPTH
+                      : aurora::abi::TEXTURE_FORMAT_INPUT_D24S8_STENCIL;
+            break;
+        case VK_FORMAT_D32_SFLOAT_S8_UINT:
+            v = depth ? aurora::abi::TEXTURE_FORMAT_INPUT_D32S8_DEPTH
+                      : aurora::abi::TEXTURE_FORMAT_INPUT_D32S8_STENCIL;
+            break;
+        default:
+            return false;
+    }
+    if (out) *out = v;
+    return true;
+}
+
 }  // namespace aurora_renderpass
 
 #endif  // AURORA_ICD_RENDERPASS_CORE_HPP

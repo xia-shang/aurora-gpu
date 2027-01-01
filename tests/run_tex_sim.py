@@ -1916,6 +1916,150 @@ def main() -> int:
               "raw depth channel 0, zero G/B, alpha 1.0")
         positive += 1
 
+    # Bounded depth/stencil input-attachment TLD differential (additive
+    # format IDs 117..124): D16/D32/X8D24/D24S8/D32S8 depth and S8/D24S8/
+    # D32S8 stencil aspects against the fixed-point emulator.
+    ds_base = 0x5000
+    ds_bpp = {117: 2, 118: 4, 119: 4, 120: 1, 121: 4, 122: 4, 123: 8,
+              124: 8}
+    ds_names = {
+        117: "input D16 depth", 118: "input D32 depth",
+        119: "input X8D24 depth", 120: "input S8 stencil",
+        121: "input D24S8 depth", 122: "input D24S8 stencil",
+        123: "input D32S8 depth", 124: "input D32S8 stencil",
+    }
+
+    def fill_ds_image(fmt, template):
+        img = bytearray(template)
+        need = max(ds_base + 4 * 32, OUT_TEX + DUMP_SIZE,
+                   XY_ADDR + 32 * 8)
+        if len(img) < need:
+            img.extend(b"\0" * (need - len(img)))
+        for i in range(32):
+            struct.pack_into("<ii", img, XY_ADDR + i * 8, i % 4,
+                             (i // 4) % 4)
+        for y in range(4):
+            for x in range(4):
+                i = y * 4 + x
+                if fmt == 117:
+                    raw = (0 if i == 0 else 65535 if i == 1 else
+                           0x8000 if i == 2 else
+                           (0x1234 + i * 0x1111) & 0xFFFF)
+                    struct.pack_into("<H", img,
+                                     ds_base + y * 8 + x * 2, raw)
+                elif fmt in (118, 123, 124):
+                    bits = (0 if i == 0 else 0x3F800000 if i == 1 else
+                            0x3E800000 if i == 2 else
+                            0x7FC00000 if i == 3 else
+                            f32_bits(0.01 * i) if fmt == 118 else
+                            f32_bits(0.0625 * i))
+                    struct.pack_into("<I", img,
+                                     ds_base + y * 32 + x * 8
+                                     if fmt in (123, 124)
+                                     else ds_base + y * 16 + x * 4, bits)
+                    if fmt in (123, 124):
+                        img[ds_base + y * 32 + x * 8 + 4] = (
+                            i * 23 + 5) & 0xFF
+                        for z in range(5, 8):
+                            img[ds_base + y * 32 + x * 8 + z] = 0x5A
+                elif fmt == 119:
+                    d24 = (0 if i == 0 else 0xFFFFFF if i == 1 else
+                           (0x012345 + i * 0x020305) & 0xFFFFFF)
+                    struct.pack_into("<I", img,
+                                     ds_base + y * 16 + x * 4,
+                                     (0xA5 << 24) | d24)
+                elif fmt == 120:
+                    img[ds_base + y * 4 + x] = (
+                        0 if i == 0 else 255 if i == 1 else
+                        (i * 17 + 3) & 0xFF)
+                elif fmt in (121, 122):
+                    d24 = (0x040201 * (i + 1)) & 0xFFFFFF
+                    st = (i * 19 + 7) & 0xFF
+                    struct.pack_into("<I", img,
+                                     ds_base + y * 16 + x * 4,
+                                     (st << 24) | d24)
+        return img
+
+    def ds_bank():
+        bank = bytearray(0x10000)
+        struct.pack_into("<III", bank, 0x00, 1, 1, 1)
+        struct.pack_into("<III", bank, 0x0C, 32, 1, 1)
+        struct.pack_into("<I", bank, 0x20, 32 * 1024)
+        return bank
+
+    tld_raw_prog = assembler.assemble_file(TLD_RAWDEPTH_SRC)
+    ds_template = bytearray(tld_raw_prog.image())
+    for fmt in (117, 118, 119, 120, 121, 122, 123, 124):
+        image = fill_ds_image(fmt, ds_template)
+        bank = ds_bank()
+        bpp = ds_bpp[fmt]
+        put_desc(image, bank, filt=0, wu=0, wv=0, fmt=fmt, width=4,
+                 height=4, base=ds_base, pitch=4 * bpp, mip_count=1)
+        ref = run_emulator(tld_raw_prog, bytes(image), bank,
+                           expect_fault=False, tld_oob=False)
+        dump = os.path.join(build, "tex_ds_input.dump")
+        cycles, status, code, out = run_rtl(args.sim, bytes(image), dump,
+                                            build)
+        total_cycles += cycles
+        check(ds_names[fmt] + " RTL completes",
+              status & 0x2 != 0 and status & 0x4 == 0,
+              f"cycles={cycles} status=0x{status:x} fault={code}")
+        with open(dump, "rb") as fh:
+            got = fh.read()
+        want = bytes(ref.memory[OUT_TEX:OUT_TEX + DUMP_SIZE])
+        if got != want:
+            for off in range(0, DUMP_SIZE, 4):
+                g = int.from_bytes(got[off:off + 4], "little")
+                w = int.from_bytes(want[off:off + 4], "little")
+                if g != w:
+                    raise SystemExit(
+                        f"FAIL {ds_names[fmt]}: RTL/emulator mismatch at "
+                        f"0x{OUT_TEX + off:04x}: {g:08x} != {w:08x}")
+        check(ds_names[fmt] + " exact", True,
+              "0x200 bytes match the fixed model")
+        positive += 1
+
+    # Unsupported depth/stencil input forms stay loud code 1.
+    ds_bad = [
+        ("input D16 TEX rejected",
+         dict(fmt=117, pitch=8), True),
+        ("input D16 compare flag rejected",
+         dict(fmt=117, pitch=8, flags=1 << 6), False),
+        ("input D16 mip count 2 rejected",
+         dict(fmt=117, pitch=8, mip_count=2), False),
+        ("input D16 layer count 4 rejected",
+         dict(fmt=117, pitch=8, layer_count=4), False),
+        ("input D16 linear filter rejected",
+         dict(fmt=117, pitch=8, filt=1), False),
+        ("input D16 repeat wrap rejected",
+         dict(fmt=117, pitch=8, wu=1), False),
+        ("input D16 unaligned base rejected",
+         dict(fmt=117, pitch=8, base=ds_base + 1), False),
+        ("input D16 unaligned pitch rejected",
+         dict(fmt=117, pitch=6), False),
+        ("input D32S8 unaligned base rejected",
+         dict(fmt=124, pitch=32, base=ds_base + 4), False),
+        ("format 125 rejected",
+         dict(fmt=125, pitch=8), False),
+    ]
+    for name, desc, use_tex in ds_bad:
+        prog_i = prog if use_tex else tld_raw_prog
+        image = fill_ds_image(117, base_image if use_tex else ds_template)
+        bank = bytearray(base_bank) if use_tex else ds_bank()
+        kw = dict(width=4, height=4, base=ds_base, mip_count=1, wu=0,
+                  wv=0, filt=0)
+        kw.update(desc)
+        put_desc(image, bank, **kw)
+        run_emulator(prog_i, bytes(image), bank, expect_fault=True,
+                     tld_oob=False)
+        dump = os.path.join(build, "tex_ds_bad.dump")
+        cycles, status, code, out = run_rtl(args.sim, bytes(image), dump,
+                                            build)
+        total_cycles += cycles
+        check(name + " faults", status & 0x4 != 0 and code == 1,
+              f"cycles={cycles} status=0x{status:x} fault={code}")
+        faults += 1
+
     # Non-D32 compare+TLD stays a loud decode fault (TEX-only compare).
     image = bytearray(base_image)
     bank = bytearray(base_bank)

@@ -1635,6 +1635,10 @@ bool test_validation(GfxContext& ctx) {
         expect_rp_fail(ctx, rpi,
                        "depth/stencil input attachment attachment layout "
                        "rejected");
+        ds_in.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        depth_atts[3].samples = VK_SAMPLE_COUNT_4_BIT;
+        expect_rp_fail(ctx, rpi,
+                       "MSAA depth/stencil input attachment rejected");
         rpi.pAttachments = atts;
     }
     // Preserve attachment invalid index / duplicate / overlapping colour.
@@ -2200,6 +2204,174 @@ bool test_validation(GfxContext& ctx) {
         if (sr == VK_SUCCESS) vkQueueWaitIdle(ctx.queue);
         vkDestroyDescriptorPool(ctx.device, pool, nullptr);
     }
+    // The selected input-attachment aspect must match the render pass's
+    // allowed aspect set; a stencil view bound where the pass selects only
+    // depth fails the draw loudly (both backends) with no host fallback.
+    {
+        Image color{}, ds{};
+        if (!create_image(ctx, &color, VK_FORMAT_R8G8B8A8_UNORM, 1,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+            return false;
+        if (!create_image(ctx, &ds, VK_FORMAT_D24_UNORM_S8_UINT, 1,
+                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                              VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
+            return false;
+        VkAttachmentDescription att[2]{};
+        att[0] = color_attachment(VK_FORMAT_R8G8B8A8_UNORM,
+                                  VK_SAMPLE_COUNT_1_BIT);
+        att[1].format = VK_FORMAT_D24_UNORM_S8_UINT;
+        att[1].samples = VK_SAMPLE_COUNT_1_BIT;
+        att[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        att[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        att[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att[1].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+        VkAttachmentReference cref{
+            0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkAttachmentReference dref{1, VK_IMAGE_LAYOUT_GENERAL};
+        VkAttachmentReference inref{1, VK_IMAGE_LAYOUT_GENERAL};
+        VkSubpassDescription subs[2]{};
+        subs[0].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subs[0].pDepthStencilAttachment = &dref;
+        subs[1].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subs[1].colorAttachmentCount = 1;
+        subs[1].pColorAttachments = &cref;
+        subs[1].inputAttachmentCount = 1;
+        subs[1].pInputAttachments = &inref;
+        VkSubpassDependency dep{};
+        dep.srcSubpass = 0;
+        dep.dstSubpass = 1;
+        dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                           VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        dep.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        dep.dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+        VkInputAttachmentAspectReference aspect_ref{
+            1, 0, VK_IMAGE_ASPECT_DEPTH_BIT};
+        VkRenderPassInputAttachmentAspectCreateInfo ia{};
+        ia.sType =
+            VK_STRUCTURE_TYPE_RENDER_PASS_INPUT_ATTACHMENT_ASPECT_CREATE_INFO;
+        ia.aspectReferenceCount = 1;
+        ia.pAspectReferences = &aspect_ref;
+        VkRenderPassCreateInfo rpi{};
+        rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpi.attachmentCount = 2;
+        rpi.pAttachments = att;
+        rpi.subpassCount = 2;
+        rpi.pSubpasses = subs;
+        rpi.dependencyCount = 1;
+        rpi.pDependencies = &dep;
+        rpi.pNext = &ia;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateRenderPass(ctx.device, &rpi, nullptr, &rp));
+        VkImageView views[2] = {color.view, ds.view};
+        VkFramebufferCreateInfo fbi{};
+        fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbi.renderPass = rp;
+        fbi.attachmentCount = 2;
+        fbi.pAttachments = views;
+        fbi.width = kW;
+        fbi.height = kH;
+        fbi.layers = 1;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateFramebuffer(ctx.device, &fbi, nullptr, &fb));
+        VkDescriptorSetLayoutBinding bind{};
+        bind.binding = 1;
+        bind.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+        bind.descriptorCount = 1;
+        bind.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkDescriptorSetLayoutCreateInfo dli{};
+        dli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dli.bindingCount = 1;
+        dli.pBindings = &bind;
+        VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &dli, nullptr,
+                                             &dsl));
+        VkPipelineLayout pl = create_pipeline_layout(ctx, dsl);
+        VkPipeline pipe = VK_NULL_HANDLE;
+        VK_CHECK(create_graphics_pipeline(ctx, rp, 1, "depth_input.frag.spv",
+                                          pl, 1, false, &pipe));
+        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1};
+        VkDescriptorPoolCreateInfo dpci{};
+        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpci.maxSets = 1;
+        dpci.poolSizeCount = 1;
+        dpci.pPoolSizes = &ps;
+        VkDescriptorPool dpool = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateDescriptorPool(ctx.device, &dpci, nullptr,
+                                        &dpool));
+        VkDescriptorSetAllocateInfo dai{};
+        dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dai.descriptorPool = dpool;
+        dai.descriptorSetCount = 1;
+        dai.pSetLayouts = &dsl;
+        VkDescriptorSet dset = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateDescriptorSets(ctx.device, &dai, &dset));
+        VkImageView stencil_view = VK_NULL_HANDLE;
+        if (!create_aspect_view(ctx, ds, VK_IMAGE_ASPECT_STENCIL_BIT,
+                                &stencil_view))
+            return false;
+        VkDescriptorImageInfo dii{VK_NULL_HANDLE, stencil_view,
+                                  VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet wds{};
+        wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wds.dstSet = dset;
+        wds.dstBinding = 1;
+        wds.descriptorCount = 1;
+        wds.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+        wds.pImageInfo = &dii;
+        vkUpdateDescriptorSets(ctx.device, 1, &wds, 0, nullptr);
+        VertexBuffer vb;
+        if (!create_vertex_buffer(ctx, &vb)) return false;
+        if (!begin_primary(ctx)) return false;
+        VkClearValue clears[2]{};
+        clears[0].color.float32[3] = 1.0f;
+        clears[1].depthStencil.depth = 0.25f;
+        clears[1].depthStencil.stencil = 0x7E;
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rp;
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, {kW, kH}};
+        rbi.clearValueCount = 2;
+        rbi.pClearValues = clears;
+        vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdNextSubpass(ctx.cb, VK_SUBPASS_CONTENTS_INLINE);
+        VkDeviceSize off = 0;
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl,
+                                0, 1, &dset, 0, nullptr);
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+        vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+        vkCmdEndRenderPass(ctx.cb);
+        VK_CHECK(vkEndCommandBuffer(ctx.cb));
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &ctx.cb;
+        VkResult sr = vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
+        EXPECT(sr != VK_SUCCESS,
+               "depth/stencil input aspect mismatch draw rejected loudly");
+        if (sr == VK_SUCCESS) vkQueueWaitIdle(ctx.queue);
+        vkDestroyBuffer(ctx.device, vb.buffer, nullptr);
+        vkFreeMemory(ctx.device, vb.memory, nullptr);
+        vkDestroyImageView(ctx.device, stencil_view, nullptr);
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        vkDestroyPipelineLayout(ctx.device, pl, nullptr);
+        vkDestroyDescriptorSetLayout(ctx.device, dsl, nullptr);
+        vkDestroyDescriptorPool(ctx.device, dpool, nullptr);
+        vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyImageView(ctx.device, color.view, nullptr);
+        vkDestroyImage(ctx.device, color.image, nullptr);
+        vkFreeMemory(ctx.device, color.memory, nullptr);
+        vkDestroyImageView(ctx.device, ds.view, nullptr);
+        vkDestroyImage(ctx.device, ds.image, nullptr);
+        vkFreeMemory(ctx.device, ds.memory, nullptr);
+    }
     // G6.9g.4: aliased framebuffer attachments (same image in two slots)
     // are rejected loudly at framebuffer creation.
     {
@@ -2246,36 +2418,32 @@ bool test_validation(GfxContext& ctx) {
 
 
 // Bounded depth/stencil input-attachment reads through subpassInput /
-// usubpassInput OpImageRead on the host RefBackend: D16_UNORM, D32_SFLOAT,
-// X8_D24_UNORM_PACK32, D24_UNORM_S8_UINT, D32_SFLOAT_S8_UINT and S8_UINT.
-// Combined formats bind separate per-aspect views of the same attachment.
+// usubpassInput OpImageRead on RefBackend and the RTL SimBackend:
+// D16_UNORM, D32_SFLOAT, X8_D24_UNORM_PACK32, D24_UNORM_S8_UINT,
+// D32_SFLOAT_S8_UINT and S8_UINT.  Combined formats bind separate per-aspect
+// views of the same attachment.
 bool test_depth_stencil_input(GfxContext& ctx) {
-    const char* backend = std::getenv("AURORA_VK_BACKEND");
-    if (backend && std::strcmp(backend, "sim") == 0) {
-        // The RTL TMU has depth-compare formats only; the ICD rejects
-        // depth/stencil input-attachment descriptor reads loudly on the
-        // SimBackend (host RefBackend executes the bounded path below).
-        std::printf("depth/stencil input attachment host path skipped on "
-                    "RTL SimBackend (loud rejection)\n");
-        return true;
-    }
     struct Case {
         VkFormat format;
         const char* frag;
         bool combined;
         int want_r;
         int want_g;
+        const char* dump;
     };
     const Case cases[] = {
-        {VK_FORMAT_D16_UNORM, "depth_input.frag.spv", false, 64, 0},
-        {VK_FORMAT_D32_SFLOAT, "depth_input.frag.spv", false, 64, 0},
+        {VK_FORMAT_D16_UNORM, "depth_input.frag.spv", false, 64, 0,
+         "msp_ds_d16.bin"},
+        {VK_FORMAT_D32_SFLOAT, "depth_input.frag.spv", false, 64, 0,
+         "msp_ds_d32.bin"},
         {VK_FORMAT_X8_D24_UNORM_PACK32, "depth_input.frag.spv", false, 64,
-         0},
+         0, "msp_ds_x8d24.bin"},
         {VK_FORMAT_D24_UNORM_S8_UINT, "depth_stencil_input.frag.spv", true,
-         64, 126},
+         64, 126, "msp_ds_d24s8.bin"},
         {VK_FORMAT_D32_SFLOAT_S8_UINT, "depth_stencil_input.frag.spv", true,
-         64, 126},
-        {VK_FORMAT_S8_UINT, "stencil_input.frag.spv", false, 126, 0},
+         64, 126, "msp_ds_d32s8.bin"},
+        {VK_FORMAT_S8_UINT, "stencil_input.frag.spv", false, 126, 0,
+         "msp_ds_s8.bin"},
     };
     for (const Case& tc : cases) {
         Image color{}, ds{};
@@ -2430,6 +2598,7 @@ bool test_depth_stencil_input(GfxContext& ctx) {
         if (!submit_primary(ctx)) return false;
         std::vector<uint8_t> out;
         if (!read_image(ctx, color, &out)) return false;
+        write_dump(tc.dump, out);
         for (uint32_t i = 0; i < out.size(); i += 4) {
             const int r = out[i], g = out[i + 1];
             const int b = out[i + 2], a = out[i + 3];

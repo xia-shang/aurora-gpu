@@ -937,6 +937,8 @@ bool SimBackendImpl::relocate_constant_addresses(
         } else if (format == abi::TEXTURE_FORMAT_R16_UNORM ||
                    format == abi::TEXTURE_FORMAT_D16_UNORM) {
             bpp = 2;
+        } else if (abi::texture_format_is_input_depth_stencil(format)) {
+            bpp = abi::texture_format_input_bytes(format);
         } else if (abi::texture_format_is_vulkan_magic(format)) {
             const VkFormat vf = static_cast<VkFormat>(
                 abi::texture_format_vulkan_payload(format));

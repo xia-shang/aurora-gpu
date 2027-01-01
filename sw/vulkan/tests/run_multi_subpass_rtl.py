@@ -16,7 +16,9 @@ Both use bounded subpass dependencies and per-subpass secondary command
 buffers where applicable.  Inline/secondary dumps must match byte-for-byte on
 each backend and every RefBackend dump must match the RTL dump byte-for-byte
 (the original depth dump allows at most one 24-bit step for the fixed-point
-RTL vs host path; all colour dumps are bit-exact).
+RTL vs host path; all colour dumps are bit-exact; the six bounded
+depth/stencil input-attachment colour dumps allow at most two 8-bit channel
+steps for the fixed-point depth clear/readback path).
 
 Usage: run_multi_subpass_rtl.py <test_multi_subpass> <icd.json> <outdir>
 Exit: 0 pass, 1 failure, 77 skip (no simulator).
@@ -31,7 +33,7 @@ import subprocess
 import sys
 
 TIMEOUT = 3600
-EXPECTED_FILES = 19
+EXPECTED_FILES = 25
 PAIRS = (
     ("msp_att0_inline.bin", "msp_att0_secondary.bin"),
     ("msp_att1_inline.bin", "msp_att1_secondary.bin"),
@@ -121,6 +123,7 @@ def main() -> int:
 
     total = 0
     max_depth_ulp = 0
+    max_ds_channel = 0
     for name in ref_files:
         ref = open(os.path.join(ref_dir, name), "rb").read()
         rtl = open(os.path.join(rtl_dir, name), "rb").read()
@@ -130,6 +133,14 @@ def main() -> int:
         diff = sum(1 for a, b in zip(ref, rtl) if a != b)
         total += diff
         if not diff:
+            continue
+        if name.startswith("msp_ds_"):
+            worst = max(abs(a - b) for a, b in zip(ref, rtl))
+            max_ds_channel = max(max_ds_channel, worst)
+            if worst > 2:
+                failures.append(
+                    f"{name}: depth/stencil input colour differs by "
+                    f"{worst} 8-bit channel step(s)")
             continue
         if "depth" not in name:
             failures.append(f"{name}: {diff} RefBackend/RTL byte differences")
@@ -148,7 +159,8 @@ def main() -> int:
             failures.append(
                 f"{name}: depth differs by {worst} 24-bit steps")
     print(f"info: {len(ref_files)} dumps, {total} RefBackend/RTL byte "
-          f"differences, max depth delta {max_depth_ulp} 24-bit step(s)")
+          f"differences, max depth delta {max_depth_ulp} 24-bit step(s), "
+          f"max depth/stencil input channel delta {max_ds_channel}")
 
     if failures:
         for message in failures:

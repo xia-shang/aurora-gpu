@@ -533,6 +533,40 @@ constexpr uint32_t TEXTURE_FORMAT_INPUT_DEPTH = 1u << TEXTURE_FORMAT_INPUT_ASPEC
 constexpr uint32_t TEXTURE_FORMAT_INPUT_STENCIL = 2u << TEXTURE_FORMAT_INPUT_ASPECT_SHIFT;
 constexpr uint32_t TEXTURE_FORMAT_INPUT_ASPECT_MASK =
     TEXTURE_FORMAT_INPUT_DEPTH | TEXTURE_FORMAT_INPUT_STENCIL;
+// RTL SimBackend descriptor IDs for bounded depth/stencil input-attachment
+// TLD reads (the RTL TMU decodes these directly from the linear image
+// layout; RefBackend keeps the magic FORMAT+aspect encoding above).  IDs
+// 117..124 are additive and disjoint from the YCbCr range 96..116; one ID
+// selects both the storage layout and the aspect returned by the read.
+constexpr uint32_t TEXTURE_FORMAT_INPUT_D16_DEPTH = 117;
+constexpr uint32_t TEXTURE_FORMAT_INPUT_D32_DEPTH = 118;
+constexpr uint32_t TEXTURE_FORMAT_INPUT_X8D24_DEPTH = 119;
+constexpr uint32_t TEXTURE_FORMAT_INPUT_S8_STENCIL = 120;
+constexpr uint32_t TEXTURE_FORMAT_INPUT_D24S8_DEPTH = 121;
+constexpr uint32_t TEXTURE_FORMAT_INPUT_D24S8_STENCIL = 122;
+constexpr uint32_t TEXTURE_FORMAT_INPUT_D32S8_DEPTH = 123;
+constexpr uint32_t TEXTURE_FORMAT_INPUT_D32S8_STENCIL = 124;
+constexpr uint32_t TEXTURE_FORMAT_INPUT_MIN =
+    TEXTURE_FORMAT_INPUT_D16_DEPTH;
+constexpr uint32_t TEXTURE_FORMAT_INPUT_MAX =
+    TEXTURE_FORMAT_INPUT_D32S8_STENCIL;
+inline bool texture_format_is_input_depth_stencil(uint32_t format) {
+    return format >= TEXTURE_FORMAT_INPUT_MIN &&
+           format <= TEXTURE_FORMAT_INPUT_MAX;
+}
+inline uint32_t texture_format_input_bytes(uint32_t format) {
+    switch (format) {
+        case TEXTURE_FORMAT_INPUT_D16_DEPTH: return 2;
+        case TEXTURE_FORMAT_INPUT_D32_DEPTH:
+        case TEXTURE_FORMAT_INPUT_X8D24_DEPTH:
+        case TEXTURE_FORMAT_INPUT_D24S8_DEPTH:
+        case TEXTURE_FORMAT_INPUT_D24S8_STENCIL: return 4;
+        case TEXTURE_FORMAT_INPUT_S8_STENCIL: return 1;
+        case TEXTURE_FORMAT_INPUT_D32S8_DEPTH:
+        case TEXTURE_FORMAT_INPUT_D32S8_STENCIL: return 8;
+        default: return 0;
+    }
+}
 constexpr uint32_t TEXTURE_FLAG_SRGB = 1u << 0;       // decode to linear F32
 constexpr uint32_t TEXTURE_FLAG_TRILINEAR = 1u << 1;  // blend two mips
 // Bits 2..3: CLAMP_TO_BORDER colour (0 transparent black, 1 opaque black,
