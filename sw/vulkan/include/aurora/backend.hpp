@@ -536,16 +536,16 @@ constexpr uint32_t TEXTURE_FORMAT_INPUT_ASPECT_MASK =
 // RTL SimBackend descriptor IDs for bounded depth/stencil input-attachment
 // TLD reads (the RTL TMU decodes these directly from the linear image
 // layout; RefBackend keeps the magic FORMAT+aspect encoding above).  IDs
-// 117..124 are additive and disjoint from the YCbCr range 96..116; one ID
+// 120..127 are additive and disjoint from the YCbCr range 96..119; one ID
 // selects both the storage layout and the aspect returned by the read.
-constexpr uint32_t TEXTURE_FORMAT_INPUT_D16_DEPTH = 117;
-constexpr uint32_t TEXTURE_FORMAT_INPUT_D32_DEPTH = 118;
-constexpr uint32_t TEXTURE_FORMAT_INPUT_X8D24_DEPTH = 119;
-constexpr uint32_t TEXTURE_FORMAT_INPUT_S8_STENCIL = 120;
-constexpr uint32_t TEXTURE_FORMAT_INPUT_D24S8_DEPTH = 121;
-constexpr uint32_t TEXTURE_FORMAT_INPUT_D24S8_STENCIL = 122;
-constexpr uint32_t TEXTURE_FORMAT_INPUT_D32S8_DEPTH = 123;
-constexpr uint32_t TEXTURE_FORMAT_INPUT_D32S8_STENCIL = 124;
+constexpr uint32_t TEXTURE_FORMAT_INPUT_D16_DEPTH = 120;
+constexpr uint32_t TEXTURE_FORMAT_INPUT_D32_DEPTH = 121;
+constexpr uint32_t TEXTURE_FORMAT_INPUT_X8D24_DEPTH = 122;
+constexpr uint32_t TEXTURE_FORMAT_INPUT_S8_STENCIL = 123;
+constexpr uint32_t TEXTURE_FORMAT_INPUT_D24S8_DEPTH = 124;
+constexpr uint32_t TEXTURE_FORMAT_INPUT_D24S8_STENCIL = 125;
+constexpr uint32_t TEXTURE_FORMAT_INPUT_D32S8_DEPTH = 126;
+constexpr uint32_t TEXTURE_FORMAT_INPUT_D32S8_STENCIL = 127;
 constexpr uint32_t TEXTURE_FORMAT_INPUT_MIN =
     TEXTURE_FORMAT_INPUT_D16_DEPTH;
 constexpr uint32_t TEXTURE_FORMAT_INPUT_MAX =

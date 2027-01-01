@@ -2089,11 +2089,11 @@ class _Sim:
         else:
             bw = bh = 4
         depth_fmt = 12 <= fmt <= 15
-        input_ds_fmt = 117 <= fmt <= 124
-        input_stencil = fmt in (120, 122, 124)
+        input_ds_fmt = 120 <= fmt <= 127
+        input_stencil = fmt in (123, 125, 127)
         if input_ds_fmt:
-            bpp = (1 if fmt == 120 else 2 if fmt == 117 else
-                   8 if fmt in (123, 124) else 4)
+            bpp = (1 if fmt == 123 else 2 if fmt == 120 else
+                   8 if fmt in (126, 127) else 4)
         else:
             bpp = 1 if fmt == 12 else (2 if fmt in (13, 14) else 4)
         compare_flag = bool(flags & (1 << 6))
@@ -2151,7 +2151,7 @@ class _Sim:
                          "(RGBA8_UNORM/SRGB/UINT/SINT, BC1..BC5, R8/R16/D16/"
                          "D32, ASTC LDR 16..59, ASTC HDR RGBA16F 2D 64..77, "
                          "ASTC HDR RGBA16F 2D-slice volumes 78..91, bounded "
-                         "depth/stencil input aspects 117..124; "
+                         "depth/stencil input aspects 120..127; "
                          "60..63 reserved)")
         if hdr_profile and (not astc_fmt or (fmt & 1) != 0):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
@@ -3202,18 +3202,18 @@ class _Sim:
                             FaultCode.PAGE_FAULT,
                             f"TEX depth/stencil input texel ({x},{y}) is "
                             "outside memory", lane)
-                    if fmt == 120:
+                    if fmt == 123:
                         out = [self.memory[addr], 0, 0, 1]
-                    elif fmt == 122:
+                    elif fmt == 125:
                         out = [self.memory[addr + 3], 0, 0, 1]
-                    elif fmt == 124:
+                    elif fmt == 127:
                         out = [self.memory[addr + 4], 0, 0, 1]
-                    elif fmt == 117:
+                    elif fmt == 120:
                         raw = int.from_bytes(
                             self.memory[addr:addr + 2], "little")
                         out = [_unorm_raw_to_f32_bits(raw, 16), 0, 0,
                                0x3F800000]
-                    elif fmt in (118, 123):
+                    elif fmt in (121, 126):
                         raw = int.from_bytes(
                             self.memory[addr:addr + 4], "little")
                         out = [raw, 0, 0, 0x3F800000]
