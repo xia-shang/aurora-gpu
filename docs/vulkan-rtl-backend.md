@@ -1360,7 +1360,9 @@ U/V/W and 2D-slice transfers all use that same geometry.
 G6.6r wires the GLSL/Vulkan explicit-gradient and nonzero-Lod surface onto
 the existing TMU (`textureGrad` -> `TEX.GRAD` with W gradients in `rc`,
 nonzero/dynamic float `textureLod` -> `TXL` with `ra+2` Lod and `ra+7`
-W/layer; compare+TXL remains a loud descriptor fault); the RTL TMU already
+W/layer; non-cube compare TXL with explicit Lod in `ra+2` and reference in
+`ra+3` also executes on the RTL TMU, while raw cube compare+TXL remains a
+loud descriptor fault and cube explicit Lod uses `TEX.CUBE`); the RTL TMU
 executes the same TXL/TEX.GRAD semantics for 3D volumes and depth compare. 3D shadow compare on the Vulkan
 path is tested through a patched SPIR-V Dim=3D/Depth=1 Dref fixture for
 implicit and explicit Lod 0.
@@ -1385,8 +1387,9 @@ no sRGB/trilinear flags; non-legacy integer formats require exactly one mip
 level and TEX/TLD only (TXL and implicit-LOD `TEX.GRAD` fault), while legacy
 RGBA8 UINT/SINT/A8B8G8R8 integer formats allow packed multi-mip ladders and
 nearest TEX/TXL/TEX.GRAD/TLD selection; depth formats only with compare, compare only
-on depth formats and only for TEX/TEX.GRAD/TEX.CUBE or bounded
-R8/R16/D16/D32 raw-depth TLD (raw-depth TLD bypasses descriptor swizzle so the
+on depth formats and only for TEX/TXL (non-cube; `ra+3` reference)/TEX.GRAD/
+TEX.CUBE or bounded R8/R16/D16/D32 raw-depth TLD (raw cube compare TXL
+faults code 1; raw-depth TLD bypasses descriptor swizzle so the
 compiler applies the scalar shadow-result mapping after compare), cube TLD accepted only for the bounded gather tap encoding (selector 0..3) and integer cube/cube-array texel fetch (selector 4),
 compare+anisotropy
 accepted on depth formats (including volumes), anisotropy only on colour or
@@ -1499,7 +1502,10 @@ shadow compare uses class-5 `TEX.CUBE` for implicit LOD (direction x/y/z in
 `ra+0/1/6`, face-local derivatives in `ra+2..5`, compare reference in `rc`,
 optional cube index in `ra+7`) and for explicit nonzero/dynamic Dref Lod via the
 compiler's synthesized isotropic per-level face-local gradients in the same
-gradient slots; the existing TMU gradient/compare semantics are unchanged.
+gradient slots; raw cube compare TXL is a loud code-1 fault and cube
+explicit-Lod compare keeps this `TEX.CUBE` synthesized path (non-cube compare
+TXL uses explicit `ra+2` Lod and `ra+3` reference), and the existing TMU
+gradient/compare semantics are unchanged.
 Additive cube/
 cube-array integer texel fetch (selector 4 in `ra+2`) reads signed i32 `(u,v)`
 from `ra+0/1` and the signed i32 flattened face/layer selector from `ra+6`
@@ -1669,7 +1675,7 @@ contract in `texture_aniso_ellipse()` (`backend.hpp`) is:
   rotation.  Compare+anisotropy is accepted for depth formats on 2D, arrays,
   cube/cube-arrays and volumes (per-tap compare/PCF then exact equal-tap
   average); anisotropy on integer/compressed/TLD, compare on colour, depth
-  without compare, compare with TLD/TXL (except bounded R8/R16/D16/D32 raw-depth TLD),
+  without compare, compare with TLD (except bounded R8/R16/D16/D32 raw-depth TLD) or raw cube compare+TXL,
   legacy cube-compare `TEX.GRAD` without `rc`, non-cube `TEX.CUBE`,
   invalid cube TLD tap selectors and non-square cube faces fault code 1
   loudly.  Implicit-LOD cube/cube-array shadow compare uses `TEX.CUBE`
@@ -2437,7 +2443,7 @@ Useful environment knobs:
 | Memory scale | 254 MiB usable (2 MiB reserved); every dispatch moves the full 256 MiB image. |
 | Relocation / BDA | Default relocated-image addresses are unchanged for non-BDA devices; with `bufferDeviceAddress` enabled, image-address allocation makes device addresses directly valid in the simulator image, with compiler range/alignment guards and no generic pointer-graph rewrite. |
 | Descriptor indexing/robustness | Fixed/runtime 1..32 storage-buffer and 2..32 sampled/storage image descriptor arrays, partial binding, variable count, update-after-bind, conservative `robustBufferAccess`/`nullDescriptor`, per-component `robustBufferAccess2`, storage-image `robustImageAccess`/`robustImageAccess2` and bounded core dynamic state (viewport/scissor/count forms, line width, cull/front face, depth test/write/compare/bounds/bias, stencil test/op/masks/reference, primitive topology/restart, vertex binding stride, blend/logic constants, colour write mask/enable and `VK_EXT_vertex_input_dynamic_state` snapshots) execute on both backends; unserialized/unmatched descriptor forms, blend/extended-dynamic-state3 states, transform feedback and geometry/tessellation remain loudly rejected. |
-| Compiler subset | The compiler accepts combined 2D sampled images (`sampler2D`, `usampler2D`, `isampler2D`) with `texelFetch`, explicit Lod 0, explicit Grad/nonzero TXL and implicit LOD, and the same TEX/TLD/TEX.GRAD ops execute on the RTL TMU; 1D/1D-array/2D/2D-array/3D `OpImageFetch` accepts constant/dynamic Lod through TLD mip selection (`imm18=0x20|GPR`, signed per-lane i32 Lod). `imageCubeArray` is advertised/gated and cube/cube-array/3D gradient LOD uses face-local projected derivatives, W-gradient depth scaling and signed Q16.16 LOD (RefBackend and RTL TMU). `OpImageQueryLod` lowers to existing ALU/FPU shader math for bounded spatial 1D/1DArray/2D/2DArray/3D/Cube/CubeArray and shadow forms (`flat`/multisampled/anisotropic forms reject loudly). Integer formats require `uvec4`/`ivec4` results and reject linear filtering/trilinear/anisotropy/compare; legacy RGBA8 UINT/SINT/A8B8G8R8 encodings support multi-mip nearest TEX/TXL/TEX.GRAD/TLD selection while non-legacy integer formats stay single-mip; cube/texel-buffer/multisampled fetch Lod rejects loudly. The bounded 64-bit integer ALU/control-flow lowering, scalar 64-bit global/shared memory loads/stores (`int64_t`/`uint64_t`, `int64_mem.spv`, `int64_shared.spv`), all-selector 64-bit global/shared atomics (`atomic64.spv` ADD/EXCH/CAS, `atomic64_breadth.spv` all selectors with `.S64`/`.U64` MIN/MAX and shared contention) and bounded 128-bit vector global memory (`vec128_mem.spv`: whole `<4 x i32>`/`<4 x float>` storage-buffer `LDG.128`/`STG.128` lowering with dynamic/constant 16-byte indices) run on the RTL `SimBackend`; 16-byte atomics, shared/constant 128-bit memory, saturating/128-bit ALU forms, function calls (outside the bounded helper path) and unstructured divergent control flow remain unsupported (the latter enforced by the LLVM front-end). The RTL's 32-bit atomics are reachable from hand-written AISA kernels and `tests/run_atomics_sim.py`. |
+| Compiler subset | The compiler accepts combined 2D sampled images (`sampler2D`, `usampler2D`, `isampler2D`) with `texelFetch`, explicit Lod 0, explicit Grad/nonzero TXL and implicit LOD, and the same TEX/TLD/TEX.GRAD ops execute on the RTL TMU; non-cube explicit-Lod Dref lowers to native compare TXL (explicit Lod `ra+2`, reference `ra+3`), while cube/cube-array and Offset/MinLod keep synthesized compare `TEX.CUBE`/`TEX.GRAD` and raw cube compare+TXL rejects loudly; 1D/1D-array/2D/2D-array/3D `OpImageFetch` accepts constant/dynamic Lod through TLD mip selection (`imm18=0x20|GPR`, signed per-lane i32 Lod). `imageCubeArray` is advertised/gated and cube/cube-array/3D gradient LOD uses face-local projected derivatives, W-gradient depth scaling and signed Q16.16 LOD (RefBackend and RTL TMU). `OpImageQueryLod` lowers to existing ALU/FPU shader math for bounded spatial 1D/1DArray/2D/2DArray/3D/Cube/CubeArray and shadow forms (`flat`/multisampled/anisotropic forms reject loudly). Integer formats require `uvec4`/`ivec4` results and reject linear filtering/trilinear/anisotropy/compare; legacy RGBA8 UINT/SINT/A8B8G8R8 encodings support multi-mip nearest TEX/TXL/TEX.GRAD/TLD selection while non-legacy integer formats stay single-mip; cube/texel-buffer/multisampled fetch Lod rejects loudly. The bounded 64-bit integer ALU/control-flow lowering, scalar 64-bit global/shared memory loads/stores (`int64_t`/`uint64_t`, `int64_mem.spv`, `int64_shared.spv`), all-selector 64-bit global/shared atomics (`atomic64.spv` ADD/EXCH/CAS, `atomic64_breadth.spv` all selectors with `.S64`/`.U64` MIN/MAX and shared contention) and bounded 128-bit vector global memory (`vec128_mem.spv`: whole `<4 x i32>`/`<4 x float>` storage-buffer `LDG.128`/`STG.128` lowering with dynamic/constant 16-byte indices) run on the RTL `SimBackend`; 16-byte atomics, shared/constant 128-bit memory, saturating/128-bit ALU forms, function calls (outside the bounded helper path) and unstructured divergent control flow remain unsupported (the latter enforced by the LLVM front-end). The RTL's 32-bit atomics are reachable from hand-written AISA kernels and `tests/run_atomics_sim.py`. |
 
 ## 10. Files
 
