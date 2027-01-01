@@ -1120,6 +1120,24 @@ still substitute `(0,0,0,1)`) without a host fallback. Core
 device; in-range storage-image behavior keeps the existing defined
 clamp/zero/discard contract.
 
+**Load/store op none.** `VK_EXT_load_store_op_none` (spec version 1; no
+feature struct and no extension/version dependencies; store NONE is core
+Vulkan 1.3) is advertised (`docs/06` §132). Render-pass (`vkCreateRenderPass`/
+`vkCreateRenderPass2`) and dynamic-rendering color/depth/stencil attachment
+fields accept `VK_ATTACHMENT_LOAD_OP_NONE_EXT` and
+`VK_ATTACHMENT_STORE_OP_NONE_EXT` with API/extension gating (load NONE
+requires the enabled extension; store NONE is accepted on Vulkan 1.3 or with
+the extension). Existing CLEAR/LOAD layout, resolve, aspect and invalid-enum
+validation remains authoritative; invalid values and missing
+extension/API gating reject loudly. The synchronous direct-write execution
+contract performs no load/clear access for NONE load (existing backing bytes
+serve as deterministic poison inside the pass), performs no deferred store
+operation (untouched NONE-store attachments remain byte-identical; attachments
+written by draws/clears/resolves retain rendered values as a permitted
+DONT_CARE outcome). Existing render-pass/dynamic-rendering/subpass/secondary
+paths and both backends implement the same contract with no new RTL/ISA/
+descriptor/MMIO/ABI change.
+
 **Image robustness extension.** `VK_EXT_image_robustness` (spec version 1;
 dependency metadata `(VK_KHR_get_physical_device_properties2) OR
 (VK_VERSION_1_1)`) is advertised on the default Vulkan 1.3 and forced 1.1
@@ -2038,7 +2056,7 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
 `VK_EXT_mesh_shader`,
@@ -2064,8 +2082,8 @@ reference backend executes it in software).
 | Depth attachment image | linear/2D D32_SFLOAT image BO |
 | `loadOp = CLEAR` (colour) | one fill per attachment with `pClearValues[i]` before the draw |
 | `loadOp = CLEAR` (depth) | CP `FILL` with `pClearValues[1].depthStencil.depth`, default 1.0 |
-| `loadOp = LOAD` | preserve image contents (including seeded multi-subpass colour attachments; `CLEAR` clears once before subpass 0, `DONT_CARE` does not clear) |
-| `storeOp = STORE` / `DONT_CARE` | `STORE` keeps ROP colour/depth writes; `DONT_CARE` is accepted and leaves the backend's stored bytes unspecified by the contract |
+| `loadOp = LOAD` | preserve image contents (including seeded multi-subpass colour attachments; `CLEAR` clears once before subpass 0, `DONT_CARE` does not clear); `VK_ATTACHMENT_LOAD_OP_NONE_EXT` performs no clear/load access (gated on the enabled extension) |
+| `storeOp = STORE` / `DONT_CARE` | `STORE` keeps ROP colour/depth writes; `DONT_CARE` is accepted and leaves the backend's stored bytes unspecified by the contract; `VK_ATTACHMENT_STORE_OP_NONE(_EXT)` has no deferred store pass, leaves untouched attachments byte-identical and keeps direct-rendered values as a permitted DONT_CARE outcome (core 1.3 or extension gated) |
 | Subpass | `DRAW` command range; `vkCmdNextSubpass`/`vkCmdNextSubpass2` records a bounded transition between 1..4 subpasses (G6.9g.2) |
 | `vkCmdBeginRenderPass(..., VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS)` + `vkCmdExecuteCommands` | secondary command-buffer draw commands expand in execution order into the same `DRAW` range (G6.9g; per-subpass inheritance/execution in G6.9g.2, multi-subpass chain in G6.9g.4) |
 | Input attachment | `VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT` (`subpassInput`/`subpassLoad`) reads an earlier 1× RGBA8_UNORM colour attachment in `SHADER_READ_ONLY_OPTIMAL` layout through the existing `TLD` texel-fetch path; descriptor/view must match the active subpass input slot (chained across subpasses in G6.9g.4) |
