@@ -2548,6 +2548,50 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetScissor(
     }
 }
 
+namespace {
+void set_line_stipple_state(VkCommandBuffer commandBuffer,
+                            uint32_t lineStippleFactor,
+                            uint16_t lineStipplePattern,
+                            const char* what) {
+    if (!check_recording(commandBuffer, what)) return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!cb->device ||
+        (cb->device->enabled_extensions.count("VK_KHR_line_rasterization") ==
+             0 &&
+         cb->device->enabled_extensions.count("VK_EXT_line_rasterization") ==
+             0)) {
+        ICD_ERROR("%s: requires the VK_KHR_line_rasterization or "
+                  "VK_EXT_line_rasterization extension to be enabled", what);
+        return;
+    }
+    if (lineStippleFactor < 1 || lineStippleFactor > 256) {
+        ICD_ERROR("%s: lineStippleFactor %u must be in the range [1, 256]",
+                  what, lineStippleFactor);
+        return;
+    }
+    // Stippled line rasterization features are not implemented, so the
+    // validated factor/pattern state is stored non-observably (matches the
+    // spec's ignored state when stippledLineEnable is FALSE).
+    cb->dyn_line_stipple_factor = lineStippleFactor;
+    cb->dyn_line_stipple_pattern = lineStipplePattern;
+    cb->dyn_has_line_stipple = true;
+}
+}  // namespace
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetLineStippleKHR(
+    VkCommandBuffer commandBuffer, uint32_t lineStippleFactor,
+    uint16_t lineStipplePattern) {
+    set_line_stipple_state(commandBuffer, lineStippleFactor,
+                           lineStipplePattern, "vkCmdSetLineStippleKHR");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetLineStippleEXT(
+    VkCommandBuffer commandBuffer, uint32_t lineStippleFactor,
+    uint16_t lineStipplePattern) {
+    set_line_stipple_state(commandBuffer, lineStippleFactor,
+                           lineStipplePattern, "vkCmdSetLineStippleEXT");
+}
+
 extern "C" VKAPI_ATTR void VKAPI_CALL
 vkCmdSetLineWidth(VkCommandBuffer commandBuffer, float lineWidth) {
     if (!check_recording(commandBuffer, "vkCmdSetLineWidth")) return;

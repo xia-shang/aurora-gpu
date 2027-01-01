@@ -456,8 +456,9 @@ bool test_negative_features(Ctx& ctx, VkRenderPass rp) {
            "pTessellationState VS/FS pipeline is created");
     if (p) vkDestroyPipeline(ctx.device, p, nullptr);
 
-    // pRasterizationState pNext with the default line state is ignored when
-    // line rasterization is not advertised; non-default/stippled forms reject.
+    // pRasterizationState pNext with the extended line state requires the
+    // VK_KHR_line_rasterization / VK_EXT_line_rasterization extension (not
+    // enabled on this device); default/non-default/stippled forms all reject.
     VkPipelineRasterizationLineStateCreateInfoEXT line_state{};
     line_state.sType =
         VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT;
@@ -465,8 +466,9 @@ bool test_negative_features(Ctx& ctx, VkRenderPass rp) {
     g.rs.pNext = &line_state;
     p = VK_NULL_HANDLE;
     r = create_pipeline_raw(ctx, rp, layout, stages, 2, g, nullptr, &p);
-    EXPECT(r == VK_SUCCESS,
-           "default line rasterization pNext is ignored without line extension");
+    EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT,
+           "line rasterization pNext requires the line extension");
+    EXPECT(p == VK_NULL_HANDLE, "line pipeline without extension not created");
     if (p) vkDestroyPipeline(ctx.device, p, nullptr);
     line_state.lineRasterizationMode =
         VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT;

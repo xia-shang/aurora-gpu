@@ -99,6 +99,42 @@ int main() {
             vkDestroyDevice(ext_dev, nullptr);
         }
     }
+    // Loader-level resolution of the VK_KHR_line_rasterization (and
+    // VK_EXT_line_rasterization alias) stipple command through the ICD
+    // dispatch table; the command must not resolve without an extension.
+    {
+        const char* line_ext[] = {"VK_KHR_line_rasterization",
+                                  "VK_EXT_line_rasterization"};
+        VkDeviceCreateInfo line_dci = dci;
+        line_dci.enabledExtensionCount = 2;
+        line_dci.ppEnabledExtensionNames = line_ext;
+        VkDevice line_dev = VK_NULL_HANDLE;
+        r = vkCreateDevice(phys, &line_dci, nullptr, &line_dev);
+        EXPECT(r == VK_SUCCESS && line_dev != VK_NULL_HANDLE,
+               "loader creates device with line rasterization extensions");
+        if (line_dev) {
+            EXPECT(vkGetDeviceProcAddr(line_dev, "vkCmdSetLineStippleKHR") !=
+                           nullptr &&
+                       vkGetDeviceProcAddr(line_dev,
+                                           "vkCmdSetLineStippleEXT") !=
+                           nullptr,
+                   "loader resolves KHR/EXT line stipple commands");
+            vkDestroyDevice(line_dev, nullptr);
+        }
+        VkDevice plain_dev = VK_NULL_HANDLE;
+        VkDeviceCreateInfo plain_dci = dci;
+        r = vkCreateDevice(phys, &plain_dci, nullptr, &plain_dev);
+        if (r == VK_SUCCESS && plain_dev) {
+            EXPECT(vkGetDeviceProcAddr(plain_dev, "vkCmdSetLineStippleKHR") ==
+                           nullptr &&
+                       vkGetDeviceProcAddr(plain_dev,
+                                           "vkCmdSetLineStippleEXT") ==
+                           nullptr,
+                   "loader does not resolve line stipple commands without the "
+                   "extension");
+            vkDestroyDevice(plain_dev, nullptr);
+        }
+    }
     vkDestroyInstance(inst, nullptr);
 
     if (g_failures) {

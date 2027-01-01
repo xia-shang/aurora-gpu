@@ -1148,6 +1148,12 @@ struct GraphicsPipelineState {
     // G6.11 wide lines: lineWidth is quantised to the advertised 1/16 grid.
     float line_width = 1.0f;
     uint32_t line_width_fixed = 65536u;
+    // VK_KHR_line_rasterization / VK_EXT_line_rasterization static mode.
+    // Only DEFAULT and RECTANGULAR are accepted (both use the bounded
+    // host/RTL line coverage contract: width-1 diamond-exit and wide
+    // butt-capped rectangles); stippling is rejected at pipeline creation.
+    VkLineRasterizationModeKHR line_rasterization_mode =
+        VK_LINE_RASTERIZATION_MODE_DEFAULT_KHR;
     // G6.9 per-attachment colour state (attachmentCount 1..4). The scalar
     // fields mirror entry 0 for legacy call sites.
     std::vector<VkColorComponentFlags> color_write_masks{0xF};
@@ -1855,6 +1861,12 @@ struct VkCommandBuffer_T {
     bool dyn_color_write_enable_set[4] = {false, false, false, false};
     bool dyn_has_line_width = false;
     uint32_t dyn_line_width_fixed = 65536u;
+    // VK_KHR_line_rasterization / VK_EXT_line_rasterization state recorded by
+    // vkCmdSetLineStippleKHR/EXT.  Stippled line features are not implemented,
+    // so the state is validated and stored but never observable at draw time.
+    bool dyn_has_line_stipple = false;
+    uint32_t dyn_line_stipple_factor = 1;
+    uint16_t dyn_line_stipple_pattern = 0;
     bool dyn_has_blend_constants = false;
     float dyn_blend_constants[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     bool dyn_has_cull_mode = false;
@@ -2403,6 +2415,11 @@ struct VkDevice_T {
     bool workgroup_memory_explicit_layout_scalar_block_layout = false;
     bool workgroup_memory_explicit_layout_8bit_access = false;
     bool workgroup_memory_explicit_layout_16bit_access = false;
+    // VK_KHR_line_rasterization / VK_EXT_line_rasterization
+    // VkPhysicalDeviceLineRasterizationFeaturesKHR::rectangularLines enabled
+    // at device creation.  Other line-rasterization feature bits are never
+    // advertised or accepted.
+    bool line_rasterization_rectangular = false;
     // Core shaderImageGatherExtended feature enabled at device creation.
     bool shader_image_gather_extended = false;
     // Core Vulkan 1.0 shaderClipDistance / shaderCullDistance features

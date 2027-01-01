@@ -719,6 +719,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->dyn_has_viewport = false;
     cb->dyn_has_scissor = false;
     cb->dyn_has_line_width = false;
+    cb->dyn_has_line_stipple = false;
+    cb->dyn_line_stipple_factor = 1;
+    cb->dyn_line_stipple_pattern = 0;
     cb->dyn_has_blend_constants = false;
     std::memset(cb->dyn_blend_constants, 0, sizeof cb->dyn_blend_constants);
     cb->dyn_has_sample_mask = false;
@@ -917,6 +920,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->dyn_has_viewport = false;
     cb->dyn_has_scissor = false;
     cb->dyn_has_line_width = false;
+    cb->dyn_has_line_stipple = false;
+    cb->dyn_line_stipple_factor = 1;
+    cb->dyn_line_stipple_pattern = 0;
     cb->dyn_has_blend_constants = false;
     std::memset(cb->dyn_blend_constants, 0, sizeof cb->dyn_blend_constants);
     cb->dyn_has_sample_mask = false;

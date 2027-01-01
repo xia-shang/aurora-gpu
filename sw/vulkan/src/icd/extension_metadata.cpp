@@ -58,6 +58,8 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_subpass_merge_feedback", 2},
     {"VK_KHR_shader_expect_assume", 1},
     {"VK_KHR_workgroup_memory_explicit_layout", 1},
+    {"VK_KHR_line_rasterization", 1},
+    {"VK_EXT_line_rasterization", 1},
     {"VK_EXT_pipeline_robustness", 1},
     {"VK_KHR_buffer_device_address", 1},
     {"VK_KHR_variable_pointers", 1},
@@ -558,6 +560,8 @@ const DepExtension kDepExtensions[] = {
     {"VK_KHR_shader_expect_assume", 137, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_image_view_min_lod", 139, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_workgroup_memory_explicit_layout", 141, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_KHR_line_rasterization", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_EXT_line_rasterization", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
 };
 
 struct CommandEntry {
@@ -788,6 +792,8 @@ const char* const kOwners_319[] = {"VK_EXT_shader_module_identifier"};
 const bool kOwnerIsInstance_319[] = {false};
 const char* const kOwners_320[] = {"VK_EXT_shader_module_identifier"};
 const bool kOwnerIsInstance_320[] = {false};
+const char* const kOwners_321[] = {"VK_KHR_line_rasterization", "VK_EXT_line_rasterization"};
+const bool kOwnerIsInstance_321[] = {false, false};
 
 const CommandEntry kCommands[] = {
     {"vkAllocateCommandBuffers", 0x00400000u, nullptr, nullptr, 0},
@@ -906,6 +912,8 @@ const CommandEntry kCommands[] = {
     {"vkCmdSetFrontFaceEXT", 0u, kOwners_109, kOwnerIsInstance_109, 2},
     {"vkCmdSetLineRasterizationModeEXT", 0u, kOwners_110, kOwnerIsInstance_110, 2},
     {"vkCmdSetLineStippleEnableEXT", 0u, kOwners_111, kOwnerIsInstance_111, 2},
+    {"vkCmdSetLineStippleEXT", 0u, kOwners_321, kOwnerIsInstance_321, 2},
+    {"vkCmdSetLineStippleKHR", 0u, kOwners_321, kOwnerIsInstance_321, 2},
     {"vkCmdSetLineWidth", 0x00400000u, nullptr, nullptr, 0},
     {"vkCmdSetLogicOpEXT", 0u, kOwners_113, kOwnerIsInstance_113, 2},
     {"vkCmdSetLogicOpEnableEXT", 0u, kOwners_114, kOwnerIsInstance_114, 2},

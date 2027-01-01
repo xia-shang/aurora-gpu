@@ -1725,6 +1725,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         VkDepthBiasRepresentationEXT pipeline_depth_bias_representation =
             VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
         bool pipeline_depth_bias_exact = false;
+        VkLineRasterizationModeKHR pipeline_line_rasterization_mode =
+            VK_LINE_RASTERIZATION_MODE_DEFAULT_KHR;
         if (ci.pDynamicState) {
             if (ci.pDynamicState->sType !=
                     VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO ||
@@ -1785,6 +1787,30 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     case VK_DYNAMIC_STATE_LINE_WIDTH:
                         if (dyn_line_width) { dyn_ok = false; break; }
                         dyn_line_width = true; flag = &dyn_line_width; break;
+                    case VK_DYNAMIC_STATE_LINE_STIPPLE_KHR:
+                        // All stippled line features stay disabled, so the
+                        // bounded ICD rejects the dynamic stippling state
+                        // loudly instead of silently accepting unused state.
+                        if (!d ||
+                            (d->enabled_extensions.count(
+                                 "VK_KHR_line_rasterization") == 0 &&
+                             d->enabled_extensions.count(
+                                 "VK_EXT_line_rasterization") == 0)) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "VK_DYNAMIC_STATE_LINE_STIPPLE_KHR "
+                                      "requires the "
+                                      "VK_KHR_line_rasterization or "
+                                      "VK_EXT_line_rasterization extension "
+                                      "to be enabled");
+                        } else {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "VK_DYNAMIC_STATE_LINE_STIPPLE_KHR is "
+                                      "unsupported because stippled line "
+                                      "rasterization features are not "
+                                      "implemented");
+                        }
+                        dyn_ok = false;
+                        break;
                     case VK_DYNAMIC_STATE_BLEND_CONSTANTS:
                         if (dyn_blend_constants) { dyn_ok = false; break; }
                         dyn_blend_constants = true;
@@ -2188,22 +2214,139 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     break;
                 }
                 if (s->sType ==
-                    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT) {
+                    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_KHR) {
                     const auto* line = reinterpret_cast<
-                        const VkPipelineRasterizationLineStateCreateInfoEXT*>(
+                        const VkPipelineRasterizationLineStateCreateInfoKHR*>(
                         s);
-                    if (line_state_seen ||
-                        line->lineRasterizationMode !=
-                            VK_LINE_RASTERIZATION_MODE_DEFAULT_EXT ||
-                        line->stippledLineEnable != VK_FALSE) {
-                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate or "
-                                  "non-default line rasterization state "
-                                  "requires VK_EXT_line_rasterization/"
-                                  "VK_KHR_line_rasterization, which is not "
-                                  "advertised");
+                    if (line_state_seen) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
+                                  "VkPipelineRasterizationLineStateCreateInfo"
+                                  "KHR/EXT in pNext");
+                        raster_pnext_ok = false;
+                        raster_pnext_result =
+                            VK_ERROR_INITIALIZATION_FAILED;
+                        break;
+                    }
+                    if (line->pNext != nullptr) {
+                        const auto* child = reinterpret_cast<
+                            const VkBaseInStructure*>(line->pNext);
+                        if (child->sType ==
+                            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_KHR) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
+                                      "VkPipelineRasterizationLineState"
+                                      "CreateInfoKHR/EXT in pNext");
+                            raster_pnext_result =
+                                VK_ERROR_INITIALIZATION_FAILED;
+                        } else {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "unsupported pNext structure chained "
+                                      "after VkPipelineRasterizationLine"
+                                      "StateCreateInfoKHR/EXT");
+                            raster_pnext_result =
+                                VK_ERROR_FEATURE_NOT_PRESENT;
+                        }
                         raster_pnext_ok = false;
                         break;
                     }
+                    if (!d ||
+                        (d->enabled_extensions.count(
+                             "VK_KHR_line_rasterization") == 0 &&
+                         d->enabled_extensions.count(
+                             "VK_EXT_line_rasterization") == 0)) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "VkPipelineRasterizationLineStateCreateInfo"
+                                  "KHR/EXT requires the "
+                                  "VK_KHR_line_rasterization or "
+                                  "VK_EXT_line_rasterization extension to be "
+                                  "enabled");
+                        raster_pnext_ok = false;
+                        raster_pnext_result =
+                            VK_ERROR_FEATURE_NOT_PRESENT;
+                        break;
+                    }
+                    if (line->stippledLineEnable != VK_FALSE &&
+                        line->stippledLineEnable != VK_TRUE) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "stippledLineEnable must be a boolean "
+                                  "value");
+                        raster_pnext_ok = false;
+                        raster_pnext_result =
+                            VK_ERROR_INITIALIZATION_FAILED;
+                        break;
+                    }
+                    const VkLineRasterizationModeKHR mode =
+                        line->lineRasterizationMode;
+                    if (mode != VK_LINE_RASTERIZATION_MODE_DEFAULT_KHR &&
+                        mode != VK_LINE_RASTERIZATION_MODE_RECTANGULAR_KHR &&
+                        mode != VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR &&
+                        mode !=
+                            VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_KHR) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: invalid "
+                                  "lineRasterizationMode %d",
+                                  static_cast<int>(mode));
+                        raster_pnext_ok = false;
+                        raster_pnext_result =
+                            VK_ERROR_INITIALIZATION_FAILED;
+                        break;
+                    }
+                    if (line->stippledLineEnable == VK_TRUE) {
+                        if (line->lineStippleFactor < 1 ||
+                            line->lineStippleFactor > 256) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "lineStippleFactor %u must be in "
+                                      "[1, 256] when stippledLineEnable is "
+                                      "TRUE",
+                                      line->lineStippleFactor);
+                            raster_pnext_ok = false;
+                            raster_pnext_result =
+                                VK_ERROR_INITIALIZATION_FAILED;
+                            break;
+                        }
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "stippledLineEnable TRUE requires the "
+                                  "stippled line rasterization features "
+                                  "(stippledRectangularLines/"
+                                  "stippledBresenhamLines/"
+                                  "stippledSmoothLines), which are not "
+                                  "implemented or advertised");
+                        raster_pnext_ok = false;
+                        raster_pnext_result =
+                            VK_ERROR_FEATURE_NOT_PRESENT;
+                        break;
+                    }
+                    if (mode == VK_LINE_RASTERIZATION_MODE_RECTANGULAR_KHR) {
+                        if (!d->line_rasterization_rectangular) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "lineRasterizationMode RECTANGULAR "
+                                      "requires the rectangularLines feature "
+                                      "to be enabled");
+                            raster_pnext_ok = false;
+                            raster_pnext_result =
+                                VK_ERROR_FEATURE_NOT_PRESENT;
+                            break;
+                        }
+                    } else if (mode ==
+                               VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "lineRasterizationMode BRESENHAM requires "
+                                  "the bresenhamLines feature, which is not "
+                                  "implemented or advertised");
+                        raster_pnext_ok = false;
+                        raster_pnext_result =
+                            VK_ERROR_FEATURE_NOT_PRESENT;
+                        break;
+                    } else if (mode ==
+                               VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_KHR) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "lineRasterizationMode RECTANGULAR_SMOOTH "
+                                  "requires the smoothLines feature, which is "
+                                  "not implemented or advertised");
+                        raster_pnext_ok = false;
+                        raster_pnext_result =
+                            VK_ERROR_FEATURE_NOT_PRESENT;
+                        break;
+                    }
+                    pipeline_line_rasterization_mode = mode;
                     line_state_seen = true;
                     continue;
                 }
@@ -2443,20 +2586,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     return true;
                 if (allow_line_state &&
                     b->sType ==
-                        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT) {
-                    const auto* line = reinterpret_cast<
-                        const VkPipelineRasterizationLineStateCreateInfoEXT*>(
-                        b);
-                    if (line->pNext == nullptr &&
-                        line->lineRasterizationMode ==
-                            VK_LINE_RASTERIZATION_MODE_DEFAULT_EXT &&
-                        line->stippledLineEnable == VK_FALSE)
-                        return true;
-                    ICD_ERROR("vkCreateGraphicsPipelines: non-default line "
-                              "rasterization state requires "
-                              "VK_EXT_line_rasterization/VK_KHR_line_"
-                              "rasterization, which is not advertised");
-                    return false;
+                        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_KHR) {
+                    // Line state is validated in the rasterization pNext
+                    // loop above; this path is reserved for fixed-function
+                    // chains that declare support.
+                    return b->pNext == nullptr;
                 }
                 if (allow_color_write &&
                     b->sType ==
@@ -4073,6 +4207,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->graphics.front_face =
             dyn_front_face ? VK_FRONT_FACE_COUNTER_CLOCKWISE : rs.frontFace;
         p->graphics.line_width_fixed = line_width_fixed;
+        p->graphics.line_rasterization_mode =
+            pipeline_line_rasterization_mode;
         p->graphics.dyn_viewport = dyn_viewport;
         p->graphics.dyn_scissor = dyn_scissor;
         p->graphics.dyn_line_width = dyn_line_width;

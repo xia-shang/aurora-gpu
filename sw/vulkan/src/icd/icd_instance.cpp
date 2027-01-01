@@ -677,6 +677,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
         !find_device_extension("VK_KHR_shader_expect_assume");
     const bool workgroup_explicit_layout_hidden =
         !find_device_extension("VK_KHR_workgroup_memory_explicit_layout");
+    const bool line_rasterization_hidden =
+        !find_device_extension("VK_KHR_line_rasterization");
     const bool core13_unavailable = effective_api_version() < VK_API_VERSION_1_3;
     for (VkBaseOutStructure* s = reinterpret_cast<VkBaseOutStructure*>(
              pFeatures->pNext);
@@ -879,6 +881,20 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                     workgroup_explicit_layout_hidden ? VK_FALSE : VK_TRUE;
                 f->workgroupMemoryExplicitLayout8BitAccess = VK_FALSE;
                 f->workgroupMemoryExplicitLayout16BitAccess = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceLineRasterizationFeaturesKHR*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR;
+                // Only rectangular line coverage is implemented (width-1
+                // diamond-exit and 1..8 wide butt-capped rectangles, 1/16
+                // steps, identical on RefBackend and RTL SimBackend).
+                // Bresenham, smooth and all stippled modes stay false.
+                f->rectangularLines =
+                    line_rasterization_hidden ? VK_FALSE : VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {
@@ -1704,6 +1720,18 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                     VK_RESOLVE_MODE_MAX_BIT;
                 p->independentResolveNone = VK_TRUE;
                 p->independentResolve = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_PROPERTIES_KHR: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceLineRasterizationPropertiesKHR*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_PROPERTIES_KHR;
+                // The advertised line width grid and line rasterization use
+                // 4 fractional bits (1/16-pixel steps), matching the registry
+                // minimum and the host/RTL fixed-point coverage arithmetic.
+                p->lineSubPixelPrecisionBits = 4;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT: {

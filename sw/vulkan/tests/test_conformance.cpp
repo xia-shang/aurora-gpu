@@ -162,6 +162,10 @@ struct Ctx {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
         wg_explicit.workgroupMemoryExplicitLayout = VK_TRUE;
         wg_explicit.workgroupMemoryExplicitLayoutScalarBlockLayout = VK_TRUE;
+        VkPhysicalDeviceLineRasterizationFeaturesKHR line_feat_create{};
+        line_feat_create.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR;
+        line_feat_create.rectangularLines = VK_TRUE;
         di.pNext = &m4;
         m4.pNext = &pd;
         pd.pNext = &pccc;
@@ -177,6 +181,7 @@ struct Ctx {
         smi.pNext = &maxreconv;
         maxreconv.pNext = &smf;
         smf.pNext = &minlod_create;
+        minlod_create.pNext = &line_feat_create;
         f2.pNext = &di;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -196,8 +201,9 @@ struct Ctx {
                               "VK_EXT_subpass_merge_feedback",
                               "VK_KHR_shader_expect_assume",
                               "VK_EXT_image_view_min_lod",
-                              "VK_KHR_workgroup_memory_explicit_layout"};
-        dci.enabledExtensionCount = 14;
+                              "VK_KHR_workgroup_memory_explicit_layout",
+                              "VK_KHR_line_rasterization"};
+        dci.enabledExtensionCount = 15;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -285,6 +291,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_image_robustness",
         "VK_EXT_shader_module_identifier",
         "VK_EXT_subpass_merge_feedback",
+        "VK_KHR_line_rasterization",
+        "VK_EXT_line_rasterization",
         "VK_KHR_buffer_device_address",
         "VK_KHR_shader_subgroup_extended_types",
         "VK_KHR_shader_subgroup_rotate",
@@ -5650,6 +5658,251 @@ bool test_subpass_merge_feedback(Ctx& ctx, std::vector<uint32_t>* dump) {
     return true;
 }
 
+bool test_line_rasterization(Ctx& ctx, std::vector<uint32_t>* dump) {
+    // VK_KHR_line_rasterization / VK_EXT_line_rasterization shared
+    // RefBackend/RTL contract: metadata, truthful rectangularLines feature
+    // and lineSubPixelPrecisionBits property, graphics pipeline mode gating
+    // and loud negative validation for malformed line state and stippling.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    uint32_t khr_count = 0, ext_count = 0;
+    bool khr_v1 = false, ext_v1 = false;
+    for (const VkExtensionProperties& e : exts) {
+        if (std::strcmp(e.extensionName, "VK_KHR_line_rasterization") == 0) {
+            ++khr_count;
+            khr_v1 = e.specVersion == 1;
+        }
+        if (std::strcmp(e.extensionName, "VK_EXT_line_rasterization") == 0) {
+            ++ext_count;
+            ext_v1 = e.specVersion == 1;
+        }
+    }
+    EXPECT(khr_count == 1 && khr_v1,
+           "VK_KHR_line_rasterization advertised once at spec version 1");
+    EXPECT(ext_count == 1 && ext_v1,
+           "VK_EXT_line_rasterization alias advertised once at spec version 1");
+
+    VkPhysicalDeviceLineRasterizationFeaturesKHR line_feat{};
+    line_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR;
+    VkPhysicalDeviceFeatures2 lf2{};
+    lf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    lf2.pNext = &line_feat;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &lf2);
+    EXPECT(line_feat.rectangularLines == VK_TRUE &&
+               line_feat.bresenhamLines == VK_FALSE &&
+               line_feat.smoothLines == VK_FALSE &&
+               line_feat.stippledRectangularLines == VK_FALSE &&
+               line_feat.stippledBresenhamLines == VK_FALSE &&
+               line_feat.stippledSmoothLines == VK_FALSE,
+           "line features truthfully report rectangularLines only");
+    VkPhysicalDeviceLineRasterizationPropertiesKHR line_prop{};
+    line_prop.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_PROPERTIES_KHR;
+    VkPhysicalDeviceProperties2 lp2{};
+    lp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    lp2.pNext = &line_prop;
+    vkGetPhysicalDeviceProperties2(ctx.phys, &lp2);
+    EXPECT(line_prop.lineSubPixelPrecisionBits == 4,
+           "lineSubPixelPrecisionBits is 4 on both backends");
+    if (dump) {
+        dump->push_back(khr_count == 1 && khr_v1 ? 1u : 0u);
+        dump->push_back(ext_count == 1 && ext_v1 ? 1u : 0u);
+        dump->push_back(line_feat.rectangularLines == VK_TRUE ? 1u : 0u);
+        dump->push_back(line_prop.lineSubPixelPrecisionBits);
+    }
+
+    const std::vector<uint8_t> vs_blob =
+        read_file(std::string(AURORA_SPV_DIR) + "/triangle.vert.spv");
+    const std::vector<uint8_t> fs_blob =
+        read_file(std::string(AURORA_SPV_DIR) + "/triangle.frag.spv");
+    EXPECT(!vs_blob.empty() && !fs_blob.empty(),
+           "triangle line-contract shaders available");
+    if (vs_blob.empty() || fs_blob.empty()) return false;
+    VkShaderModuleCreateInfo vs_smi{};
+    vs_smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    vs_smi.codeSize = vs_blob.size();
+    vs_smi.pCode = reinterpret_cast<const uint32_t*>(vs_blob.data());
+    VkShaderModuleCreateInfo fs_smi = vs_smi;
+    fs_smi.codeSize = fs_blob.size();
+    fs_smi.pCode = reinterpret_cast<const uint32_t*>(fs_blob.data());
+    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateShaderModule(ctx.device, &vs_smi, nullptr, &vs));
+    VK_CHECK(vkCreateShaderModule(ctx.device, &fs_smi, nullptr, &fs));
+
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+
+    VkAttachmentDescription att{};
+    att.format = VK_FORMAT_R8G8B8A8_UNORM;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &ref;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.attachmentCount = 1;
+    rpi.pAttachments = &att;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &sub;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateRenderPass(ctx.device, &rpi, nullptr, &rp));
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs;
+    stages[1].pName = "main";
+    VkVertexInputBindingDescription vbind{0, 20,
+                                          VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription vattr[2] = {
+        {0, 0, VK_FORMAT_R32G32_SFLOAT, 0},
+        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 8}};
+    VkPipelineVertexInputStateCreateInfo vis{};
+    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &vbind;
+    vis.vertexAttributeDescriptionCount = 2;
+    vis.pVertexAttributeDescriptions = vattr;
+    VkPipelineInputAssemblyStateCreateInfo ias{};
+    ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ias.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+    VkViewport vp{0, 0, 8, 8, 0, 1};
+    VkRect2D sc{{0, 0}, {8, 8}};
+    VkPipelineViewportStateCreateInfo vps{};
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = 1;
+    vps.pViewports = &vp;
+    vps.scissorCount = 1;
+    vps.pScissors = &sc;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 2.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo cbs{};
+    cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbs.attachmentCount = 1;
+    cbs.pAttachments = &cba;
+    VkGraphicsPipelineCreateInfo gpi{};
+    gpi.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gpi.stageCount = 2;
+    gpi.pStages = stages;
+    gpi.pVertexInputState = &vis;
+    gpi.pInputAssemblyState = &ias;
+    gpi.pViewportState = &vps;
+    gpi.pMultisampleState = &ms;
+    gpi.pColorBlendState = &cbs;
+    gpi.layout = layout;
+    gpi.renderPass = rp;
+
+    auto create_with = [&](const VkPipelineRasterizationLineStateCreateInfoKHR* line,
+                           const VkPipelineDynamicStateCreateInfo* dyn) {
+        VkPipeline p = VK_NULL_HANDLE;
+        VkPipelineRasterizationStateCreateInfo local_rs = rs;
+        local_rs.pNext = line;
+        VkGraphicsPipelineCreateInfo ci = gpi;
+        ci.pRasterizationState = &local_rs;
+        ci.pDynamicState = dyn;
+        VkResult r = vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &ci, nullptr, &p);
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        return r;
+    };
+    VkPipelineRasterizationLineStateCreateInfoKHR line{};
+    line.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_KHR;
+    line.lineRasterizationMode = VK_LINE_RASTERIZATION_MODE_DEFAULT_KHR;
+    EXPECT(create_with(&line, nullptr) == VK_SUCCESS,
+           "DEFAULT line rasterization pipeline accepted");
+    line.lineRasterizationMode = VK_LINE_RASTERIZATION_MODE_RECTANGULAR_KHR;
+    EXPECT(create_with(&line, nullptr) == VK_SUCCESS,
+           "RECTANGULAR line rasterization pipeline accepted");
+    // EXT alias enum and structure spellings share the KHR value/type.
+    line.lineRasterizationMode = VK_LINE_RASTERIZATION_MODE_RECTANGULAR_EXT;
+    EXPECT(create_with(&line, nullptr) == VK_SUCCESS,
+           "EXT rectangular alias pipeline accepted");
+    line.lineRasterizationMode = VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR;
+    EXPECT(create_with(&line, nullptr) == VK_ERROR_FEATURE_NOT_PRESENT,
+           "BRESENHAM line pipeline rejected without bresenhamLines");
+    line.lineRasterizationMode =
+        VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_KHR;
+    EXPECT(create_with(&line, nullptr) == VK_ERROR_FEATURE_NOT_PRESENT,
+           "smooth line pipeline rejected without smoothLines");
+    line.lineRasterizationMode = VK_LINE_RASTERIZATION_MODE_DEFAULT_KHR;
+    line.stippledLineEnable = VK_TRUE;
+    line.lineStippleFactor = 1;
+    line.lineStipplePattern = 0xFFFF;
+    EXPECT(create_with(&line, nullptr) == VK_ERROR_FEATURE_NOT_PRESENT,
+           "stippled line pipeline rejected loudly");
+    line.lineStippleFactor = 0;
+    EXPECT(create_with(&line, nullptr) == VK_ERROR_INITIALIZATION_FAILED,
+           "stippled factor 0 rejected");
+    line.stippledLineEnable = VK_FALSE;
+    line.lineStippleFactor = 0;
+    line.lineStipplePattern = 0;
+    EXPECT(create_with(&line, nullptr) == VK_SUCCESS,
+           "ignored stipple factor/pattern accepted when stippling is off");
+    line.lineRasterizationMode = static_cast<VkLineRasterizationModeKHR>(99);
+    EXPECT(create_with(&line, nullptr) == VK_ERROR_INITIALIZATION_FAILED,
+           "invalid lineRasterizationMode rejected");
+    line.lineRasterizationMode = VK_LINE_RASTERIZATION_MODE_DEFAULT_KHR;
+    line.stippledLineEnable = static_cast<VkBool32>(2);
+    EXPECT(create_with(&line, nullptr) == VK_ERROR_INITIALIZATION_FAILED,
+           "non-boolean stippledLineEnable rejected");
+    line.stippledLineEnable = VK_FALSE;
+    VkPipelineRasterizationLineStateCreateInfoKHR line2 = line;
+    line.pNext = &line2;
+    EXPECT(create_with(&line, nullptr) == VK_ERROR_INITIALIZATION_FAILED,
+           "duplicate line state rejected");
+    line.pNext = nullptr;
+    VkBaseInStructure unknown{};
+    unknown.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    line.pNext = &unknown;
+    EXPECT(create_with(&line, nullptr) == VK_ERROR_FEATURE_NOT_PRESENT,
+           "unknown line state pNext rejected");
+    line.pNext = nullptr;
+    VkDynamicState dyn_state = VK_DYNAMIC_STATE_LINE_STIPPLE_KHR;
+    VkPipelineDynamicStateCreateInfo dci{};
+    dci.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dci.dynamicStateCount = 1;
+    dci.pDynamicStates = &dyn_state;
+    EXPECT(create_with(nullptr, &dci) == VK_ERROR_FEATURE_NOT_PRESENT,
+           "VK_DYNAMIC_STATE_LINE_STIPPLE_KHR rejected because stippling is "
+           "unsupported");
+
+    vkDestroyRenderPass(ctx.device, rp, nullptr);
+    vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    vkDestroyShaderModule(ctx.device, vs, nullptr);
+    vkDestroyShaderModule(ctx.device, fs, nullptr);
+    std::printf("conformance: VK_KHR_line_rasterization contract verified\n");
+    return true;
+}
+
 bool test_format_matrix(Ctx& ctx) {
     const VkFormatFeatureFlags kUniformTexel =
         VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
@@ -6692,6 +6945,7 @@ int main() {
     if (!query_matrix(ctx, &dump)) ++g_failures;
     if (!test_shader_module_identifier(ctx)) ++g_failures;
     if (!test_subpass_merge_feedback(ctx, &dump)) ++g_failures;
+    if (!test_line_rasterization(ctx, &dump)) ++g_failures;
     bool ok = test_limits_and_features(ctx) && test_format_matrix(ctx) &&
               test_image_query_matrix(ctx) && test_create_negative_matrix(ctx) &&
               test_sampler_limits(ctx) && test_query_consistency_breadth(ctx) &&

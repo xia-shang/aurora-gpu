@@ -93,19 +93,25 @@ struct Ctx {
         smi.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
         smi.shaderModuleIdentifier = VK_TRUE;
+        VkPhysicalDeviceLineRasterizationFeaturesKHR line_feat{};
+        line_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR;
+        line_feat.rectangularLines = VK_TRUE;
         sync2.pNext = &di;
         di.pNext = &pccc;
         pccc.pNext = &smi;
+        smi.pNext = &line_feat;
         const char* exts[] = {"VK_EXT_descriptor_indexing",
                               "VK_EXT_shader_module_identifier",
-                              "VK_EXT_pipeline_creation_cache_control"};
+                              "VK_EXT_pipeline_creation_cache_control",
+                              "VK_KHR_line_rasterization"};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.pEnabledFeatures = &f;
         dci.pNext = &sync2;
-        dci.enabledExtensionCount = 3;
+        dci.enabledExtensionCount = 4;
         dci.ppEnabledExtensionNames = exts;
         EXPECT_RESULT(vkCreateDevice(phys, &dci, nullptr, &device),
                       VK_SUCCESS, "vkCreateDevice");
@@ -2854,6 +2860,96 @@ bool test_pipelines(Ctx& ctx) {
         rs2.lineWidth = std::nanf("");
         expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
                           "non-finite lineWidth rejected");
+        // VK_KHR_line_rasterization / VK_EXT_line_rasterization pipeline
+        // state validation: DEFAULT and RECTANGULAR accepted, unsupported
+        // modes/stipple/malformed chains and dynamic stipple state reject.
+        c = gpi;
+        VkPipelineRasterizationLineStateCreateInfoKHR line{};
+        line.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_KHR;
+        line.lineRasterizationMode =
+            VK_LINE_RASTERIZATION_MODE_DEFAULT_KHR;
+        rs2 = rs;
+        rs2.pNext = &line;
+        c.pRasterizationState = &rs2;
+        {
+            VkPipeline lp = VK_NULL_HANDLE;
+            VkResult rr = vkCreateGraphicsPipelines(
+                ctx.device, VK_NULL_HANDLE, 1, &c, nullptr, &lp);
+            EXPECT_RESULT(rr, VK_SUCCESS,
+                          "DEFAULT line rasterization pipeline accepted");
+            if (lp) vkDestroyPipeline(ctx.device, lp, nullptr);
+        }
+        line.lineRasterizationMode =
+            VK_LINE_RASTERIZATION_MODE_RECTANGULAR_KHR;
+        {
+            VkPipeline lp = VK_NULL_HANDLE;
+            VkResult rr = vkCreateGraphicsPipelines(
+                ctx.device, VK_NULL_HANDLE, 1, &c, nullptr, &lp);
+            EXPECT_RESULT(rr, VK_SUCCESS,
+                          "RECTANGULAR line rasterization pipeline accepted");
+            if (lp) vkDestroyPipeline(ctx.device, lp, nullptr);
+        }
+        line.lineRasterizationMode =
+            VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "BRESENHAM line mode rejected without feature");
+        line.lineRasterizationMode =
+            VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_KHR;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "smooth line mode rejected without feature");
+        line.lineRasterizationMode =
+            VK_LINE_RASTERIZATION_MODE_DEFAULT_KHR;
+        line.stippledLineEnable = VK_TRUE;
+        line.lineStippleFactor = 1;
+        line.lineStipplePattern = 0xFFFF;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "stippled line rasterization rejected");
+        line.lineStippleFactor = 0;
+        expect_gfx_reject(c, VK_ERROR_INITIALIZATION_FAILED,
+                          "stippled factor 0 rejected");
+        line.stippledLineEnable = VK_FALSE;
+        line.lineStippleFactor = 0;
+        {
+            VkPipeline lp = VK_NULL_HANDLE;
+            VkResult rr = vkCreateGraphicsPipelines(
+                ctx.device, VK_NULL_HANDLE, 1, &c, nullptr, &lp);
+            EXPECT_RESULT(rr, VK_SUCCESS,
+                          "stipple factor/pattern ignored when stippling off");
+            if (lp) vkDestroyPipeline(ctx.device, lp, nullptr);
+        }
+        line.lineRasterizationMode =
+            static_cast<VkLineRasterizationModeKHR>(99);
+        expect_gfx_reject(c, VK_ERROR_INITIALIZATION_FAILED,
+                          "invalid lineRasterizationMode rejected");
+        line.lineRasterizationMode =
+            VK_LINE_RASTERIZATION_MODE_DEFAULT_KHR;
+        line.stippledLineEnable = static_cast<VkBool32>(2);
+        expect_gfx_reject(c, VK_ERROR_INITIALIZATION_FAILED,
+                          "non-boolean stippledLineEnable rejected");
+        line.stippledLineEnable = VK_FALSE;
+        VkPipelineRasterizationLineStateCreateInfoKHR line_dup = line;
+        line.pNext = &line_dup;
+        expect_gfx_reject(c, VK_ERROR_INITIALIZATION_FAILED,
+                          "duplicate line state pNext rejected");
+        line.pNext = nullptr;
+        VkBaseInStructure unknown_line_pnext{};
+        unknown_line_pnext.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        line.pNext = &unknown_line_pnext;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "unknown line state pNext rejected");
+        line.pNext = nullptr;
+        rs2.pNext = nullptr;
+        c.pRasterizationState = &rs;
+        c = gpi;
+        VkDynamicState line_dyn_state = VK_DYNAMIC_STATE_LINE_STIPPLE_KHR;
+        VkPipelineDynamicStateCreateInfo line_dyn{};
+        line_dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        line_dyn.dynamicStateCount = 1;
+        line_dyn.pDynamicStates = &line_dyn_state;
+        c.pDynamicState = &line_dyn;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "VK_DYNAMIC_STATE_LINE_STIPPLE_KHR rejected");
         c = gpi;
         VkPipelineInputAssemblyStateCreateInfo ias2 = ias;
         ias2.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
@@ -3177,6 +3273,46 @@ bool test_pipelines(Ctx& ctx) {
         }
         if (cache2) vkDestroyPipelineCache(ctx.device, cache2, nullptr);
         if (cache) vkDestroyPipelineCache(ctx.device, cache, nullptr);
+    }
+    // vkCmdSetLineStippleKHR / EXT command validation: valid factors are
+    // accepted (non-observable because stippled features are disabled),
+    // out-of-range factors and calls outside recording reject loudly.
+    {
+        VkCommandPoolCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        cpci.queueFamilyIndex = 0;
+        VkCommandPool lpool = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateCommandPool(ctx.device, &cpci, nullptr, &lpool),
+                      VK_SUCCESS, "line stipple command pool created");
+        VkCommandBuffer lcb = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo cai{};
+        cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cai.commandPool = lpool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        EXPECT_RESULT(vkAllocateCommandBuffers(ctx.device, &cai, &lcb),
+                      VK_SUCCESS, "line stipple command buffer allocated");
+        VkCommandBufferBeginInfo cbi{};
+        cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        EXPECT_RESULT(vkBeginCommandBuffer(lcb, &cbi), VK_SUCCESS,
+                      "line stipple command buffer began");
+        std::string err = capture_stderr([&] {
+            vkCmdSetLineStippleKHR(lcb, 1, 0xFFFF);
+            vkCmdSetLineStippleEXT(lcb, 256, 0);
+        });
+        EXPECT(err.empty(), "valid line stipple commands accept factors 1..256");
+        err = capture_stderr([&] { vkCmdSetLineStippleKHR(lcb, 0, 0); });
+        EXPECT(err.find("lineStippleFactor") != std::string::npos,
+               "line stipple factor 0 rejected loudly");
+        err = capture_stderr([&] { vkCmdSetLineStippleKHR(lcb, 257, 0); });
+        EXPECT(err.find("lineStippleFactor") != std::string::npos,
+               "line stipple factor 257 rejected loudly");
+        EXPECT_RESULT(vkEndCommandBuffer(lcb), VK_SUCCESS,
+                      "line stipple command buffer ended");
+        err = capture_stderr([&] { vkCmdSetLineStippleKHR(lcb, 1, 0); });
+        EXPECT(err.find("not recording") != std::string::npos,
+               "line stipple command outside recording rejected loudly");
+        if (lpool) vkDestroyCommandPool(ctx.device, lpool, nullptr);
     }
     vkDestroyPipelineLayout(ctx.device, glayout, nullptr);
     vkDestroyPipelineLayout(ctx.device, clayout, nullptr);

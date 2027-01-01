@@ -157,10 +157,15 @@ struct GfxContext {
         dbc.leastRepresentableValueForceUnormRepresentation = VK_TRUE;
         dbc.floatRepresentation = VK_TRUE;
         dbc.depthBiasExact = VK_TRUE;
+        VkPhysicalDeviceLineRasterizationFeaturesKHR line_feat{};
+        line_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR;
+        line_feat.rectangularLines = VK_TRUE;
         mdf.pNext = &vdf;
         vdf.pNext = &dcc;
         dcc.pNext = &dce;
         dce.pNext = &dbc;
+        dbc.pNext = &line_feat;
         hqr.pNext = &mdf;
         VkPhysicalDeviceFeatures feat{};
         feat.depthClamp = VK_TRUE;
@@ -182,12 +187,13 @@ struct GfxContext {
                                   "VK_EXT_vertex_attribute_divisor",
                                   "VK_EXT_depth_clip_control",
                                   "VK_EXT_depth_clip_enable",
-                                  "VK_EXT_depth_bias_control"};
+                                  "VK_EXT_depth_bias_control",
+                                  "VK_KHR_line_rasterization"};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 5;
+        dci.enabledExtensionCount = 6;
         dci.ppEnabledExtensionNames = gfx_exts;
         dci.pNext = &features2;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
@@ -440,7 +446,8 @@ bool create_graphics_pipeline(GfxContext& ctx, VkRenderPass rp,
                               VkSampleCountFlagBits samples =
                                   VK_SAMPLE_COUNT_1_BIT,
                               float line_width = 1.0f,
-                              bool blend_enable = false) {
+                              bool blend_enable = false,
+                              const void* raster_pnext = nullptr) {
     *out = VK_NULL_HANDLE;
     VkShaderModule vs =
         make_module(ctx, std::string(AURORA_SPV_DIR) + "/triangle.vert.spv");
@@ -499,6 +506,7 @@ bool create_graphics_pipeline(GfxContext& ctx, VkRenderPass rp,
     rs.cullMode = cull_mode;
     rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     rs.lineWidth = line_width;
+    rs.pNext = raster_pnext;
 
     VkPipelineMultisampleStateCreateInfo ms{};
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
@@ -1585,8 +1593,96 @@ bool test_wide_lines(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
     EXPECT(props.limits.strictLines == VK_FALSE,
            "strictLines stays false (width-1 diamond-exit path)");
     EXPECT(props.limits.pointSizeRange[0] == 1.0f &&
-               props.limits.pointSizeRange[1] == 1.0f,
-           "pointSizeRange stays [1, 1] for the compiler subset");
+               props.limits.pointSizeRange[1] == 64.0f,
+           "pointSizeRange advertises [1, 64] for the compiler subset");
+    {
+        VkPhysicalDeviceLineRasterizationFeaturesKHR lf{};
+        lf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 lf2{};
+        lf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        lf2.pNext = &lf;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &lf2);
+        EXPECT(lf.rectangularLines == VK_TRUE &&
+                   lf.bresenhamLines == VK_FALSE &&
+                   lf.smoothLines == VK_FALSE &&
+                   lf.stippledRectangularLines == VK_FALSE &&
+                   lf.stippledBresenhamLines == VK_FALSE &&
+                   lf.stippledSmoothLines == VK_FALSE,
+               "line rasterization features advertise rectangularLines only");
+        VkPhysicalDeviceLineRasterizationPropertiesKHR lp{};
+        lp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_PROPERTIES_KHR;
+        VkPhysicalDeviceProperties2 lp2{};
+        lp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        lp2.pNext = &lp;
+        vkGetPhysicalDeviceProperties2(ctx.phys, &lp2);
+        EXPECT(lp.lineSubPixelPrecisionBits == 4,
+               "lineSubPixelPrecisionBits is 4");
+    }
+    // VK_KHR_line_rasterization static line state: DEFAULT and RECTANGULAR
+    // pipelines map to the existing width-1 diamond/wide butt-capped
+    // rectangle contract; unsupported modes/stipple/malformed pNext reject.
+    VkPipelineRasterizationLineStateCreateInfoKHR line_state{};
+    line_state.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_KHR;
+    line_state.lineRasterizationMode =
+        VK_LINE_RASTERIZATION_MODE_DEFAULT_KHR;
+    {
+        VkPipeline p_def = VK_NULL_HANDLE;
+        const bool made = create_graphics_pipeline(
+            ctx, rp, &p_def, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false, false,
+            false, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED,
+            VK_CULL_MODE_NONE, VK_SAMPLE_COUNT_1_BIT, 2.0f, false,
+            &line_state);
+        EXPECT(made && p_def != VK_NULL_HANDLE,
+               "DEFAULT line rasterization pipeline accepted");
+        if (p_def) vkDestroyPipeline(ctx.device, p_def, nullptr);
+    }
+    auto expect_line_reject = [&](const void* raster_pnext,
+                                  const char* what) {
+        VkPipeline bad = VK_NULL_HANDLE;
+        const bool made = create_graphics_pipeline(
+            ctx, rp, &bad, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false, true,
+            false, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED,
+            VK_CULL_MODE_NONE, VK_SAMPLE_COUNT_1_BIT, 2.0f, false,
+            raster_pnext);
+        EXPECT(!made && bad == VK_NULL_HANDLE, what);
+        if (bad) vkDestroyPipeline(ctx.device, bad, nullptr);
+    };
+    line_state.lineRasterizationMode =
+        VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR;
+    expect_line_reject(&line_state, "BRESENHAM line mode rejected");
+    line_state.lineRasterizationMode =
+        VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_KHR;
+    expect_line_reject(&line_state, "smooth line mode rejected");
+    line_state.lineRasterizationMode =
+        VK_LINE_RASTERIZATION_MODE_DEFAULT_KHR;
+    line_state.stippledLineEnable = VK_TRUE;
+    line_state.lineStippleFactor = 1;
+    line_state.lineStipplePattern = 0xFFFF;
+    expect_line_reject(&line_state, "stippled line state rejected");
+    line_state.lineStippleFactor = 0;
+    expect_line_reject(&line_state, "invalid stipple factor rejected");
+    line_state.stippledLineEnable = VK_FALSE;
+    line_state.lineStippleFactor = 0;
+    line_state.lineRasterizationMode =
+        static_cast<VkLineRasterizationModeKHR>(99);
+    expect_line_reject(&line_state, "invalid line mode enum rejected");
+    line_state.lineRasterizationMode =
+        VK_LINE_RASTERIZATION_MODE_DEFAULT_KHR;
+    line_state.stippledLineEnable = static_cast<VkBool32>(2);
+    expect_line_reject(&line_state, "non-boolean stipple enable rejected");
+    line_state.stippledLineEnable = VK_FALSE;
+    VkPipelineRasterizationLineStateCreateInfoKHR line_dup = line_state;
+    line_state.pNext = &line_dup;
+    expect_line_reject(&line_state, "duplicate line state rejected");
+    line_state.pNext = nullptr;
+    VkBaseInStructure unknown_raster_pnext{};
+    unknown_raster_pnext.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    line_state.pNext = &unknown_raster_pnext;
+    expect_line_reject(&line_state, "unknown line pNext rejected");
+    line_state.pNext = nullptr;
 
     // Nearest-supported-width matrix: finite out-of-range values clamp to
     // the advertised [1, 8] range; non-finite values reject; MSAA wide lines
@@ -1768,6 +1864,9 @@ bool test_wide_lines(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
             vkUnmapMemory(ctx.device, m_idx);
         }
     }
+    line_state.lineRasterizationMode =
+        VK_LINE_RASTERIZATION_MODE_RECTANGULAR_KHR;
+    VkPipeline p_w2_rect = VK_NULL_HANDLE;
     VkPipeline p_w2 = VK_NULL_HANDLE, p_w2_strip = VK_NULL_HANDLE,
                p_w35 = VK_NULL_HANDLE, p_w35_rst = VK_NULL_HANDLE,
                p_w8 = VK_NULL_HANDLE;
@@ -1777,6 +1876,12 @@ bool test_wide_lines(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
                                  false, false, VK_FORMAT_R8G8B8A8_UNORM,
                                  VK_FORMAT_UNDEFINED, VK_CULL_MODE_NONE,
                                  VK_SAMPLE_COUNT_1_BIT, 2.0f) &&
+        create_graphics_pipeline(ctx, rp, &p_w2_rect,
+                                 VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false,
+                                 false, false, VK_FORMAT_R8G8B8A8_UNORM,
+                                 VK_FORMAT_UNDEFINED, VK_CULL_MODE_NONE,
+                                 VK_SAMPLE_COUNT_1_BIT, 2.0f, false,
+                                 &line_state) &&
         create_graphics_pipeline(ctx, rp, &p_w2_strip,
                                  VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, false,
                                  false, false, VK_FORMAT_R8G8B8A8_UNORM,
@@ -1818,7 +1923,7 @@ bool test_wide_lines(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
     };
     draw(p_w2, b_grad);
     vkCmdDraw(ctx.cb, 2, 1, 0, 0);
-    draw(p_w2, b_a);
+    draw(p_w2_rect, b_a);
     vkCmdDraw(ctx.cb, static_cast<uint32_t>(va.size()), 1, 0, 0);
     draw(p_w35, b_b);
     vkCmdDraw(ctx.cb, static_cast<uint32_t>(vb.size()), 1, 0, 0);
@@ -1924,6 +2029,7 @@ bool test_wide_lines(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
     vkUnmapMemory(ctx.device, img.memory);
 
     vkDestroyPipeline(ctx.device, p_w2, nullptr);
+    vkDestroyPipeline(ctx.device, p_w2_rect, nullptr);
     vkDestroyPipeline(ctx.device, p_w2_strip, nullptr);
     vkDestroyPipeline(ctx.device, p_w35, nullptr);
     vkDestroyPipeline(ctx.device, p_w35_rst, nullptr);

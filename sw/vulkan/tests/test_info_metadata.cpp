@@ -234,6 +234,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg_explicit{};
     wg_explicit.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
+    VkPhysicalDeviceLineRasterizationFeaturesKHR line_feat{};
+    line_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR;
 
     VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maxreconv{};
     maxreconv.sType =
@@ -245,6 +248,7 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     expect_assume.pNext = &wg_explicit;
     wg_explicit.pNext = &maxreconv;
     maxreconv.pNext = &minlod;
+    minlod.pNext = &line_feat;
     v11.pNext = &s16;
     s16.pNext = &mv;
     mv.pNext = &vp;
@@ -351,6 +355,13 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
                    VK_FALSE,
            "VK_KHR_workgroup_memory_explicit_layout base/scalar true and "
            "8/16-bit false in this profile");
+    EXPECT(line_feat.rectangularLines == VK_TRUE &&
+               line_feat.bresenhamLines == VK_FALSE &&
+               line_feat.smoothLines == VK_FALSE &&
+               line_feat.stippledRectangularLines == VK_FALSE &&
+               line_feat.stippledBresenhamLines == VK_FALSE &&
+               line_feat.stippledSmoothLines == VK_FALSE,
+           "line rasterization features report only rectangularLines true");
 
     if (check_12_13) {
         EXPECT(v12.timelineSemaphore == tl.timelineSemaphore &&
@@ -439,12 +450,16 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     clip.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES;
     VkPhysicalDeviceProtectedMemoryProperties pmp{};
     pmp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_PROPERTIES;
+    VkPhysicalDeviceLineRasterizationPropertiesKHR line_props{};
+    line_props.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_PROPERTIES_KHR;
     p11.pNext = &sub;
     sub.pNext = &id;
     id.pNext = &m3;
     m3.pNext = &mp;
     mp.pNext = &clip;
     clip.pNext = &pmp;
+    pmp.pNext = &line_props;
     VkPhysicalDeviceProperties2 props2{};
     props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     props2.pNext = &p11;
@@ -473,6 +488,8 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
                 VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR),
            "subgroup properties advertise rotate and rotate-clustered "
            "operations");
+    EXPECT(line_props.lineSubPixelPrecisionBits == 4,
+           "VK_KHR_line_rasterization lineSubPixelPrecisionBits reports 4");
 
     VkPhysicalDeviceVulkan12Properties p12{};
     p12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
@@ -806,6 +823,8 @@ void test_default_api13() {
              "VK_EXT_subpass_merge_feedback",
              "VK_KHR_shader_expect_assume",
              "VK_KHR_workgroup_memory_explicit_layout",
+             "VK_KHR_line_rasterization",
+             "VK_EXT_line_rasterization",
              "VK_EXT_pipeline_robustness",
              "VK_EXT_pipeline_creation_feedback",
              "VK_KHR_shader_subgroup_rotate",
@@ -880,6 +899,15 @@ void test_default_api13() {
                workgroup_explicit_ver == 1,
            "VK_KHR_workgroup_memory_explicit_layout advertised at spec "
            "version 1");
+    uint32_t line_raster_ver = 0;
+    uint32_t line_raster_ext_ver = 0;
+    EXPECT(has_ext(dexts, "VK_KHR_line_rasterization", &line_raster_ver) &&
+               line_raster_ver == 1,
+           "VK_KHR_line_rasterization advertised at spec version 1");
+    EXPECT(has_ext(dexts, "VK_EXT_line_rasterization",
+                   &line_raster_ext_ver) &&
+               line_raster_ext_ver == 1,
+           "VK_EXT_line_rasterization alias advertised at spec version 1");
     uint32_t sliced_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_image_sliced_view_of_3d", &sliced_ver) &&
                sliced_ver == 1,
@@ -1036,6 +1064,30 @@ void test_default_api13() {
                    wg.workgroupMemoryExplicitLayout8BitAccess == VK_FALSE &&
                    wg.workgroupMemoryExplicitLayout16BitAccess == VK_FALSE,
                "workgroup explicit layout features queried truthful on 1.3");
+        VkPhysicalDeviceLineRasterizationFeaturesKHR lr{};
+        lr.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR;
+        lr.rectangularLines = VK_FALSE;
+        VkPhysicalDeviceFeatures2 lrf2{};
+        lrf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        lrf2.pNext = &lr;
+        vkGetPhysicalDeviceFeatures2(phys, &lrf2);
+        EXPECT(lr.rectangularLines == VK_TRUE &&
+                   lr.bresenhamLines == VK_FALSE &&
+                   lr.smoothLines == VK_FALSE &&
+                   lr.stippledRectangularLines == VK_FALSE &&
+                   lr.stippledBresenhamLines == VK_FALSE &&
+                   lr.stippledSmoothLines == VK_FALSE,
+               "line features queried truthful on 1.3");
+        VkPhysicalDeviceLineRasterizationPropertiesKHR lrp{};
+        lrp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_PROPERTIES_KHR;
+        VkPhysicalDeviceProperties2 lrp2{};
+        lrp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        lrp2.pNext = &lrp;
+        vkGetPhysicalDeviceProperties2(phys, &lrp2);
+        EXPECT(lrp.lineSubPixelPrecisionBits == 4,
+               "lineSubPixelPrecisionBits queried 4 on 1.3");
     }
     {
         VkImageFormatProperties ifp{};
@@ -1742,6 +1794,59 @@ void test_default_api13() {
             vkDestroyInstance(i10p, nullptr);
         }
     }
+    // VK_KHR_line_rasterization / VK_EXT_line_rasterization dependency:
+    // properties2 or Vulkan 1.1, with direct/nested feature gating and
+    // extension-only devices accepted.
+    {
+        for (const char* line_ext_name :
+             {"VK_KHR_line_rasterization", "VK_EXT_line_rasterization"}) {
+            VkInstance i10 = VK_NULL_HANDLE;
+            VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+            if (i10) {
+                VkPhysicalDevice p10 = get_single_phys(i10);
+                VkDevice dmiss = VK_NULL_HANDLE;
+                EXPECT_RESULT(
+                    create_device(p10, {line_ext_name}, nullptr, &dmiss),
+                    VK_ERROR_FEATURE_NOT_PRESENT,
+                    "1.0 line-rasterization extension requires properties2 "
+                    "or Vulkan 1.1");
+                if (dmiss) vkDestroyDevice(dmiss, nullptr);
+                vkDestroyInstance(i10, nullptr);
+            }
+            VkInstance i10p = VK_NULL_HANDLE;
+            VK_CHECK(create_instance(
+                VK_API_VERSION_1_0,
+                {"VK_KHR_get_physical_device_properties2"}, &i10p));
+            if (i10p) {
+                VkPhysicalDevice p10 = get_single_phys(i10p);
+                VkDevice dextonly = VK_NULL_HANDLE;
+                VK_CHECK(create_device(p10, {line_ext_name}, nullptr,
+                                       &dextonly));
+                if (dextonly) vkDestroyDevice(dextonly, nullptr);
+                VkPhysicalDeviceLineRasterizationFeaturesKHR lf{};
+                lf.sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR;
+                lf.rectangularLines = VK_TRUE;
+                VkDevice dfull = VK_NULL_HANDLE;
+                VK_CHECK(create_device(p10, {line_ext_name}, &lf, &dfull));
+                if (dfull) vkDestroyDevice(dfull, nullptr);
+                VkDevice dnoext = VK_NULL_HANDLE;
+                EXPECT_RESULT(create_device(p10, {}, &lf, &dnoext),
+                              VK_ERROR_FEATURE_NOT_PRESENT,
+                              "rectangularLines feature requires the line "
+                              "extension");
+                if (dnoext) vkDestroyDevice(dnoext, nullptr);
+                lf.rectangularLines = static_cast<VkBool32>(2);
+                VkDevice dbad = VK_NULL_HANDLE;
+                EXPECT_RESULT(
+                    create_device(p10, {line_ext_name}, &lf, &dbad),
+                    VK_ERROR_FEATURE_NOT_PRESENT,
+                    "non-boolean rectangularLines rejected");
+                if (dbad) vkDestroyDevice(dbad, nullptr);
+                vkDestroyInstance(i10p, nullptr);
+            }
+        }
+    }
     // VK_EXT_depth_bias_control dependency: properties2 or Vulkan 1.1 is
     // required, and its feature bits require the extension.
     {
@@ -2363,6 +2468,8 @@ void test_profile11() {
                has_ext(dexts, "VK_EXT_subpass_merge_feedback") &&
                has_ext(dexts, "VK_KHR_shader_expect_assume") &&
                has_ext(dexts, "VK_KHR_workgroup_memory_explicit_layout") &&
+               has_ext(dexts, "VK_KHR_line_rasterization") &&
+               has_ext(dexts, "VK_EXT_line_rasterization") &&
                has_ext(dexts, "VK_EXT_pipeline_robustness") &&
                has_ext(dexts, "VK_EXT_pipeline_creation_feedback") &&
                has_ext(dexts, "VK_EXT_image_sliced_view_of_3d") &&
@@ -2507,6 +2614,41 @@ void test_profile11() {
                workgroup_explicit11_ver == 1,
            "1.1 profile advertises VK_KHR_workgroup_memory_explicit_layout "
            "at spec version 1");
+    uint32_t line11_ver = 0;
+    uint32_t line_ext11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_KHR_line_rasterization", &line11_ver) &&
+               line11_ver == 1,
+           "1.1 profile advertises VK_KHR_line_rasterization at spec "
+           "version 1");
+    EXPECT(has_ext(dexts, "VK_EXT_line_rasterization", &line_ext11_ver) &&
+               line_ext11_ver == 1,
+           "1.1 profile advertises VK_EXT_line_rasterization alias at spec "
+           "version 1");
+    {
+        VkPhysicalDeviceLineRasterizationFeaturesKHR lf{};
+        lf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 lf2{};
+        lf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        lf2.pNext = &lf;
+        vkGetPhysicalDeviceFeatures2(phys, &lf2);
+        EXPECT(lf.rectangularLines == VK_TRUE &&
+                   lf.bresenhamLines == VK_FALSE &&
+                   lf.smoothLines == VK_FALSE &&
+                   lf.stippledRectangularLines == VK_FALSE &&
+                   lf.stippledBresenhamLines == VK_FALSE &&
+                   lf.stippledSmoothLines == VK_FALSE,
+               "1.1 profile line features report only rectangularLines");
+        VkPhysicalDeviceLineRasterizationPropertiesKHR lp{};
+        lp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_PROPERTIES_KHR;
+        VkPhysicalDeviceProperties2 lp2{};
+        lp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        lp2.pNext = &lp;
+        vkGetPhysicalDeviceProperties2(phys, &lp2);
+        EXPECT(lp.lineSubPixelPrecisionBits == 4,
+               "1.1 profile lineSubPixelPrecisionBits reports 4");
+    }
     {
         VkDevice fd = VK_NULL_HANDLE;
         VK_CHECK(create_device(

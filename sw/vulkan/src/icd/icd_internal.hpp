@@ -783,6 +783,10 @@ VKAPI_ATTR void VKAPI_CALL vkCmdSetLineRasterizationModeEXT(
     VkCommandBuffer, VkLineRasterizationModeEXT);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetLineStippleEnableEXT(VkCommandBuffer,
                                                         VkBool32);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetLineStippleKHR(VkCommandBuffer, uint32_t,
+                                                  uint16_t);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetLineStippleEXT(VkCommandBuffer, uint32_t,
+                                                  uint16_t);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthClipNegativeOneToOneEXT(
     VkCommandBuffer, VkBool32);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetVertexInputEXT(

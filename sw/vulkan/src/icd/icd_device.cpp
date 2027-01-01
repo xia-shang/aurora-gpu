@@ -306,6 +306,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool shader_expect_assume_requested = false;
     bool workgroup_memory_explicit_layout_requested = false;
     bool workgroup_memory_explicit_layout_scalar_requested = false;
+    bool line_rasterization_rectangular_requested = false;
     bool shader_image_gather_extended_requested = false;
     bool shader_clip_distance_requested = false;
     bool shader_cull_distance_requested = false;
@@ -740,6 +741,44 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         return VK_SUCCESS;
     };
+    auto capture_line_rasterization =
+        [&](const VkPhysicalDeviceLineRasterizationFeaturesKHR* f)
+        -> VkResult {
+        if ((f->rectangularLines != VK_FALSE &&
+             f->rectangularLines != VK_TRUE) ||
+            (f->bresenhamLines != VK_FALSE &&
+             f->bresenhamLines != VK_TRUE) ||
+            (f->smoothLines != VK_FALSE && f->smoothLines != VK_TRUE) ||
+            (f->stippledRectangularLines != VK_FALSE &&
+             f->stippledRectangularLines != VK_TRUE) ||
+            (f->stippledBresenhamLines != VK_FALSE &&
+             f->stippledBresenhamLines != VK_TRUE) ||
+            (f->stippledSmoothLines != VK_FALSE &&
+             f->stippledSmoothLines != VK_TRUE)) {
+            ICD_ERROR("vkCreateDevice: VkPhysicalDeviceLineRasterization"
+                      "FeaturesKHR fields must be boolean values");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->bresenhamLines || f->smoothLines ||
+            f->stippledRectangularLines || f->stippledBresenhamLines ||
+            f->stippledSmoothLines) {
+            ICD_ERROR("vkCreateDevice: bresenhamLines, smoothLines and the "
+                      "stippled line rasterization features are not "
+                      "implemented or advertised");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->rectangularLines == VK_TRUE) {
+            if (enabled_ext_names.count("VK_KHR_line_rasterization") == 0 &&
+                enabled_ext_names.count("VK_EXT_line_rasterization") == 0) {
+                ICD_ERROR("vkCreateDevice: rectangularLines requires the "
+                          "VK_KHR_line_rasterization or "
+                          "VK_EXT_line_rasterization extension to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            line_rasterization_rectangular_requested = true;
+        }
+        return VK_SUCCESS;
+    };
     auto capture_depth_bias_control =
         [&](const VkPhysicalDeviceDepthBiasControlFeaturesEXT* f)
         -> VkResult {
@@ -982,6 +1021,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR) {
                         VkResult rr = capture_workgroup_memory_explicit_layout(
                             reinterpret_cast<const VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR) {
+                        VkResult rr = capture_line_rasterization(
+                            reinterpret_cast<const VkPhysicalDeviceLineRasterizationFeaturesKHR*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
@@ -1341,6 +1386,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     const VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR*>(
                     s);
                 VkResult rr = capture_workgroup_memory_explicit_layout(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceLineRasterizationFeaturesKHR*>(s);
+                VkResult rr = capture_line_rasterization(f);
                 if (rr != VK_SUCCESS) return rr;
                 break;
             }
@@ -2712,6 +2764,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         workgroup_memory_explicit_layout_scalar_requested;
     dev->workgroup_memory_explicit_layout_8bit_access = false;
     dev->workgroup_memory_explicit_layout_16bit_access = false;
+    dev->line_rasterization_rectangular =
+        line_rasterization_rectangular_requested;
     dev->shader_image_gather_extended =
         shader_image_gather_extended_requested;
     dev->shader_clip_distance = shader_clip_distance_requested;

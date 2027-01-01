@@ -277,6 +277,8 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_shader_maximal_reconvergence",
     "VK_KHR_shader_expect_assume",
     "VK_KHR_workgroup_memory_explicit_layout",
+    "VK_KHR_line_rasterization",
+    "VK_EXT_line_rasterization",
     "VK_KHR_descriptor_update_template",
     "VK_EXT_descriptor_indexing",
     "VK_EXT_depth_bias_control",
@@ -1445,6 +1447,10 @@ int main(int argc, char** argv) {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
     wg_create.workgroupMemoryExplicitLayout = VK_TRUE;
     wg_create.workgroupMemoryExplicitLayoutScalarBlockLayout = VK_TRUE;
+    VkPhysicalDeviceLineRasterizationFeaturesKHR line_create{};
+    line_create.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR;
+    line_create.rectangularLines = VK_TRUE;
     base.features.vertexPipelineStoresAndAtomics = VK_TRUE;
     base.pNext = &f16i8;
     f16i8.pNext = &s16;
@@ -1475,6 +1481,7 @@ int main(int argc, char** argv) {
     expect_assume_create.pNext = &wg_create;
     wg_create.pNext = &smi_create;
     smi_create.pNext = &minlod_create;
+    minlod_create.pNext = &line_create;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
@@ -3671,6 +3678,252 @@ int main(int argc, char** argv) {
                 vkDestroyDevice(d10no, nullptr);
             }
             vkDestroyInstance(i10, nullptr);
+        }
+    }
+
+    // VK_KHR_line_rasterization / VK_EXT_line_rasterization metadata,
+    // truthful feature/property reporting, extension aliases, device gating
+    // and command resolution/validation.
+    {
+        uint32_t ext_n = 0;
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_n,
+                                                      nullptr));
+        std::vector<VkExtensionProperties> line_exts(ext_n);
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(
+            phys, nullptr, &ext_n, line_exts.data()));
+        uint32_t khr_count = 0, ext_count = 0;
+        bool khr_v1 = false, ext_v1 = false;
+        for (const VkExtensionProperties& e : line_exts) {
+            if (std::strcmp(e.extensionName,
+                            "VK_KHR_line_rasterization") == 0) {
+                ++khr_count;
+                khr_v1 = e.specVersion == 1;
+            }
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_line_rasterization") == 0) {
+                ++ext_count;
+                ext_v1 = e.specVersion == 1;
+            }
+        }
+        EXPECT(khr_count == 1 && khr_v1,
+               "VK_KHR_line_rasterization advertised once at spec version 1");
+        EXPECT(ext_count == 1 && ext_v1,
+               "VK_EXT_line_rasterization alias advertised once at spec "
+               "version 1");
+
+        VkPhysicalDeviceLineRasterizationFeaturesKHR lf{};
+        lf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 lf2{};
+        lf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        lf2.pNext = &lf;
+        vkGetPhysicalDeviceFeatures2(phys, &lf2);
+        EXPECT(lf.rectangularLines == VK_TRUE,
+               "line rectangularLines feature queried true");
+        EXPECT(lf.bresenhamLines == VK_FALSE && lf.smoothLines == VK_FALSE &&
+                   lf.stippledRectangularLines == VK_FALSE &&
+                   lf.stippledBresenhamLines == VK_FALSE &&
+                   lf.stippledSmoothLines == VK_FALSE,
+               "unsupported line rasterization features reported false");
+        VkPhysicalDeviceLineRasterizationFeaturesEXT lfe{};
+        lfe.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 lf2e{};
+        lf2e.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        lf2e.pNext = &lfe;
+        vkGetPhysicalDeviceFeatures2(phys, &lf2e);
+        EXPECT(lfe.rectangularLines == VK_TRUE &&
+                   lfe.bresenhamLines == VK_FALSE &&
+                   lfe.smoothLines == VK_FALSE &&
+                   lfe.stippledRectangularLines == VK_FALSE &&
+                   lfe.stippledBresenhamLines == VK_FALSE &&
+                   lfe.stippledSmoothLines == VK_FALSE,
+               "EXT line feature alias agrees with KHR");
+
+        VkPhysicalDeviceLineRasterizationPropertiesKHR lp{};
+        lp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_PROPERTIES_KHR;
+        VkPhysicalDeviceProperties2 lp2{};
+        lp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        lp2.pNext = &lp;
+        vkGetPhysicalDeviceProperties2(phys, &lp2);
+        EXPECT(lp.lineSubPixelPrecisionBits == 4,
+               "lineSubPixelPrecisionBits reports 4 fractional bits");
+        VkPhysicalDeviceLineRasterizationPropertiesEXT lpe{};
+        lpe.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 lp2e{};
+        lp2e.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        lp2e.pNext = &lpe;
+        vkGetPhysicalDeviceProperties2(phys, &lp2e);
+        EXPECT(lpe.lineSubPixelPrecisionBits == 4,
+               "EXT line property alias reports 4 subpixel bits");
+
+        const char* khrext[] = {"VK_KHR_line_rasterization"};
+        const char* extext[] = {"VK_EXT_line_rasterization"};
+        VkPhysicalDeviceLineRasterizationFeaturesKHR f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR;
+        f.rectangularLines = VK_TRUE;
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested rectangularLines requires the line "
+                            "extension"
+                          : "direct rectangularLines requires the line "
+                            "extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            for (const char* ename : {"VK_KHR_line_rasterization",
+                                      "VK_EXT_line_rasterization"}) {
+                const char* one[] = {ename};
+                probe.enabledExtensionCount = 1;
+                probe.ppEnabledExtensionNames = one;
+                VkDevice ok = VK_NULL_HANDLE;
+                EXPECT(vkCreateDevice(phys, &probe, nullptr, &ok) ==
+                               VK_SUCCESS &&
+                           ok != VK_NULL_HANDLE,
+                       nested ? "nested extension+rectangularLines device "
+                                "created"
+                              : "direct extension+rectangularLines device "
+                                "created");
+                if (ok) vkDestroyDevice(ok, nullptr);
+            }
+        }
+        f.rectangularLines = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = khrext;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean rectangularLines rejected"
+                          : "direct non-boolean rectangularLines rejected");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        auto reject_unsupported = [&](auto setter, const char* what) {
+            VkPhysicalDeviceLineRasterizationFeaturesKHR uf{};
+            uf.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR;
+            setter(uf);
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = khrext;
+            probe.pNext = &uf;
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   what);
+            if (bad) vkDestroyDevice(bad, nullptr);
+        };
+        reject_unsupported([](VkPhysicalDeviceLineRasterizationFeaturesKHR& x) {
+            x.bresenhamLines = VK_TRUE;
+        }, "bresenhamLines request refused");
+        reject_unsupported([](VkPhysicalDeviceLineRasterizationFeaturesKHR& x) {
+            x.smoothLines = VK_TRUE;
+        }, "smoothLines request refused");
+        reject_unsupported([](VkPhysicalDeviceLineRasterizationFeaturesKHR& x) {
+            x.stippledRectangularLines = VK_TRUE;
+        }, "stippledRectangularLines request refused");
+        reject_unsupported([](VkPhysicalDeviceLineRasterizationFeaturesKHR& x) {
+            x.stippledBresenhamLines = VK_TRUE;
+        }, "stippledBresenhamLines request refused");
+        reject_unsupported([](VkPhysicalDeviceLineRasterizationFeaturesKHR& x) {
+            x.stippledSmoothLines = VK_TRUE;
+        }, "stippledSmoothLines request refused");
+
+        VkDevice ext_only = VK_NULL_HANDLE;
+        VkDeviceCreateInfo probe = dci;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = khrext;
+        probe.pNext = nullptr;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &ext_only) == VK_SUCCESS &&
+                   ext_only != VK_NULL_HANDLE,
+               "VK_KHR_line_rasterization extension-only device created");
+        if (ext_only) {
+            EXPECT(vkGetDeviceProcAddr(ext_only, "vkCmdSetLineStippleKHR") !=
+                           nullptr &&
+                       vkGetDeviceProcAddr(ext_only,
+                                           "vkCmdSetLineStippleEXT") !=
+                           nullptr,
+                   "line stipple KHR/EXT commands resolve on KHR device");
+            VkCommandPoolCreateInfo cpci{};
+            cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+            cpci.queueFamilyIndex = 0;
+            VkCommandPool pool = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateCommandPool(ext_only, &cpci, nullptr, &pool));
+            VkCommandBuffer cbuf = VK_NULL_HANDLE;
+            VkCommandBufferAllocateInfo cai{};
+            cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            cai.commandPool = pool;
+            cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            cai.commandBufferCount = 1;
+            VK_CHECK(vkAllocateCommandBuffers(ext_only, &cai, &cbuf));
+            VkCommandBufferBeginInfo cbi{};
+            cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            EXPECT(vkBeginCommandBuffer(cbuf, &cbi) == VK_SUCCESS,
+                   "line stipple command buffer begins");
+            vkCmdSetLineStippleKHR(cbuf, 1, 0xFFFF);
+            vkCmdSetLineStippleKHR(cbuf, 256, 0);
+            vkCmdSetLineStippleEXT(cbuf, 1, 0xAAAA);
+            vkCmdSetLineStippleKHR(cbuf, 0, 0xFFFF);    // rejected factor
+            vkCmdSetLineStippleKHR(cbuf, 257, 0xFFFF);  // rejected factor
+            vkCmdSetLineStippleEXT(cbuf, 0, 0);         // rejected factor
+            EXPECT(vkEndCommandBuffer(cbuf) == VK_SUCCESS,
+                   "line stipple command buffer ends");
+            vkCmdSetLineStippleKHR(cbuf, 1, 0xFFFF);  // outside recording
+            vkCmdSetLineStippleEXT(VK_NULL_HANDLE, 1, 0xFFFF);
+            vkDestroyCommandPool(ext_only, pool, nullptr);
+            vkDestroyDevice(ext_only, nullptr);
+        }
+        VkDevice ext_alias = VK_NULL_HANDLE;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = extext;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &ext_alias) ==
+                       VK_SUCCESS &&
+                   ext_alias != VK_NULL_HANDLE,
+               "VK_EXT_line_rasterization extension-only alias device created");
+        if (ext_alias) {
+            EXPECT(vkGetDeviceProcAddr(ext_alias, "vkCmdSetLineStippleKHR") !=
+                           nullptr &&
+                       vkGetDeviceProcAddr(ext_alias,
+                                           "vkCmdSetLineStippleEXT") !=
+                           nullptr,
+                   "line stipple KHR/EXT commands resolve on EXT alias device");
+            vkDestroyDevice(ext_alias, nullptr);
+        }
+        VkDeviceCreateInfo plain_dci = dci;
+        plain_dci.enabledExtensionCount = 0;
+        plain_dci.ppEnabledExtensionNames = nullptr;
+        plain_dci.pNext = nullptr;
+        VkDevice plain = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &plain_dci, nullptr, &plain) ==
+                       VK_SUCCESS &&
+                   plain != VK_NULL_HANDLE,
+               "plain device creates for line command gating");
+        if (plain) {
+            EXPECT(vkGetDeviceProcAddr(plain, "vkCmdSetLineStippleKHR") ==
+                           nullptr &&
+                       vkGetDeviceProcAddr(plain, "vkCmdSetLineStippleEXT") ==
+                           nullptr,
+                   "line stipple commands do not resolve without the line "
+                   "extension");
+            vkDestroyDevice(plain, nullptr);
         }
     }
 
