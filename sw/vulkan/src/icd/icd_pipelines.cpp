@@ -2667,6 +2667,22 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     blend_generic[i] = true;
                 }
             }
+            if (uses_src1 && blend_ok) {
+                bool float_dual = false;
+                for (VkFormat f : pipeline_color_formats) {
+                    if (f == VK_FORMAT_UNDEFINED) continue;
+                    if (is_rgba32f_image_format(f) ||
+                        aurora::fmt::is_sfloat_format(f))
+                        float_dual = true;
+                }
+                if (float_dual) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: dual-source SRC1 "
+                              "blend factors are not supported on "
+                              "floating-point colour attachments (bounded "
+                              "float blend factors are 0..14)");
+                    blend_ok = false;
+                }
+            }
             if (!blend_ok) {
                 overall = (overall == VK_SUCCESS)
                               ? VK_ERROR_FEATURE_NOT_PRESENT

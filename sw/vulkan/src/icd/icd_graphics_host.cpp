@@ -2073,18 +2073,26 @@ VkPipelineColorBlendAttachmentState host_legacy_blend_ba(uint32_t mode) {
         case 3:
             ba.colorBlendOp = VK_BLEND_OP_MIN;
             ba.alphaBlendOp = VK_BLEND_OP_MIN;
+            ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
             break;
         case 4:
             ba.colorBlendOp = VK_BLEND_OP_MAX;
             ba.alphaBlendOp = VK_BLEND_OP_MAX;
+            ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
             break;
         case 5:
             ba.colorBlendOp = VK_BLEND_OP_REVERSE_SUBTRACT;
             ba.alphaBlendOp = VK_BLEND_OP_REVERSE_SUBTRACT;
+            ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
             break;
         case 6:
             ba.colorBlendOp = VK_BLEND_OP_SUBTRACT;
             ba.alphaBlendOp = VK_BLEND_OP_SUBTRACT;
+            ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
             break;
         case 7:
             ba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;

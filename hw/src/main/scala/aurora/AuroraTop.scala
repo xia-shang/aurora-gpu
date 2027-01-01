@@ -3956,18 +3956,25 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val ropBlendExtOn = ropBlendCtlRaw(0)
   val ropBlendCtlBad = ropBlendCtlRaw(31, 1).orR
   val ropBlendBadWord = "h8000001F".U(32.W)
+  // Mixed per-target configs: a target with an extended word uses it; a
+  // target whose extended word is zero keeps its legacy 4-bit mode even when
+  // another target enables the extended window.
   val ropBlendWord0 = Mux(cpEnableSrc, Cat(0.U(28.W), cp.io.rop.blendMode),
     Mux(ropBlendCtlBad, ropBlendBadWord,
-      Mux(ropBlendExtOn, ropBlendCfg0, Cat(0.U(28.W), ropBlendMode))))
+      Mux(ropBlendExtOn && (ropBlendCfg0 =/= 0.U), ropBlendCfg0,
+        Cat(0.U(28.W), ropBlendMode))))
   val ropBlendWord1 = Mux(cpEnableSrc, 0.U(32.W),
     Mux(ropBlendCtlBad, ropBlendBadWord,
-      Mux(ropBlendExtOn, ropBlendCfg1, Cat(0.U(28.W), ropBlendMode1))))
+      Mux(ropBlendExtOn && (ropBlendCfg1 =/= 0.U), ropBlendCfg1,
+        Cat(0.U(28.W), ropBlendMode1))))
   val ropBlendWord2 = Mux(cpEnableSrc, 0.U(32.W),
     Mux(ropBlendCtlBad, ropBlendBadWord,
-      Mux(ropBlendExtOn, ropBlendCfg2, Cat(0.U(28.W), ropBlendMode2))))
+      Mux(ropBlendExtOn && (ropBlendCfg2 =/= 0.U), ropBlendCfg2,
+        Cat(0.U(28.W), ropBlendMode2))))
   val ropBlendWord3 = Mux(cpEnableSrc, 0.U(32.W),
     Mux(ropBlendCtlBad, ropBlendBadWord,
-      Mux(ropBlendExtOn, ropBlendCfg3, Cat(0.U(28.W), ropBlendMode3))))
+      Mux(ropBlendExtOn && (ropBlendCfg3 =/= 0.U), ropBlendCfg3,
+        Cat(0.U(28.W), ropBlendMode3))))
   rop.io.cfg.blendMode := Cat(Mux(cpEnableSrc, 0.U(32.W), ropBlendConst0),
                               ropBlendWord0)
   rop.io.cfg.blendMode1 := Cat(Mux(cpEnableSrc, 0.U(32.W), ropBlendConst1),

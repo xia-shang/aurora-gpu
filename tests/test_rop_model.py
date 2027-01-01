@@ -137,6 +137,7 @@ Run from the repository root::
 from __future__ import annotations
 
 import bisect
+import math
 import struct
 import unittest
 from dataclasses import dataclass
@@ -522,7 +523,7 @@ def _target_blend_word(cfg: RopConfig, t: int) -> int:
 
 def ext_apply_color(cfg: RopConfig, t: int, code: int, old_pix: int,
                     src_pix: int, src1_word: int, mask: int,
-                    alpha_to_one: bool = False) -> int:
+                    alpha_to_one: bool = False, float_src=None) -> int:
     """Shared extended-format colour contract (mirrors RTL extApplyColor)."""
     if code not in EXT_FMT_DESC:
         raise ValueError(f"not an extended format code {code}")
@@ -534,6 +535,10 @@ def ext_apply_color(cfg: RopConfig, t: int, code: int, old_pix: int,
     if eff == 0:
         return old_pix
     raw_word = _target_blend_word(cfg, t)
+    if (code in EXT_FLOAT_CODES and float_src is not None and
+            _float_blend_active_word(raw_word)):
+        return _ext_float_blend_apply(cfg, t, code, old_pix, float_src,
+                                      mask)
     marker = bool(raw_word & 0x80000000)
     logic_en = marker and bool((raw_word >> 30) & 1)
     logic_op = (raw_word >> 26) & 0xF
@@ -578,6 +583,288 @@ def ext_apply_color(cfg: RopConfig, t: int, code: int, old_pix: int,
     return raw_out & pix_mask
 
 
+def _f32_val(w: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", w & _M32))[0]
+
+
+def _f32_bits_from_double(x: float) -> int:
+    if math.isnan(x):
+        return 0x7FC00000
+    if x > 3.4028234663852886e38:
+        return 0x7F800000
+    if x < -3.4028234663852886e38:
+        return 0xFF800000
+    return struct.unpack("<I", struct.pack("<f", x))[0]
+
+
+def _f32_add(a: int, b: int) -> int:
+    fa = _f32_val(a)
+    fb = _f32_val(b)
+    if math.isnan(fa) or math.isnan(fb):
+        return 0x7FC00000
+    if math.isinf(fa) and math.isinf(fb) and ((fa > 0) != (fb > 0)):
+        return 0x7FC00000
+    return _f32_bits_from_double(fa + fb)
+
+
+def _f32_sub(a: int, b: int) -> int:
+    return _f32_add(a, (b ^ 0x80000000) & _M32)
+
+
+def _f32_mul(a: int, b: int) -> int:
+    fa = _f32_val(a)
+    fb = _f32_val(b)
+    if math.isnan(fa) or math.isnan(fb):
+        return 0x7FC00000
+    if (math.isinf(fa) and fb == 0.0) or (math.isinf(fb) and fa == 0.0):
+        return 0x7FC00000
+    return _f32_bits_from_double(fa * fb)
+
+
+def _f32_less(a: int, b: int) -> bool:
+    fa = _f32_val(a)
+    fb = _f32_val(b)
+    if math.isnan(fa) or math.isnan(fb):
+        return False
+    return fa < fb
+
+
+def _f32_min(a: int, b: int) -> int:
+    return b if _f32_less(b, a) else a
+
+
+def _f32_max(a: int, b: int) -> int:
+    return b if _f32_less(a, b) else a
+
+
+def _half_to_f32_bits(h: int) -> int:
+    h &= 0xFFFF
+    sign = (h & 0x8000) << 16
+    exp = (h >> 10) & 0x1F
+    mant = h & 0x3FF
+    if exp == 0:
+        if mant == 0:
+            return sign
+        e = 127 - 15 + 1
+        while (mant & 0x400) == 0:
+            mant <<= 1
+            e -= 1
+        mant &= 0x3FF
+        return sign | (e << 23) | (mant << 13)
+    if exp == 31:
+        return sign | 0x7F800000 | (mant << 13)
+    return sign | ((exp + 112) << 23) | (mant << 13)
+
+
+def _f32_to_half_bits(bits: int) -> int:
+    bits &= _M32
+    sign = (bits >> 16) & 0x8000
+    exp = (bits >> 23) & 0xFF
+    mant = bits & 0x7FFFFF
+    if exp == 0xFF:
+        if mant == 0:
+            return sign | 0x7C00
+        return (sign | 0x7E00 | (mant >> 13) |
+                (1 if (mant & 0x1FFF) else 0))
+    e = exp - 112
+    if e >= 31:
+        return sign | 0x7C00
+    if e <= 0:
+        if e < -10:
+            return sign
+        mant |= 0x800000
+        shift = 14 - e
+        m = mant >> shift
+        rem = mant & ((1 << shift) - 1)
+        half = 1 << (shift - 1)
+        if rem > half or (rem == half and (m & 1)):
+            m += 1
+        if m & 0x400:
+            return sign | 0x0400
+        return sign | m
+    m = mant >> 13
+    rem = mant & 0x1FFF
+    if rem > 0x1000 or (rem == 0x1000 and (m & 1)):
+        m += 1
+        if m == 0x400:
+            m = 0
+            if e + 1 >= 31:
+                return sign | 0x7C00
+            return sign | ((e + 1) << 10)
+    return sign | (e << 10) | m
+
+
+def _f32_from_u16(c: int) -> int:
+    c &= 0xFFFF
+    if c == 0:
+        return 0
+    return _f32_bits_from_double(float(c))
+
+
+def _f32_from_unorm16_const(c: int) -> int:
+    c &= 0xFFFF
+    if c == 0:
+        return 0
+    if c == 65535:
+        return 0x3F800000
+    return _f32_mul(_f32_from_u16(c), 0x37800080)
+
+
+def _f32_factor(f: int, is_alpha: bool, s: int, d: int,
+                sA: int, dA: int, cc: int, ca: int) -> int:
+    one = 0x3F800000
+    zero = 0
+    if f == 0:
+        return zero
+    if f == 1:
+        return one
+    if f == 2:
+        return s
+    if f == 3:
+        return _f32_sub(one, s)
+    if f == 4:
+        return d
+    if f == 5:
+        return _f32_sub(one, d)
+    if f == 6:
+        return sA
+    if f == 7:
+        return _f32_sub(one, sA)
+    if f == 8:
+        return dA
+    if f == 9:
+        return _f32_sub(one, dA)
+    if f == 10:
+        return cc
+    if f == 11:
+        return _f32_sub(one, cc)
+    if f == 12:
+        return ca
+    if f == 13:
+        return _f32_sub(one, ca)
+    if f == 14:
+        return one if is_alpha else _f32_min(sA, _f32_sub(one, dA))
+    return zero
+
+
+def _f32_blend_ch(sf: int, df: int, op: int, is_alpha: bool,
+                  s: int, d: int, sA: int, dA: int,
+                  cc: int, ca: int) -> int:
+    f1 = _f32_factor(sf, is_alpha, s, d, sA, dA, cc, ca)
+    f2 = _f32_factor(df, is_alpha, s, d, sA, dA, cc, ca)
+    sp = _f32_mul(s, f1)
+    dp = _f32_mul(d, f2)
+    if op == 1:
+        return _f32_sub(sp, dp)
+    if op == 2:
+        return _f32_sub(dp, sp)
+    if op == 3:
+        return _f32_min(sp, dp)
+    if op == 4:
+        return _f32_max(sp, dp)
+    return _f32_add(sp, dp)
+
+
+def _f32_decode_chan(code: int, old_pix: int, ch: int) -> int:
+    comps = EXT_FMT_DESC[code][2]
+    off, bits = comps[ch]
+    if bits == 0:
+        return 0x3F800000 if ch == 3 else 0
+    raw = (old_pix >> off) & ((1 << bits) - 1)
+    if bits == 16:
+        return _half_to_f32_bits(raw)
+    return raw & _M32
+
+
+def _float_blend_active_word(w: int) -> bool:
+    w &= _M32
+    if w & 0x80000000:
+        return not ((w >> 30) & 1)
+    legacy = w & 0xF
+    return 1 <= legacy <= 8
+
+
+def _float_blend_active(cfg: RopConfig, t: int, code: int) -> bool:
+    if code not in EXT_FLOAT_CODES:
+        return False
+    return _float_blend_active_word(_target_blend_word(cfg, t))
+
+
+def ext_src_mode(cfg: RopConfig) -> bool:
+    if getattr(cfg, "samples", 1) >= 4:
+        return False
+    for t, (_base, fmt, _mode, _mask) in enumerate(_color_target_list(cfg)):
+        if t > 0 and color_stride(fmt) > 4:
+            return True
+        if _float_blend_active(cfg, t, fmt):
+            return True
+    return False
+
+
+def _ext_float_blend_apply(cfg: RopConfig, t: int, code: int,
+                           old_pix: int, src_words, mask: int) -> int:
+    stride = color_stride(code)
+    pix_mask = (1 << (stride * 8)) - 1
+    old_pix &= pix_mask
+    present = color_present_mask(code)
+    eff = mask & present
+    if eff == 0:
+        return old_pix
+    half_fmt = code in (COLOR_R16_SFLOAT, COLOR_R16G16_SFLOAT,
+                        COLOR_RGBA16_SFLOAT)
+    sV = [(src_words[c] if c < len(src_words) else 0) & _M32
+          for c in range(4)]
+    sA = sV[3]
+    dV = [_f32_decode_chan(code, old_pix, c) for c in range(4)]
+    dA = dV[3]
+    c0 = getattr(cfg, "blend_const0", 0) & _M32
+    c1 = getattr(cfg, "blend_const1", 0) & _M32
+    cR = _f32_from_unorm16_const(c0 & 0xFFFF)
+    cG = _f32_from_unorm16_const((c0 >> 16) & 0xFFFF)
+    cB = _f32_from_unorm16_const(c1 & 0xFFFF)
+    cA = _f32_from_unorm16_const((c1 >> 16) & 0xFFFF)
+    cV = (cR, cG, cB, cA)
+    raw_word = _target_blend_word(cfg, t)
+    marker = bool(raw_word & 0x80000000)
+    legacy = raw_word & 0xF
+    sf_leg = {1: 6, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 7: 9, 8: 7}.get(
+        legacy, 0)
+    df_leg = {1: 7, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 7: 8, 8: 6}.get(
+        legacy, 0)
+    op_leg = {3: 3, 4: 4, 5: 2, 6: 1}.get(legacy, 0)
+    if marker:
+        sf = raw_word & 0x1F
+        df = (raw_word >> 5) & 0x1F
+        saf = (raw_word >> 10) & 0x1F
+        daf = (raw_word >> 15) & 0x1F
+        cop = (raw_word >> 20) & 7
+        aop = (raw_word >> 23) & 7
+    else:
+        sf = saf = sf_leg
+        df = daf = df_leg
+        cop = aop = op_leg
+    out = old_pix
+    comps = EXT_FMT_DESC[code][2]
+    for ch in range(4):
+        off, bits = comps[ch]
+        if bits == 0:
+            continue
+        is_alpha = ch == 3
+        sfC = saf if is_alpha else sf
+        dfC = daf if is_alpha else df
+        opC = aop if is_alpha else cop
+        blended = _f32_blend_ch(sfC, dfC, opC, is_alpha, sV[ch], dV[ch],
+                                sA, dA, cV[ch], cA)
+        if half_fmt:
+            val = _f32_to_half_bits(blended) & 0xFFFF
+        else:
+            val = blended & _M32
+        if (eff >> ch) & 1:
+            fm = (1 << bits) - 1
+            out = (out & ~(fm << off)) | ((val & fm) << off)
+    return out & pix_mask
+
+
 @dataclass(frozen=True)
 class Fragment:
     """One 64-byte fragment record (only the words the ROP uses)."""
@@ -600,6 +887,10 @@ class Fragment:
     # Extended 8/16-byte target-0 source raw words (words 12..15); when set
     # it overrides src1 in those words.
     color_ext: int = 0
+    # Two-line extended-source record line 1: one 128-bit source slot per
+    # target (raw binary32 RGB[A] for float blends, encoded storage bytes for
+    # wide MRT targets). Empty/zero slots are allowed.
+    ext_slots: tuple[int, int, int, int] = (0, 0, 0, 0)
 
     def words(self) -> list[int]:
         words = [self.x, self.y, self.depth, self.tri,
@@ -617,6 +908,15 @@ class Fragment:
 
     def record(self) -> bytes:
         return b"".join(w.to_bytes(4, "little") for w in self.words())
+
+    def ext_record(self) -> bytes:
+        rec = bytearray(128)
+        rec[:64] = self.record()
+        for t in range(4):
+            slot = self.ext_slots[t] if t < len(self.ext_slots) else 0
+            rec[64 + 16 * t:64 + 16 * t + 16] = (
+                slot & ((1 << 128) - 1)).to_bytes(16, "little")
+        return bytes(rec)
 
     def msaa_record(self, samples: int) -> bytes:
         rec = bytearray(128)
@@ -1170,17 +1470,24 @@ def unsupported_config(cfg: RopConfig) -> bool:
         if fmt not in valid_fmts:
             return True
     words = tuple(getattr(cfg, "blend_ext", (0, 0, 0, 0)))
+    samples = getattr(cfg, "samples", 1)
     for t, (_base, fmt, _mode, _mask) in enumerate(targets):
         w = (words[t] if t < len(words) else 0) & _M32
         legacy = cfg.blend_mode if t == 0 else getattr(
             cfg, f"blend_mode{t}", 0)
-        if fmt == COLOR_RGBA32F:
-            if legacy != 0 or w != 0:
+        eff = w if w else (legacy & _M32)
+        if fmt in EXT_FLOAT_CODES:
+            marker = bool(eff & 0x80000000)
+            logic_en = marker and bool((eff >> 30) & 1)
+            blend_active = _float_blend_active_word(eff)
+            if marker and logic_en and fmt == COLOR_RGBA32F:
                 return True
-        elif fmt in EXT_FLOAT_CODES:
-            if legacy != 0 or (w & 0x80000000 and not (w & 0x40000000)):
-                return True
-            if (w & 0x80000000) == 0 and (w & 0x7FFFFFFF):
+            if marker and not logic_en:
+                if ((eff & 0x1F) > 14 or ((eff >> 5) & 0x1F) > 14 or
+                        ((eff >> 10) & 0x1F) > 14 or
+                        ((eff >> 15) & 0x1F) > 14):
+                    return True
+            if blend_active and samples >= 4:
                 return True
         if fmt >= 8 and is_ext_color_format(fmt):
             if getattr(cfg, "resolve_enable", False):
@@ -1189,10 +1496,20 @@ def unsupported_config(cfg: RopConfig) -> bool:
                  getattr(cfg, "alpha_to_one", False)) and
                     fmt not in EXT_UNORM_CODES):
                 return True
-    # RGBA32F: bounded to one active target, matching ICD clear shape.
+    ext_src_on = ext_src_mode(cfg)
+    if ext_src_on and (
+            getattr(cfg, "early_z", False) or
+            getattr(cfg, "hiz_enable", False) or
+            getattr(cfg, "wide_mode", 0) != 0 or
+            getattr(cfg, "atom_mode", 0) != 0 or
+            getattr(cfg, "full_group_lanes", 0) != 0 or
+            getattr(cfg, "ext_blend_enable", False)):
+        return True
+    # RGBA32F: bounded to 1x multi-target (line-1 slots) or single-target
+    # 4x/8x MSAA resolve; batched multi-target clear keeps its restriction.
     fmt4_targets = [fmt for _b, fmt, _m, _k in targets
                     if fmt == COLOR_RGBA32F]
-    if len(fmt4_targets) > 1:
+    if len(fmt4_targets) > 1 and samples >= 4:
         return True
     if fmt4_targets:
         if getattr(cfg, "resolve_enable", False) and cfg.samples < 4:
@@ -1233,9 +1550,13 @@ def unsupported_config(cfg: RopConfig) -> bool:
                 getattr(cfg, "alias_check", False)):
             return True
     if getattr(cfg, "color_count", 1) > 1:
-        for _base, fmt, _mode, _mask in _color_target_list(cfg)[1:]:
-            if fmt == COLOR_RGBA16 or color_stride(fmt) > 4:
-                return True
+        for _base, fmt, _mode, _mask in targets[1:]:
+            if color_stride(fmt) > 4:
+                if samples >= 4:
+                    return True
+                if (cfg.clear_mask & 0x1) and getattr(
+                        cfg, "color_count", 1) > 1:
+                    return True
     # Bounded 1x R8/R8G8 colour attachments: 1x only (no MSAA, resolve,
     # alpha-to-* or opt-in grouping); blend/logic use the generic UNORM path.
     narrow = [idx for idx, (_base, fmt, _mode, _mask) in
@@ -2086,9 +2407,12 @@ def _put_u64(mem: bytearray, addr: int, value: int) -> None:
     struct.pack_into("<Q", mem, addr, value & _M64)
 
 
-def write_fragments(mem: bytearray, frag_base: int, fragments: list[Fragment]) -> None:
+def write_fragments(mem: bytearray, frag_base: int,
+                    fragments: list[Fragment], ext_src: bool = False) -> None:
+    stride = 128 if ext_src else FRAG_STRIDE
     for i, frag in enumerate(fragments):
-        mem[frag_base + i * FRAG_STRIDE:frag_base + (i + 1) * FRAG_STRIDE] = frag.record()
+        rec = frag.ext_record() if ext_src else frag.record()
+        mem[frag_base + i * stride:frag_base + (i + 1) * stride] = rec
 
 
 def write_msaa_fragments(mem: bytearray, frag_base: int,
@@ -3423,12 +3747,15 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
             r.atom_fallback_frags = cfg.frag_count
         return r
 
+    ext_src = ext_src_mode(cfg)
+    frag_stride = 128 if ext_src else FRAG_STRIDE
     for i in range(cfg.frag_count):
-        record = mem[cfg.frag_base + i * FRAG_STRIDE:
-                     cfg.frag_base + (i + 1) * FRAG_STRIDE]
-        if len(record) < FRAG_STRIDE:
+        record = mem[cfg.frag_base + i * frag_stride:
+                     cfg.frag_base + (i + 1) * frag_stride]
+        if len(record) < frag_stride:
             raise ValueError("fragment buffer truncated")
-        frag = fragment_from_record(record)
+        frag = fragment_from_record(record[:FRAG_STRIDE])
+        ext_line = record[FRAG_STRIDE:FRAG_STRIDE + 64] if ext_src else b""
 
         if frag.x >= cfg.width or frag.y >= cfg.height:
             r = RopResult(passed, FAULT_OUT_OF_RANGE)
@@ -3482,19 +3809,37 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
             _write_depth(mem, cfg, pixel, final_depth_value(cfg, frag.depth))
 
         for t, (tbase, tfmt, _tmode, tmask) in enumerate(_color_target_list(cfg)):
-            stride = color_stride(tfmt)
-            color_addr = tbase + stride * pixel
-            src_color = _target_source(frag, t, tfmt)
+            tstride = color_stride(tfmt)
+            color_addr = tbase + tstride * pixel
+            line_slot = (int.from_bytes(ext_line[16 * t:16 * t + 16], "little")
+                         if ext_src else 0)
             if is_ext_color_format(tfmt):
-                dst_color = _get_le(mem, color_addr, stride)
+                dst_color = _get_le(mem, color_addr, tstride)
                 src1w = (frag.src1 & _M32
-                         if t == 0 and stride <= 4 else 0)
-                out_color = ext_apply_color(
-                    cfg, t, tfmt, dst_color, src_color, src1w, tmask,
-                    getattr(cfg, "alpha_to_one", False))
+                         if t == 0 and tstride <= 4 else 0)
+                float_blend = _float_blend_active(cfg, t, tfmt)
+                if float_blend:
+                    src_words = [(line_slot >> (32 * k)) & _M32
+                                 for k in range(4)]
+                    out_color = ext_apply_color(
+                        cfg, t, tfmt, dst_color, 0, src1w, tmask,
+                        getattr(cfg, "alpha_to_one", False),
+                        float_src=src_words)
+                else:
+                    if ext_src and tstride > 4:
+                        src_color = line_slot & ((1 << (8 * tstride)) - 1)
+                    else:
+                        src_color = _target_source(frag, t, tfmt)
+                    out_color = ext_apply_color(
+                        cfg, t, tfmt, dst_color, src_color, src1w, tmask,
+                        getattr(cfg, "alpha_to_one", False))
                 if tmask & color_present_mask(tfmt):
-                    _put_le(mem, color_addr, out_color, stride)
+                    _put_le(mem, color_addr, out_color, tstride)
                 continue
+            if ext_src and tstride > 4:
+                src_color = line_slot & ((1 << (8 * tstride)) - 1)
+            else:
+                src_color = _target_source(frag, t, tfmt)
             if tfmt == COLOR_RGBA16:
                 dst_color = _get_u64(mem, color_addr)
             else:
@@ -3545,7 +3890,7 @@ def _cfg(**kwargs) -> RopConfig:
 def _run(fragments: list[Fragment], **kwargs) -> tuple[bytearray, RopConfig, RopResult]:
     cfg = _cfg(frag_count=len(fragments), **kwargs)
     mem = _mem()
-    write_fragments(mem, cfg.frag_base, fragments)
+    write_fragments(mem, cfg.frag_base, fragments, ext_src=ext_src_mode(cfg))
     result = run_rop(mem, cfg)
     return mem, cfg, result
 
@@ -7458,16 +7803,24 @@ class TestExtendedColorFormats(unittest.TestCase):
             self.assertEqual(r.clear_lines, _clear_lines_for(0x1000, total))
 
     def test_extended_negative_matrix(self) -> None:
-        # New SFLOAT formats reject blending (replace/write-mask only).
+        # Float blend is 1x-only and rejects dual-source SRC1 factors loudly.
         for fmt in (COLOR_R16_SFLOAT, COLOR_R16G16_SFLOAT,
                     COLOR_RGBA16_SFLOAT, COLOR_R32_SFLOAT,
-                    COLOR_R32G32_SFLOAT):
+                    COLOR_R32G32_SFLOAT, COLOR_RGBA32F):
             mem = bytearray(0x6000)
             cfg = RopConfig(frag_base=0x2000, color_base=0x4000, width=1,
                             height=1, color_format=fmt, frag_count=1,
-                            blend_mode=BLEND_SRC_ALPHA)
+                            samples=4, blend_mode=BLEND_SRC_ALPHA)
             r = run_rop(mem, cfg)
             self.assertEqual(r.fault, FAULT_UNSUPPORTED, str(fmt))
+            self.assertTrue(all(b == 0 for b in mem))
+            mem = bytearray(0x6000)
+            cfg = RopConfig(frag_base=0x2000, color_base=0x4000, width=1,
+                            height=1, color_format=fmt, frag_count=1,
+                            blend_ext=(pack_blend_ext(sf=15, df=7,
+                                                      saf=15, daf=7), 0, 0, 0))
+            self.assertEqual(run_rop(mem, cfg).fault, FAULT_UNSUPPORTED,
+                             str(fmt))
             self.assertTrue(all(b == 0 for b in mem))
         # New formats reject MSAA resolve (RGBA32F is the bounded exception).
         mem = bytearray(0x6000)
@@ -7476,13 +7829,15 @@ class TestExtendedColorFormats(unittest.TestCase):
                         frag_count=1, samples=4, resolve_enable=True,
                         resolve_base=0x5000)
         self.assertEqual(run_rop(mem, cfg).fault, FAULT_UNSUPPORTED)
-        # 8/16-byte formats are target-0 only.
+        # 8/16-byte secondary targets are supported at 1x and rejected at
+        # MSAA (the MSAA record keeps line 1 for coverage/depth side data).
         for fmt in (COLOR_RGBA16_SFLOAT, COLOR_RGBA32_UINT):
             mem = bytearray(0x6000)
             cfg = RopConfig(frag_base=0x2000, color_base=0x4000,
                             color_base1=0x5000, color_format=fmt,
                             color_format1=fmt, color_count=2, width=1,
-                            height=1, frag_count=1)
+                            height=1, frag_count=1, samples=4,
+                            sample_mask=0xF)
             self.assertEqual(run_rop(mem, cfg).fault, FAULT_UNSUPPORTED)
         # Reserved/invalid format codes reject loudly.
         for fmt in (7, 34, 63):
@@ -7490,6 +7845,202 @@ class TestExtendedColorFormats(unittest.TestCase):
             cfg = RopConfig(frag_base=0x2000, color_base=0x1000, width=1,
                             height=1, color_format=fmt, frag_count=1)
             self.assertEqual(run_rop(mem, cfg).fault, FAULT_UNSUPPORTED)
+
+        _FloatBlendChecks().run_checks()
+
+class _FloatBlendChecks(unittest.TestCase):
+    """Bounded SFLOAT/RGBA32F blend + 8/16-byte secondary MRT slice."""
+
+    @staticmethod
+    def _slot(r: float, g: float, b: float, a: float) -> int:
+        bits = [_f32_bits_from_double(x) for x in (r, g, b, a)]
+        return sum(v << (32 * i) for i, v in enumerate(bits))
+
+    def check_rgba16f_legacy_src_alpha_blend(self) -> None:
+        mem = bytearray(0x4000)
+        cfg = RopConfig(frag_base=0x2000, color_base=0x1000, width=2,
+                        height=1, frag_count=1,
+                        color_format=COLOR_RGBA16_SFLOAT,
+                        blend_mode=BLEND_SRC_ALPHA, write_mask=0xF)
+        mem[0x1000:0x1010] = struct.pack("<4e", 0.25, 0.5, 0.5, 1.0) * 2
+        frag = Fragment(0, 0, ext_slots=(
+            self._slot(0.5, 0.25, 0.75, 0.5), 0, 0, 0))
+        write_fragments(mem, cfg.frag_base, [frag], ext_src=True)
+        r = run_rop(mem, cfg)
+        self.assertEqual((r.fault, r.passed), (FAULT_NONE, 1))
+        got = bytes(mem[0x1000:0x1008])
+        want = struct.pack("<4e", 0.375, 0.375, 0.625, 0.75)
+        self.assertEqual(got, want)
+        self.assertEqual(bytes(mem[0x1008:0x1010]),
+                         struct.pack("<4e", 0.25, 0.5, 0.5, 1.0))
+
+    def check_half_negative_encode_result(self) -> None:
+        # Half-float encode keeps the sign bit on negative float blend results.
+        mem = bytearray(0x4000)
+        cfg = RopConfig(frag_base=0x2000, color_base=0x1000, width=1,
+                        height=1, frag_count=1,
+                        color_format=COLOR_R16G16_SFLOAT,
+                        blend_mode=BLEND_REVERSE_SUBTRACT, write_mask=0x3)
+        mem[0x1000:0x1004] = struct.pack("<2e", 0.25, 0.75)
+        frag = Fragment(0, 0, ext_slots=(
+            self._slot(0.75, 0.25, 0.0, 1.0), 0, 0, 0))
+        write_fragments(mem, cfg.frag_base, [frag], ext_src=True)
+        r = run_rop(mem, cfg)
+        self.assertEqual((r.fault, r.passed), (FAULT_NONE, 1))
+        self.assertEqual(bytes(mem[0x1000:0x1004]),
+                         struct.pack("<2e", 0.5, -0.5))
+
+    def check_rgba32f_unbounded_subtract_and_mask(self) -> None:
+        mem = bytearray(0x4000)
+        cfg = RopConfig(frag_base=0x2000, color_base=0x1000, width=2,
+                        height=1, frag_count=1,
+                        color_format=COLOR_RGBA32F,
+                        blend_mode=BLEND_REVERSE_SUBTRACT, write_mask=0x5)
+        mem[0x1000:0x1020] = struct.pack("<4f", 0.25, 0.5, 0.75, 1.0) * 2
+        frag = Fragment(0, 0, ext_slots=(
+            self._slot(0.5, 0.25, 0.75, 0.5), 0, 0, 0))
+        write_fragments(mem, cfg.frag_base, [frag], ext_src=True)
+        r = run_rop(mem, cfg)
+        self.assertEqual((r.fault, r.passed), (FAULT_NONE, 1))
+        got = struct.unpack("<4f", mem[0x1000:0x1010])
+        # src-dst without float clamp: (0.25, -0.25, 0.0, -0.5); R|B mask.
+        self.assertEqual(got, (0.25, 0.5, 0.0, 1.0))
+        self.assertEqual(struct.unpack("<4f", mem[0x1010:0x1020]),
+                         (0.25, 0.5, 0.75, 1.0))
+
+    def check_rgba32f_generic_constant_factors(self) -> None:
+        mem = bytearray(0x4000)
+        cfg = RopConfig(frag_base=0x2000, color_base=0x1000, width=1,
+                        height=1, frag_count=1,
+                        color_format=COLOR_RGBA32F, write_mask=0xF,
+                        blend_ext=(pack_blend_ext(sf=10, df=11, saf=12,
+                                                  daf=13),
+                                   0, 0, 0),
+                        blend_const0=0xFFFF0000,
+                        blend_const1=0x0000FFFF)
+        mem[0x1000:0x1010] = struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
+        frag = Fragment(0, 0, ext_slots=(
+            self._slot(0.5, 0.25, 0.75, 0.5), 0, 0, 0))
+        write_fragments(mem, cfg.frag_base, [frag], ext_src=True)
+        r = run_rop(mem, cfg)
+        self.assertEqual((r.fault, r.passed), (FAULT_NONE, 1))
+        self.assertEqual(struct.unpack("<4f", mem[0x1000:0x1010]),
+                         (1.0, 0.25, 0.75, 4.0))
+
+    def check_r32f_no_alpha_uses_shader_alpha(self) -> None:
+        mem = bytearray(0x4000)
+        cfg = RopConfig(frag_base=0x2000, color_base=0x1000, width=1,
+                        height=1, frag_count=1,
+                        color_format=COLOR_R32_SFLOAT, write_mask=0x1,
+                        blend_ext=(pack_blend_ext(sf=6, df=7, saf=6,
+                                                  daf=7), 0, 0, 0))
+        mem[0x1000:0x1004] = struct.pack("<f", 0.25)
+        frag = Fragment(0, 0, ext_slots=(
+            self._slot(0.5, 0.0, 0.0, 0.25), 0, 0, 0))
+        write_fragments(mem, cfg.frag_base, [frag], ext_src=True)
+        r = run_rop(mem, cfg)
+        self.assertEqual((r.fault, r.passed), (FAULT_NONE, 1))
+        self.assertEqual(struct.unpack("<f", mem[0x1000:0x1004])[0], 0.3125)
+
+    def check_secondary_wide_mrt_slot_source_and_blend(self) -> None:
+        mem = bytearray(0x6000)
+        cfg = RopConfig(frag_base=0x2000, color_base=0x3000,
+                        color_base1=0x4000, color_count=2, width=1,
+                        height=1, frag_count=1,
+                        color_format=COLOR_RGBA8,
+                        color_format1=COLOR_RGBA32F,
+                        write_mask=0xF, write_mask1=0xF,
+                        blend_mode=BLEND_NONE,
+                        blend_mode1=BLEND_SRC_ALPHA)
+        mem[0x3000:0x3004] = rgba(1, 2, 3, 4).to_bytes(4, "little")
+        mem[0x4000:0x4010] = struct.pack("<4f", 0.25, 0.5, 0.5, 1.0)
+        slot1 = self._slot(0.5, 0.25, 0.75, 0.5)
+        frag = Fragment(0, 0, color=rgba(0x40, 0x50, 0x60, 0x70),
+                        ext_slots=(0, slot1, 0, 0))
+        write_fragments(mem, cfg.frag_base, [frag], ext_src=True)
+        r = run_rop(mem, cfg)
+        self.assertEqual((r.fault, r.passed), (FAULT_NONE, 1))
+        self.assertEqual(mem[0x3000:0x3004],
+                         rgba(0x40, 0x50, 0x60, 0x70).to_bytes(4, "little"))
+        self.assertEqual(struct.unpack("<4f", mem[0x4000:0x4010]),
+                         (0.375, 0.375, 0.625, 0.75))
+
+    def check_secondary_rgba16_unorm_source_and_mask(self) -> None:
+        mem = bytearray(0x6000)
+        cfg = RopConfig(frag_base=0x2000, color_base=0x3000,
+                        color_base1=0x4000, color_count=2, width=1,
+                        height=1, frag_count=1,
+                        color_format=COLOR_RGBA8,
+                        color_format1=COLOR_RGBA16,
+                        write_mask=0xF, write_mask1=0x5,
+                        blend_mode=BLEND_NONE)
+        mem[0x3000:0x3004] = rgba(9, 8, 7, 6).to_bytes(4, "little")
+        mem[0x4000:0x4008] = struct.pack("<4H", 0x1111, 0x2222,
+                                         0x3333, 0x4444)
+        slot = 0xAAAAAAAA55555555
+        frag = Fragment(0, 0, color=rgba(0x10, 0x20, 0x30, 0x40),
+                        ext_slots=(0, slot, 0, 0))
+        write_fragments(mem, cfg.frag_base, [frag], ext_src=True)
+        r = run_rop(mem, cfg)
+        self.assertEqual((r.fault, r.passed), (FAULT_NONE, 1))
+        self.assertEqual(struct.unpack("<4H", mem[0x4000:0x4008]),
+                         (0x5555, 0x2222, 0xAAAA, 0x4444))
+
+    def check_two_rgba32f_targets_1x(self) -> None:
+        mem = bytearray(0x6000)
+        cfg = RopConfig(frag_base=0x2000, color_base=0x3000,
+                        color_base1=0x4000, color_count=2, width=1,
+                        height=1, frag_count=1,
+                        color_format=COLOR_RGBA32F,
+                        color_format1=COLOR_RGBA32F,
+                        write_mask=0xF, write_mask1=0x2)
+        mem[0x3000:0x3010] = struct.pack("<4f", 0, 0, 0, 0)
+        mem[0x4000:0x4010] = struct.pack("<4f", 7, 8, 9, 10)
+        frag = Fragment(0, 0, ext_slots=(
+            self._slot(1, 2, 3, 4), self._slot(5, 6, 7, 8), 0, 0))
+        write_fragments(mem, cfg.frag_base, [frag], ext_src=True)
+        r = run_rop(mem, cfg)
+        self.assertEqual((r.fault, r.passed), (FAULT_NONE, 1))
+        self.assertEqual(struct.unpack("<4f", mem[0x3000:0x3010]),
+                         (1.0, 2.0, 3.0, 4.0))
+        self.assertEqual(struct.unpack("<4f", mem[0x4000:0x4010]),
+                         (7.0, 6.0, 9.0, 10.0))
+
+    def check_float_blend_and_wide_mrt_loud_rejects(self) -> None:
+        # MSAA float blend, dual-source SRC1 float factor, MSAA secondary
+        # wide target and batched wide clear all fault 3 before memory.
+        cases = [
+            dict(color_format=COLOR_RGBA16_SFLOAT,
+                 blend_mode=BLEND_SRC_ALPHA, samples=4),
+            dict(color_format=COLOR_RGBA32F, write_mask=0xF,
+                 blend_ext=(pack_blend_ext(sf=15, df=7, saf=15, daf=7),
+                            0, 0, 0)),
+            dict(color_count=2, color_base1=0x4000,
+                 color_format=COLOR_RGBA8,
+                 color_format1=COLOR_RGBA16_SFLOAT, samples=4),
+            dict(color_count=2, color_base1=0x4000,
+                 color_format=COLOR_RGBA8,
+                 color_format1=COLOR_RGBA16_SFLOAT, clear_mask=1),
+        ]
+        for kw in cases:
+            mem = bytearray(0x6000)
+            base = dict(frag_base=0x2000, color_base=0x3000, width=2,
+                        height=1, frag_count=0)
+            base.update(kw)
+            r = run_rop(mem, RopConfig(**base))
+            self.assertEqual(r.fault, FAULT_UNSUPPORTED, str(kw))
+            self.assertTrue(all(b == 0 for b in mem))
+
+    def run_checks(self) -> None:
+        self.check_rgba16f_legacy_src_alpha_blend()
+        self.check_half_negative_encode_result()
+        self.check_rgba32f_unbounded_subtract_and_mask()
+        self.check_rgba32f_generic_constant_factors()
+        self.check_r32f_no_alpha_uses_shader_alpha()
+        self.check_secondary_wide_mrt_slot_source_and_blend()
+        self.check_secondary_rgba16_unorm_source_and_mask()
+        self.check_two_rgba32f_targets_1x()
+        self.check_float_blend_and_wide_mrt_loud_rejects()
 
 
 class TestColorlessStencilOnly(unittest.TestCase):

@@ -54,11 +54,14 @@ from test_rop_model import (  # noqa: E402
     COLOR_A2B10G10R10_UINT,
     COLOR_R16_SFLOAT,
     COLOR_R16G16_SINT,
+    COLOR_R16G16_SFLOAT,
+    COLOR_R32_SFLOAT,
     COLOR_RGBA16_SFLOAT,
     COLOR_RGBA16_UINT,
     COLOR_R32G32_UINT,
     COLOR_RGBA32_UINT,
     pack_blend_ext,
+    ext_src_mode,
     DEPTH_ALWAYS,
     DEPTH_D16,
     DEPTH_D24,
@@ -171,6 +174,22 @@ class Job:
     blend_ext: tuple = (0, 0, 0, 0)
     blend_const0: int = 0
     blend_const1: int = 0
+    color_count: int = 1
+    color_base1: int = 0
+    color_base2: int = 0
+    color_base3: int = 0
+    color_format1: int = 0
+    color_format2: int = 0
+    color_format3: int = 0
+    blend_mode1: int = 0
+    blend_mode2: int = 0
+    blend_mode3: int = 0
+    write_mask1: int = 0xF
+    write_mask2: int = 0xF
+    write_mask3: int = 0xF
+    resolve_base1: int = 0
+    resolve_base2: int = 0
+    resolve_base3: int = 0
 
     def config(self) -> RopConfig:
         count = len(self.fragments) if self.frag_count < 0 else self.frag_count
@@ -226,6 +245,22 @@ class Job:
             blend_ext=self.blend_ext,
             blend_const0=self.blend_const0,
             blend_const1=self.blend_const1,
+            color_count=self.color_count,
+            color_base1=self.color_base1,
+            color_base2=self.color_base2,
+            color_base3=self.color_base3,
+            color_format1=self.color_format1,
+            color_format2=self.color_format2,
+            color_format3=self.color_format3,
+            blend_mode1=self.blend_mode1,
+            blend_mode2=self.blend_mode2,
+            blend_mode3=self.blend_mode3,
+            write_mask1=self.write_mask1,
+            write_mask2=self.write_mask2,
+            write_mask3=self.write_mask3,
+            resolve_base1=self.resolve_base1,
+            resolve_base2=self.resolve_base2,
+            resolve_base3=self.resolve_base3,
         )
 
 
@@ -1839,10 +1874,11 @@ def build_jobs(mem: bytearray) -> list[Job]:
         color_format=COLOR_RGBA32_UINT, write_mask=0x5,
     ))
     jobs.append(Job(
-        label="R16_SFLOAT blend rejected",
+        label="R16_SFLOAT MSAA blend rejected",
         frag_base=alloc_frags(1), fragments=[], frag_count=0,
         width=2, height=1, color_base=ext_base,
         color_format=COLOR_R16_SFLOAT, blend_mode=BLEND_SRC_ALPHA,
+        samples=4,
     ))
     jobs.append(Job(
         label="RGBA16_SFLOAT 8-byte fast clear",
@@ -1935,6 +1971,243 @@ def build_jobs(mem: bytearray) -> list[Job]:
                     stencil_base=s8_stencil)
         args.update(kw)
         jobs.append(Job(label=label, **args))
+
+    # ---- Bounded float blend + 8/16-byte secondary MRT (two-line record) ----
+    # Line 1 carries one 16-byte source slot per target. Fragment records use
+    # the disjoint 0xE800..0x10000 window and colour destinations the free
+    # 0x1B000..0x1C000 window so every job operates on pre-seeded finite data.
+    import struct as _struct
+
+    def _f32b(x):
+        return _struct.unpack("<I", _struct.pack("<f", x))[0]
+
+    def _f32slot(r, g, b, a):
+        return (_f32b(r) | (_f32b(g) << 32) | (_f32b(b) << 64) |
+                (_f32b(a) << 96))
+
+    float_frag = 0xE800
+
+    def alloc_float_frags(n):
+        nonlocal float_frag
+        b = float_frag
+        float_frag += ((n * 128 + 63) // 64) * 64
+        return b
+
+    float_color = 0x1B000
+
+    def next_float_color():
+        nonlocal float_color
+        b = float_color
+        float_color += 0x200
+        return b
+
+    def seed_rgba16f(base, pixels):
+        off = base
+        for r, g, b_, a in pixels:
+            mem[off:off + 8] = _struct.pack("<4e", r, g, b_, a)
+            off += 8
+
+    def seed_r32f(base, pixels):
+        off = base
+        for (r,) in pixels:
+            mem[off:off + 4] = _struct.pack("<f", r)
+            off += 4
+
+    def seed_r16g16f(base, pixels):
+        off = base
+        for r, g in pixels:
+            mem[off:off + 4] = _struct.pack("<2e", r, g)
+            off += 4
+
+    def seed_rgba32f(base, pixels):
+        off = base
+        for r, g, b_, a in pixels:
+            mem[off:off + 16] = _struct.pack("<4f", r, g, b_, a)
+            off += 16
+
+    # 1. RGBA16F legacy src-alpha blend (binary32 blend, RNE half encode).
+    fb = next_float_color()
+    seed_rgba16f(fb, [(0.25, 0.5, 0.5, 1.0)] * 8)
+    jobs.append(Job(
+        label="RGBA16F legacy src-alpha blend",
+        frag_base=alloc_float_frags(2),
+        fragments=[
+            Fragment(0, 0,
+                     ext_slots=(_f32slot(0.5, 0.25, 0.75, 0.5), 0, 0, 0)),
+            Fragment(2, 1,
+                     ext_slots=(_f32slot(0.25, 0.5, 0.125, 0.75), 0, 0, 0)),
+        ],
+        width=4, height=2, color_base=fb,
+        color_format=COLOR_RGBA16_SFLOAT, blend_mode=BLEND_SRC_ALPHA,
+        write_mask=0xF,
+    ))
+
+    # 2. RGBA32F extended generic factors (SRC_COLOR / ONE_MINUS_SRC_COLOR,
+    # alpha ONE / ONE) with unbounded float results.
+    fb = next_float_color()
+    seed_rgba32f(fb, [(-0.25, 0.5, 1.5, 0.5)] * 8)
+    jobs.append(Job(
+        label="RGBA32F generic extended blend",
+        frag_base=alloc_float_frags(2),
+        fragments=[
+            Fragment(1, 0,
+                     ext_slots=(_f32slot(0.5, 0.25, 0.5, 0.5), 0, 0, 0)),
+            Fragment(3, 1,
+                     ext_slots=(_f32slot(0.125, 0.75, 0.25, 0.25),
+                                0, 0, 0)),
+        ],
+        width=4, height=2, color_base=fb,
+        color_format=COLOR_RGBA32F, write_mask=0xF,
+        blend_ext=(pack_blend_ext(sf=2, df=3, saf=1, daf=1), 0, 0, 0),
+    ))
+
+    # 3. R32F no-alpha target uses shader alpha (slot A) for SRC_ALPHA.
+    fb = next_float_color()
+    seed_r32f(fb, [(0.25,), (0.5,), (0.75,), (-0.5,),
+                   (0.125,), (1.0,), (0.0,), (2.0,)])
+    jobs.append(Job(
+        label="R32F SRC_ALPHA blend with shader alpha",
+        frag_base=alloc_float_frags(2),
+        fragments=[
+            Fragment(0, 0, ext_slots=(_f32slot(0.5, 0, 0, 0.5), 0, 0, 0)),
+            Fragment(3, 1, ext_slots=(_f32slot(0.25, 0, 0, 0.25), 0, 0, 0)),
+        ],
+        width=4, height=2, color_base=fb,
+        color_format=COLOR_R32_SFLOAT, write_mask=0x1,
+        blend_ext=(pack_blend_ext(sf=6, df=7, saf=6, daf=7), 0, 0, 0),
+    ))
+
+    # 4. R16G16F legacy src-dst subtract produces negative unbounded values.
+    fb = next_float_color()
+    seed_r16g16f(fb, [(0.5, 0.75), (0.25, 0.5), (1.0, 0.0), (0.0, 1.0),
+                      (0.5, 0.5), (0.75, 0.25), (0.0, 0.0), (0.5, 0.0)])
+    jobs.append(Job(
+        label="R16G16F legacy subtract blend",
+        frag_base=alloc_float_frags(2),
+        fragments=[
+            Fragment(0, 0, ext_slots=(_f32slot(0.75, 0.25, 0, 1.0),
+                                      0, 0, 0)),
+            Fragment(2, 1, ext_slots=(_f32slot(0.25, 0.5, 0, 1.0),
+                                      0, 0, 0)),
+        ],
+        width=4, height=2, color_base=fb,
+        color_format=COLOR_R16G16_SFLOAT, write_mask=0x3,
+        blend_mode=BLEND_REVERSE_SUBTRACT,
+    ))
+
+    # 5. RGBA8 + RGBA32F secondary MRT replace (16-byte secondary slot).
+    fb = next_float_color()
+    for i in range(8):
+        mem[fb + 4 * i:fb + 4 * i + 4] = rgba(0x20, 0x30, 0x40, 0xFF).to_bytes(4, "little")
+    seed_rgba32f(fb + 0x100, [(1.0, -2.0, 0.5, 4.0)] * 8)
+    jobs.append(Job(
+        label="MRT RGBA8 + RGBA32F secondary replace",
+        frag_base=alloc_float_frags(2),
+        fragments=[
+            Fragment(0, 0, color=rgba(0x80, 0x90, 0xA0, 0x80),
+                     ext_slots=(0, _f32slot(2.5, -1.25, 3.0, 0.5), 0, 0)),
+            Fragment(1, 1, color=rgba(0x10, 0x20, 0x30, 0x40),
+                     ext_slots=(0, _f32slot(-4.0, 8.0, 0.25, 1.5), 0, 0)),
+        ],
+        width=4, height=2, color_base=fb, color_count=2,
+        color_base1=fb + 0x100, color_format=COLOR_RGBA8,
+        color_format1=COLOR_RGBA32F, write_mask=0xF, write_mask1=0xF,
+    ))
+
+    # 6. RGBA8 + RGBA16F secondary MRT with per-target blend.
+    fb = next_float_color()
+    for i in range(8):
+        mem[fb + 4 * i:fb + 4 * i + 4] = rgba(0x40, 0x50, 0x60, 0xFF).to_bytes(4, "little")
+    seed_rgba16f(fb + 0x100, [(0.25, 0.5, 0.5, 1.0)] * 8)
+    jobs.append(Job(
+        label="MRT RGBA8 + RGBA16F secondary blend",
+        frag_base=alloc_float_frags(2),
+        fragments=[
+            Fragment(0, 0, color=rgba(0xC0, 0x80, 0x20, 0x80),
+                     ext_slots=(0, _f32slot(0.5, 0.25, 0.75, 0.5), 0, 0)),
+            Fragment(3, 1, color=rgba(0x30, 0x60, 0x90, 0x40),
+                     ext_slots=(0, _f32slot(0.25, 0.5, 0.125, 0.75), 0, 0)),
+        ],
+        width=4, height=2, color_base=fb, color_count=2,
+        color_base1=fb + 0x100, color_format=COLOR_RGBA8,
+        color_format1=COLOR_RGBA16_SFLOAT, write_mask=0xF, write_mask1=0xF,
+        blend_mode=BLEND_NONE, blend_mode1=BLEND_SRC_ALPHA,
+    ))
+
+    # 7. RGBA8 primary + RGBA16_UNORM secondary (legacy code 3 wide source).
+    fb = next_float_color()
+    for i in range(8):
+        mem[fb + 4 * i:fb + 4 * i + 4] = rgba(0x11, 0x22, 0x33, 0xFF).to_bytes(4, "little")
+    for i in range(8):
+        mem[fb + 0x100 + 8 * i:fb + 0x100 + 8 * i + 8] = _struct.pack(
+            "<4H", 0x1111, 0x2222, 0x3333, 0x4444)
+    jobs.append(Job(
+        label="MRT RGBA8 + RGBA16_UNORM secondary replace",
+        frag_base=alloc_float_frags(2),
+        fragments=[
+            Fragment(0, 0, color=rgba(0x77, 0x88, 0x99, 0xAA),
+                     ext_slots=(0, 0x200040003000A000, 0, 0)),
+            Fragment(2, 1, color=rgba(0x10, 0x20, 0x30, 0x40),
+                     ext_slots=(0, 0x4000300020001000, 0, 0)),
+        ],
+        width=4, height=2, color_base=fb, color_count=2,
+        color_base1=fb + 0x100, color_format=COLOR_RGBA8,
+        color_format1=COLOR_RGBA16, write_mask=0xF, write_mask1=0xF,
+    ))
+
+    # 8. Two RGBA32F targets (1x line-1 slots for both targets).
+    fb = next_float_color()
+    seed_rgba32f(fb, [(0.0, 0.0, 0.0, 0.0)] * 8)
+    seed_rgba32f(fb + 0x100, [(0.0, 0.0, 0.0, 0.0)] * 8)
+    jobs.append(Job(
+        label="MRT two RGBA32F targets replace",
+        frag_base=alloc_float_frags(2),
+        fragments=[
+            Fragment(0, 0,
+                     ext_slots=(_f32slot(1.0, 2.0, 3.0, 4.0),
+                                _f32slot(-1.0, 0.5, 0.25, 8.0), 0, 0)),
+            Fragment(1, 1,
+                     ext_slots=(_f32slot(5.0, -6.0, 7.0, 8.0),
+                                _f32slot(0.125, 0.25, 0.5, 1.0), 0, 0)),
+        ],
+        width=4, height=2, color_base=fb, color_count=2,
+        color_base1=fb + 0x100, color_format=COLOR_RGBA32F,
+        color_format1=COLOR_RGBA32F, write_mask=0xF, write_mask1=0xF,
+    ))
+
+    # 9. Float-blend / secondary-wide negative matrix (fault 3, no writes).
+    fb = next_float_color()
+    jobs.append(Job(
+        label="RGBA16F MSAA blend rejected",
+        frag_base=0, fragments=[], frag_count=0, width=2, height=1,
+        color_base=fb, color_format=COLOR_RGBA16_SFLOAT,
+        blend_mode=BLEND_SRC_ALPHA, samples=4,
+    ))
+    fb = next_float_color()
+    jobs.append(Job(
+        label="RGBA32F dual-source blend factor rejected",
+        frag_base=alloc_float_frags(1), width=1, height=1,
+        fragments=[Fragment(0, 0, ext_slots=(_f32slot(1, 1, 1, 1),
+                                             0, 0, 0))],
+        color_base=fb, color_format=COLOR_RGBA32F, write_mask=0xF,
+        blend_ext=(pack_blend_ext(sf=15, df=7, saf=17, daf=7), 0, 0, 0),
+    ))
+    fb = next_float_color()
+    jobs.append(Job(
+        label="secondary 8-byte target with MSAA rejected",
+        frag_base=0, fragments=[], frag_count=0, width=2, height=1,
+        color_base=fb, color_count=2, color_base1=fb + 0x100,
+        color_format=COLOR_RGBA8, color_format1=COLOR_RGBA16_SFLOAT,
+        samples=4, write_mask1=0xF,
+    ))
+    fb = next_float_color()
+    jobs.append(Job(
+        label="batched clear with secondary 8-byte target rejected",
+        frag_base=0, fragments=[], frag_count=0, width=2, height=1,
+        color_base=fb, color_count=2, color_base1=fb + 0x100,
+        color_format=COLOR_RGBA8, color_format1=COLOR_RGBA16_SFLOAT,
+        clear_mask=0x1, clear_color0=0x12345678, write_mask1=0xF,
+    ))
 
     return jobs
 
@@ -2033,7 +2306,8 @@ def run() -> int:
                 base = job.frag_base + i * 128
                 mem[base:base + 128] = frag.msaa_record(job.samples)
         else:
-            write_fragments(mem, job.frag_base, job.fragments)
+            write_fragments(mem, job.frag_base, job.fragments,
+                            ext_src=ext_src_mode(job.config()))
     open(IMAGE, "wb").write(mem)
 
     lines = [f"image {IMAGE}"]

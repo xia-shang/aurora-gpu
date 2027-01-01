@@ -12,6 +12,7 @@
 
 #include <cmath>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -6440,6 +6441,10 @@ bool test_extended_rop_formats(GfxContext& ctx, const char* outdir) {
         bool logic;
         VkLogicOp lop;
         bool is_int, is_sint;
+        bool alpha_separate = false;
+        VkBlendFactor saf = VK_BLEND_FACTOR_ZERO;
+        VkBlendFactor daf = VK_BLEND_FACTOR_ZERO;
+        VkBlendOp aop = VK_BLEND_OP_ADD;
     };
     const ExtCase cases[] = {
         {"r8_unorm_blend", VK_FORMAT_R8_UNORM, fs_blend, 0xF,
@@ -6478,6 +6483,38 @@ bool test_extended_rop_formats(GfxContext& ctx, const char* outdir) {
         {"rgba32_uint_mask", VK_FORMAT_R32G32B32A32_UINT, fs_u, 0x5, false,
          VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, false,
          VK_LOGIC_OP_COPY, true, false},
+        {"rgba16_sfloat_blend", VK_FORMAT_R16G16B16A16_SFLOAT, fs_blend, 0xF,
+         true, VK_BLEND_FACTOR_SRC_ALPHA,
+         VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, false,
+         VK_LOGIC_OP_COPY, false, false},
+        {"rgba16_sfloat_generic_extblend",
+         VK_FORMAT_R16G16B16A16_SFLOAT, fs_blend, 0xF, true,
+         VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
+         VK_BLEND_OP_ADD, false, VK_LOGIC_OP_COPY, false, false, true,
+         VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD},
+        {"r32_sfloat_src_alpha_blend", VK_FORMAT_R32_SFLOAT, fs_blend, 0x1,
+         true, VK_BLEND_FACTOR_SRC_ALPHA,
+         VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, false,
+         VK_LOGIC_OP_COPY, false, false},
+        {"r16g16_sfloat_subtract", VK_FORMAT_R16G16_SFLOAT, fs_blend, 0x3,
+         true, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE,
+         VK_BLEND_OP_SUBTRACT, false, VK_LOGIC_OP_COPY, false, false},
+        {"r16_sfloat_src_alpha_blend", VK_FORMAT_R16_SFLOAT, fs_blend, 0x1,
+         true, VK_BLEND_FACTOR_SRC_ALPHA,
+         VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, false,
+         VK_LOGIC_OP_COPY, false, false},
+        {"rgba32f_src_alpha_blend", VK_FORMAT_R32G32B32A32_SFLOAT, fs_blend,
+         0xF, true, VK_BLEND_FACTOR_SRC_ALPHA,
+         VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, false,
+         VK_LOGIC_OP_COPY, false, false},
+        {"rgba32f_subtract", VK_FORMAT_R32G32B32A32_SFLOAT, fs_blend, 0xF,
+         true, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE,
+         VK_BLEND_OP_SUBTRACT, false, VK_LOGIC_OP_COPY, false, false},
+        {"rgba32f_generic_srccolor", VK_FORMAT_R32G32B32A32_SFLOAT, fs_blend,
+         0xF, true, VK_BLEND_FACTOR_SRC_COLOR,
+         VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, VK_BLEND_OP_ADD, false,
+         VK_LOGIC_OP_COPY, false, false, true, VK_BLEND_FACTOR_ONE,
+         VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD},
     };
     for (const ExtCase& ec : cases) {
         Image img{};
@@ -6555,9 +6592,9 @@ bool test_extended_rop_formats(GfxContext& ctx, const char* outdir) {
         cba.srcColorBlendFactor = ec.sf;
         cba.dstColorBlendFactor = ec.df;
         cba.colorBlendOp = ec.cop;
-        cba.srcAlphaBlendFactor = ec.sf;
-        cba.dstAlphaBlendFactor = ec.df;
-        cba.alphaBlendOp = ec.cop;
+        cba.srcAlphaBlendFactor = ec.alpha_separate ? ec.saf : ec.sf;
+        cba.dstAlphaBlendFactor = ec.alpha_separate ? ec.daf : ec.df;
+        cba.alphaBlendOp = ec.alpha_separate ? ec.aop : ec.cop;
         cba.colorWriteMask = ec.mask;
         VkPipelineColorBlendStateCreateInfo cbs{};
         cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
@@ -6641,6 +6678,261 @@ bool test_extended_rop_formats(GfxContext& ctx, const char* outdir) {
         vkDestroyImage(ctx.device, img.image, nullptr);
         vkFreeMemory(ctx.device, img.memory, nullptr);
     }
+    // Mixed-width 1x render-pass MRT cases: 8/16-byte secondary targets and
+    // float blend targets on the shared two-line source record.
+    {
+        struct MrtWideCase {
+            const char* name;
+            std::vector<VkFormat> fmts;
+            std::vector<std::array<float, 4>> clears;
+            std::vector<uint32_t> masks;
+            std::vector<bool> blend;
+            std::vector<VkBlendFactor> sf;
+            std::vector<VkBlendFactor> df;
+            std::vector<VkBlendOp> cop;
+        };
+        const MrtWideCase mrt_cases[] = {
+            {"ext_mrt_rgba8_rgba32f",
+             {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32G32B32A32_SFLOAT},
+             {{{0.25f, 0.5f, 0.75f, 1.0f}, {0.25f, 0.5f, 0.75f, 1.0f}}},
+             {0xF, 0xF}, {false, true},
+             {VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC_ALPHA},
+             {VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA},
+             {VK_BLEND_OP_ADD, VK_BLEND_OP_ADD}},
+            {"ext_mrt_rgba8_rgba16f",
+             {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT},
+             {{{0.25f, 0.5f, 0.75f, 1.0f}, {0.25f, 0.5f, 0.75f, 1.0f}}},
+             {0xF, 0xF}, {false, true},
+             {VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC_ALPHA},
+             {VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA},
+             {VK_BLEND_OP_ADD, VK_BLEND_OP_ADD}},
+            {"ext_mrt_rgba8_rgba16_unorm",
+             {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_UNORM},
+             {{{0.25f, 0.5f, 0.75f, 1.0f}, {0.125f, 0.25f, 0.5f, 0.75f}}},
+             {0xF, 0xF}, {false, false},
+             {VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE},
+             {VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO},
+             {VK_BLEND_OP_ADD, VK_BLEND_OP_ADD}},
+            {"ext_mrt_rgba32f_rgba8",
+             {VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM},
+             {{{0.25f, 0.5f, 0.75f, 1.0f}, {0.25f, 0.5f, 0.75f, 1.0f}}},
+             {0xF, 0xF}, {false, false},
+             {VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE},
+             {VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO},
+             {VK_BLEND_OP_ADD, VK_BLEND_OP_ADD}},
+            {"ext_mrt_rgba8_rgba32f_rgba16_unorm",
+             {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32G32B32A32_SFLOAT,
+              VK_FORMAT_R16G16B16A16_UNORM},
+             {{{0.25f, 0.5f, 0.75f, 1.0f}, {0.25f, 0.5f, 0.75f, 1.0f},
+               {0.125f, 0.25f, 0.5f, 0.75f}}},
+             {0xF, 0x5, 0xF}, {false, true, false},
+             {VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE},
+             {VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO},
+             {VK_BLEND_OP_ADD, VK_BLEND_OP_MAX, VK_BLEND_OP_ADD}},
+        };
+        VkShaderModule fs_mrt = make_module(
+            ctx, std::string(AURORA_SPV_DIR) + "/mrt.frag.spv");
+        if (!fs_mrt) ok = false;
+        for (const MrtWideCase& mc : mrt_cases) {
+            if (!fs_mrt) break;
+            const uint32_t N = static_cast<uint32_t>(mc.fmts.size());
+            Image imgs[3]{};
+            bool created = true;
+            for (uint32_t i = 0; i < N; ++i) {
+                if (!create_image_format(ctx, &imgs[i], W, H, mc.fmts[i],
+                                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                         VK_IMAGE_ASPECT_COLOR_BIT)) {
+                    created = false;
+                    break;
+                }
+            }
+            if (!created) {
+                ok = false;
+                for (uint32_t i = 0; i < N; ++i) {
+                    if (imgs[i].view)
+                        vkDestroyImageView(ctx.device, imgs[i].view, nullptr);
+                    if (imgs[i].image)
+                        vkDestroyImage(ctx.device, imgs[i].image, nullptr);
+                    if (imgs[i].memory)
+                        vkFreeMemory(ctx.device, imgs[i].memory, nullptr);
+                }
+                continue;
+            }
+            VkAttachmentDescription att[3]{};
+            VkAttachmentReference ref[3]{};
+            VkClearValue clears[3]{};
+            VkImageView views[3]{};
+            for (uint32_t i = 0; i < N; ++i) {
+                att[i].format = mc.fmts[i];
+                att[i].samples = VK_SAMPLE_COUNT_1_BIT;
+                att[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                att[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                att[i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                att[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                att[i].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                att[i].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                ref[i] = {i, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+                for (int c = 0; c < 4; ++c)
+                    clears[i].color.float32[c] = mc.clears[i][c];
+                views[i] = imgs[i].view;
+            }
+            VkSubpassDescription sub{};
+            sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            sub.colorAttachmentCount = N;
+            sub.pColorAttachments = ref;
+            VkRenderPassCreateInfo rpi{};
+            rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+            rpi.attachmentCount = N;
+            rpi.pAttachments = att;
+            rpi.subpassCount = 1;
+            rpi.pSubpasses = &sub;
+            VkRenderPass rp = VK_NULL_HANDLE;
+            VkResult rp_res = vkCreateRenderPass(ctx.device, &rpi, nullptr,
+                                                 &rp);
+            VkFramebuffer fb = VK_NULL_HANDLE;
+            VkFramebufferCreateInfo fbi{};
+            if (rp_res == VK_SUCCESS) {
+                fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+                fbi.renderPass = rp;
+                fbi.attachmentCount = N;
+                fbi.pAttachments = views;
+                fbi.width = W;
+                fbi.height = H;
+                fbi.layers = 1;
+                if (vkCreateFramebuffer(ctx.device, &fbi, nullptr, &fb) !=
+                    VK_SUCCESS) {
+                    vkDestroyRenderPass(ctx.device, rp, nullptr);
+                    rp = VK_NULL_HANDLE;
+                }
+            }
+            VkPipeline pipe = VK_NULL_HANDLE;
+            if (rp && fb) {
+                VkPipelineShaderStageCreateInfo stages[2]{};
+                stages[0].sType =
+                    VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+                stages[0].module = vs;
+                stages[0].pName = "main";
+                stages[1] = stages[0];
+                stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+                stages[1].module = fs_mrt;
+                VkPipelineVertexInputStateCreateInfo vis{};
+                vis.sType =
+                    VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+                VkPipelineInputAssemblyStateCreateInfo ias{};
+                ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+                ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+                VkViewport vp{0, 0, static_cast<float>(W),
+                              static_cast<float>(H), 0, 1};
+                VkRect2D sc{{0, 0}, {W, H}};
+                VkPipelineViewportStateCreateInfo vps{};
+                vps.sType =
+                    VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+                vps.viewportCount = 1;
+                vps.pViewports = &vp;
+                vps.scissorCount = 1;
+                vps.pScissors = &sc;
+                VkPipelineRasterizationStateCreateInfo rs{};
+                rs.sType =
+                    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+                rs.polygonMode = VK_POLYGON_MODE_FILL;
+                rs.cullMode = VK_CULL_MODE_NONE;
+                rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+                rs.lineWidth = 1.0f;
+                VkPipelineMultisampleStateCreateInfo ms{};
+                ms.sType =
+                    VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+                ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+                VkPipelineColorBlendAttachmentState cba[3]{};
+                for (uint32_t i = 0; i < N; ++i) {
+                    cba[i].blendEnable = mc.blend[i] ? VK_TRUE : VK_FALSE;
+                    cba[i].srcColorBlendFactor = mc.sf[i];
+                    cba[i].dstColorBlendFactor = mc.df[i];
+                    cba[i].colorBlendOp = mc.cop[i];
+                    cba[i].srcAlphaBlendFactor = mc.sf[i];
+                    cba[i].dstAlphaBlendFactor = mc.df[i];
+                    cba[i].alphaBlendOp = mc.cop[i];
+                    cba[i].colorWriteMask = mc.masks[i];
+                }
+                VkPipelineColorBlendStateCreateInfo cbs{};
+                cbs.sType =
+                    VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+                cbs.attachmentCount = N;
+                cbs.pAttachments = cba;
+                VkGraphicsPipelineCreateInfo gp{};
+                gp.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+                gp.stageCount = 2;
+                gp.pStages = stages;
+                gp.pVertexInputState = &vis;
+                gp.pInputAssemblyState = &ias;
+                gp.pViewportState = &vps;
+                gp.pRasterizationState = &rs;
+                gp.pMultisampleState = &ms;
+                gp.pColorBlendState = &cbs;
+                gp.layout = layout;
+                gp.renderPass = rp;
+                VkResult pr = vkCreateGraphicsPipelines(
+                    ctx.device, VK_NULL_HANDLE, 1, &gp, nullptr, &pipe);
+                if (pr != VK_SUCCESS) {
+                    std::fprintf(stderr,
+                                 "FAIL: %s pipeline create -> %d\n",
+                                 mc.name, static_cast<int>(pr));
+                    ++g_failures;
+                    ok = false;
+                }
+            } else {
+                std::fprintf(stderr, "FAIL: %s render pass/framebuffer\n",
+                             mc.name);
+                ++g_failures;
+                ok = false;
+            }
+            if (pipe) {
+                if (!run_commands(ctx)) return false;
+                VkRenderPassBeginInfo rbi{};
+                rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+                rbi.renderPass = rp;
+                rbi.framebuffer = fb;
+                rbi.renderArea = {{0, 0}, {W, H}};
+                rbi.clearValueCount = N;
+                rbi.pClearValues = clears;
+                vkCmdBeginRenderPass(ctx.cb, &rbi,
+                                     VK_SUBPASS_CONTENTS_INLINE);
+                vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  pipe);
+                vkCmdDraw(ctx.cb, 3, 1, 0, 0);
+                vkCmdEndRenderPass(ctx.cb);
+                if (!submit(ctx)) return false;
+                for (uint32_t i = 0; i < N; ++i) {
+                    void* mapped = nullptr;
+                    if (vkMapMemory(ctx.device, imgs[i].memory, 0,
+                                    VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+                        ++g_failures;
+                        ok = false;
+                    } else {
+                        const size_t bytes =
+                            static_cast<size_t>(W) * H * bpp_of(mc.fmts[i]);
+                        write_dump(std::string(mc.name) + "_att" +
+                                       std::to_string(i) + ".bin",
+                                   mapped, bytes);
+                        vkUnmapMemory(ctx.device, imgs[i].memory);
+                    }
+                }
+                vkDestroyPipeline(ctx.device, pipe, nullptr);
+            }
+            if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+            if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+            for (uint32_t i = 0; i < N; ++i) {
+                if (imgs[i].view)
+                    vkDestroyImageView(ctx.device, imgs[i].view, nullptr);
+                if (imgs[i].image)
+                    vkDestroyImage(ctx.device, imgs[i].image, nullptr);
+                if (imgs[i].memory)
+                    vkFreeMemory(ctx.device, imgs[i].memory, nullptr);
+            }
+        }
+        vkDestroyShaderModule(ctx.device, fs_mrt, nullptr);
+    }
+
     // 8x MSAA RGBA32F attachment: two 64-byte lines per pixel; exercises the
     // generic extended write path on both backends.
     {

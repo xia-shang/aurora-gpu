@@ -99,3 +99,15 @@ Batch 13 extends the same two opt-in profiles without new build profiles:
   combinations (non-RGBA8 marker format, MSAA, MRT, clear, early-Z/Hi-Z,
   resolve, alpha) loudly with fault 3 instead of falling back to serial; mode
   0 remains the serial default.
+
+Bounded SFLOAT/RGBA32F colour blending and 8/16-byte secondary MRT targets use
+a two-line 1x fragment record (128 bytes): line 0 keeps the legacy 64-byte
+record and line 1 carries one 16-byte source slot per target (raw binary32
+RGB[A] for float blends, encoded storage bytes for wide non-float targets).
+`run_rop.py` exercises legacy/generic float blend factors and ops on RGBA16F,
+RGBA32F, R32F, R16G16F and RGBA16 targets, mixed-width MRT (RGBA8 + RGBA32F /
+RGBA16F / RGBA16_UNORM, two RGBA32F targets) and the loud fault-3 matrix
+(float blend MSAA, dual-source SRC1 factors on floats, MSAA secondary wide
+targets, batched multi-target wide clear). Constants are the existing 16-bit
+UNORM values interpreted as `c16 * fl(1/65535)` with exact 0/1 endpoints;
+unsupported float factor forms fault 3 before memory.

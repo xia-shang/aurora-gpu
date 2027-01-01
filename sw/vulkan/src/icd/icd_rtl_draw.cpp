@@ -57,6 +57,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  std::to_string(color_count);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    const uint32_t samples = target.samples;
     const uint32_t width = target.width;
     const uint32_t height = target.height;
     // Attachments may be larger than the framebuffer/render area.  The RTL
@@ -175,13 +176,6 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      " is not a ROP v2 colour attachment";
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
-        if (i > 0 && color_fmt(i) == VK_FORMAT_R16G16B16A16_UNORM) {
-            *error = "vkCmdDraw: RGBA16_UNORM is only supported at colour "
-                     "attachment 0 on the RTL ROP (secondary target " +
-                     std::to_string(i) +
-                     " needs a second 64-bit fragment source pair)";
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        }
         const uint32_t slot = color_slot(i);
         if (color_bgra_swap(i) &&
             ((slot < p->graphics.blend_enables.size() &&
@@ -197,6 +191,78 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
+    // Default-profile blend configuration for active targets. Computed once
+    // here so validation, source staging and the final ROP job agree.
+    uint32_t blend_ext_words[4] = {0, 0, 0, 0};
+    uint32_t blend_legacy_words[4] = {0, 0, 0, 0};
+    uint32_t blend_eff_words[4] = {0, 0, 0, 0};
+    bool float_blend_active[4] = {false, false, false, false};
+    const bool logic_enable = p->graphics.logic_op_enable;
+    const VkLogicOp logic_op = p->graphics.logic_op;
+    auto is_float_code = [](uint32_t code) {
+        return code == 4u || code == 19u || code == 22u || code == 25u ||
+               code == 28u || code == 31u;
+    };
+    auto float_blend_word_active = [](uint32_t w) {
+        if ((w & 0x80000000u) != 0) return ((w >> 30) & 1u) == 0;
+        const uint32_t leg = w & 0xFu;
+        return leg >= 1u && leg <= 8u;
+    };
+    for (uint32_t t = 0; t < color_count && t < 4; ++t) {
+        const uint32_t slot = color_slot(t);
+        const bool generic =
+            slot < p->graphics.blend_generic.size() &&
+            p->graphics.blend_generic[slot] &&
+            slot < p->graphics.blend_attachments.size();
+        const bool blend_enable =
+            slot < p->graphics.blend_enables.size() &&
+            p->graphics.blend_enables[slot];
+        if (logic_enable && slot < p->graphics.blend_attachments.size()) {
+            blend_ext_words[t] = rtl_pack_blend_ext(
+                p->graphics.blend_attachments[slot], true, logic_op);
+        } else if (blend_enable && generic) {
+            blend_ext_words[t] = rtl_pack_blend_ext(
+                p->graphics.blend_attachments[slot], false, logic_op);
+        }
+        if (!generic && blend_enable && slot < p->graphics.blend_modes.size())
+            blend_legacy_words[t] = p->graphics.blend_modes[slot];
+        blend_eff_words[t] = blend_ext_words[t] ? blend_ext_words[t]
+                                                : blend_legacy_words[t];
+        float_blend_active[t] =
+            t < color_count && is_float_code(color_formats[t]) &&
+            float_blend_word_active(blend_eff_words[t]);
+    }
+    bool any_float_blend = false;
+    for (uint32_t t = 0; t < 4; ++t)
+        any_float_blend = any_float_blend || float_blend_active[t];
+    bool any_wide_mrt = false;
+    for (uint32_t t = 1; t < color_count; ++t)
+        if (format_bytes_per_pixel(color_fmt(t)) > 4) any_wide_mrt = true;
+    // 1x extended-source record: two 64-byte lines (line 1 = four 16-byte
+    // per-target source slots) for float blending or secondary wide targets.
+    const bool ext_src_mode = samples == 1 && (any_float_blend || any_wide_mrt);
+    auto validate_float_blend = [&](uint32_t i) -> bool {
+        if (samples != 1) {
+            *error = "vkCmdDraw: floating-point colour blending is 1x only on "
+                     "the RTL ROP (MSAA floating-point targets support "
+                     "replace/write-mask only)";
+            return false;
+        }
+        const uint32_t w = blend_eff_words[i];
+        if ((w & 0x80000000u) != 0) {
+            const uint32_t sf = w & 0x1Fu;
+            const uint32_t df = (w >> 5) & 0x1Fu;
+            const uint32_t saf = (w >> 10) & 0x1Fu;
+            const uint32_t daf = (w >> 15) & 0x1Fu;
+            if (sf > 14u || df > 14u || saf > 14u || daf > 14u) {
+                *error = "vkCmdDraw: floating-point colour blending supports "
+                         "blend factors 0..14 only (dual-source SRC1 factors "
+                         "15..18 reject loudly on the RTL ROP)";
+                return false;
+            }
+        }
+        return true;
+    };
     uint32_t rgba32f_attachments = 0;
     uint32_t wide_source_attachments = 0;
     auto is_ext_float_format = [](VkFormat f) {
@@ -217,12 +283,6 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         const uint32_t bpp = format_bytes_per_pixel(cf);
         if (bpp >= 8 && cf != VK_FORMAT_R16G16B16A16_UNORM)
             ++wide_source_attachments;
-        if (i > 0 && bpp > 4) {
-            *error = "vkCmdDraw: 8/16-byte colour attachment " +
-                     std::to_string(i) +
-                     " is target-0 only on the RTL ROP (one source record)";
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        }
         const uint32_t slot = color_slot(i);
         const bool blend_on =
             slot < p->graphics.blend_enables.size() &&
@@ -232,25 +292,18 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             p->graphics.blend_generic[slot];
         if (cf == VK_FORMAT_R32G32B32A32_SFLOAT) {
             ++rgba32f_attachments;
-            if (blend_on || generic_blend) {
+            if (logic_enable) {
                 *error = "vkCmdDraw: RGBA32F colour attachment " +
                          std::to_string(i) +
-                         " supports replace-only blending (blendEnable false)";
+                         " supports replace/blend only (logicOp unsupported)";
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
+            if (blend_on || generic_blend) {
+                if (!validate_float_blend(i)) return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
         } else if (is_ext_float_format(cf) && (blend_on || generic_blend)) {
-            *error = "vkCmdDraw: floating-point colour attachment " +
-                     std::to_string(i) +
-                     " supports replace/write-mask only on the RTL ROP "
-                     "(blendEnable must be VK_FALSE)";
-            return VK_ERROR_FEATURE_NOT_PRESENT;
+            if (!validate_float_blend(i)) return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-    }
-    if (rgba32f_attachments > 1) {
-        *error = "vkCmdDraw: the RTL ROP carries one 128-bit RGBA32F source "
-                 "per fragment record; at most one RGBA32F colour attachment "
-                 "is supported";
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     if (p->fragment_info.has_dual_source &&
         (rgba32f_attachments > 0 || wide_source_attachments > 0)) {
@@ -297,7 +350,6 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  "D32_SFLOAT_S8_UINT or S8_UINT stencil attachment";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    const uint32_t samples = target.samples;
     if (samples != 1 && samples != 4 && samples != 8) {
         *error = "vkCmdDraw: the RTL graphics backend supports 1x, 4x and "
                  "fixed-pattern 8x MSAA only";
@@ -621,7 +673,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         (rtl_interp3 ? 64u : 0u);
     // The derivative line is consumed by the host glue below; the RTL ROP
     // keeps its existing record stride (64 bytes, or 128 at 4x/8x MSAA).
-    const uint32_t rop_stride = msaa ? 128u : 64u;
+    const uint32_t rop_stride = (msaa || ext_src_mode) ? 128u : 64u;
     const uint64_t fs_slots = ((frag_cap + kRtlRasterBlock - 1) /
                                kRtlRasterBlock) * kRtlRasterBlock;
     const uint64_t fs_stride = p->has_fragment ? fi.input_stride : 16u;
@@ -670,7 +722,9 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     if (!tri_buf.alloc(&device->memory, tri_bytes, &err, 64) ||
         !tv_buf.alloc(&device->memory, tv_bytes, &err, 64) ||
         !prim_count_buf.alloc(&device->memory, 4, &err, 64) ||
-        !frag_buf.alloc(&device->memory, frag_cap * frag_stride, &err, 64) ||
+        !frag_buf.alloc(&device->memory,
+                        frag_cap * std::max(frag_stride, rop_stride), &err,
+                        64) ||
         !count_buf.alloc(&device->memory, 4, &err) ||
         !fin.alloc(&device->memory, fs_slots * fs_stride, &err)) {
         *error = "RTL graphics staging: " + err;
@@ -1384,7 +1438,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                           rtl_depth_write;
         pre.depth_func = depth_func;
         pre.color_format = color_format;
-        pre.color_count = color_count;
+        // The EarlyFragmentTests pass has zero colour write masks; extended
+        // source records are not used there (the source line is added after
+        // shading for the final ROP job), so keep its record stride 64.
+        pre.color_count = ext_src_mode ? 0 : color_count;
         const uint64_t mrt_bases[4] = {
             color_count > 0 ? rtl_color_device_addr(0) : 0,
             color_count > 1 ? rtl_color_device_addr(1) : 0,
@@ -1635,7 +1692,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         const bool depth_word_is_d16 = (depth_format == 3) && !msaa;
 
         uint8_t* out = kept.data() + static_cast<size_t>(kept_count) * rop_stride;
-        std::memcpy(out, rec, rop_stride);
+        std::memset(out, 0, rop_stride);
+        std::memcpy(out, rec, std::min(frag_stride, rop_stride));
         std::memset(out + 24, 0, 16);  // fragment shader writes the colour
         uint8_t* fin_rec = fin_data.data() + static_cast<size_t>(kept_count) * fs_stride;
         std::memcpy(fin_rec + 0, &x, 4);
@@ -2028,10 +2086,14 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             const uint32_t loc = color_slot(t);
             const uint32_t cf_bpp =
                 format_bytes_per_pixel(color_fmt(t));
+            uint8_t* slotp = dst_rec + 64 + 16ull * t;
             if (cf_bpp == 16) {
                 // 128-bit raw words (RGBA32F/UINT/SINT) occupy fragment
-                // record words 12..15 (bytes 48..63) verbatim.
-                std::memcpy(dst_rec + 48, crec + 16ull * loc, 16);
+                // record words 12..15 (bytes 48..63) verbatim; two-line jobs
+                // carry the per-target source in line 1 slot t.
+                if (ext_src_mode) std::memcpy(slotp, crec + 16ull * loc, 16);
+                if (!ext_src_mode || t == 0)
+                    std::memcpy(dst_rec + 48, crec + 16ull * loc, 16);
                 continue;
             }
             float color[4] = {0, 0, 0, 0};
@@ -2041,15 +2103,32 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                               &word1);
             if (color_bgra_swap(t))
                 word0 = aurora_icd_alias::swap_rb_word(word0);
+            if (ext_src_mode) {
+                if (is_float_code(color_formats[t]) &&
+                    float_blend_active[t]) {
+                    // Float blending consumes the raw shader float words, not
+                    // the format-rounded storage encoding.
+                    std::memcpy(slotp, crec + 16ull * loc, 16);
+                } else if (cf_bpp == 8) {
+                    std::memcpy(slotp, &word0, 4);
+                    std::memcpy(slotp + 4, &word1, 4);
+                } else if (cf_bpp > 4) {
+                    std::memcpy(slotp, &word0, 4);
+                    std::memcpy(slotp + 4, &word1, 4);
+                }
+            }
             if (cf_bpp == 8 && color_formats[t] != 3) {
                 // New 8-byte generic formats: words 12/13 carry the raw
-                // 64-bit source (target 0 only, enforced above).
-                std::memcpy(dst_rec + 48, &word0, 4);
-                std::memcpy(dst_rec + 52, &word1, 4);
+                // 64-bit target-0 source unless the two-line record supplies
+                // every wide target source in line 1.
+                if (!ext_src_mode || t == 0) {
+                    std::memcpy(dst_rec + 48, &word0, 4);
+                    std::memcpy(dst_rec + 52, &word1, 4);
+                }
             } else if (t == 0 && color_formats[0] == 3) {
                 std::memcpy(dst_rec + 28, &word0, 4);
                 std::memcpy(dst_rec + 32, &word1, 4);
-            } else {
+            } else if (!(ext_src_mode && cf_bpp == 8 && t > 0)) {
                 static const uint32_t kMrtWordByte[4] = {24, 36, 40, 44};
                 std::memcpy(dst_rec + kMrtWordByte[t], &word0, 4);
             }
@@ -2167,26 +2246,6 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // Legacy-representable blend states keep the 4-bit mode above and leave
     // these zero; generic factors/ops, constant factors, dual-source and
     // logicOp use the marked 32-bit word with the shared RGBA16 constant.
-    uint32_t blend_ext_words[4] = {0, 0, 0, 0};
-    const bool logic_enable = p->graphics.logic_op_enable;
-    const VkLogicOp logic_op = p->graphics.logic_op;
-    for (uint32_t t = 0; t < color_count && t < 4; ++t) {
-        const uint32_t slot = color_slot(t);
-        const bool generic =
-            slot < p->graphics.blend_generic.size() &&
-            p->graphics.blend_generic[slot] &&
-            slot < p->graphics.blend_attachments.size();
-        const bool blend_enable =
-            slot < p->graphics.blend_enables.size() &&
-            p->graphics.blend_enables[slot];
-        if (logic_enable && slot < p->graphics.blend_attachments.size()) {
-            blend_ext_words[t] = rtl_pack_blend_ext(
-                p->graphics.blend_attachments[slot], true, logic_op);
-        } else if (blend_enable && generic) {
-            blend_ext_words[t] = rtl_pack_blend_ext(
-                p->graphics.blend_attachments[slot], false, logic_op);
-        }
-    }
     rj2.blend_ext0 = blend_ext_words[0];
     rj2.blend_ext1 = blend_ext_words[1];
     rj2.blend_ext2 = blend_ext_words[2];

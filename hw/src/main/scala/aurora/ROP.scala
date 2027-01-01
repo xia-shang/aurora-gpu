@@ -711,6 +711,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val sExtWrite1Wait = stEnc(132)
   val sResolveRead1 = stEnc(133)
   val sResolveRead1Wait = stEnc(134)
+  // Extended-source 1x records: line 1 carries per-target raw/float sources.
+  val sFragExtReq = stEnc(135)
+  val sFragExtWait = stEnc(136)
+  val sExtFloatCh = stEnc(137)
 
   // --------------------------------------------------------------- registers
   val state = RegInit(sIdle)
@@ -869,6 +873,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val fragColor2 = RegInit(0.U(32.W))   // MRT target 2 from word 10
   val fragColor3 = RegInit(0.U(32.W))   // MRT target 3 from word 11
   val fragColor64 = RegInit(0.U(64.W))  // shaded RGBA16 from words 7/8
+  val fragExtLine = RegInit(0.U(c.dataBits.W)) // extended-source line 1
   val fragLine = RegInit(0.U(c.dataBits.W)) // line 0 for early-Z compaction
   val fragSideLine = RegInit(0.U(c.dataBits.W)) // MSAA line 1 for early-Z compaction
   val fragPass = RegInit(false.B)
@@ -1115,6 +1120,20 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val extStrb0 = RegInit(0.U(64.W))
   val extStrb1 = RegInit(0.U(64.W))
   val extSampleIdx = RegInit(0.U(4.W))
+  // Sequential one-channel float-blend datapath (4 cycles per 1x sample) so
+  // only one binary32 multiply/add/factor network is instantiated.
+  val floatFmt = RegInit(0.U(6.W))
+  val floatOldPix = RegInit(0.U(128.W))
+  val floatAcc = RegInit(0.U(128.W))
+  val floatSrcW = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
+  val floatMask = RegInit(0.U(4.W))
+  val floatWord = RegInit(0.U(32.W))
+  val floatLineData = RegInit(0.U(c.dataBits.W))
+  val floatLineSel = RegInit(false.B)
+  val floatLineOff = RegInit(0.U(6.W))
+  val floatBpp = RegInit(0.U(32.W))
+  val floatActive = RegInit(false.B)
+  val floatCh = RegInit(0.U(2.W))
   val resolveLine1 = RegInit(0.U(c.dataBits.W))
   val depthLine = RegInit(0.U(c.dataBits.W))
   val stencilLine = RegInit(0.U(c.dataBits.W))
@@ -1368,6 +1387,29 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   def fmtIsExtUnorm(fmt: UInt): Bool =
     (fmt === 5.U) || (fmt === 6.U) || (fmt === 8.U) || (fmt === 9.U)
   def fmtIsExtBlendable(fmt: UInt): Bool = fmtIsExtUnorm(fmt)
+  // Float colour formats (RGBA32F code 4 plus the five SFLOAT targets).
+  def fmtIsExtFloat(fmt: UInt): Bool =
+    (fmt === 4.U) || (fmt === 19.U) || (fmt === 22.U) ||
+      (fmt === 25.U) || (fmt === 28.U) || (fmt === 31.U)
+  // True when a blend word selects the floating-point blend path: a legacy
+  // mode 1..8, or a marked extended blend word (bit31 set, logic bit30 clear).
+  def floatBlendWordActive(w: UInt): Bool =
+    Mux(w(31), !w(30),
+      (w(3, 0) >= 1.U) && (w(3, 0) <= 8.U))
+  // Per-target float blend and wide-MRT predicates used to select the
+  // 128-byte (two-line) fragment record. Line 1 carries 4 x 16-byte source
+  // slots so any of the 1..4 targets can carry a 8/16-byte or raw float
+  // source. MSAA (4x/8x) keeps its existing 128-byte record layout and
+  // rejects these combinations loudly in validation.
+  def calcAnyFloatBlend(cnt: UInt, fv: Seq[UInt], bw: Seq[UInt]): Bool =
+    (0 until 4).map { t =>
+      (cnt > t.U) && fmtIsExtFloat(fv(t)) &&
+        floatBlendWordActive(bw(t))
+    }.reduce(_ || _)
+  def calcAnyWideMrt(cnt: UInt, fv: Seq[UInt]): Bool =
+    (1 until 4).map { t =>
+      (cnt > t.U) && (colorFormatBytes(fv(t)) > 4.U)
+    }.reduce(_ || _)
   def fmtIsExt8or16(fmt: UInt): Bool =
     (colorFormatBytes(fmt) === 8.U(32.W)) ||
       (colorFormatBytes(fmt) === 16.U(32.W))
@@ -1413,8 +1455,17 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     Mux(msaa8, 0xFF.U(8.W), Mux(msaa4, 0x0F.U(8.W), 0x01.U(8.W)))
   val fragCoverageEff: UInt =
     fragCoverage & Mux(alphaToCoverage, a2cMask, fullCoverageMask)
-  val strideShift = Mux(msaa, 7.U, 6.U)
+  // Extended-source (line 1) mode: 1x float blending or any secondary
+  // 8/16-byte MRT target uses a 128-byte fragment record (line 0 = legacy
+  // 64-byte record, line 1 = 4 x 16-byte per-target source slots).
+  val latFv = (0 until 4).map(i => colorFormatV(i))
+  val latBw = (0 until 4).map(i => blendModeV(i))
+  val latAnyFloatBlend = calcAnyFloatBlend(colorCount, latFv, latBw)
+  val latAnyWideMrt = calcAnyWideMrt(colorCount, latFv)
+  val extSrcMode = !msaa && (latAnyFloatBlend || latAnyWideMrt)
+  val strideShift = Mux(msaa || extSrcMode, 7.U, 6.U)
   val fragAddr = fragBase + (idx << strideShift)
+  val fragExtAddr = fragAddr + 64.U
 
   val pixel = (fragY * width.pad(32) + fragX)(31, 0)
   // Current colour attachment (the batched job advances colorIdx after each
@@ -2208,12 +2259,6 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   def extKind(fmt: UInt): UInt =
     MuxLookup(fmt, 2.U(2.W))(
       extFmtDescs.map(d => d.code.U(6.W) -> d.kind.U(2.W)))
-  // Formats with a float source that currently accept replace/write-mask (and
-  // raw logic for the integer-only path) but reject blending loudly.
-  def fmtIsExtFloat(fmt: UInt): Bool =
-    (fmt === 4.U) || (fmt === 19.U) || (fmt === 22.U) ||
-      (fmt === 25.U) || (fmt === 28.U) || (fmt === 31.U)
-
   def extLineByte(line: UInt, idx: UInt): UInt = {
     val bytes = VecInit((0 until 64).map(i => line(8 * i + 7, 8 * i)))
     bytes(idx(5, 0))
@@ -2608,6 +2653,371 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       Mux(aInf || aZero, a, finiteRes))
   }
 
+  // ---------------- bounded IEEE-754 binary32 blend arithmetic ------------
+  // Bounded SFLOAT/RGBA32F colour-blend slice: exact binary16<->binary32
+  // conversion matching aurora::fmt (RNE, canonical NaN on encode), binary32
+  // multiply/add/subtract with round-to-nearest-even, and min/max. Blend
+  // constants are the existing 16-bit UNORM words interpreted as
+  // c16 * fl(1/65535) with exact endpoints 0 and 1 (the documented 1-LSB
+  // constant quantisation, matching the UNORM constant contract).
+  def f32IsNaN(a: UInt): Bool =
+    (a(30, 23) === 255.U) && (a(22, 0) =/= 0.U)
+  def f32IsInf(a: UInt): Bool =
+    (a(30, 23) === 255.U) && (a(22, 0) === 0.U)
+  def f32IsZero(a: UInt): Bool = a(30, 0) === 0.U
+
+  def f32HalfToF32(h: UInt): UInt = {
+    val sign = h(15)
+    val exp = h(14, 10)
+    val mant = h(9, 0)
+    val isZero = (exp === 0.U) && (mant === 0.U)
+    val isSub = (exp === 0.U) && (mant =/= 0.U)
+    val rev = VecInit((0 until 10).map(i => mant(9 - i))).asUInt
+    val lz = PriorityEncoder(rev) // 0..9 leading zeros
+    val sh = lz + 1.U
+    val mShift = (mant << sh)(9, 0)
+    val expField = Mux(isZero, 0.U(8.W),
+      Mux(isSub, 112.U(8.W) - lz(3, 0),
+        Mux(exp === 31.U, 255.U(8.W),
+          exp + 112.U(8.W))))
+    val frac10 = Mux(isSub, mShift, mant)
+    Cat(sign, expField, frac10, 0.U(13.W))
+  }
+
+  def f32ToHalf(f: UInt): UInt = {
+    val sign = f(31)
+    val exp = f(30, 23)
+    val frac = f(22, 0)
+    val isInf = (exp === 255.U) && (frac === 0.U)
+    val isNaN = (exp === 255.U) && (frac =/= 0.U)
+    val nanMant = (0x7E00.U(15.W) | frac(22, 13).pad(15)) |
+      Mux(frac(12, 0).orR, 1.U(15.W), 0.U(15.W))
+    val e = exp.pad(10).asSInt - 112.S
+    val normalE = e(4, 0)
+    // normal e in 1..30
+    val mNorm = frac(22, 13)
+    val remNorm = frac(12, 0)
+    val roundNorm = (remNorm > 0x1000.U) ||
+      ((remNorm === 0x1000.U) && mNorm(0))
+    val mNormR = mNorm + roundNorm
+    val carryNorm = mNormR === 0x400.U
+    val ePlus = e + 1.S
+    val normBits = Mux(carryNorm,
+      Mux(ePlus >= 31.S, Cat(sign, 0x7C00.U(15.W)),
+        Cat(sign, ePlus(4, 0), 0.U(10.W))),
+      Cat(sign, normalE, mNormR(9, 0)))
+    // e <= 0 subnormal path
+    val m24 = Cat(1.U(1.W), frac)
+    val shift = (14.S - e).asUInt(7, 0)
+    val remMask = (1.U(32.W) << shift) - 1.U(32.W)
+    val remSub = m24.pad(32) & remMask
+    val halfSub = 1.U(32.W) << (shift - 1.U)
+    val mSub = (m24.pad(32) >> shift)(31, 0)
+    val roundSub = (remSub > halfSub) ||
+      ((remSub === halfSub) && mSub(0))
+    val mSubR = mSub + roundSub
+    val subBits = Mux(mSubR(10),
+      Cat(sign, 0x0400.U(15.W)),
+      Cat(sign, mSubR(14, 0)))
+    val subTooSmall = e < -10.S
+    val finiteBits = Mux(e <= 0.S,
+      Mux(subTooSmall, Cat(sign, 0.U(15.W)), subBits),
+      Mux(e >= 31.S, Cat(sign, 0x7C00.U(15.W)), normBits))
+    Mux(isNaN, Cat(sign, nanMant),
+      Mux(isInf, Cat(sign, 0x7C00.U(15.W)), finiteBits))
+  }
+
+  def f32Norm24(a: UInt): (UInt, UInt) = {
+    // Returns (24-bit significand with hidden bit 23, 12-bit unbiased-ish
+    // exponent as unsigned offset by +512 so downstream SInt math is simple).
+    val exp = a(30, 23)
+    val frac = a(22, 0)
+    val isSub = exp === 0.U
+    val rev = VecInit((0 until 23).map(i => frac(22 - i))).asUInt
+    val lz = PriorityEncoder(rev)
+    val mantSub = (Cat(0.U(1.W), frac) << (lz + 1.U))(23, 0)
+    val mantNorm = Cat(1.U(1.W), frac)
+    val mant = Mux(isSub, mantSub, mantNorm)
+    // biased exponent offset: normal eff=exp; subnormal eff=-lz.
+    val eff = Mux(isSub, 512.U(12.W) - lz.pad(12),
+                  exp.pad(12) + 512.U(12.W))
+    (mant, eff)
+  }
+
+  def f32ShiftRound(prodW: UInt, sh: UInt, tooSmall: Bool): (UInt, Bool) = {
+    val shM1 = Mux(sh === 0.U, 0.U(7.W), sh - 1.U)
+    val guardMask = (1.U(80.W) << shM1)
+    val belowMask = guardMask - 1.U(80.W)
+    val guard = !tooSmall && (sh =/= 0.U) && ((prodW & guardMask) =/= 0.U)
+    val sticky = !tooSmall && (sh =/= 0.U) &&
+      ((prodW & belowMask) =/= 0.U)
+    val qW = prodW >> sh
+    val q = qW(31, 0)
+    val roundUp = guard && (sticky || q(0))
+    (q + roundUp, roundUp)
+  }
+
+  def f32Mul(a: UInt, b: UInt): UInt = {
+    val aNaN = f32IsNaN(a); val bNaN = f32IsNaN(b)
+    val aInf = f32IsInf(a); val bInf = f32IsInf(b)
+    val aZero = f32IsZero(a); val bZero = f32IsZero(b)
+    val sign = a(31) ^ b(31)
+    val specialNaN = aNaN || bNaN || (aInf && bZero) || (bInf && aZero)
+    val specialInf = aInf || bInf
+    val specialZero = aZero || bZero
+    val (am, aeu) = f32Norm24(a)
+    val (bm, beu) = f32Norm24(b)
+    val ae = aeu.asSInt - 512.S
+    val be = beu.asSInt - 512.S
+    val prod = am * bm // 48 bits
+    val hi = prod(47)
+    val shiftNorm = Mux(hi, 24.U(7.W), 23.U(7.W))
+    val expNorm = ae.pad(14) + be.pad(14) +
+      Mux(hi, 47.S(14.W), 46.S(14.W)) - 173.S(14.W)
+    val expLeZero = expNorm <= 0.S
+    val shS = Mux(expLeZero,
+      shiftNorm.pad(15).asSInt + 1.S - expNorm,
+      shiftNorm.pad(15).asSInt)
+    val tooSmall = shS > 48.S
+    val sh = Mux(tooSmall, 48.U(7.W),
+      Mux(shS < 0.S, 0.U(7.W), shS(6, 0)))
+    val prodW = prod.pad(80)
+    val (qR, _) = f32ShiftRound(prodW, sh, tooSmall)
+    // normal result
+    val qCarry = qR(24)
+    val expAdj = Mux(qCarry, expNorm + 1.S, expNorm)
+    val fracNorm = Mux(qCarry, 0.U(23.W), qR(22, 0))
+    val normalRes = Mux(expAdj >= 255.S,
+      Cat(sign, 255.U(8.W), 0.U(23.W)),
+      Cat(sign, expAdj(7, 0), fracNorm))
+    val qSub = Mux(tooSmall, 0.U(32.W), qR(31, 0))
+    val subRes = Mux(qSub(23),
+      Cat(sign, 1.U(8.W), 0.U(23.W)),
+      Cat(sign, 0.U(8.W), qSub(22, 0)))
+    val finiteRes = Mux(expLeZero, subRes, normalRes)
+    Mux(specialNaN, "h7FC00000".U(32.W),
+      Mux(specialInf, Cat(sign, 255.U(8.W), 0.U(23.W)),
+        Mux(specialZero, Cat(sign, 0.U(31.W)), finiteRes)))
+  }
+
+  def f32AddRNE(a: UInt, b: UInt): UInt = {
+    val aSign = a(31); val bSign = b(31)
+    val aExp = a(30, 23); val bExp = b(30, 23)
+    val aFrac = a(22, 0); val bFrac = b(22, 0)
+    val aNaN = f32IsNaN(a); val bNaN = f32IsNaN(b)
+    val aInf = f32IsInf(a); val bInf = f32IsInf(b)
+    val aZero = f32IsZero(a); val bZero = f32IsZero(b)
+    val aMant = Mux(aExp === 0.U, Cat(0.U(1.W), aFrac),
+      Cat(1.U(1.W), aFrac))
+    val bMant = Mux(bExp === 0.U, Cat(0.U(1.W), bFrac),
+      Cat(1.U(1.W), bFrac))
+    val aEff = Mux(aExp === 0.U, 1.U(8.W), aExp)
+    val bEff = Mux(bExp === 0.U, 1.U(8.W), bExp)
+    val aLtB = (aEff < bEff) || ((aEff === bEff) && (aMant < bMant))
+    val bigSign = Mux(aLtB, bSign, aSign)
+    val bigExp = Mux(aLtB, bEff, aEff)
+    val bigMant = Mux(aLtB, bMant, aMant)
+    val smallExp = Mux(aLtB, aEff, bEff)
+    val smallMant = Mux(aLtB, aMant, bMant)
+    val sameSign = aSign === bSign
+    val diff = bigExp - smallExp
+    val bigSig = Cat(bigMant, 0.U(4.W)) // 28 bits
+    val smallSig = Cat(smallMant, 0.U(4.W))
+    val shift = Mux(diff > 28.U, 28.U(5.W), diff(4, 0))
+    val stickyMask = ((1.U(29.W) << shift) - 1.U(29.W))(27, 0)
+    val sticky = (smallSig & stickyMask) =/= 0.U
+    val smallAligned = (smallSig >> shift) |
+      Mux(sticky, 1.U(28.W), 0.U(28.W))
+    val bigExt = bigSig.pad(29)
+    val smallExt = smallAligned.pad(29)
+    val sumVal = Mux(sameSign, (bigExt + smallExt)(28, 0),
+      (bigExt - smallExt)(28, 0))
+    // RNE at bit4: guard = bit3, sticky/round = bits2..0, lsb = bit4.
+    val roundUp = sumVal(3) &&
+      (sumVal(2, 0).orR || sumVal(4))
+    val rounded = (sumVal + Mux(roundUp, 8.U(29.W), 0.U(29.W)))(28, 0)
+    val mRaw = rounded(28, 4) // 25 bits
+    val mHiRev = VecInit((0 until 25).map(i => mRaw(24 - i))).asUInt
+    val q = 24.U(6.W) - PriorityEncoder(mHiRev).pad(6)
+    val shR = Mux(q > 23.U(6.W), q - 23.U(6.W), 0.U(6.W))(4, 0)
+    val shL = Mux(q < 23.U(6.W), 23.U(6.W) - q, 0.U(6.W))(4, 0)
+    val mantNorm = Mux(q >= 23.U(6.W),
+      (mRaw >> shR)(23, 0), (mRaw << shL)(23, 0))
+    val expVal = bigExp.pad(10).asSInt + q.pad(10).asSInt - 23.S
+    // Subnormal result: round mantNorm >> (1 - expVal) to nearest even.
+    val subShiftS = 1.S - expVal
+    val subShift = Mux(subShiftS > 24.S, 24.U(6.W),
+      Mux(subShiftS < 0.S, 0.U(6.W), subShiftS(5, 0)))
+    val mNormW = mantNorm.pad(32)
+    val subQ = (mNormW >> subShift)(31, 0)
+    val subM1 = Mux(subShift === 0.U, 0.U(6.W), subShift - 1.U)
+    val subG = Mux(subShift === 0.U, false.B,
+      ((mNormW >> subM1)(0) === 1.U))
+    val subMask = (1.U(32.W) << subM1) - 1.U(32.W)
+    val subSt = Mux(subShift === 0.U, false.B,
+      ((mNormW & subMask) =/= 0.U))
+    val subRound = subG && (subSt || subQ(0))
+    val subQR = subQ + subRound
+    val subFrac = Mux(subQR(23),
+      Cat(bigSign, 1.U(8.W), 0.U(23.W)),
+      Mux(subShiftS > 25.S, Cat(bigSign, 0.U(31.W)),
+        Cat(bigSign, 0.U(8.W), subQR(22, 0))))
+    val zeroSign = Mux(aZero && bZero,
+      Mux(aSign && bSign, 1.U(1.W), 0.U(1.W)), 0.U(1.W))
+    val finiteRes = Mux(sumVal === 0.U(29.W),
+      Cat(zeroSign, 0.U(31.W)),
+      Mux(expVal >= 255.S, Cat(bigSign, 255.U(8.W), 0.U(23.W)),
+        Mux(expVal <= 0.S, subFrac,
+          Cat(bigSign, expVal(7, 0), mantNorm(22, 0)))))
+    val infRes = Mux(aInf, Cat(aSign, 255.U(8.W), 0.U(23.W)),
+      Cat(bSign, 255.U(8.W), 0.U(23.W)))
+    Mux(aNaN || bNaN, "h7FC00000".U(32.W),
+      Mux(aInf && bInf && (aSign =/= bSign), "h7FC00000".U(32.W),
+        Mux(aInf || bInf, infRes, finiteRes)))
+  }
+
+  def f32Sub(a: UInt, b: UInt): UInt =
+    f32AddRNE(a, Cat(~b(31), b(30, 0)))
+
+  def f32Less(a: UInt, b: UInt): Bool = {
+    val aNaN = f32IsNaN(a); val bNaN = f32IsNaN(b)
+    val aSign = a(31); val bSign = b(31)
+    val aZero = f32IsZero(a); val bZero = f32IsZero(b)
+    val aMag = a(30, 0); val bMag = b(30, 0)
+    val bothZero = aZero && bZero
+    val magLess = aMag < bMag
+    val magEq = aMag === bMag
+    val res = Mux(aSign =/= bSign,
+      aSign && !bothZero,
+      Mux(aSign, !magLess && !magEq, magLess))
+    Mux(aNaN || bNaN, false.B, res)
+  }
+  def f32Min(a: UInt, b: UInt): UInt =
+    Mux(f32Less(b, a), b, a)
+  def f32Max(a: UInt, b: UInt): UInt =
+    Mux(f32Less(a, b), b, a)
+
+  def f32FromU16(c: UInt): UInt = {
+    // 16-bit integer -> exact binary32.
+    val c16 = c.pad(16)
+    val rev = VecInit((0 until 16).map(i => c16(15 - i))).asUInt
+    val lz = PriorityEncoder(rev) // 0..15
+    val exp = 142.U(8.W) - lz.pad(8) // 127 + 15 - lz
+    val mant = (c16 << (lz + 8.U))(23, 0) // hidden bit at 23, frac lower
+    val frac = Cat(mant(22, 0))
+    Mux(c16 === 0.U, 0.U(32.W),
+      Cat(0.U(1.W), exp, frac))
+  }
+  def f32FromUnorm16Const(c: UInt): UInt = {
+    // Exact 0/1 endpoints; interior values use fl(c) * fl(1/65535).
+    val recip = "h37800080".U(32.W)
+    val raw = f32Mul(f32FromU16(c), recip)
+    Mux(c === 0.U, 0.U(32.W),
+      Mux(c === 65535.U, 0x3F800000.U(32.W), raw))
+  }
+
+  // Decode one channel of a float attachment (absent channels: RGB 0, A 1).
+  def f32DecodeChan(fmt: UInt, oldPix: UInt, ch: Int): UInt = {
+    val halfFmt = (fmt === 19.U) || (fmt === 22.U) || (fmt === 25.U)
+    val mask = extCompMask(fmt, ch)
+    val off = extCompOff(fmt, ch)
+    val raw = ((oldPix >> off)(31, 0)) & mask
+    val present = mask =/= 0.U
+    val decoded = Mux(halfFmt, f32HalfToF32(raw(15, 0)), raw)
+    val absent = if (ch == 3) 0x3F800000.U(32.W) else 0.U(32.W)
+    Mux(present, decoded, absent)
+  }
+
+  // Per-channel float blend for the bounded subset (single channel per
+  // cycle, reusing one binary32 multiply/add/factor network). Factors 0..14
+  // are supported; 15..18 dual-source factors are rejected in validation.
+  def f32BlendChannel(fmt: UInt, oldPix: UInt, accPix: UInt,
+                      srcF: Seq[UInt], ch: UInt, mask: UInt,
+                      rawCfg: UInt, const64: UInt): UInt = {
+    val present = colorFormatPresentMask(fmt)
+    val effMask = mask & present
+    val halfFmt = (fmt === 19.U) || (fmt === 22.U) || (fmt === 25.U)
+    val ch2 = ch(1, 0)
+    val offV = VecInit((0 until 4).map(c => extCompOff(fmt, c)))
+    val maskV = VecInit((0 until 4).map(c => extCompMask(fmt, c)))
+    val sV = VecInit((0 until 4).map(c => srcF(c)))
+    val dV = VecInit((0 until 4).map(c => f32DecodeChan(fmt, oldPix, c)))
+    val off = offV(ch2)
+    val fmask = maskV(ch2)
+    val s = sV(ch2)
+    val d = dV(ch2)
+    val sA = sV(3)
+    val dA = dV(3)
+    val one = 0x3F800000.U(32.W)
+    val zero = 0.U(32.W)
+    val c16Sel = (const64 >> (ch2 << 4))(15, 0)
+    val cc = f32FromUnorm16Const(c16Sel)
+    val ca = f32FromUnorm16Const(const64(63, 48))
+    val oneSubS = f32Sub(one, s)
+    val oneSubD = f32Sub(one, d)
+    val oneSubSA = f32Sub(one, sA)
+    val oneSubDA = f32Sub(one, dA)
+    val oneSubCC = f32Sub(one, cc)
+    val oneSubCA = f32Sub(one, ca)
+    val satMin = f32Min(sA, oneSubDA)
+    val isA = ch2 === 3.U
+    def selFactor(f: UInt): UInt =
+      MuxLookup(f, zero)(Seq(
+        0.U -> zero,
+        1.U -> one,
+        2.U -> s,
+        3.U -> oneSubS,
+        4.U -> d,
+        5.U -> oneSubD,
+        6.U -> sA,
+        7.U -> oneSubSA,
+        8.U -> dA,
+        9.U -> oneSubDA,
+        10.U -> cc,
+        11.U -> oneSubCC,
+        12.U -> ca,
+        13.U -> oneSubCA,
+        14.U -> Mux(isA, one, satMin)
+      ))
+    val marker = rawCfg(31)
+    val legacy = rawCfg(3, 0)
+    val sfLeg = MuxLookup(legacy, 0.U(5.W))(Seq(
+      1.U -> 6.U, 2.U -> 1.U, 3.U -> 1.U, 4.U -> 1.U,
+      5.U -> 1.U, 6.U -> 1.U, 7.U -> 9.U, 8.U -> 7.U))
+    val dfLeg = MuxLookup(legacy, 0.U(5.W))(Seq(
+      1.U -> 7.U, 2.U -> 1.U, 3.U -> 1.U, 4.U -> 1.U,
+      5.U -> 1.U, 6.U -> 1.U, 7.U -> 8.U, 8.U -> 6.U))
+    val opLeg = MuxLookup(legacy, 0.U(3.W))(Seq(
+      3.U -> 3.U, 4.U -> 4.U, 5.U -> 2.U, 6.U -> 1.U))
+    val sf = Mux(marker, rawCfg(4, 0), sfLeg)
+    val df = Mux(marker, rawCfg(9, 5), dfLeg)
+    val saf = Mux(marker, rawCfg(14, 10), sfLeg)
+    val daf = Mux(marker, rawCfg(19, 15), dfLeg)
+    val cop = Mux(marker, rawCfg(22, 20), opLeg)
+    val aop = Mux(marker, rawCfg(25, 23), opLeg)
+    val sfC = Mux(isA, saf, sf)
+    val dfC = Mux(isA, daf, df)
+    val opC = Mux(isA, aop, cop)
+    val f1 = selFactor(sfC)
+    val f2 = selFactor(dfC)
+    val sp = f32Mul(s, f1)
+    val dp = f32Mul(d, f2)
+    val negDp = Cat(~dp(31), dp(30, 0))
+    val negSp = Cat(~sp(31), sp(30, 0))
+    val addA = Mux(opC === 2.U, dp, sp)
+    val addB = Mux(opC === 2.U, negSp,
+      Mux(opC === 1.U, negDp, dp))
+    val sum = f32AddRNE(addA, addB)
+    val blended = Mux(opC === 1.U || opC === 2.U, sum,
+      Mux(opC === 3.U, f32Min(sp, dp),
+        Mux(opC === 4.U, f32Max(sp, dp), sum)))
+    val enc = Mux(halfFmt, f32ToHalf(blended).pad(32), blended)
+    val oldF = ((oldPix >> off)(31, 0)) & fmask
+    val doWrite = effMask(ch2) && (fmask =/= 0.U)
+    val sel = Mux(doWrite, enc & fmask, oldF)
+    insertBits128(accPix, off, fmask, sel)
+  }
+
   def atomApply64(dst: UInt, src: UInt, cmp: UInt, op: UInt,
                   mask: UInt): UInt = {
     val eq = dst === cmp
@@ -2952,11 +3362,6 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   // R8/R8G8 retain 1x-only and no-resolve restrictions but now support full
   // write-mask/blend/logic semantics through the generic UNORM path.
   val narrowBlendBad = false.B
-  val fmt4BlendBad =
-    (fmt4Target0 && (io.cfg.blendMode(31, 0) =/= 0.U)) ||
-    (fmt4Target1 && (io.cfg.blendMode1(31, 0) =/= 0.U)) ||
-    (fmt4Target2 && (io.cfg.blendMode2(31, 0) =/= 0.U)) ||
-    (fmt4Target3 && (io.cfg.blendMode3(31, 0) =/= 0.U))
   // New extended codes 8..33: reject float-target blending loudly (replace /
   // logic only), secondary 8/16-byte targets, and resolve on the new formats
   // (RGBA32F code 4 keeps its bounded 4x/8x resolve).
@@ -2966,23 +3371,45 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val extNewTarget3 = (io.cfg.colorCount > 3.U) && (io.cfg.colorFormat3 >= 8.U) && (io.cfg.colorFormat3 <= 33.U)
   val anyExtNew = extNewTarget0 || extNewTarget1 || extNewTarget2 || extNewTarget3
   val anyExtAny = anyExtNew || anyFmt4
+  val cfgMsaa = io.cfg.samples === 4.U || io.cfg.samples === 8.U
+  // Extended-source (two-line record) configuration predicate, mirroring the
+  // latched version used by the datapath.
+  val cfgFmtSeq = Seq(io.cfg.colorFormat, io.cfg.colorFormat1,
+                      io.cfg.colorFormat2, io.cfg.colorFormat3)
+  val cfgBlendSeq = Seq(io.cfg.blendMode(31, 0), io.cfg.blendMode1(31, 0),
+                        io.cfg.blendMode2(31, 0), io.cfg.blendMode3(31, 0))
+  val cfgAnyFloatBlend = calcAnyFloatBlend(io.cfg.colorCount, cfgFmtSeq,
+                                           cfgBlendSeq)
+  val cfgAnyWideMrt = calcAnyWideMrt(io.cfg.colorCount, cfgFmtSeq)
+  val cfgAnyWide = (0 until 4).map(t =>
+    (io.cfg.colorCount > t.U) && (colorFormatBytes(cfgFmtSeq(t)) > 4.U))
+    .reduce(_ || _)
+  val extSrcModeCfg = !cfgMsaa && (cfgAnyFloatBlend || cfgAnyWideMrt)
   val extFloatBadList = Seq(
     (extNewTarget0 || fmt4Target0, io.cfg.colorFormat, io.cfg.blendMode(31, 0)),
     (extNewTarget1 || fmt4Target1, io.cfg.colorFormat1, io.cfg.blendMode1(31, 0)),
     (extNewTarget2 || fmt4Target2, io.cfg.colorFormat2, io.cfg.blendMode2(31, 0)),
     (extNewTarget3 || fmt4Target3, io.cfg.colorFormat3, io.cfg.blendMode3(31, 0)))
-  val extFloatBlendBad = extFloatBadList.map { case (active, fmt, w) =>
-    active && fmtIsExtFloat(fmt) && (
-      (w(3, 0) =/= 0.U) || (w(31) && !w(30)) ||
-        ((fmt === 4.U) && w.orR))
-  }.reduce(_ || _)
-  val extMrtShapeBad =
-    ((io.cfg.colorCount > 1.U) &&
-      (fmtIsExt8or16(io.cfg.colorFormat1) || fmtIsExt8or16(io.cfg.colorFormat2) ||
-       fmtIsExt8or16(io.cfg.colorFormat3))) ||
-    ((io.cfg.colorCount > 2.U) &&
-      (fmtIsExt8or16(io.cfg.colorFormat2) || fmtIsExt8or16(io.cfg.colorFormat3))) ||
-    ((io.cfg.colorCount > 3.U) && fmtIsExt8or16(io.cfg.colorFormat3))
+  // Float-colour blend validation: 1x only (no MSAA), factors 0..14 only
+  // (dual-source SRC1 factors 15..18 reject loudly), ops 0..4 already range
+  // checked by ext2FieldBad. RGBA32F keeps its existing logic-op rejection.
+  val floatFactorBadList = extFloatBadList.map { case (active, fmt, w) =>
+    val isFloat = active && fmtIsExtFloat(fmt)
+    val marked = w(31) && !w(30)
+    val factorBad = marked && (
+      (w(4, 0) > 14.U) || (w(9, 5) > 14.U) ||
+      (w(14, 10) > 14.U) || (w(19, 15) > 14.U))
+    val fmt4LogicBad = (fmt === 4.U) && w(31) && w(30)
+    isFloat && (factorBad || fmt4LogicBad)
+  }
+  val extFloatBlendBad = floatFactorBadList.reduce(_ || _) ||
+    (cfgMsaa && cfgAnyFloatBlend) ||
+    (extSrcModeCfg && (io.cfg.earlyZ || io.cfg.hizEnable)) ||
+    (extSrcModeCfg && (
+      (c.ropWide.B && ((io.cfg.wideMode === 1.U) || (fullCtl =/= 0.U))) ||
+        (c.ropAtom.B && (atomMode =/= 0.U))))
+  val wideMrtMsaaBad = cfgMsaa && cfgAnyWideMrt
+  val clearWideMrtBad = isClear && (io.cfg.colorCount > 1.U) && cfgAnyWideMrt
   val extResolveBad = io.cfg.resolveEnable && anyExtNew
   val extAlphaBad = (io.cfg.alphaToCoverage || io.cfg.alphaToOne) && (
     (extNewTarget0 && !fmtIsExtUnorm(io.cfg.colorFormat)) ||
@@ -3192,7 +3619,6 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         resolveAlignBad(io.cfg.resolveBase2, io.cfg.colorFormat2)) ||
        (io.cfg.colorCount > 3.U &&
         resolveAlignBad(io.cfg.resolveBase3, io.cfg.colorFormat3))))
-  val cfgMsaa = io.cfg.samples === 4.U || io.cfg.samples === 8.U
   // Conservative Hi-Z pyramid geometry: 8x8 base plus 16x16 and 32x32
   // reduction levels. The base table holds 256 entries (up to 128x128); the
   // reduction levels are strictly smaller (<=64 and <=16 entries), so the
@@ -3252,15 +3678,17 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
                   io.cfg.clearMask(1) || io.cfg.depthBoundsEnable)) ||
     io.cfg.depthFormat > 5.U ||
     badFormatCode ||
-    // RGBA32F is a single replace/mask target: 1x or bounded 4x MSAA (with
-    // matching 4x->1x resolve), but multiple RGBA32F targets, 8x MSAA,
-    // per-target blend, depth/stencil resolve and alpha-to-* reject loudly.
-    (anyFmt4 && (multipleFmt4 || fmt4BlendBad ||
+    // RGBA32F: 1x blend/replace or bounded 4x/8x MSAA replace; multiple
+    // RGBA32F targets allowed at 1x (line-1 source slots) but not with MSAA
+    // or batched multi-target clear; depth/stencil resolve and alpha-to-*
+    // reject loudly.
+    (anyFmt4 && ((multipleFmt4 && cfgMsaa) ||
       (io.cfg.resolveEnable && !cfgMsaa) ||
       cfgDepthResolve || cfgStencilResolve ||
       io.cfg.alphaToCoverage || io.cfg.alphaToOne ||
       (isClear && (io.cfg.colorCount > 1.U)))) ||
     extFloatBlendBad || extResolveBad || extAlphaBad ||
+    clearWideMrtBad ||
     // R8/R8G8 are 1x replace/mask colour targets: no blend/logic word,
     // MSAA, resolve, alpha-to-* or opt-in full/wide grouping.
     (anyNarrow && (cfgMsaa || io.cfg.resolveEnable ||
@@ -3280,11 +3708,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     io.cfg.resolveStencilMode > 4.U ||
     io.cfg.resolveStencilMode === 2.U ||
     (cfgStencilResolve && io.cfg.depthFormat === 0.U) ||
-    // G6.9 MRT: 8/16-byte formats are target-0 only in the batched path.
-    (mrt && (io.cfg.colorFormat1 === 3.U ||
-             (io.cfg.colorCount > 2.U && io.cfg.colorFormat2 === 3.U) ||
-             (io.cfg.colorCount > 3.U && io.cfg.colorFormat3 === 3.U) ||
-             extMrtShapeBad)) ||
+    // G6.9 MRT: secondary 8/16-byte targets are supported on the 1x
+    // two-line record path (line 1 has one 16-byte source slot per target);
+    // MSAA keeps the legacy two-line layout and rejects them loudly.
+    (mrt && wideMrtMsaaBad) ||
     // G6.3/G6.3f early-Z is the bounded 1x/4x/8x test-only pass. All eight
     // stencil compares/read masks on D24S8/D32S8 apply when the attachment is
     // invariant across the pass (no effective stencil write); mutating
@@ -3605,6 +4032,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         }
         fragLine := 0.U
         fragSideLine := 0.U
+        fragExtLine := 0.U
         fragCoverage := 0.U
         samplePass := 0.U
         sampleStencilDirty := 0.U
@@ -4073,7 +4501,22 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         hzL1Tile := l1Idx(5, 0)
         hzL2Tile := l2Idx(3, 0)
         state := Mux(msaa, sSampleReq,
-          Mux(hzActive, sHzLookup, sFragCheck))
+          Mux(extSrcMode, sFragExtReq,
+            Mux(hzActive, sHzLookup, sFragCheck)))
+      }
+    }
+
+    is(sFragExtReq) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := fragExtAddr
+      when(io.mem.req.ready) { state := sFragExtWait }
+    }
+
+    is(sFragExtWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        fragExtLine := io.mem.resp.bits.data
+        state := Mux(hzActive, sHzLookup, sFragCheck)
       }
     }
 
@@ -4924,8 +5367,16 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         Mux(curFmt === 1.U, curSrcColor | "hC0000000".U(32.W),
             curSrcColor | "hFF000000".U(32.W)),
         curSrcColor)
+      // RGBA16 source: 1x extended-source jobs place each target's encoded
+      // 64-bit source in its line-1 slot; legacy single-target jobs keep
+      // fragment words 7/8.
+      val slotBase64 = (colorIdx << 2)(3, 0)
+      val slot64Lo = readWord(fragExtLine, slotBase64)
+      val slot64Hi = readWord(fragExtLine, (slotBase64 + 1.U)(3, 0))
+      val line64Src = Cat(slot64Hi, slot64Lo)
+      val src64Sel = Mux(extSrcMode && !msaa, line64Src, fragColor64)
       val src64One = Mux(alphaToOne,
-        fragColor64 | "hFFFF000000000000".U(64.W), fragColor64)
+        src64Sel | "hFFFF000000000000".U(64.W), src64Sel)
       when(atomSerialActive) {
         // G6.5j.4b/batch-13 strict serial atomic colour RMW (depth/stencil
         // jobs, 1..3 tails and out-of-range fallback lanes). Exact order.
@@ -5113,32 +5564,95 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       val eLineOff = Mux(eLineSel, (eComb - 64.U)(5, 0), eComb(5, 0))
       val eLineData = Mux(eLineSel, extWork1, extWork0)
       val eOldPix = extLineGetPixel(eLineData, eLineOff)
+      val eWord = blendModeV(colorIdx)
+      val eLogicEn = eWord(31) && eWord(30)
+      val eIsFloat = fmtIsExtFloat(eFmt)
+      val eFloatBlend = extSrcMode && eIsFloat &&
+        floatBlendWordActive(eWord) && !eLogicEn
+      val eUseLine1 = extSrcMode && ((eBpp > 4.U) || eFloatBlend)
+      val slotBase = (colorIdx << 2)(3, 0)
+      val slotW0 = readWord(fragExtLine, slotBase)
+      val slotW1 = readWord(fragExtLine, (slotBase + 1.U)(3, 0))
+      val slotW2 = readWord(fragExtLine, (slotBase + 2.U)(3, 0))
+      val slotW3 = readWord(fragExtLine, (slotBase + 3.U)(3, 0))
+      val slot64 = Cat(slotW1, slotW0)
+      val slot128 = Cat(slotW3, slotW2, slotW1, slotW0)
       val eSrc64 = Cat(wordOf(fragLine, 13), wordOf(fragLine, 12))
       val eSrc128 = Cat(wordOf(fragLine, 15), wordOf(fragLine, 14),
                         wordOf(fragLine, 13), wordOf(fragLine, 12))
-      val eSrc = Mux(eBpp <= 4.U(32.W), Cat(0.U(96.W), curSrcColor),
-                  Mux(eBpp === 8.U(32.W), Cat(0.U(64.W), eSrc64), eSrc128))
+      val lineSrc = Mux(eBpp === 16.U(32.W), slot128,
+                        Cat(0.U(64.W), slot64))
+      val eSrc = Mux(eUseLine1 && (eBpp > 4.U),
+                  lineSrc,
+                  Mux(eBpp <= 4.U(32.W), Cat(0.U(96.W), curSrcColor),
+                    Mux(eBpp === 8.U(32.W), Cat(0.U(64.W), eSrc64),
+                      eSrc128)))
       val eSrc1 = Mux(colorIdx === 0.U, wordOf(fragLine, 12), 0.U(32.W))
-      val eApplied = extApplyColor(eFmt, eOldPix, eSrc, eSrc1, eMask,
-        blendModeV(colorIdx), latExtConst, alphaToOne)
       val eActive = Mux(msaa, samplePass(extSampleIdx(2, 0)), fragPass)
       val eWrite = eActive && eMaskAny
-      val eLineNew = extLinePutPixel(eLineData, eLineOff, eBpp,
-                                     eApplied(127, 0))
-      val eStrb = extLineStrobe(eLineOff, eBpp)
-      when(eWrite) {
-        when(eLineSel) {
-          extWork1 := eLineNew
-          extStrb1 := extStrb1 | eStrb
+      when(eFloatBlend) {
+        // 1x-only sequential four-channel binary32 blend datapath.
+        when(eWrite) {
+          floatFmt := eFmt
+          floatOldPix := eOldPix
+          floatAcc := eOldPix
+          floatSrcW := VecInit(Seq(slotW0, slotW1, slotW2, slotW3))
+          floatMask := eMask
+          floatWord := eWord
+          floatLineData := eLineData
+          floatLineSel := eLineSel
+          floatLineOff := eLineOff
+          floatBpp := eBpp
+          floatActive := true.B
+          floatCh := 0.U
+          state := sExtFloatCh
         }.otherwise {
-          extWork0 := eLineNew
-          extStrb0 := extStrb0 | eStrb
+          state := sExtWrite0
+        }
+      }.otherwise {
+        val eApplied = extApplyColor(eFmt, eOldPix, eSrc, eSrc1, eMask,
+          blendModeV(colorIdx), latExtConst, alphaToOne)
+        val eLineNew = extLinePutPixel(eLineData, eLineOff, eBpp,
+                                       eApplied(127, 0))
+        val eStrb = extLineStrobe(eLineOff, eBpp)
+        when(eWrite) {
+          when(eLineSel) {
+            extWork1 := eLineNew
+            extStrb1 := extStrb1 | eStrb
+          }.otherwise {
+            extWork0 := eLineNew
+            extStrb0 := extStrb0 | eStrb
+          }
+        }
+        when(extSampleIdx + 1.U === eSamples) {
+          state := sExtWrite0
+        }.otherwise {
+          extSampleIdx := extSampleIdx + 1.U
         }
       }
-      when(extSampleIdx + 1.U === eSamples) {
+    }
+
+    is(sExtFloatCh) {
+      val fNew = f32BlendChannel(floatFmt, floatOldPix, floatAcc,
+        (0 until 4).map(i => floatSrcW(i)), floatCh, floatMask, floatWord,
+        latExtConst)
+      floatAcc := fNew
+      when(floatCh === 3.U) {
+        when(floatActive) {
+          val eLineNew = extLinePutPixel(floatLineData, floatLineOff,
+            floatBpp, fNew)
+          val eStrb = extLineStrobe(floatLineOff, floatBpp)
+          when(floatLineSel) {
+            extWork1 := eLineNew
+            extStrb1 := extStrb1 | eStrb
+          }.otherwise {
+            extWork0 := eLineNew
+            extStrb0 := extStrb0 | eStrb
+          }
+        }
         state := sExtWrite0
       }.otherwise {
-        extSampleIdx := extSampleIdx + 1.U
+        floatCh := floatCh + 1.U
       }
     }
 
