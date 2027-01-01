@@ -275,6 +275,44 @@ bool validate_vulkan12_shader_features(VkDevice_T* d,
         *error = VK_ERROR_FEATURE_NOT_PRESENT;
         return false;
     }
+    if (cr.uses_workgroup_memory_explicit_layout_extension &&
+        d->enabled_extensions.count(
+            "VK_KHR_workgroup_memory_explicit_layout") == 0) {
+        ICD_ERROR("%s: %s stage '%s' declares "
+                  "SPV_KHR_workgroup_memory_explicit_layout but the "
+                  "VK_KHR_workgroup_memory_explicit_layout extension is not "
+                  "enabled", api, stage, entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
+    if (cr.uses_workgroup_memory_explicit_layout &&
+        !d->workgroup_memory_explicit_layout) {
+        ICD_ERROR("%s: %s stage '%s' declares the "
+                  "WorkgroupMemoryExplicitLayoutKHR capability but the "
+                  "workgroupMemoryExplicitLayout feature is not enabled",
+                  api, stage, entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
+    if (cr.uses_workgroup_memory_explicit_layout_scalar_block_layout &&
+        !d->workgroup_memory_explicit_layout_scalar_block_layout) {
+        ICD_ERROR("%s: %s stage '%s' uses scalar-aligned Workgroup Block "
+                  "layout but the "
+                  "workgroupMemoryExplicitLayoutScalarBlockLayout feature is "
+                  "not enabled", api, stage, entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
+    if ((cr.uses_workgroup_memory_explicit_layout_8bit_access &&
+         !d->workgroup_memory_explicit_layout_8bit_access) ||
+        (cr.uses_workgroup_memory_explicit_layout_16bit_access &&
+         !d->workgroup_memory_explicit_layout_16bit_access)) {
+        ICD_ERROR("%s: %s stage '%s' declares a "
+                  "WorkgroupMemoryExplicitLayout 8/16-bit access capability "
+                  "that is not supported", api, stage, entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
     if (cr.uses_image_gather_extended && !d->shader_image_gather_extended) {
         ICD_ERROR("%s: %s stage '%s' uses the SPIR-V ImageGatherExtended "
                   "capability or gather Offset/ConstOffsets operands but the "
@@ -979,6 +1017,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         opts.shader_terminate_invocation = d->shader_terminate_invocation;
         opts.shader_zero_initialize_workgroup_memory =
             d->shader_zero_initialize_workgroup_memory;
+        opts.workgroup_memory_explicit_layout =
+            d->workgroup_memory_explicit_layout;
+        // Compile scalar-aligned Workgroup Blocks so metadata can report the
+        // feature requirement precisely (VK_ERROR_FEATURE_NOT_PRESENT when
+        // the enabled device feature is absent).
+        opts.workgroup_memory_explicit_layout_scalar_block_layout = true;
         opts.entry_point_name = stage.pName;
         opts.execution_model = 5;  // SPIR-V GLCompute
         // Keep the simulator's narrow-address compile mode; compile
@@ -3508,6 +3552,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         opts.shader_terminate_invocation = d->shader_terminate_invocation;
         opts.shader_zero_initialize_workgroup_memory =
             d->shader_zero_initialize_workgroup_memory;
+        opts.workgroup_memory_explicit_layout =
+            d->workgroup_memory_explicit_layout;
+        opts.workgroup_memory_explicit_layout_scalar_block_layout = true;
         auto compile_stage = [&](const VkPipelineShaderStageCreateInfo* st,
                                  aurora::CompileResult* out,
                                  VkResult* err_out,

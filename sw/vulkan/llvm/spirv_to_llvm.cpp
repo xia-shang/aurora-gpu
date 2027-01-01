@@ -74,6 +74,16 @@ namespace spirv_detail {
         r.uses_shader_expect_assume = uses_shader_expect_assume_;
         r.uses_shader_expect_assume_extension =
             uses_shader_expect_assume_extension_;
+        r.uses_workgroup_memory_explicit_layout =
+            uses_workgroup_memory_explicit_layout_;
+        r.uses_workgroup_memory_explicit_layout_extension =
+            uses_workgroup_memory_explicit_layout_extension_;
+        r.uses_workgroup_memory_explicit_layout_8bit_access =
+            uses_workgroup_memory_explicit_layout_8bit_access_;
+        r.uses_workgroup_memory_explicit_layout_16bit_access =
+            uses_workgroup_memory_explicit_layout_16bit_access_;
+        r.uses_workgroup_memory_explicit_layout_scalar_block_layout =
+            uses_workgroup_memory_explicit_layout_scalar_block_layout_;
         r.uses_image_gather_extended = uses_image_gather_extended_;
         r.uses_shader_clip_distance =
             uses_clip_distance_ || has_clip_distance_;
@@ -547,6 +557,21 @@ namespace spirv_detail {
                     uses_subgroup_rotate_ = true;
                 if (a[0] == CapExpectAssumeKHR)
                     uses_shader_expect_assume_ = true;
+                if (a[0] == CapWorkgroupMemoryExplicitLayoutKHR) {
+                    uses_workgroup_memory_explicit_layout_ = true;
+                } else if (a[0] ==
+                           CapWorkgroupMemoryExplicitLayout8BitAccessKHR) {
+                    // The 8/16-bit access capabilities implicitly declare
+                    // WorkgroupMemoryExplicitLayoutKHR in SPV_KHR_workgroup_
+                    // memory_explicit_layout.
+                    uses_workgroup_memory_explicit_layout_ = true;
+                    uses_workgroup_memory_explicit_layout_8bit_access_ = true;
+                } else if (a[0] ==
+                           CapWorkgroupMemoryExplicitLayout16BitAccessKHR) {
+                    uses_workgroup_memory_explicit_layout_ = true;
+                    uses_workgroup_memory_explicit_layout_16bit_access_ =
+                        true;
+                }
                 if (a[0] == kCapImageGatherExtended)
                     uses_image_gather_extended_ = true;
                 if (a[0] == CapClipDistance)
@@ -848,6 +873,8 @@ namespace spirv_detail {
                     uses_vulkan_memory_model_ = true;
                 if (ext == "SPV_KHR_expect_assume")
                     uses_shader_expect_assume_extension_ = true;
+                if (ext == "SPV_KHR_workgroup_memory_explicit_layout")
+                    uses_workgroup_memory_explicit_layout_extension_ = true;
                 return env_.add_extension(ext, error);
             }
             case OpMemberName:
@@ -1910,6 +1937,7 @@ namespace spirv_detail {
         switch (dec) {
             case DecBlock: d.block = true; break;
             case DecBufferBlock: d.buffer_block = true; break;
+            case DecAliased: d.aliased = true; break;
             case DecArrayStride:
                 if (!need_operand("ArrayStride")) return false;
                 d.has_stride = true;

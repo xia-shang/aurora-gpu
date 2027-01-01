@@ -106,6 +106,12 @@ int main() {
     cases.push_back({"shader_expect_assume",
                      aurora_spirv13_test::shader_expect_assume_module(),
                      7u});
+    cases.push_back({"workgroup_explicit_layout",
+                     aurora_spirv13_test::workgroup_explicit_layout_module(),
+                     11u});
+    cases.push_back({"workgroup_explicit_layout_alias",
+                     aurora_spirv13_test::workgroup_explicit_layout_alias_module(),
+                     10u});
     for (const Case& c : cases) {
         aurora::CompileResult cr =
             aurora::compile_spirv(c.blob.data(), c.blob.size(), opts);

@@ -2520,6 +2520,104 @@ void test_shader_expect_assume() {
                 "invariance ok\n");
 }
 
+
+void test_workgroup_memory_explicit_layout() {
+    auto run_words = [](const aurora::CompileResult& cr,
+                        std::vector<uint32_t>* words) -> bool {
+        if (!cr.ok || cr.bindings.size() != 1) return false;
+        aurora::Memory mem;
+        std::string err;
+        const uint64_t out = mem.allocate(64, 16, &err);
+        if (!out) return false;
+        std::vector<uint8_t> zero(64, 0);
+        if (!mem.write(out, zero.data(), zero.size(), &err)) return false;
+        aurora::Kernel k = make_kernel(cr, 1, addrs({{0, out}}), {});
+        auto backend = aurora::make_ref_backend();
+        const aurora::DispatchResult r = backend->dispatch(k, mem);
+        if (!r.ok) return false;
+        std::vector<uint8_t> result(64, 0);
+        if (!mem.read(out, result.data(), result.size(), &err)) return false;
+        words->resize(6, 0);
+        for (size_t i = 0; i < words->size(); ++i)
+            (*words)[i] = get_u32(result, static_cast<uint32_t>(4 * i));
+        return true;
+    };
+
+    const std::vector<uint8_t> base =
+        aurora_spirv13_test::workgroup_explicit_layout_module();
+    aurora::CompileResult br =
+        aurora::compile_spirv(base.data(), base.size(), {});
+    CHECK(br.ok, ("workgroup explicit layout: " + br.error).c_str());
+    if (br.ok) {
+        CHECK(br.uses_workgroup_memory_explicit_layout,
+              "workgroup explicit layout capability metadata recorded");
+        CHECK(br.uses_workgroup_memory_explicit_layout_extension,
+              "workgroup explicit layout extension metadata recorded");
+        CHECK(!br.uses_workgroup_memory_explicit_layout_scalar_block_layout,
+              "base explicit layout does not require scalar alignment");
+        CHECK(br.smem_bytes == 32,
+              "workgroup explicit layout block size honors offsets/stride");
+        std::vector<uint32_t> w;
+        CHECK(run_words(br, &w), "workgroup explicit layout dispatch");
+        CHECK(w.size() >= 5 && w[0] == 11 && w[1] == 22 && w[2] == 33 &&
+                  w[3] == 44 && w[4] == 55,
+              "workgroup explicit Offset/ArrayStride values exact");
+    }
+
+    const std::vector<uint8_t> alias =
+        aurora_spirv13_test::workgroup_explicit_layout_alias_module();
+    aurora::CompileResult ar =
+        aurora::compile_spirv(alias.data(), alias.size(), {});
+    CHECK(ar.ok, ("workgroup explicit alias: " + ar.error).c_str());
+    if (ar.ok) {
+        CHECK(ar.smem_bytes == 16,
+              "aliased Workgroup Blocks share storage (max size)");
+        std::vector<uint32_t> w;
+        CHECK(run_words(ar, &w), "workgroup explicit alias dispatch");
+        CHECK(w[0] == 10 && w[1] == 30,
+              "Aliased Workgroup Block views share underlying storage");
+    }
+
+    const std::vector<uint8_t> scalar =
+        aurora_spirv13_test::workgroup_explicit_layout_scalar_module();
+    aurora::CompileResult sr =
+        aurora::compile_spirv(scalar.data(), scalar.size(), {});
+    CHECK(!sr.ok,
+          "scalar Workgroup Block layout rejected without scalar feature");
+    CHECK(sr.error.find("workgroupMemoryExplicitLayoutScalarBlockLayout") !=
+              std::string::npos,
+          "scalar Workgroup Block rejection names scalar feature");
+    aurora::CompileOptions sopts;
+    sopts.workgroup_memory_explicit_layout_scalar_block_layout = true;
+    aurora::CompileResult sron =
+        aurora::compile_spirv(scalar.data(), scalar.size(), sopts);
+    CHECK(sron.ok, ("workgroup scalar layout: " + sron.error).c_str());
+    if (sron.ok) {
+        CHECK(sron.uses_workgroup_memory_explicit_layout_scalar_block_layout,
+              "scalar Workgroup layout metadata recorded");
+        std::vector<uint32_t> w;
+        CHECK(run_words(sron, &w), "workgroup scalar layout dispatch");
+        CHECK(w[0] == 100 && w[1] == 44 && w[2] == 55 && w[3] == 66 &&
+                  w[4] == 77 && w[5] == 88,
+              "workgroup scalar-aligned vector values exact");
+    }
+
+    // Legacy non-explicit Workgroup shaders do not gain the new metadata.
+    const std::string legacy =
+        std::string(AURORA_SPV_DIR) + "/shared_rotate.spv";
+    aurora::CompileResult lr = compile_file(legacy);
+    CHECK(lr.ok, ("legacy shared shader: " + lr.error).c_str());
+    if (lr.ok) {
+        CHECK(!lr.uses_workgroup_memory_explicit_layout &&
+                  !lr.uses_workgroup_memory_explicit_layout_extension,
+              "legacy Workgroup shader leaves explicit-layout metadata clear");
+        CHECK(lr.smem_bytes == 256,
+              "legacy Workgroup allocation size unchanged");
+    }
+    std::printf("  workgroup_explicit_layout: offset/stride/scalar/alias and "
+                "metadata ok\n");
+}
+
 int main() {
     std::printf("test_compiler: demo shaders from %s\n", AURORA_SPV_DIR);
     test_vecadd();
@@ -2534,6 +2632,7 @@ int main() {
     test_storage_image_g5xc();
     test_atomic_float_meta();
     test_shader_expect_assume();
+    test_workgroup_memory_explicit_layout();
     test_storage_image_1d();
     test_texel_buffers();
     test_viewport_index();

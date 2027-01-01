@@ -79,6 +79,14 @@ struct FrontendResult {
     // Module declares OpExtension "SPV_KHR_expect_assume" (pipeline creation
     // requires the VK_KHR_shader_expect_assume extension to be enabled).
     bool uses_shader_expect_assume_extension = false;
+    // VK_KHR_workgroup_memory_explicit_layout metadata (base capability,
+    // extension declaration, optional 8/16-bit capability declarations and
+    // whether a Workgroup Block actually needs scalar alignment).
+    bool uses_workgroup_memory_explicit_layout = false;
+    bool uses_workgroup_memory_explicit_layout_extension = false;
+    bool uses_workgroup_memory_explicit_layout_8bit_access = false;
+    bool uses_workgroup_memory_explicit_layout_16bit_access = false;
+    bool uses_workgroup_memory_explicit_layout_scalar_block_layout = false;
     // Module declares SPIR-V capability ImageGatherExtended and/or uses the
     // Offset/ConstOffsets gather image operands.  Pipeline creation requires
     // the core shaderImageGatherExtended feature to be enabled.

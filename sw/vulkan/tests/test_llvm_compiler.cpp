@@ -6722,6 +6722,166 @@ void test_shader_expect_assume() {
     }
 }
 
+
+// SPV_KHR_workgroup_memory_explicit_layout: explicit Workgroup Block layout
+// with Offset/ArrayStride, scalar-alignment feature, aliasing shared storage
+// and negative validation through the LLVM compiler pipeline.
+void test_workgroup_memory_explicit_layout() {
+    using aurora_spirv13_test::Module;
+    using aurora_spirv13_test::kVersion14;
+    auto words_from = [](const aurora::LlvmCompileResult& lr,
+                         std::vector<uint32_t>* words,
+                         uint64_t* insns) -> bool {
+        if (!lr.result.ok || lr.result.bindings.size() != 1) return false;
+        std::vector<uint8_t> in(64, 0), out;
+        if (!run_buffer_kernel(lr.result, in, &out, insns, 1)) return false;
+        words->resize(6, 0);
+        for (size_t i = 0; i < words->size(); ++i)
+            std::memcpy(&(*words)[i], out.data() + 4 * i, 4);
+        return true;
+    };
+
+    const std::vector<uint8_t> base =
+        aurora_spirv13_test::workgroup_explicit_layout_module();
+    aurora::LlvmCompileResult blr =
+        aurora::compile_spirv_llvm(base.data(), base.size(), {});
+    CHECK(blr.result.ok, ("workgroup explicit: " + blr.result.error)
+                             .c_str());
+    if (blr.result.ok) {
+        CHECK(blr.result.smem_bytes == 32,
+              "workgroup explicit Block allocation size 32");
+        CHECK(blr.result.uses_workgroup_memory_explicit_layout &&
+                  blr.result.uses_workgroup_memory_explicit_layout_extension,
+              "workgroup explicit metadata recorded");
+        CHECK(!blr.result.uses_workgroup_memory_explicit_layout_scalar_block_layout,
+              "base layout metadata does not claim scalar feature");
+        CHECK(blr.spirv_ir.find("@aurora.shared") != std::string::npos,
+              "workgroup explicit Block lowers to @aurora.shared");
+        std::vector<uint32_t> w;
+        uint64_t insns = 0;
+        CHECK(words_from(blr, &w, &insns),
+              "workgroup explicit RefBackend dispatch");
+        CHECK(w[0] == 11 && w[1] == 22 && w[2] == 33 && w[3] == 44 &&
+                  w[4] == 55,
+              "workgroup explicit Offset/ArrayStride execution exact");
+        std::printf("  workgroup_explicit_layout/LLVM: %zu AISA words, "
+                    "offset/stride exact\n",
+                    blr.result.code.size());
+    }
+
+    const std::vector<uint8_t> alias =
+        aurora_spirv13_test::workgroup_explicit_layout_alias_module();
+    aurora::LlvmCompileResult alr =
+        aurora::compile_spirv_llvm(alias.data(), alias.size(), {});
+    CHECK(alr.result.ok, ("workgroup explicit alias: " + alr.result.error)
+                             .c_str());
+    if (alr.result.ok) {
+        CHECK(alr.result.smem_bytes == 16,
+              "Aliased Workgroup Blocks share max-size allocation");
+        std::vector<uint32_t> w;
+        CHECK(words_from(alr, &w, nullptr),
+              "workgroup explicit alias dispatch");
+        CHECK(w[0] == 10 && w[1] == 30,
+              "Aliased Workgroup Block views execute over shared storage");
+    }
+
+    const std::vector<uint8_t> scalar =
+        aurora_spirv13_test::workgroup_explicit_layout_scalar_module();
+    aurora::LlvmCompileResult soff =
+        aurora::compile_spirv_llvm(scalar.data(), scalar.size(), {});
+    CHECK(!soff.result.ok,
+          "scalar Workgroup Block rejected without scalar feature");
+    CHECK(soff.result.error.find(
+              "workgroupMemoryExplicitLayoutScalarBlockLayout") !=
+              std::string::npos,
+          "scalar Workgroup rejection names missing feature");
+    aurora::CompileOptions sopts;
+    sopts.workgroup_memory_explicit_layout_scalar_block_layout = true;
+    aurora::LlvmCompileResult slr =
+        aurora::compile_spirv_llvm(scalar.data(), scalar.size(), sopts);
+    CHECK(slr.result.ok, ("workgroup scalar: " + slr.result.error).c_str());
+    if (slr.result.ok) {
+        CHECK(slr.result.smem_bytes == 24,
+              "scalar Workgroup Block allocation size 24");
+        CHECK(slr.result
+                  .uses_workgroup_memory_explicit_layout_scalar_block_layout,
+              "scalar Workgroup layout metadata recorded");
+        std::vector<uint32_t> w;
+        CHECK(words_from(slr, &w, nullptr),
+              "workgroup scalar RefBackend dispatch");
+        CHECK(w[0] == 100 && w[1] == 44 && w[2] == 55 && w[3] == 66 &&
+                  w[4] == 77 && w[5] == 88,
+              "scalar Workgroup aligned vectors exact");
+    }
+
+    // Negative SPIR-V forms stay loud through the LLVM pipeline.
+    {
+        Module m(kVersion14);
+        m.ins(17, {1});
+        m.ins(17, {39});  // Int8
+        m.ins(17, {4428});
+        m.ins(10, Module::str_words(
+                      "SPV_KHR_workgroup_memory_explicit_layout"));
+        m.ins(14, {0, 1});
+        m.entry_point(5, 9, "main", {8});
+        m.ins(16, {9, 17, 1, 1, 1});
+        m.ins(71, {5, 2});        // struct Block
+        m.ins(72, {5, 0, 35, 0});  // Offset 0
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(21, {3, 8, 1});     // int8
+        m.ins(30, {5, 3});
+        m.ins(32, {6, 4, 5});     // ptr Workgroup struct
+        m.ins(59, {6, 8, 4});     // var
+        m.ins(54, {1, 9, 0, 2});
+        m.ins(248, {10});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(11);
+        const std::vector<uint8_t> bad = m.bytes();
+        aurora::LlvmCompileResult r =
+            aurora::compile_spirv_llvm(bad.data(), bad.size(), {});
+        CHECK(!r.result.ok,
+              "8-bit Workgroup Block member rejected by LLVM pipeline");
+        CHECK(r.result.error.find(
+                  "workgroupMemoryExplicitLayout8BitAccess") !=
+                  std::string::npos,
+              "8-bit Workgroup rejection names missing feature");
+    }
+    {
+        Module m(kVersion14);
+        m.ins(17, {1});
+        m.ins(17, {4428});
+        m.ins(10, Module::str_words(
+                      "SPV_KHR_workgroup_memory_explicit_layout"));
+        m.ins(14, {0, 1});
+        m.entry_point(5, 9, "main", {8});
+        m.ins(16, {9, 17, 1, 1, 1});
+        m.ins(71, {5, 2});        // Block
+        m.ins(72, {5, 0, 35, 0});  // Offset 0
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(21, {3, 32, 0});
+        m.ins(29, {4, 3});        // RuntimeArray
+        m.ins(71, {4, 6, 4});     // ArrayStride 4
+        m.ins(30, {5, 4});
+        m.ins(32, {6, 4, 5});
+        m.ins(59, {6, 8, 4});
+        m.ins(54, {1, 9, 0, 2});
+        m.ins(248, {10});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(11);
+        const std::vector<uint8_t> bad = m.bytes();
+        aurora::LlvmCompileResult r =
+            aurora::compile_spirv_llvm(bad.data(), bad.size(), {});
+        CHECK(!r.result.ok,
+              "runtime array Workgroup Block member rejected");
+        CHECK(r.result.error.find("runtime array") != std::string::npos,
+              "runtime array Workgroup diagnostic");
+    }
+}
+
 void test_int16_breadth() {
     const std::vector<uint8_t> blob = read_file(shader("int16_ops.spv"));
     CHECK(!blob.empty(), "int16_ops.spv present");
@@ -15926,6 +16086,7 @@ int main() {
     test_subgroup_rotate();
     test_subgroup_primitive_words();
     test_shader_expect_assume();
+    test_workgroup_memory_explicit_layout();
     test_sparse_layout();
     test_storage_images();
     test_texel_buffers();

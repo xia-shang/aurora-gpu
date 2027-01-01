@@ -243,7 +243,10 @@ bool layout_error(LayoutRule rule, uint32_t storage,
                                  ? "relaxed"
                                  : "relaxed-std140")));
     std::string hint;
-    if (storage == StorageUniform &&
+    if (storage == StorageWorkgroup) {
+        hint = " (enable workgroupMemoryExplicitLayoutScalarBlockLayout "
+               "for scalar-aligned Workgroup blocks)";
+    } else if (storage == StorageUniform &&
         (rule == LayoutRule::Std140 ||
          rule == LayoutRule::RelaxedStd140)) {
         hint = " (enable uniformBufferStandardLayout for std430 uniform "
@@ -554,7 +557,271 @@ bool validate_block_struct(uint32_t type_id, LayoutRule rule,
     return true;
 }
 
-bool validate_block_layouts(std::string* error) const {
+
+bool workgroup_explicit_layout_active() const {
+    return env_.has_capability(CapWorkgroupMemoryExplicitLayoutKHR) ||
+           env_.has_capability(
+               CapWorkgroupMemoryExplicitLayout8BitAccessKHR) ||
+           env_.has_capability(
+               CapWorkgroupMemoryExplicitLayout16BitAccessKHR);
+}
+
+bool is_explicit_workgroup_block_type(uint32_t type_id) const {
+    const Type* t = type_of(type_id);
+    if (!t || t->kind != Type::Struct) return false;
+    auto dit = decorations_.find(type_id);
+    return dit != decorations_.end() && dit->second.block;
+}
+
+bool type_has_explicit_layout_decorations(uint32_t type_id,
+                                          int depth = 0) const {
+    if (depth > 32) return false;
+    auto dit = decorations_.find(type_id);
+    if (dit != decorations_.end()) {
+        if (!dit->second.member_offsets.empty() ||
+            !dit->second.member_matrix_strides.empty() ||
+            !dit->second.member_row_major.empty() ||
+            dit->second.has_stride ||
+            dit->second.has_matrix_stride)
+            return true;
+    }
+    const Type* t = type_of(type_id);
+    if (!t) return false;
+    if (t->kind == Type::Struct) {
+        for (uint32_t m : t->members)
+            if (type_has_explicit_layout_decorations(m, depth + 1))
+                return true;
+    } else if (t->kind == Type::Array ||
+               t->kind == Type::RuntimeArray ||
+               t->kind == Type::Vector || t->kind == Type::Matrix) {
+        return type_has_explicit_layout_decorations(t->elem, depth + 1);
+    }
+    return false;
+}
+
+bool validate_workgroup_explicit_member_type(uint32_t type_id,
+                                             const std::string& label,
+                                             int depth,
+                                             std::string* error) const {
+    if (depth > 64)
+        return fail(error, "workgroup block '" + label +
+                               "' has excessively nested types");
+    const Type* t = type_of(type_id);
+    if (!t)
+        return fail(error, "workgroup block '" + label +
+                               "' has an unknown member type");
+    switch (t->kind) {
+        case Type::Bool:
+            return fail(error,
+                        "workgroup block '" + label +
+                            "' contains a Boolean member; implicitly laid "
+                            "out Boolean storage is not allowed in an "
+                            "explicitly laid out Workgroup Block");
+        case Type::Int:
+            if (t->width == 8)
+                return fail(error,
+                            "workgroup block '" + label +
+                                "' contains an 8-bit integer member but "
+                                "workgroupMemoryExplicitLayout8BitAccess is "
+                                "not supported");
+            if (t->width == 16)
+                return fail(error,
+                            "workgroup block '" + label +
+                                "' contains a 16-bit integer member but "
+                                "workgroupMemoryExplicitLayout16BitAccess is "
+                                "not supported");
+            if (t->width != 32 && t->width != 64)
+                return fail(error,
+                            "workgroup block '" + label +
+                                "' contains an unsupported " +
+                                std::to_string(t->width) +
+                                "-bit integer member");
+            return true;
+        case Type::Float:
+            if (t->width == 16)
+                return fail(error,
+                            "workgroup block '" + label +
+                                "' contains a 16-bit float member but "
+                                "workgroupMemoryExplicitLayout16BitAccess is "
+                                "not supported");
+            if (t->width != 32)
+                return fail(error,
+                            "workgroup block '" + label +
+                                "' contains an unsupported " +
+                                std::to_string(t->width) +
+                                "-bit float member");
+            return true;
+        case Type::Vector:
+        case Type::Matrix:
+            return validate_workgroup_explicit_member_type(
+                t->elem, label, depth + 1, error);
+        case Type::Array: {
+            auto lit = array_lengths_.find(type_id);
+            if (lit == array_lengths_.end() || lit->second == 0)
+                return fail(error,
+                            "workgroup block '" + label +
+                                "' contains an array with unknown or zero "
+                                "length");
+            return validate_workgroup_explicit_member_type(
+                t->elem, label, depth + 1, error);
+        }
+        case Type::RuntimeArray:
+            return fail(error,
+                        "workgroup block '" + label +
+                            "' contains a runtime array; explicitly laid "
+                            "out Workgroup runtime arrays are not supported");
+        case Type::Struct:
+            for (uint32_t m : t->members)
+                if (!validate_workgroup_explicit_member_type(
+                        m, label, depth + 1, error))
+                    return false;
+            return true;
+        default:
+            return fail(error,
+                        "workgroup block '" + label +
+                            "' contains a member type that is not supported "
+                            "in explicitly laid out Workgroup memory");
+    }
+}
+
+bool validate_workgroup_block_layout(uint32_t type_id,
+                                     const std::string& label,
+                                     bool* needs_scalar,
+                                     std::string* error) const {
+    if (needs_scalar) *needs_scalar = false;
+    if (!validate_workgroup_explicit_member_type(type_id, label, 0, error))
+        return false;
+    const LayoutRule base_rule = opts_.relaxed_block_layout
+                                     ? LayoutRule::Relaxed
+                                     : LayoutRule::Std430;
+    std::string base_error;
+    if (validate_block_struct(type_id, base_rule, StorageWorkgroup, label,
+                              0, 0, &base_error))
+        return true;
+    std::string scalar_error;
+    const bool scalar_ok = validate_block_struct(
+        type_id, LayoutRule::Scalar, StorageWorkgroup, label, 0, 0,
+        &scalar_error);
+    if (!scalar_ok) {
+        if (opts_.workgroup_memory_explicit_layout_scalar_block_layout)
+            return fail(error, scalar_error);
+        return fail(error, base_error);
+    }
+    if (needs_scalar) *needs_scalar = true;
+    if (!opts_.workgroup_memory_explicit_layout_scalar_block_layout) {
+        return fail(error,
+                    base_error +
+                        " (this Workgroup block layout requires scalar "
+                        "alignment; enable "
+                        "workgroupMemoryExplicitLayoutScalarBlockLayout)");
+    }
+    return true;
+}
+
+bool validate_workgroup_explicit_layout(std::string* error) {
+    if (!workgroup_explicit_layout_active()) return true;
+
+    // SPV_KHR_workgroup_memory_explicit_layout entry point interface rules:
+    // for each entry point, either all or none of the Workgroup storage-class
+    // variables point to Block-decorated structs, and multiple Block variables
+    // must all carry the Aliased decoration.
+    for (const EntryPointSpec& ep : entry_points_) {
+        bool any_block = false;
+        bool any_nonblock = false;
+        std::vector<uint32_t> blocks;
+        for (uint32_t id : ep.interface_ids) {
+            auto vit = variables_.find(id);
+            if (vit == variables_.end()) continue;
+            if (vit->second.storage != StorageWorkgroup) continue;
+            const Type* vt = type_of(vit->second.type);
+            if (!vt || vt->kind != Type::Pointer) continue;
+            uint32_t pt_id = vt->elem;
+            const Type* pt = type_of(pt_id);
+            // Unwrap arrays only to diagnose unsupported arrays of Blocks.
+            uint32_t unwrapped = pt_id;
+            const Type* uw = pt;
+            int guard = 0;
+            while (uw && (uw->kind == Type::Array ||
+                          uw->kind == Type::RuntimeArray ||
+                          uw->kind == Type::Vector ||
+                          uw->kind == Type::Matrix) &&
+                   guard++ < 8) {
+                unwrapped = uw->elem;
+                uw = type_of(unwrapped);
+            }
+            if (uw && uw->kind == Type::Struct &&
+                is_explicit_workgroup_block_type(unwrapped) &&
+                !is_explicit_workgroup_block_type(pt_id))
+                return fail(error,
+                            "workgroup variable %" + std::to_string(id) +
+                                " points to an array/aggregate of a "
+                                "Block-decorated struct; explicitly laid out "
+                                "Workgroup variables must point directly to a "
+                                "Block-decorated struct");
+            const bool is_block = is_explicit_workgroup_block_type(pt_id);
+            if (is_block) {
+                any_block = true;
+                blocks.push_back(id);
+            } else {
+                any_nonblock = true;
+                if (pt && type_has_explicit_layout_decorations(pt_id))
+                    return fail(error,
+                                "workgroup variable %" +
+                                    std::to_string(id) +
+                                    " has explicit layout decorations but its "
+                                    "struct type is missing the Block "
+                                    "decoration required by "
+                                    "WorkgroupMemoryExplicitLayoutKHR");
+            }
+        }
+        if (any_block && any_nonblock)
+            return fail(error,
+                        "WorkgroupMemoryExplicitLayoutKHR requires either "
+                        "all or none of the entry point interface Workgroup "
+                        "variables to point to Block-decorated structs");
+        if (blocks.size() > 1) {
+            for (uint32_t id : blocks) {
+                auto dit = decorations_.find(id);
+                if (dit == decorations_.end() || !dit->second.aliased)
+                    return fail(error,
+                                "entry point has multiple Workgroup Block "
+                                "variables but variable %" +
+                                    std::to_string(id) +
+                                    " is not decorated with Aliased");
+            }
+        }
+    }
+
+    // Validate every Workgroup Block type used by a Workgroup variable, even
+    // if an entry point omits it from the 1.4-style interface list.
+    for (const auto& kv : variables_) {
+        const Variable& v = kv.second;
+        if (v.storage != StorageWorkgroup) continue;
+        const Type* vt = type_of(v.type);
+        if (!vt || vt->kind != Type::Pointer) continue;
+        const Type* pt = type_of(vt->elem);
+        const std::string label =
+            v.name.empty() ? std::to_string(kv.first) : v.name;
+        if (pt && pt->kind == Type::Struct &&
+            is_explicit_workgroup_block_type(vt->elem)) {
+            bool needs_scalar = false;
+            if (!validate_workgroup_block_layout(
+                    vt->elem, label, &needs_scalar, error))
+                return false;
+            if (needs_scalar)
+                uses_workgroup_memory_explicit_layout_scalar_block_layout_ =
+                    true;
+        } else if (pt && type_has_explicit_layout_decorations(vt->elem)) {
+            return fail(error,
+                        "workgroup variable '" + label +
+                            "' uses explicit layout decorations but its "
+                            "struct type is missing the Block decoration");
+        }
+    }
+    return true;
+}
+
+bool validate_block_layouts(std::string* error) {
     for (const auto& kv : variables_) {
         const Variable& v = kv.second;
         const uint32_t storage = v.storage;
@@ -595,5 +862,6 @@ bool validate_block_layouts(std::string* error) const {
                                    error))
             return false;
     }
+    if (!validate_workgroup_explicit_layout(error)) return false;
     return true;
 }

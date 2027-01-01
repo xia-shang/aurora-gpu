@@ -304,6 +304,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool shader_subgroup_uniform_control_flow_requested = false;
     bool shader_maximal_reconvergence_requested = false;
     bool shader_expect_assume_requested = false;
+    bool workgroup_memory_explicit_layout_requested = false;
+    bool workgroup_memory_explicit_layout_scalar_requested = false;
     bool shader_image_gather_extended_requested = false;
     bool shader_clip_distance_requested = false;
     bool shader_cull_distance_requested = false;
@@ -695,6 +697,49 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         return VK_SUCCESS;
     };
+    auto capture_workgroup_memory_explicit_layout =
+        [&](const VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR*
+                f) -> VkResult {
+        const VkBool32 bits[] = {
+            f->workgroupMemoryExplicitLayout,
+            f->workgroupMemoryExplicitLayoutScalarBlockLayout,
+            f->workgroupMemoryExplicitLayout8BitAccess,
+            f->workgroupMemoryExplicitLayout16BitAccess};
+        for (VkBool32 b : bits) {
+            if (b != VK_FALSE && b != VK_TRUE) {
+                ICD_ERROR("vkCreateDevice: "
+                          "VkPhysicalDeviceWorkgroupMemoryExplicitLayout"
+                          "FeaturesKHR fields must be boolean values");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+        if (f->workgroupMemoryExplicitLayout8BitAccess ||
+            f->workgroupMemoryExplicitLayout16BitAccess) {
+            ICD_ERROR("vkCreateDevice: "
+                      "workgroupMemoryExplicitLayout8BitAccess and "
+                      "workgroupMemoryExplicitLayout16BitAccess are not "
+                      "supported by the Aurora ICD");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->workgroupMemoryExplicitLayout ||
+            f->workgroupMemoryExplicitLayoutScalarBlockLayout) {
+            if (enabled_ext_names.count(
+                    "VK_KHR_workgroup_memory_explicit_layout") == 0) {
+                ICD_ERROR("vkCreateDevice: "
+                          "workgroupMemoryExplicitLayout/"
+                          "workgroupMemoryExplicitLayoutScalarBlockLayout "
+                          "require the "
+                          "VK_KHR_workgroup_memory_explicit_layout extension "
+                          "to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (f->workgroupMemoryExplicitLayout)
+                workgroup_memory_explicit_layout_requested = true;
+            if (f->workgroupMemoryExplicitLayoutScalarBlockLayout)
+                workgroup_memory_explicit_layout_scalar_requested = true;
+        }
+        return VK_SUCCESS;
+    };
     auto capture_depth_bias_control =
         [&](const VkPhysicalDeviceDepthBiasControlFeaturesEXT* f)
         -> VkResult {
@@ -931,6 +976,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR) {
                         VkResult rr = capture_shader_expect_assume(
                             reinterpret_cast<const VkPhysicalDeviceShaderExpectAssumeFeaturesKHR*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR) {
+                        VkResult rr = capture_workgroup_memory_explicit_layout(
+                            reinterpret_cast<const VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
@@ -1282,6 +1333,14 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceShaderExpectAssumeFeaturesKHR*>(s);
                 VkResult rr = capture_shader_expect_assume(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR*>(
+                    s);
+                VkResult rr = capture_workgroup_memory_explicit_layout(f);
                 if (rr != VK_SUCCESS) return rr;
                 break;
             }
@@ -2647,6 +2706,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->shader_maximal_reconvergence =
         shader_maximal_reconvergence_requested;
     dev->shader_expect_assume = shader_expect_assume_requested;
+    dev->workgroup_memory_explicit_layout =
+        workgroup_memory_explicit_layout_requested;
+    dev->workgroup_memory_explicit_layout_scalar_block_layout =
+        workgroup_memory_explicit_layout_scalar_requested;
+    dev->workgroup_memory_explicit_layout_8bit_access = false;
+    dev->workgroup_memory_explicit_layout_16bit_access = false;
     dev->shader_image_gather_extended =
         shader_image_gather_extended_requested;
     dev->shader_clip_distance = shader_clip_distance_requested;

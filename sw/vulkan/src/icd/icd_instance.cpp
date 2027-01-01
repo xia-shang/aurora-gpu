@@ -675,6 +675,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
         !find_device_extension("VK_KHR_shader_maximal_reconvergence");
     const bool shader_expect_assume_hidden =
         !find_device_extension("VK_KHR_shader_expect_assume");
+    const bool workgroup_explicit_layout_hidden =
+        !find_device_extension("VK_KHR_workgroup_memory_explicit_layout");
     const bool core13_unavailable = effective_api_version() < VK_API_VERSION_1_3;
     for (VkBaseOutStructure* s = reinterpret_cast<VkBaseOutStructure*>(
              pFeatures->pNext);
@@ -858,6 +860,25 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR;
                 f->shaderExpectAssume =
                     shader_expect_assume_hidden ? VK_FALSE : VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR*>(
+                    s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
+                // The base and scalar-alignment features are executed on
+                // both RefBackend and RTL SimBackend through the shared
+                // AISA LDS/STS path.  8/16-bit Workgroup Block members are
+                // not implemented and stay false.
+                f->workgroupMemoryExplicitLayout =
+                    workgroup_explicit_layout_hidden ? VK_FALSE : VK_TRUE;
+                f->workgroupMemoryExplicitLayoutScalarBlockLayout =
+                    workgroup_explicit_layout_hidden ? VK_FALSE : VK_TRUE;
+                f->workgroupMemoryExplicitLayout8BitAccess = VK_FALSE;
+                f->workgroupMemoryExplicitLayout16BitAccess = VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {

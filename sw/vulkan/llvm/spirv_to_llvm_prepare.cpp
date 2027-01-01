@@ -744,13 +744,30 @@ namespace spirv_detail {
                                             "is not enabled");
                         workgroup_zero_init_ = true;
                     }
-                    const uint32_t bytes = size_bytes(vt->elem);
+                    const bool explicit_block =
+                        workgroup_explicit_layout_active() &&
+                        pt && pt->kind == Type::Struct &&
+                        is_explicit_workgroup_block_type(vt->elem);
+                    const uint32_t bytes =
+                        explicit_block
+                            ? layout_type_size(vt->elem, false, 0)
+                            : size_bytes(vt->elem);
                     if (bytes == 0 && !is_empty_aggregate_type(vt->elem))
                         return fail(error, "workgroup variable '" + label +
                                                "' has an unsized type");
-                    smem_bytes_ = (smem_bytes_ + 15) & ~15u;
-                    workgroup_offsets_[kv.first] = smem_bytes_;
-                    smem_bytes_ += bytes;
+                    if (explicit_block) {
+                        // All explicitly laid out Workgroup Blocks share the
+                        // same underlying storage (SPV_KHR_workgroup_memory_
+                        // explicit_layout).  Aliased variables are mapped to
+                        // shared-memory offset 0 and sized to the largest
+                        // block.
+                        workgroup_offsets_[kv.first] = 0;
+                        if (bytes > smem_bytes_) smem_bytes_ = bytes;
+                    } else {
+                        smem_bytes_ = (smem_bytes_ + 15) & ~15u;
+                        workgroup_offsets_[kv.first] = smem_bytes_;
+                        smem_bytes_ += bytes;
+                    }
                     break;
                 }
                 case StorageInput:

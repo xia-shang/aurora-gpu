@@ -605,4 +605,309 @@ inline std::vector<uint8_t> image_view_min_lod_sample_module() {
     return m.bytes();
 }
 
+// SPV_KHR_workgroup_memory_explicit_layout (SPIR-V 1.4): Workgroup Block with
+// explicit Offset/ArrayStride layout.  Writes arr[0]=11 (offset 0), arr[1]=22
+// (offset 8, proving ArrayStride 8), x=33 (offset 16) and v=(44,55) (offset
+// 24), then reads them back into a StorageBuffer output array of 5 uints.
+inline std::vector<uint8_t> workgroup_explicit_layout_module() {
+    Module m(kVersion14);
+    m.ins(17, {1});     // OpCapability Shader
+    m.ins(17, {4428});  // OpCapability WorkgroupMemoryExplicitLayoutKHR
+    m.ins(10, Module::str_words("SPV_KHR_workgroup_memory_explicit_layout"));
+    m.ins(14, {0, 1});  // Logical GLSL450
+    m.entry_point(5, 28, "main", {26, 27});  // GLCompute, wg + out
+    m.ins(16, {28, 17, 1, 1, 1});            // LocalSize 1 1 1
+    // ids: 1 void, 2 fn, 3 uint, 4 v2uint, 5 wg_arr2, 6 wg struct,
+    // 7 out_arr5, 8 out struct, 9 ptr WG wg, 10 ptr WG uint,
+    // 11 ptr WG v2uint, 12 ptr SB out, 13 ptr SB uint,
+    // 14..19 uint 0..5, 20..24 uint 11,22,33,44,55,
+    // 25 v2(44,55), 26 wg var, 27 out var, 28 main, 29 label,
+    // 30..33 access chains, 34..39 loads/extract, 40..44 out chains.
+    m.ins(71, {5, 6, 8});       // %5 ArrayStride 8
+    m.ins(71, {6, 2});          // %6 Block
+    m.ins(72, {6, 0, 35, 0});   // member 0 Offset 0
+    m.ins(72, {6, 1, 35, 16});  // member 1 Offset 16
+    m.ins(72, {6, 2, 35, 24});  // member 2 Offset 24
+    m.ins(71, {7, 6, 4});       // %7 ArrayStride 4
+    m.ins(71, {8, 2});          // %8 Block
+    m.ins(72, {8, 0, 35, 0});   // member 0 Offset 0
+    m.ins(71, {27, 34, 0});     // DescriptorSet 0
+    m.ins(71, {27, 33, 0});     // Binding 0
+    m.ins(19, {1});
+    m.ins(33, {2, 1});
+    m.ins(21, {3, 32, 0});
+    m.ins(23, {4, 3, 2});
+    m.ins(43, {3, 14, 0});
+    m.ins(43, {3, 15, 1});
+    m.ins(43, {3, 16, 2});
+    m.ins(43, {3, 17, 3});
+    m.ins(43, {3, 18, 4});
+    m.ins(43, {3, 19, 5});
+    m.ins(43, {3, 20, 11});
+    m.ins(43, {3, 21, 22});
+    m.ins(43, {3, 22, 33});
+    m.ins(43, {3, 23, 44});
+    m.ins(43, {3, 24, 55});
+    m.ins(44, {4, 25, 23, 24});
+    m.ins(28, {5, 3, 16});      // %5 = uint[2]
+    m.ins(30, {6, 5, 3, 4});    // %6 = { arr[2], uint, v2uint }
+    m.ins(28, {7, 3, 19});      // %7 = uint[5]
+    m.ins(30, {8, 7});          // %8 = { vals[5] }
+    m.ins(32, {9, 4, 6});       // ptr Workgroup wg
+    m.ins(32, {10, 4, 3});      // ptr Workgroup uint
+    m.ins(32, {11, 4, 4});      // ptr Workgroup v2uint
+    m.ins(32, {12, 12, 8});     // ptr StorageBuffer out
+    m.ins(32, {13, 12, 3});     // ptr StorageBuffer uint
+    m.ins(59, {9, 26, 4});      // %26 = OpVariable Workgroup wg
+    m.ins(59, {12, 27, 12});    // %27 = OpVariable StorageBuffer out
+    m.ins(54, {1, 28, 0, 2});
+    m.ins(248, {29});
+    m.ins(65, {10, 30, 26, 14, 14});  // &wg.arr[0]
+    m.ins(65, {10, 31, 26, 14, 15});  // &wg.arr[1]
+    m.ins(65, {10, 32, 26, 15});      // &wg.x
+    m.ins(65, {11, 33, 26, 16});      // &wg.v
+    m.ins(62, {30, 20});
+    m.ins(62, {31, 21});
+    m.ins(62, {32, 22});
+    m.ins(62, {33, 25});
+    // Read each field and store it immediately to keep live values (and the
+    // robust-buffer descriptor guard state) within the AISA register budget.
+    m.ins(65, {13, 40, 27, 14, 14});
+    m.ins(61, {3, 34, 30});
+    m.ins(62, {40, 34});
+    m.ins(65, {13, 41, 27, 14, 15});
+    m.ins(61, {3, 35, 31});
+    m.ins(62, {41, 35});
+    m.ins(65, {13, 42, 27, 14, 16});
+    m.ins(61, {3, 36, 32});
+    m.ins(62, {42, 36});
+    m.ins(61, {4, 37, 33});
+    m.ins(81, {3, 38, 37, 0});
+    m.ins(65, {13, 43, 27, 14, 17});
+    m.ins(62, {43, 38});
+    m.ins(81, {3, 39, 37, 1});
+    m.ins(65, {13, 44, 27, 14, 18});
+    m.ins(62, {44, 39});
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(45);
+    return m.bytes();
+}
+
+// SPV_KHR_workgroup_memory_explicit_layout scalar-alignment case: Workgroup
+// Block members at Offsets 0 (uint), 4 (vec2), 12 (vec3).  The vec3 at 12
+// improperly straddles a 16-byte boundary under relaxed/base alignment and is
+// valid only with workgroupMemoryExplicitLayoutScalarBlockLayout.
+inline std::vector<uint8_t> workgroup_explicit_layout_scalar_module() {
+    Module m(kVersion14);
+    m.ins(17, {1});
+    m.ins(17, {4428});
+    m.ins(10, Module::str_words("SPV_KHR_workgroup_memory_explicit_layout"));
+    m.ins(14, {0, 1});
+    m.entry_point(5, 32, "main", {30, 31});
+    m.ins(16, {32, 17, 1, 1, 1});
+    // ids: 1 void,2 fn,3 uint,4 v2uint,5 v3uint,6 wg struct,7 out_arr6,
+    // 8 out struct,9 ptr WG wg,10 ptr WG uint,11 ptr WG v2uint,
+    // 12 ptr WG v3uint,13 ptr SB out,14 ptr SB uint,
+    // 15..21 uint 0..6 (15=0,16=1,17=2,18=3,19=4,20=5,21=6),
+    // 22 uint 100, 23..27 uint 44,55,66,77,88,
+    // 28 v2(44,55), 29 v3(66,77,88), 30 wg var, 31 out var, 32 main,
+    // 33 label.
+    m.ins(71, {6, 2});          // %6 Block
+    m.ins(72, {6, 0, 35, 0});   // Offset 0
+    m.ins(72, {6, 1, 35, 4});   // Offset 4
+    m.ins(72, {6, 2, 35, 12});  // Offset 12
+    m.ins(71, {7, 6, 4});       // out ArrayStride 4
+    m.ins(71, {8, 2});          // out Block
+    m.ins(72, {8, 0, 35, 0});
+    m.ins(71, {31, 34, 0});
+    m.ins(71, {31, 33, 0});
+    m.ins(19, {1});
+    m.ins(33, {2, 1});
+    m.ins(21, {3, 32, 0});
+    m.ins(23, {4, 3, 2});
+    m.ins(23, {5, 3, 3});
+    m.ins(43, {3, 15, 0});
+    m.ins(43, {3, 16, 1});
+    m.ins(43, {3, 17, 2});
+    m.ins(43, {3, 18, 3});
+    m.ins(43, {3, 19, 4});
+    m.ins(43, {3, 20, 5});
+    m.ins(43, {3, 21, 6});
+    m.ins(43, {3, 22, 100});
+    m.ins(43, {3, 23, 44});
+    m.ins(43, {3, 24, 55});
+    m.ins(43, {3, 25, 66});
+    m.ins(43, {3, 26, 77});
+    m.ins(43, {3, 27, 88});
+    m.ins(44, {4, 28, 23, 24});
+    m.ins(44, {5, 29, 25, 26, 27});
+    m.ins(30, {6, 3, 4, 5});    // { uint, v2uint, v3uint }
+    m.ins(28, {7, 3, 21});      // uint[6]
+    m.ins(30, {8, 7});
+    m.ins(32, {9, 4, 6});
+    m.ins(32, {10, 4, 3});
+    m.ins(32, {11, 4, 4});
+    m.ins(32, {12, 4, 5});
+    m.ins(32, {13, 12, 8});
+    m.ins(32, {14, 12, 3});
+    m.ins(59, {9, 30, 4});
+    m.ins(59, {13, 31, 12});
+    m.ins(54, {1, 32, 0, 2});
+    m.ins(248, {33});
+    // Write through explicit scalar-aligned offsets.
+    m.ins(65, {10, 34, 30, 15});  // &wg.a (offset 0)
+    m.ins(65, {11, 35, 30, 16});  // &wg.b (offset 4)
+    m.ins(65, {12, 36, 30, 17});  // &wg.c (offset 12)
+    m.ins(62, {34, 22});          // a = 100
+    m.ins(62, {35, 28});          // b = (44,55)
+    m.ins(62, {36, 29});          // c = (66,77,88)
+    // Stream each loaded component into the output to stay within the AISA
+    // register budget under robustBufferAccess guards.
+    m.ins(65, {14, 45, 31, 15, 15});
+    m.ins(61, {3, 37, 34});
+    m.ins(62, {45, 37});
+    m.ins(61, {4, 38, 35});
+    m.ins(81, {3, 40, 38, 0});
+    m.ins(65, {14, 46, 31, 15, 16});
+    m.ins(62, {46, 40});
+    m.ins(81, {3, 41, 38, 1});
+    m.ins(65, {14, 47, 31, 15, 17});
+    m.ins(62, {47, 41});
+    m.ins(61, {5, 39, 36});
+    m.ins(81, {3, 42, 39, 0});
+    m.ins(65, {14, 48, 31, 15, 18});
+    m.ins(62, {48, 42});
+    m.ins(81, {3, 43, 39, 1});
+    m.ins(65, {14, 49, 31, 15, 19});
+    m.ins(62, {49, 43});
+    m.ins(81, {3, 44, 39, 2});
+    m.ins(65, {14, 50, 31, 15, 20});
+    m.ins(62, {50, 44});
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(51);
+    return m.bytes();
+}
+
+// SPV_KHR_workgroup_memory_explicit_layout aliasing case: two Aliased
+// Workgroup Block variables (A array[4] stride 4; B {x@0, y@8}) share the
+// same underlying workgroup storage.  Stores through A are observed via B.
+inline std::vector<uint8_t> workgroup_explicit_layout_alias_module() {
+    Module m(kVersion14);
+    m.ins(17, {1});
+    m.ins(17, {4428});
+    m.ins(10, Module::str_words("SPV_KHR_workgroup_memory_explicit_layout"));
+    m.ins(14, {0, 1});
+    m.entry_point(5, 26, "main", {23, 24, 25});
+    m.ins(16, {26, 17, 1, 1, 1});
+    // ids: 1 void,2 fn,3 uint,4 arr4,5 structA,6 structB,7 out_arr2,
+    // 8 out struct,9 ptr WG A,10 ptr WG B,11 ptr WG uint,
+    // 12 ptr SB out,13 ptr SB uint,
+    // 14..17 uint 0..3, 18 uint 4 (lengths), 19..22 uint 10,20,30,40,
+    // 23 var A, 24 var B, 25 var out, 26 main, 27 label.
+    m.ins(71, {4, 6, 4});       // A.a ArrayStride 4
+    m.ins(71, {5, 2});          // structA Block
+    m.ins(72, {5, 0, 35, 0});   // member Offset 0
+    m.ins(71, {6, 2});          // structB Block
+    m.ins(72, {6, 0, 35, 0});   // x Offset 0
+    m.ins(72, {6, 1, 35, 8});   // y Offset 8
+    m.ins(71, {7, 6, 4});       // out_arr2 ArrayStride 4
+    m.ins(71, {8, 2});          // out Block
+    m.ins(72, {8, 0, 35, 0});
+    m.ins(71, {23, 20});        // var A Aliased
+    m.ins(71, {24, 20});        // var B Aliased
+    m.ins(71, {25, 34, 0});
+    m.ins(71, {25, 33, 0});
+    m.ins(19, {1});
+    m.ins(33, {2, 1});
+    m.ins(21, {3, 32, 0});
+    m.ins(43, {3, 14, 0});
+    m.ins(43, {3, 15, 1});
+    m.ins(43, {3, 16, 2});
+    m.ins(43, {3, 17, 3});
+    m.ins(43, {3, 18, 4});
+    m.ins(43, {3, 19, 10});
+    m.ins(43, {3, 20, 20});
+    m.ins(43, {3, 21, 30});
+    m.ins(43, {3, 22, 40});
+    m.ins(28, {4, 3, 18});      // uint[4]
+    m.ins(30, {5, 4});          // A { uint[4] }
+    m.ins(30, {6, 3, 3});       // B { uint, uint }
+    m.ins(28, {7, 3, 16});      // uint[2]
+    m.ins(30, {8, 7});
+    m.ins(32, {9, 4, 5});
+    m.ins(32, {10, 4, 6});
+    m.ins(32, {11, 4, 3});
+    m.ins(32, {12, 12, 8});
+    m.ins(32, {13, 12, 3});
+    m.ins(59, {9, 23, 4});
+    m.ins(59, {10, 24, 4});
+    m.ins(59, {12, 25, 12});
+    m.ins(54, {1, 26, 0, 2});
+    m.ins(248, {27});
+    // Write 10,20,30,40 into A.a[0..3].
+    m.ins(65, {11, 28, 23, 14, 14});
+    m.ins(65, {11, 29, 23, 14, 15});
+    m.ins(65, {11, 30, 23, 14, 16});
+    m.ins(65, {11, 31, 23, 14, 17});
+    m.ins(62, {28, 19});
+    m.ins(62, {29, 20});
+    m.ins(62, {30, 21});
+    m.ins(62, {31, 22});
+    // Read B.x (offset 0) and B.y (offset 8).
+    m.ins(65, {11, 32, 24, 14});
+    m.ins(65, {11, 33, 24, 15});
+    m.ins(61, {3, 34, 32});
+    m.ins(61, {3, 35, 33});
+    m.ins(65, {13, 36, 25, 14, 14});
+    m.ins(65, {13, 37, 25, 14, 15});
+    m.ins(62, {36, 34});
+    m.ins(62, {37, 35});
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(38);
+    return m.bytes();
+}
+
+
+// Minimal SPIR-V 1.4 compute shader for extension-only / capability-declaration
+// gating tests.  No Workgroup variable is declared; optional base/8-bit/16-bit
+// WorkgroupMemoryExplicitLayout capabilities and the extension are emitted.
+inline std::vector<uint8_t> workgroup_explicit_layout_declaration_module(
+    bool with_base, bool with_8bit, bool with_16bit, bool with_extension) {
+    Module m(kVersion14);
+    m.ins(17, {1});  // Shader
+    if (with_base) m.ins(17, {4428});
+    if (with_8bit) m.ins(17, {4429});
+    if (with_16bit) m.ins(17, {4430});
+    if (with_extension)
+        m.ins(10, Module::str_words(
+                      "SPV_KHR_workgroup_memory_explicit_layout"));
+    m.ins(14, {0, 1});
+    m.entry_point(5, 9, "main", {8});
+    m.ins(16, {9, 17, 1, 1, 1});
+    m.ins(71, {5, 2});        // Block
+    m.ins(72, {5, 0, 35, 0});  // Offset 0
+    m.ins(71, {8, 34, 0});
+    m.ins(71, {8, 33, 0});
+    m.ins(19, {1});
+    m.ins(33, {2, 1});
+    m.ins(21, {3, 32, 0});
+    m.ins(43, {3, 6, 5});
+    m.ins(43, {3, 12, 0});
+    m.ins(30, {5, 3});
+    m.ins(32, {7, 12, 5});  // ptr StorageBuffer struct
+    m.ins(32, {4, 12, 3});  // ptr StorageBuffer uint
+    m.ins(59, {7, 8, 12});
+    m.ins(54, {1, 9, 0, 2});
+    m.ins(248, {10});
+    m.ins(65, {4, 11, 8, 12});
+    m.ins(62, {11, 6});
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(13);
+    return m.bytes();
+}
+
 }  // namespace aurora_spirv13_test

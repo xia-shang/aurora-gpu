@@ -1858,12 +1858,191 @@ void test_nonsemantic_info() {
 
 }  // namespace
 
+
+std::vector<uint32_t> workgroup_explicit_probe(uint32_t mode) {
+    // Minimal SPIR-V 1.4 compute module with a Workgroup Block probe.
+    // mode: 0 missing Offset, 1 overlapping offsets, 2 array missing
+    // ArrayStride, 3 runtime array member, 4 all-or-none mix, 5 multiple
+    // Blocks without Aliased, 6 missing Block decoration, 7 8-bit member,
+    // 8 16-bit member.
+    Module m(kVersion14);
+    m.ins(17, {1});
+    if (mode == 7) m.ins(17, {39});  // Int8
+    if (mode == 8) m.ins(17, {22});  // Int16
+    m.ins(17, {4428});
+    m.ins(10, Module::str_words("SPV_KHR_workgroup_memory_explicit_layout"));
+    m.ins(14, {0, 1});
+    if (mode == 4 || mode == 5) {
+        m.entry_point(5, 20, "main", {18, 19});
+    } else {
+        m.entry_point(5, 20, "main", {18});
+    }
+    m.ins(16, {20, 17, 1, 1, 1});
+    const uint32_t member_type = (mode == 7 || mode == 8) ? 4u
+                                 : ((mode == 2 || mode == 3) ? 14u : 3u);
+    if (mode == 0) {
+        m.ins(71, {15, 2});  // Block, deliberately no member Offset.
+    } else {
+        m.ins(72, {15, 0, 35, 0});
+        if (mode != 6) m.ins(71, {15, 2});
+        if (mode == 1) m.ins(72, {15, 1, 35, 0});
+    }
+    if (mode == 2) {
+        // array type 14 lacks an ArrayStride decoration on purpose.
+    } else if (mode == 3) {
+        m.ins(71, {14, 6, 4});  // RuntimeArray ArrayStride 4
+    }
+    m.ins(19, {1});
+    m.ins(33, {2, 1});
+    m.ins(21, {3, 32, 0});
+    m.ins(43, {3, 10, 0});
+    m.ins(43, {3, 11, 1});
+    m.ins(43, {3, 12, 2});
+    if (mode == 7) m.ins(21, {4, 8, 1});
+    if (mode == 8) m.ins(21, {4, 16, 1});
+    if (mode == 2) m.ins(28, {14, 3, 12});       // uint[2]
+    if (mode == 3) m.ins(29, {14, 3});           // runtime uint[]
+    if (mode == 1) {
+        m.ins(30, {15, member_type, member_type});
+    } else {
+        m.ins(30, {15, member_type});
+    }
+    m.ins(32, {16, 4, 15});
+    m.ins(32, {17, 4, 3});
+    m.ins(59, {16, 18, 4});
+    if (mode == 4) m.ins(59, {17, 19, 4});
+    if (mode == 5) m.ins(59, {16, 19, 4});
+    m.ins(54, {1, 20, 0, 2});
+    m.ins(248, {21});
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(22);
+    return m.w;
+}
+
+void test_workgroup_memory_explicit_layout() {
+    // Extension/capability dependency and SPIR-V 1.4 minimum.
+    {
+        MinimalSpec s;
+        s.version = kVersion14;
+        s.caps = {1};
+        s.exts = {"SPV_KHR_workgroup_memory_explicit_layout"};
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(r.ok, ("SPV_KHR_workgroup_memory_explicit_layout extension-only "
+                     "accepted: " +
+                     r.error)
+                        .c_str());
+        CHECK(r.uses_workgroup_memory_explicit_layout_extension &&
+                  !r.uses_workgroup_memory_explicit_layout &&
+                  !r.uses_workgroup_memory_explicit_layout_8bit_access &&
+                  !r.uses_workgroup_memory_explicit_layout_16bit_access,
+              "extension-only metadata recorded without capabilities");
+    }
+    {
+        MinimalSpec s;
+        s.version = kVersion14;
+        s.caps = {1, 4428, 4429, 4430};
+        s.exts = {"SPV_KHR_workgroup_memory_explicit_layout"};
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(r.ok, ("workgroup explicit capabilities accepted: " + r.error)
+                        .c_str());
+        CHECK(r.uses_workgroup_memory_explicit_layout &&
+                  r.uses_workgroup_memory_explicit_layout_8bit_access &&
+                  r.uses_workgroup_memory_explicit_layout_16bit_access &&
+                  r.uses_workgroup_memory_explicit_layout_extension,
+              "8/16-bit and base capability metadata recorded");
+    }
+    {
+        MinimalSpec s;
+        s.version = kVersion14;
+        s.caps = {1, 4428};
+        // Missing OpExtension.
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(!r.ok &&
+                  r.error.find("SPV_KHR_workgroup_memory_explicit_layout") !=
+                      std::string::npos,
+              "WorkgroupMemoryExplicitLayoutKHR requires extension");
+    }
+    {
+        MinimalSpec s;
+        s.version = kVersion13;
+        s.caps = {1, 4428};
+        s.exts = {"SPV_KHR_workgroup_memory_explicit_layout"};
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(!r.ok && r.error.find("SPIR-V 1.4") != std::string::npos,
+              "SPV_KHR_workgroup_memory_explicit_layout requires SPIR-V 1.4");
+    }
+    // Positive layout modules and scalar feature gating.
+    {
+        const std::vector<uint8_t> base =
+            aurora_spirv13_test::workgroup_explicit_layout_module();
+        aurora::CompileResult r = compile_bytes(base);
+        CHECK(r.ok, ("workgroup explicit base module: " + r.error).c_str());
+        CHECK(r.ok && r.uses_workgroup_memory_explicit_layout &&
+                  r.uses_workgroup_memory_explicit_layout_extension &&
+                  !r.uses_workgroup_memory_explicit_layout_scalar_block_layout,
+              "base workgroup explicit metadata");
+        const std::vector<uint8_t> alias =
+            aurora_spirv13_test::workgroup_explicit_layout_alias_module();
+        aurora::CompileResult a = compile_bytes(alias);
+        CHECK(a.ok, ("workgroup explicit alias module: " + a.error).c_str());
+        CHECK(a.ok && a.smem_bytes == 16,
+              "aliased Workgroup Blocks share one allocation");
+        const std::vector<uint8_t> scalar =
+            aurora_spirv13_test::workgroup_explicit_layout_scalar_module();
+        aurora::CompileResult so = compile_bytes(scalar);
+        CHECK(!so.ok &&
+                  so.error.find(
+                      "workgroupMemoryExplicitLayoutScalarBlockLayout") !=
+                      std::string::npos,
+              "scalar workgroup layout requires scalar block feature");
+        aurora::CompileOptions opts;
+        opts.workgroup_memory_explicit_layout_scalar_block_layout = true;
+        aurora::CompileResult sn = compile_bytes(scalar, opts);
+        CHECK(sn.ok, ("scalar workgroup layout enabled: " + sn.error)
+                         .c_str());
+        CHECK(sn.ok &&
+                  sn.uses_workgroup_memory_explicit_layout_scalar_block_layout,
+              "scalar workgroup metadata recorded");
+    }
+    // Layout and interface negatives.
+    {
+        struct Neg {
+            uint32_t mode;
+            const char* needle;
+            const char* name;
+        };
+        const Neg negs[] = {
+            {0, "Offset", "missing member Offset rejected"},
+            {1, "overlaps", "overlapping members rejected"},
+            {2, "ArrayStride", "missing ArrayStride rejected"},
+            {3, "runtime array", "runtime array member rejected"},
+            {4, "all or none", "all-or-none Workgroup Block rule enforced"},
+            {5, "Aliased", "multiple Blocks require Aliased decoration"},
+            {6, "Block decoration",
+             "struct explicit layout requires Block decoration"},
+            {7, "workgroupMemoryExplicitLayout8BitAccess",
+             "8-bit Workgroup Block member rejected"},
+            {8, "workgroupMemoryExplicitLayout16BitAccess",
+             "16-bit Workgroup Block member rejected"},
+        };
+        for (const Neg& n : negs) {
+            aurora::CompileResult r = compile_words(
+                workgroup_explicit_probe(n.mode));
+            CHECK(!r.ok, n.name);
+            CHECK(error_has(r, n.needle),
+                  (std::string(n.name) + ": " + r.error).c_str());
+        }
+    }
+}
+
 int main() {
     test_header();
     test_environment();
     test_type_capabilities();
     test_entry_and_execution_modes();
     test_expect_assume();
+    test_workgroup_memory_explicit_layout();
     test_entry_interface();
     test_subgroup_and_copy_logical();
     test_decorations_and_module_scope();

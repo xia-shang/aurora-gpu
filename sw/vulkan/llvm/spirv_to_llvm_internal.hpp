@@ -587,6 +587,7 @@ struct Decoration {
     bool has_binding = false, has_set = false, has_builtin = false;
     bool has_location = false, has_stride = false, block = false;
     bool buffer_block = false;
+    bool aliased = false;
     bool has_flat = false, has_noperspective = false, has_centroid = false,
          has_sample = false;
     bool has_input_attachment_index = false;
@@ -2225,6 +2226,11 @@ private:
     bool uses_maximal_reconvergence_ = false;
     bool uses_shader_expect_assume_ = false;
     bool uses_shader_expect_assume_extension_ = false;
+    bool uses_workgroup_memory_explicit_layout_ = false;
+    bool uses_workgroup_memory_explicit_layout_extension_ = false;
+    bool uses_workgroup_memory_explicit_layout_8bit_access_ = false;
+    bool uses_workgroup_memory_explicit_layout_16bit_access_ = false;
+    bool uses_workgroup_memory_explicit_layout_scalar_block_layout_ = false;
     bool uses_image_gather_extended_ = false;
     bool uses_clip_distance_ = false;
     bool uses_cull_distance_ = false;

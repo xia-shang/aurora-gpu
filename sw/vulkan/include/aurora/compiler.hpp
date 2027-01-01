@@ -322,6 +322,13 @@ struct CompileOptions {
     // with an OpConstantNull initializer is zeroed at the start of every
     // workgroup execution (before user code).
     bool shader_zero_initialize_workgroup_memory = false;
+    // VK_KHR_workgroup_memory_explicit_layout: Workgroup Block variables may
+    // use explicit Offset/ArrayStride/MatrixStride layout.  The base feature
+    // is recorded in shader metadata and gated at pipeline creation; this
+    // option additionally enables the scalar-alignment rule from
+    // workgroupMemoryExplicitLayoutScalarBlockLayout.
+    bool workgroup_memory_explicit_layout = false;
+    bool workgroup_memory_explicit_layout_scalar_block_layout = false;
     // Entry point name selected by VkPipelineShaderStageCreateInfo::pName.
     // Empty selects the module's sole OpEntryPoint (standalone compiler use);
     // when non-empty it must match the module entry point name or compilation
@@ -659,6 +666,17 @@ struct CompileResult {
     // The module declares OpExtension "SPV_KHR_expect_assume"; pipeline
     // creation requires VK_KHR_shader_expect_assume to be enabled.
     bool uses_shader_expect_assume_extension = false;
+    // VK_KHR_workgroup_memory_explicit_layout shader metadata.  The base
+    // capability covers the extension's explicit Workgroup Block layout;
+    // scalar layout is tracked separately when a block's offsets/strides
+    // actually require workgroupMemoryExplicitLayoutScalarBlockLayout.
+    // 8-bit/16-bit access capability declarations are recorded so pipeline
+    // creation refuses them while the corresponding feature bits are false.
+    bool uses_workgroup_memory_explicit_layout = false;
+    bool uses_workgroup_memory_explicit_layout_extension = false;
+    bool uses_workgroup_memory_explicit_layout_8bit_access = false;
+    bool uses_workgroup_memory_explicit_layout_16bit_access = false;
+    bool uses_workgroup_memory_explicit_layout_scalar_block_layout = false;
     // Core shaderImageGatherExtended feature gating: the module declares the
     // SPIR-V ImageGatherExtended capability and/or uses Offset/ConstOffsets.
     bool uses_image_gather_extended = false;

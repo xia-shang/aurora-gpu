@@ -276,6 +276,7 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_shader_subgroup_uniform_control_flow",
     "VK_KHR_shader_maximal_reconvergence",
     "VK_KHR_shader_expect_assume",
+    "VK_KHR_workgroup_memory_explicit_layout",
     "VK_KHR_descriptor_update_template",
     "VK_EXT_descriptor_indexing",
     "VK_EXT_depth_bias_control",
@@ -494,6 +495,8 @@ int main(int argc, char** argv) {
         uint32_t subpass_feedback_count = 0;
         bool shader_expect_assume_v1 = false;
         uint32_t shader_expect_assume_count = 0;
+        bool workgroup_explicit_layout_v1 = false;
+        uint32_t workgroup_explicit_layout_count = 0;
         bool sliced_v1 = false;
         bool minlod_v1 = false;
         uint32_t minlod_count = 0;
@@ -571,6 +574,12 @@ int main(int argc, char** argv) {
                 shader_expect_assume_v1 = e.specVersion == 1;
                 ++shader_expect_assume_count;
             }
+            if (std::strcmp(e.extensionName,
+                            "VK_KHR_workgroup_memory_explicit_layout") ==
+                0) {
+                workgroup_explicit_layout_v1 = e.specVersion == 1;
+                ++workgroup_explicit_layout_count;
+            }
         }
         EXPECT(dbc_v1,
                "VK_EXT_depth_bias_control advertised at spec version 1");
@@ -610,6 +619,10 @@ int main(int argc, char** argv) {
                "VK_EXT_load_store_op_none advertised once at spec version 1");
         EXPECT(shader_expect_assume_v1 && shader_expect_assume_count == 1,
                "VK_KHR_shader_expect_assume advertised once at spec version 1");
+        EXPECT(workgroup_explicit_layout_v1 &&
+                   workgroup_explicit_layout_count == 1,
+               "VK_KHR_workgroup_memory_explicit_layout advertised once at "
+               "spec version 1");
         EXPECT(n == exts.size(),
                "device extension count matches enumerated entries");
         EXPECT(!has_extension(exts, "VK_EXT_transform_feedback"),
@@ -683,6 +696,9 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceImageViewMinLodFeaturesEXT minlod_feat{};
         minlod_feat.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
+        VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg_explicit{};
+        wg_explicit.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
         f16i8.pNext = &s16;
         s16.pNext = &s8;
         s8.pNext = &dot;
@@ -701,7 +717,8 @@ int main(int argc, char** argv) {
         maxreconv_q.pNext = &mdt;
         mdt.pNext = &ir;
         ir.pNext = &expect_assume;
-        expect_assume.pNext = &smi;
+        expect_assume.pNext = &wg_explicit;
+        wg_explicit.pNext = &smi;
         smi.pNext = &smf_feat;
         smf_feat.pNext = &minlod_feat;
         VkPhysicalDeviceFeatures2 f2{};
@@ -796,6 +813,16 @@ int main(int argc, char** argv) {
                "VK_KHR_shader_expect_assume feature advertised true");
         EXPECT(minlod_feat.minLod == VK_TRUE,
                "VK_EXT_image_view_min_lod feature advertised true");
+        EXPECT(wg_explicit.workgroupMemoryExplicitLayout == VK_TRUE &&
+                   wg_explicit
+                           .workgroupMemoryExplicitLayoutScalarBlockLayout ==
+                       VK_TRUE &&
+                   wg_explicit.workgroupMemoryExplicitLayout8BitAccess ==
+                       VK_FALSE &&
+                   wg_explicit.workgroupMemoryExplicitLayout16BitAccess ==
+                       VK_FALSE,
+               "workgroup explicit layout base/scalar advertised true and "
+               "8/16-bit false");
     }
     {
         VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{};
@@ -1413,6 +1440,11 @@ int main(int argc, char** argv) {
     minlod_create.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
     minlod_create.minLod = VK_TRUE;
+    VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg_create{};
+    wg_create.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
+    wg_create.workgroupMemoryExplicitLayout = VK_TRUE;
+    wg_create.workgroupMemoryExplicitLayoutScalarBlockLayout = VK_TRUE;
     base.features.vertexPipelineStoresAndAtomics = VK_TRUE;
     base.pNext = &f16i8;
     f16i8.pNext = &s16;
@@ -1440,7 +1472,8 @@ int main(int argc, char** argv) {
     plr.pNext = &dcc;
     sliced_dev.pNext = &ir_create;
     ir_create.pNext = &expect_assume_create;
-    expect_assume_create.pNext = &smi_create;
+    expect_assume_create.pNext = &wg_create;
+    wg_create.pNext = &smi_create;
     smi_create.pNext = &minlod_create;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -2638,6 +2671,242 @@ int main(int argc, char** argv) {
                    VK_ERROR_FEATURE_NOT_PRESENT,
                "shaderSubgroupRotate feature requires the extension");
         if (bad_dev) vkDestroyDevice(bad_dev, nullptr);
+    }
+
+    // VK_KHR_workgroup_memory_explicit_layout feature/extension gating:
+    // base+scalar features truthful, 8/16-bit bits false and refused,
+    // direct/nested boolean validation, extension-only devices and pipeline
+    // feature gating for explicit Workgroup Blocks and scalar alignment.
+    {
+        const std::vector<uint8_t> base_blob =
+            aurora_spirv13_test::workgroup_explicit_layout_module();
+        std::vector<uint32_t> base_spv(base_blob.size() / sizeof(uint32_t));
+        std::memcpy(base_spv.data(), base_blob.data(), base_blob.size());
+        VkPipeline p_ok = VK_NULL_HANDLE;
+        VkResult rr = create_typed_compute_pipeline(
+            dev, base_spv, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, &p_ok);
+        EXPECT(rr == VK_SUCCESS && p_ok != VK_NULL_HANDLE,
+               "explicit Workgroup Block pipeline accepted when features "
+               "enabled");
+        if (p_ok) vkDestroyPipeline(dev, p_ok, nullptr);
+
+        const std::vector<uint8_t> scalar_blob =
+            aurora_spirv13_test::workgroup_explicit_layout_scalar_module();
+        std::vector<uint32_t> scalar_spv(scalar_blob.size() / sizeof(uint32_t));
+        std::memcpy(scalar_spv.data(), scalar_blob.data(), scalar_blob.size());
+        VkPipeline p_scalar = VK_NULL_HANDLE;
+        rr = create_typed_compute_pipeline(
+            dev, scalar_spv, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, &p_scalar);
+        EXPECT(rr == VK_SUCCESS && p_scalar != VK_NULL_HANDLE,
+               "scalar Workgroup Block pipeline accepted when feature enabled");
+        if (p_scalar) vkDestroyPipeline(dev, p_scalar, nullptr);
+
+        const std::vector<uint8_t> dec8_blob =
+            aurora_spirv13_test::workgroup_explicit_layout_declaration_module(
+                true, true, false, true);
+        std::vector<uint32_t> dec8_spv(dec8_blob.size() / sizeof(uint32_t));
+        std::memcpy(dec8_spv.data(), dec8_blob.data(), dec8_blob.size());
+        VkPipeline p_8 = VK_NULL_HANDLE;
+        rr = create_typed_compute_pipeline(
+            dev, dec8_spv, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, &p_8);
+        EXPECT(rr == VK_ERROR_FEATURE_NOT_PRESENT && p_8 == VK_NULL_HANDLE,
+               "8-bit Workgroup capability pipeline rejected (feature false)");
+
+        const char* wg_ext[] = {"VK_KHR_workgroup_memory_explicit_layout"};
+        VkDevice no_feature = VK_NULL_HANDLE;
+        VkDeviceCreateInfo d_no = dci;
+        d_no.pNext = nullptr;
+        d_no.enabledExtensionCount = 1;
+        d_no.ppEnabledExtensionNames = wg_ext;
+        EXPECT(vkCreateDevice(phys, &d_no, nullptr, &no_feature) ==
+                   VK_SUCCESS,
+               "workgroup explicit layout extension-only device created");
+        if (no_feature) {
+            VkPipeline p_bad = VK_NULL_HANDLE;
+            const VkResult badr = create_typed_compute_pipeline(
+                no_feature, base_spv, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                &p_bad);
+            EXPECT(badr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p_bad == VK_NULL_HANDLE,
+                   "explicit Workgroup Block pipeline rejected without "
+                   "workgroupMemoryExplicitLayout");
+            const std::vector<uint8_t> ext_only_blob =
+                aurora_spirv13_test::
+                    workgroup_explicit_layout_declaration_module(
+                        false, false, false, true);
+            std::vector<uint32_t> ext_only_spv(
+                ext_only_blob.size() / sizeof(uint32_t));
+            std::memcpy(ext_only_spv.data(), ext_only_blob.data(),
+                        ext_only_blob.size());
+            VkPipeline p_ext_only = VK_NULL_HANDLE;
+            const VkResult er = create_typed_compute_pipeline(
+                no_feature, ext_only_spv,
+                {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, &p_ext_only);
+            EXPECT(er == VK_SUCCESS && p_ext_only != VK_NULL_HANDLE,
+                   "extension-only workgroup module pipeline does not require "
+                   "workgroupMemoryExplicitLayout");
+            if (p_ext_only)
+                vkDestroyPipeline(no_feature, p_ext_only, nullptr);
+            vkDestroyDevice(no_feature, nullptr);
+        }
+
+        // Scalar layout feature gating: extension+base without scalar accepts
+        // base Blocks but refuses scalar-aligned Blocks with
+        // VK_ERROR_FEATURE_NOT_PRESENT.
+        {
+            VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR bf{};
+            bf.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
+            bf.workgroupMemoryExplicitLayout = VK_TRUE;
+            VkDevice base_dev = VK_NULL_HANDLE;
+            VkDeviceCreateInfo d_base = dci;
+            d_base.pNext = &bf;
+            d_base.enabledExtensionCount = 1;
+            d_base.ppEnabledExtensionNames = wg_ext;
+            EXPECT(vkCreateDevice(phys, &d_base, nullptr, &base_dev) ==
+                       VK_SUCCESS &&
+                       base_dev != VK_NULL_HANDLE,
+                   "workgroup explicit layout base-only device created");
+            if (base_dev) {
+                VkPipeline p_b = VK_NULL_HANDLE;
+                EXPECT(create_typed_compute_pipeline(
+                           base_dev, base_spv,
+                           {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, &p_b) ==
+                           VK_SUCCESS &&
+                           p_b != VK_NULL_HANDLE,
+                       "base-compatible Block accepted without scalar feature");
+                if (p_b) vkDestroyPipeline(base_dev, p_b, nullptr);
+                VkPipeline p_s = VK_NULL_HANDLE;
+                EXPECT(create_typed_compute_pipeline(
+                           base_dev, scalar_spv,
+                           {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, &p_s) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                           p_s == VK_NULL_HANDLE,
+                       "scalar Workgroup Block rejected without scalar "
+                       "feature at pipeline creation");
+                vkDestroyDevice(base_dev, nullptr);
+            }
+        }
+
+        VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
+        f.workgroupMemoryExplicitLayout = VK_TRUE;
+        f.workgroupMemoryExplicitLayoutScalarBlockLayout = VK_TRUE;
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested workgroup explicit layout features "
+                            "require the extension"
+                          : "direct workgroup explicit layout features "
+                            "require the extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = wg_ext;
+            bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) == VK_SUCCESS &&
+                       bad != VK_NULL_HANDLE,
+                   nested ? "nested workgroup explicit layout device created"
+                          : "direct workgroup explicit layout device created");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        f.workgroupMemoryExplicitLayoutScalarBlockLayout =
+            static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = wg_ext;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean workgroup explicit layout "
+                            "feature refused"
+                          : "direct non-boolean workgroup explicit layout "
+                            "feature refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        f.workgroupMemoryExplicitLayoutScalarBlockLayout = VK_FALSE;
+        f.workgroupMemoryExplicitLayout8BitAccess = VK_TRUE;
+        {
+            VkDevice bad = VK_NULL_HANDLE;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = wg_ext;
+            probe.pNext = &f;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   "workgroup explicit layout 8BitAccess request refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        f.workgroupMemoryExplicitLayout8BitAccess = VK_FALSE;
+        f.workgroupMemoryExplicitLayout16BitAccess = VK_TRUE;
+        {
+            VkDevice bad = VK_NULL_HANDLE;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = wg_ext;
+            probe.pNext = &f;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   "workgroup explicit layout 16BitAccess request refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        VkDeviceCreateInfo probe = dci;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = wg_ext;
+        probe.pNext = nullptr;
+        VkDevice nofeat = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &nofeat) == VK_SUCCESS &&
+                   nofeat != VK_NULL_HANDLE,
+               "VK_KHR_workgroup_memory_explicit_layout extension-only device "
+               "created");
+        if (nofeat) vkDestroyDevice(nofeat, nullptr);
+
+        // Dependency metadata: properties2 or Vulkan 1.1.  A 1.0 instance
+        // with neither cannot enable the extension.
+        VkApplicationInfo a10{};
+        a10.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        a10.apiVersion = VK_API_VERSION_1_0;
+        VkInstanceCreateInfo iici{};
+        iici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        iici.pApplicationInfo = &a10;
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateInstance(&iici, nullptr, &i10));
+        if (i10) {
+            uint32_t pn = 1;
+            VkPhysicalDevice p10 = VK_NULL_HANDLE;
+            VK_CHECK(vkEnumeratePhysicalDevices(i10, &pn, &p10));
+            VkDeviceCreateInfo d10 = dci;
+            d10.pNext = nullptr;
+            d10.enabledExtensionCount = 1;
+            d10.ppEnabledExtensionNames = wg_ext;
+            VkDevice bad_wg = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(p10, &d10, nullptr, &bad_wg) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   bad_wg == VK_NULL_HANDLE,
+                   "1.0 workgroup explicit layout extension requires "
+                   "properties2 or Vulkan 1.1");
+            if (bad_wg) vkDestroyDevice(bad_wg, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
     }
 
     // VK_KHR_shader_expect_assume feature/extension gating: device creation

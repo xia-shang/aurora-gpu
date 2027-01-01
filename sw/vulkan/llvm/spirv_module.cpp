@@ -89,6 +89,9 @@ const CapabilityName kCapabilityNames[] = {
     {4423, "SubgroupBallotKHR"},
     {4424, "SubgroupFirstInvocationKHR"},
     {4427, "DrawParameters"},
+    {4428, "WorkgroupMemoryExplicitLayoutKHR"},
+    {4429, "WorkgroupMemoryExplicitLayout8BitAccessKHR"},
+    {4430, "WorkgroupMemoryExplicitLayout16BitAccessKHR"},
     {4431, "SubgroupVoteKHR"},
     {4433, "StorageBuffer16BitAccess"},
     {4434, "UniformAndStorageBuffer16BitAccess"},
@@ -183,6 +186,9 @@ bool capability_supported(uint32_t cap) {
         case 70:  // ShaderViewportIndex
         case 71:  // UniformDecoration
         case 4427:  // DrawParameters
+        case 4428:  // WorkgroupMemoryExplicitLayoutKHR
+        case 4429:  // WorkgroupMemoryExplicitLayout8BitAccessKHR
+        case 4430:  // WorkgroupMemoryExplicitLayout16BitAccessKHR
         case 4433:  // StorageBuffer16BitAccess
         case 4434:  // UniformAndStorageBuffer16BitAccess
         case 4435:  // StoragePushConstant16
@@ -252,6 +258,7 @@ const char* const kSupportedExtensions[] = {
     "SPV_EXT_descriptor_indexing",
     "SPV_KHR_no_integer_wrap_decoration",
     "SPV_KHR_expect_assume",
+    "SPV_KHR_workgroup_memory_explicit_layout",
 };
 
 bool extension_supported(const std::string& extension) {
@@ -399,7 +406,14 @@ bool SpirvEnvironment::finalize(std::string* error) {
     };
     if (!saw_memory_model_)
         return fail("SPIR-V module has no OpMemoryModel declaration");
-    if (!has_capability(CapShader))
+    const bool explicit_layout_cap =
+        has_capability(CapWorkgroupMemoryExplicitLayoutKHR) ||
+        has_capability(CapWorkgroupMemoryExplicitLayout8BitAccessKHR) ||
+        has_capability(CapWorkgroupMemoryExplicitLayout16BitAccessKHR);
+    // SPV_KHR_workgroup_memory_explicit_layout: the base capability
+    // implicitly declares Shader (and the 8/16-bit capabilities implicitly
+    // declare the base capability).
+    if (!has_capability(CapShader) && !explicit_layout_cap)
         return fail("SPIR-V shader module must declare OpCapability Shader");
     if (memory_model_ == 3 && !has_capability(CapVulkanMemoryModel))
         return fail("SPIR-V Vulkan memory model requires OpCapability "
@@ -413,6 +427,18 @@ bool SpirvEnvironment::finalize(std::string* error) {
         return fail("SPIR-V capability ExpectAssumeKHR requires the "
                     "SPV_KHR_expect_assume extension "
                     "(OpExtension \"SPV_KHR_expect_assume\")");
+    const bool explicit_layout_ext =
+        has_extension("SPV_KHR_workgroup_memory_explicit_layout");
+    if (explicit_layout_cap && !explicit_layout_ext)
+        return fail("SPIR-V WorkgroupMemoryExplicitLayoutKHR capability "
+                    "requires the SPV_KHR_workgroup_memory_explicit_layout "
+                    "extension "
+                    "(OpExtension \"SPV_KHR_workgroup_memory_explicit_"
+                    "layout\")");
+    if ((explicit_layout_cap || explicit_layout_ext) &&
+        header_.version < kSpirvVersion14)
+        return fail("SPV_KHR_workgroup_memory_explicit_layout requires "
+                    "SPIR-V 1.4 or later");
     return true;
 }
 
