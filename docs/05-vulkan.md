@@ -1588,6 +1588,30 @@ cycle change. Static and dynamic state, D24/D24S8/D32/D32S8/D16/X8 and
 early-Z/Hi-Z paths are covered; non-zero slope on point/line topologies and S8
 stencil-only depth bias reject loudly.
 
+**Depth bias control.** `VK_EXT_depth_bias_control` (spec version 1;
+dependency metadata `(VK_KHR_get_physical_device_properties2) OR
+(VK_VERSION_1_1)`) is advertised with all four queryable feature bits
+(`depthBiasControl`, `leastRepresentableValueForceUnormRepresentation`,
+`floatRepresentation`, `depthBiasExact`) and implemented on host RefBackend
+and default RTL SimBackend (`docs/06` §118). Feature requests through direct
+or `VkPhysicalDeviceFeatures2`-nested device pNext chains require the enabled
+extension and boolean values and reject invalid combinations loudly.
+`VkDepthBiasRepresentationInfoEXT` is accepted on the graphics pipeline
+rasterization-state pNext and `vkCmdSetDepthBias2EXT` with sType/duplicate/
+unknown-structure, boolean, enum and per-feature/extension gating.
+`LEAST_REPRESENTABLE_VALUE_FORMAT_EXT` with `depthBiasExact=TRUE` scales the
+constant factor by `r=2^-n` (n=24; 16 for D16), `FORCE_UNORM_EXT` uses the
+fixed-point `1/(2^n-1)` (or `2^-n` with `depthBiasExact=TRUE`) step and
+`FLOAT_EXT` uses `r=1` (direct depth offset); absent representation/`FORMAT`
+with `depthBiasExact=FALSE` preserve the legacy per-format raw step
+bit-exactly. Constant, slope and clamp ride the shared ICD depth-bias staging
+for both RefBackend and RTL staging/early-Z/ROP (no new RTL source, MMIO,
+ABI or registers). Core `vkCmdSetDepthBias` resets representation to
+FORMAT/false, while `vkCmdSetDepthBias2EXT` snapshots representation/exact
+with command-buffer reset/begin/pool and secondary handling. Non-zero
+slope/clamp remain bounded by existing triangle/slope and `depthBiasClamp`
+rules; malformed values and unsupported pNext structures reject loudly.
+
 **EDS3 / color write enable.** `VK_EXT_extended_dynamic_state3` (spec 2) and
 `VK_EXT_color_write_enable` are implemented on host RefBackend and RTL
 SimBackend (`docs/06` §60/§115) with truthful feature bits for depth clamp,

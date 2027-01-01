@@ -525,7 +525,10 @@ packed script depth-clamp word uses the same two bits with no new register or
 port. `VK_EXT_depth_clip_enable` static/dynamic `depthClipEnable` state and EDS3
 dynamic `VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT` consume the same
 shared depth-clip fields/bits (explicit `depthClipEnable` overrides core
-`depthClampEnable` when present; no RTL source change). The viewport
+`depthClampEnable` when present; no RTL source change).
+`VK_EXT_depth_bias_control` representations/`depthBiasExact` scale the ICD
+raw-offset staging (FORMAT/FORCE_UNORM/FLOAT) with no RTL source, port or
+register change; absent structures preserve the legacy staging. The viewport
 transform then saturates z into [0,1].
 
 **User clip/cull distances.** `ASM_ATTR16` bits `[7:4]`/`[11:8]` carry the
