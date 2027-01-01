@@ -62,6 +62,22 @@ inline bool format_4444_usable(const VkDevice_T* dev, VkFormat format) {
     return dev->format_a4b4g4r4;
 }
 
+// VK_EXT_rgba10x6_formats packed 10-bit RGBA format.  The extension feature
+// allows COLOR aspect image views of the 4-component format without a sampler
+// YCbCr conversion; the bounded implementation gates sampled image/view and
+// descriptor use on both the enabled extension and the feature bit.
+inline bool is_rgba10x6_format(VkFormat format) {
+    return format == VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16;
+}
+
+inline bool format_rgba10x6_usable(const VkDevice_T* dev, VkFormat format) {
+    if (!is_rgba10x6_format(format)) return true;
+    if (!dev) return false;
+    if (dev->enabled_extensions.count("VK_EXT_rgba10x6_formats") == 0)
+        return false;
+    return dev->format_rgba10x6;
+}
+
 // Loader-facing Vulkan entry point declarations (definitions live in the
 // icd_*.cpp entry-point modules).
 extern "C" {
@@ -858,6 +874,7 @@ const VkFormat kSupportedImageFormats[] = {
     VK_FORMAT_R8G8_SNORM,
     VK_FORMAT_R10X6_UNORM_PACK16,
     VK_FORMAT_R10X6G10X6_UNORM_2PACK16,
+    VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16,
     VK_FORMAT_R12X4_UNORM_PACK16,
     VK_FORMAT_R12X4G12X4_UNORM_2PACK16,
     VK_FORMAT_R16_UNORM,

@@ -2,7 +2,7 @@
 //
 // Legacy TEX descriptor format IDs 0..127 (RGBA8/BC/ASTC/depth/R8..D32/
 // YCbCr 96..119/depth-stencil input 120..127) keep their exact meanings and
-// encodings.  This header defines additive IDs 128..165 for the Vulkan 1.1
+// encodings.  This header defines additive IDs 128..166 for the Vulkan 1.1
 // mandatory colour/MSAA formats shared by:
 //   * generic-format multisampled TLD sample fetches (sampler2DMS /
 //     OpImageFetch with sample index) beyond the legacy RGBA8 subset, and
@@ -55,8 +55,9 @@
 //   163 R16G16B16A16_SNORM                8  SNORM 16x4
 //   164 B10G11R11_UFLOAT_PACK32           4  UFLOAT packed 11/11/10
 //   165 E5B9G9R9_UFLOAT_PACK32             4  UFLOAT shared-exp 9x3
+//   166 R10X6G10X6B10X6A10X6_UNORM_4PACK16 8  UNORM 4x10 @6/22/38/54
 //
-// IDs above 165 and the legacy Vulkan-magic encoding remain RefBackend-only
+// IDs above 166 and the legacy Vulkan-magic encoding remain RefBackend-only
 // (the RTL TMU and emulator reject them loudly with code 1).  The bounded RTL
 // TMU path supports unfiltered 2D sampling/fetch and multisampled TLD fetches
 // for these IDs; the ICD rejects unsupported descriptor forms (linear/aniso/
@@ -72,7 +73,7 @@ namespace aurora {
 namespace texfmt {
 
 constexpr uint32_t GENERIC_ID_MIN = 128;
-constexpr uint32_t GENERIC_ID_MAX = 165;
+constexpr uint32_t GENERIC_ID_MAX = 166;
 
 inline bool is_generic_id(uint32_t id) {
     return id >= GENERIC_ID_MIN && id <= GENERIC_ID_MAX;
@@ -119,6 +120,7 @@ inline uint32_t generic_id(VkFormat f) {
         case VK_FORMAT_R16G16B16A16_SNORM: return 163;
         case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return 164;
         case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: return 165;
+        case VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16: return 166;
         default: return 0;
     }
 }
@@ -163,6 +165,7 @@ inline VkFormat generic_vkformat(uint32_t id) {
         case 163: return VK_FORMAT_R16G16B16A16_SNORM;
         case 164: return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
         case 165: return VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
+        case 166: return VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16;
         default: return VK_FORMAT_UNDEFINED;
     }
 }
@@ -178,7 +181,7 @@ inline uint32_t generic_bpp(uint32_t id) {
         (id >= 160 && id <= 161) || (id >= 164 && id <= 165))
         return 4;
     if ((id >= 142 && id <= 144) || (id >= 148 && id <= 150) ||
-        (id >= 162 && id <= 163))
+        (id >= 162 && id <= 163) || id == 166)
         return 8;
     if (id >= 151 && id <= 153) return 16;
     return 0;

@@ -115,11 +115,16 @@ struct Ctx {
         sds.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES;
         sds.separateDepthStencilLayouts = VK_TRUE;
+        VkPhysicalDeviceRGBA10X6FormatsFeaturesEXT rgba10x6{};
+        rgba10x6.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RGBA10X6_FORMATS_FEATURES_EXT;
+        rgba10x6.formatRgba10x6WithoutYCbCrSampler = VK_TRUE;
         di.pNext = &m4;
         m4.pNext = &pd;
         pd.pNext = &pccc;
         pccc.pNext = &hqr;
         hqr.pNext = &sds;
+        sds.pNext = &rgba10x6;
         f2.pNext = &di;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -127,8 +132,9 @@ struct Ctx {
         dci.pQueueCreateInfos = &qci;
         dci.pNext = &f2;
         const char* exts[] = {"VK_EXT_descriptor_indexing",
-                              "VK_KHR_buffer_device_address"};
-        dci.enabledExtensionCount = 2;
+                              "VK_KHR_buffer_device_address",
+                              "VK_EXT_rgba10x6_formats"};
+        dci.enabledExtensionCount = 3;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -860,6 +866,715 @@ bool test_4444_formats(Ctx& ctx) {
         }
     }
     std::printf("conformance: VK_EXT_4444_formats feature/format gating "
+                "verified\n");
+    return true;
+}
+
+bool test_rgba10x6_formats(Ctx& ctx) {
+    // VK_EXT_rgba10x6_formats: extension metadata, feature query, bounded
+    // format/query/memory/layout/copy contract and disabled-feature gating
+    // shared by the RefBackend and RTL SimBackend.
+    const VkFormat kFmt = VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16;
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    bool found = false, spec1 = false;
+    for (const VkExtensionProperties& e : exts)
+        if (std::strcmp(e.extensionName, "VK_EXT_rgba10x6_formats") == 0) {
+            found = true;
+            spec1 = e.specVersion == 1;
+        }
+    EXPECT(found && spec1,
+           "VK_EXT_rgba10x6_formats advertised at spec version 1");
+
+    VkPhysicalDeviceRGBA10X6FormatsFeaturesEXT qf{};
+    qf.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RGBA10X6_FORMATS_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &qf;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+    EXPECT(qf.formatRgba10x6WithoutYCbCrSampler == VK_TRUE,
+           "formatRgba10x6WithoutYCbCrSampler feature advertised true");
+
+    const VkFormatFeatureFlags need =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(ctx.phys, kFmt, &fp);
+    EXPECT(fp.linearTilingFeatures == need &&
+               fp.optimalTilingFeatures == need &&
+               fp.bufferFeatures == 0,
+           "VK_EXT_rgba10x6_formats bounded transfer/sampled/blit-source "
+           "feature bits (no attachment/storage/vertex)");
+
+    // Image format queries must match the bounded 2D single-mip/layer shape.
+    auto query = [&](VkFormat fmt, VkImageType type, VkImageTiling tiling,
+                     VkImageUsageFlags usage, VkImageCreateFlags flags,
+                     VkImageFormatProperties* out) {
+        return vkGetPhysicalDeviceImageFormatProperties(
+            ctx.phys, fmt, type, tiling, usage, flags, out);
+    };
+    const VkImageUsageFlags sampled_usage =
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const VkImageUsageFlags transfer_usage =
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    for (VkImageTiling tiling :
+         {VK_IMAGE_TILING_LINEAR, VK_IMAGE_TILING_OPTIMAL}) {
+        VkImageFormatProperties ifp{};
+        EXPECT(query(kFmt, VK_IMAGE_TYPE_2D, tiling, sampled_usage, 0,
+                     &ifp) == VK_SUCCESS &&
+                   ifp.maxExtent.width == 4096 &&
+                   ifp.maxExtent.height == 4096 &&
+                   ifp.maxExtent.depth == 1 && ifp.maxMipLevels == 1 &&
+                   ifp.maxArrayLayers == 1 &&
+                   ifp.sampleCounts ==
+                       (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT |
+                        VK_SAMPLE_COUNT_8_BIT) &&
+                   ifp.maxResourceSize >= (1ull << 31),
+               "packed RGBA10X6 sampled 2D image query is bounded 1 mip/1 "
+               "layer with 1x/4x/8x MSAA");
+        ifp = {};
+        EXPECT(query(kFmt, VK_IMAGE_TYPE_2D, tiling, transfer_usage, 0,
+                     &ifp) == VK_SUCCESS &&
+                   ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
+               "packed RGBA10X6 transfer-only 2D query is 1x");
+    }
+    VkImageFormatProperties ifp{};
+    EXPECT(query(kFmt, VK_IMAGE_TYPE_1D, VK_IMAGE_TILING_LINEAR,
+                 sampled_usage, 0, &ifp) == VK_ERROR_FORMAT_NOT_SUPPORTED,
+           "packed RGBA10X6 1D query rejected");
+    EXPECT(query(kFmt, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_LINEAR,
+                 sampled_usage, 0, &ifp) == VK_ERROR_FORMAT_NOT_SUPPORTED,
+           "packed RGBA10X6 3D query rejected");
+    EXPECT(query(kFmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR, sampled_usage,
+                 VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+                 &ifp) == VK_ERROR_FORMAT_NOT_SUPPORTED,
+           "packed RGBA10X6 cube query rejected");
+    EXPECT(query(kFmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+                 VK_IMAGE_USAGE_STORAGE_BIT, 0,
+                 &ifp) == VK_ERROR_FORMAT_NOT_SUPPORTED,
+           "packed RGBA10X6 storage usage query rejected");
+    EXPECT(query(kFmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0,
+                 &ifp) == VK_ERROR_FORMAT_NOT_SUPPORTED,
+           "packed RGBA10X6 colour-attachment usage query rejected");
+    EXPECT(query(kFmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+                 VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, 0,
+                 &ifp) == VK_ERROR_FORMAT_NOT_SUPPORTED,
+           "packed RGBA10X6 input-attachment usage query rejected");
+
+    auto make_image_raw = [](VkDevice dev, VkImageUsageFlags usage,
+                             VkImageTiling tiling, uint32_t w, uint32_t h,
+                             uint32_t mips, uint32_t layers,
+                             VkSampleCountFlagBits samples,
+                             VkImageCreateFlags flags, VkImage* out) {
+        *out = VK_NULL_HANDLE;
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = kFmt;
+        ii.extent = {w, h, 1};
+        ii.mipLevels = mips;
+        ii.arrayLayers = layers;
+        ii.samples = samples;
+        ii.tiling = tiling;
+        ii.usage = usage;
+        ii.flags = flags;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        return vkCreateImage(dev, &ii, nullptr, out);
+    };
+    auto bind_image = [](VkDevice dev, VkImage img, VkDeviceMemory* out) {
+        *out = VK_NULL_HANDLE;
+        VkMemoryRequirements mr{};
+        vkGetImageMemoryRequirements(dev, img, &mr);
+        VkMemoryAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = mr.size;
+        ai.memoryTypeIndex = 0;
+        if (vkAllocateMemory(dev, &ai, nullptr, out) != VK_SUCCESS)
+            return false;
+        return vkBindImageMemory(dev, img, *out, 0) == VK_SUCCESS;
+    };
+
+    // Bounded shape/usage negatives on the feature-enabled ctx.device.
+    {
+        struct BadImage {
+            const char* what;
+            VkImageType type;
+            VkImageUsageFlags usage;
+            VkImageTiling tiling;
+            uint32_t mips, layers;
+            VkSampleCountFlagBits samples;
+            VkImageCreateFlags flags;
+        };
+        const BadImage bads[] = {
+            {"packed RGBA10X6 1D image rejected", VK_IMAGE_TYPE_1D,
+             sampled_usage, VK_IMAGE_TILING_LINEAR, 1, 1,
+             VK_SAMPLE_COUNT_1_BIT, 0},
+            {"packed RGBA10X6 3D image rejected", VK_IMAGE_TYPE_3D,
+             sampled_usage, VK_IMAGE_TILING_LINEAR, 1, 1,
+             VK_SAMPLE_COUNT_1_BIT, 0},
+            {"packed RGBA10X6 mipLevels=2 rejected", VK_IMAGE_TYPE_2D,
+             sampled_usage, VK_IMAGE_TILING_LINEAR, 2, 1,
+             VK_SAMPLE_COUNT_1_BIT, 0},
+            {"packed RGBA10X6 arrayLayers=2 rejected", VK_IMAGE_TYPE_2D,
+             sampled_usage, VK_IMAGE_TILING_LINEAR, 1, 2,
+             VK_SAMPLE_COUNT_1_BIT, 0},
+            {"packed RGBA10X6 cube-compatible rejected", VK_IMAGE_TYPE_2D,
+             sampled_usage, VK_IMAGE_TILING_LINEAR, 1, 6,
+             VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT},
+            {"packed RGBA10X6 storage usage rejected", VK_IMAGE_TYPE_2D,
+             VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_TILING_LINEAR, 1, 1,
+             VK_SAMPLE_COUNT_1_BIT, 0},
+            {"packed RGBA10X6 colour attachment usage rejected",
+             VK_IMAGE_TYPE_2D, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+             VK_IMAGE_TILING_LINEAR, 1, 1, VK_SAMPLE_COUNT_1_BIT, 0},
+            {"packed RGBA10X6 input attachment usage rejected",
+             VK_IMAGE_TYPE_2D, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+             VK_IMAGE_TILING_LINEAR, 1, 1, VK_SAMPLE_COUNT_1_BIT, 0},
+            {"packed RGBA10X6 sampled+storage rejected", VK_IMAGE_TYPE_2D,
+             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+             VK_IMAGE_TILING_LINEAR, 1, 1, VK_SAMPLE_COUNT_1_BIT, 0},
+            {"packed RGBA10X6 2x MSAA rejected", VK_IMAGE_TYPE_2D,
+             sampled_usage, VK_IMAGE_TILING_OPTIMAL, 1, 1,
+             VK_SAMPLE_COUNT_2_BIT, 0},
+        };
+        for (const BadImage& b : bads) {
+            VkImage img = VK_NULL_HANDLE;
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = b.type;
+            ii.format = kFmt;
+            ii.extent = {8, 8, 1};
+            ii.mipLevels = b.mips;
+            ii.arrayLayers = b.layers;
+            ii.samples = b.samples;
+            ii.tiling = b.tiling;
+            ii.usage = b.usage;
+            ii.flags = b.flags;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            const VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &img);
+            EXPECT(r != VK_SUCCESS && img == VK_NULL_HANDLE, b.what);
+            if (img) vkDestroyImage(ctx.device, img, nullptr);
+        }
+    }
+
+    // 4x/8x MSAA sampled images (linear and optimal) and views.
+    for (VkSampleCountFlagBits samples :
+         {VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_8_BIT}) {
+        for (VkImageTiling tiling :
+             {VK_IMAGE_TILING_LINEAR, VK_IMAGE_TILING_OPTIMAL}) {
+            VkImage img = VK_NULL_HANDLE;
+            const VkResult r = make_image_raw(ctx.device, sampled_usage, tiling,
+                                              4, 4, 1, 1, samples, 0, &img);
+            EXPECT(r == VK_SUCCESS && img != VK_NULL_HANDLE,
+                   "packed RGBA10X6 4x/8x sampled image accepted");
+            if (img) vkDestroyImage(ctx.device, img, nullptr);
+        }
+    }
+
+    // Exact linear memory requirements/layout and transfer copy round-trip.
+    VkImage img = VK_NULL_HANDLE;
+    VkDeviceMemory img_mem = VK_NULL_HANDLE;
+    const uint32_t kW = 4, kH = 2;
+    const VkDeviceSize kBytes = static_cast<VkDeviceSize>(kW) * kH * 8;
+    bool copy_ok =
+        make_image_raw(ctx.device, sampled_usage, VK_IMAGE_TILING_LINEAR, kW,
+                       kH, 1, 1, VK_SAMPLE_COUNT_1_BIT, 0, &img) == VK_SUCCESS;
+    if (copy_ok) {
+        VkMemoryRequirements mr{};
+        vkGetImageMemoryRequirements(ctx.device, img, &mr);
+        EXPECT(mr.size == kBytes && mr.alignment == 16,
+               "packed RGBA10X6 memory requirements exact 8 bytes/texel");
+        VkSubresourceLayout lay{};
+        VkImageSubresource sr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+        vkGetImageSubresourceLayout(ctx.device, img, &sr, &lay);
+        EXPECT(lay.offset == 0 && lay.rowPitch == kW * 8 &&
+                   lay.size == kBytes && lay.arrayPitch == kBytes &&
+                   lay.depthPitch == kBytes,
+               "packed RGBA10X6 subresource layout tightly packed (pitch "
+               "width*8)");
+        copy_ok = bind_image(ctx.device, img, &img_mem);
+    }
+    Buffer src{}, dst{};
+    if (copy_ok) {
+        copy_ok = make_buffer(ctx, kBytes,
+                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                  VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                              &src) &&
+                  make_buffer(ctx, kBytes,
+                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                  VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                              &dst);
+    }
+    std::vector<uint8_t> want(static_cast<size_t>(kBytes));
+    for (size_t i = 0; i < want.size(); ++i)
+        want[i] = static_cast<uint8_t>((i * 37u + 5u) & 0xffu);
+    if (copy_ok) {
+        std::memcpy(src.mapped, want.data(), want.size());
+        vkResetCommandBuffer(ctx.cb, 0);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        VkBufferImageCopy r{};
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.imageExtent = {kW, kH, 1};
+        vkCmdCopyBufferToImage(ctx.cb, src.buffer, img,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+        VkImageMemoryBarrier bar{};
+        bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex =
+            VK_QUEUE_FAMILY_IGNORED;
+        bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        bar.image = img;
+        bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                             0, nullptr, 1, &bar);
+        vkCmdCopyImageToBuffer(ctx.cb, img,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               dst.buffer, 1, &r);
+        VK_CHECK(vkEndCommandBuffer(ctx.cb));
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &ctx.cb;
+        const VkResult sr = vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
+        copy_ok = sr == VK_SUCCESS &&
+                  vkQueueWaitIdle(ctx.queue) == VK_SUCCESS &&
+                  std::memcmp(dst.mapped, want.data(), want.size()) == 0;
+    }
+    EXPECT(copy_ok, "packed RGBA10X6 buffer<->image copy/readback exact 8 "
+                    "bytes/texel");
+
+    // Image-to-image copy between packed RGBA10X6 images, and negative copies
+    // with mismatched aspects/formats/extents leaving the destination intact.
+    if (copy_ok) {
+        VkImage img2 = VK_NULL_HANDLE;
+        VkDeviceMemory img2_mem = VK_NULL_HANDLE;
+        bool i2o = make_image_raw(ctx.device, transfer_usage,
+                                  VK_IMAGE_TILING_LINEAR, kW, kH, 1, 1,
+                                  VK_SAMPLE_COUNT_1_BIT, 0, &img2) ==
+                       VK_SUCCESS &&
+                   bind_image(ctx.device, img2, &img2_mem);
+        EXPECT(i2o, "packed RGBA10X6 copy destination image created");
+        if (i2o) {
+            vkResetCommandBuffer(ctx.cb, 0);
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+            VkImageMemoryBarrier to_dst{};
+            to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            to_dst.srcQueueFamilyIndex = to_dst.dstQueueFamilyIndex =
+                VK_QUEUE_FAMILY_IGNORED;
+            to_dst.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            to_dst.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            to_dst.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            to_dst.image = img;
+            to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                       1};
+            vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                                 0, nullptr, 1, &to_dst);
+            VkImageCopy ic{};
+            ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            ic.extent = {kW, kH, 1};
+            vkCmdCopyImage(ctx.cb, img,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, img2,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+            VkImageMemoryBarrier to_src = to_dst;
+            to_src.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            to_src.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            to_src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            to_src.image = img2;
+            vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                                 0, nullptr, 1, &to_src);
+            VkBufferImageCopy outr{};
+            outr.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            outr.imageExtent = {kW, kH, 1};
+            std::memset(dst.mapped, 0, static_cast<size_t>(kBytes));
+            vkCmdCopyImageToBuffer(ctx.cb, img2,
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   dst.buffer, 1, &outr);
+            VK_CHECK(vkEndCommandBuffer(ctx.cb));
+            VkSubmitInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &ctx.cb;
+            const VkResult sr =
+                vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
+            const bool ok = sr == VK_SUCCESS &&
+                            vkQueueWaitIdle(ctx.queue) == VK_SUCCESS &&
+                            std::memcmp(dst.mapped, want.data(),
+                                        want.size()) == 0;
+            EXPECT(ok, "packed RGBA10X6 image-to-image copy exact");
+        }
+
+        // Malformed copies must be rejected and leave the destination intact.
+        auto try_bad_copy = [&](const char* what, VkImageAspectFlags aspect,
+                                VkExtent3D extent, uint32_t mip,
+                                uint32_t layers) {
+            VkImage bad_dst = VK_NULL_HANDLE;
+            VkDeviceMemory bad_mem = VK_NULL_HANDLE;
+            const bool made =
+                make_image_raw(ctx.device, transfer_usage,
+                               VK_IMAGE_TILING_LINEAR, kW, kH, 1, 1,
+                               VK_SAMPLE_COUNT_1_BIT, 0, &bad_dst) ==
+                    VK_SUCCESS &&
+                bind_image(ctx.device, bad_dst, &bad_mem);
+            if (!made) {
+                EXPECT(false, what);
+                if (bad_dst) vkDestroyImage(ctx.device, bad_dst, nullptr);
+                if (bad_mem) vkFreeMemory(ctx.device, bad_mem, nullptr);
+                return;
+            }
+            void* mapped = nullptr;
+            VkResult mr = vkMapMemory(ctx.device, bad_mem, 0, VK_WHOLE_SIZE, 0,
+                                      &mapped);
+            if (mr == VK_SUCCESS) {
+                std::memset(mapped, 0, static_cast<size_t>(kBytes));
+                vkUnmapMemory(ctx.device, bad_mem);
+            }
+            vkResetCommandBuffer(ctx.cb, 0);
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            if (vkBeginCommandBuffer(ctx.cb, &bi) == VK_SUCCESS) {
+                VkBufferImageCopy r{};
+                r.imageSubresource = {aspect, mip, 0, layers};
+                r.imageExtent = extent;
+                vkCmdCopyBufferToImage(ctx.cb, src.buffer, bad_dst,
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                       1, &r);
+                vkEndCommandBuffer(ctx.cb);
+                VkSubmitInfo si{};
+                si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &ctx.cb;
+                if (vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE) ==
+                    VK_SUCCESS)
+                    vkQueueWaitIdle(ctx.queue);
+            }
+            bool untouched = false;
+            if (vkMapMemory(ctx.device, bad_mem, 0, VK_WHOLE_SIZE, 0,
+                            &mapped) == VK_SUCCESS) {
+                untouched = true;
+                for (size_t i = 0; i < static_cast<size_t>(kBytes); ++i)
+                    if (static_cast<uint8_t*>(mapped)[i] != 0) {
+                        untouched = false;
+                        break;
+                    }
+                vkUnmapMemory(ctx.device, bad_mem);
+            }
+            EXPECT(untouched, what);
+            vkDestroyImage(ctx.device, bad_dst, nullptr);
+            vkFreeMemory(ctx.device, bad_mem, nullptr);
+        };
+        try_bad_copy("packed RGBA10X6 PLANE_0 copy aspect rejected",
+                     VK_IMAGE_ASPECT_PLANE_0_BIT, {kW, kH, 1}, 0, 1);
+        try_bad_copy("packed RGBA10X6 mip 1 copy rejected",
+                     VK_IMAGE_ASPECT_COLOR_BIT, {kW, kH, 1}, 1, 1);
+        try_bad_copy("packed RGBA10X6 layerCount 2 copy rejected",
+                     VK_IMAGE_ASPECT_COLOR_BIT, {kW, kH, 1}, 0, 2);
+        try_bad_copy("packed RGBA10X6 out-of-bounds extent copy rejected",
+                     VK_IMAGE_ASPECT_COLOR_BIT, {kW + 1, kH, 1}, 0, 1);
+
+        // Image copy with mismatched 4-byte format rejected; destination
+        // stays unchanged.
+        if (i2o) {
+            VkImage rgba8 = VK_NULL_HANDLE;
+            VkDeviceMemory rgba8_mem = VK_NULL_HANDLE;
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = VK_IMAGE_TYPE_2D;
+            ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ii.extent = {kW, kH, 1};
+            ii.mipLevels = 1;
+            ii.arrayLayers = 1;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = transfer_usage;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            const bool ok8 =
+                vkCreateImage(ctx.device, &ii, nullptr, &rgba8) ==
+                    VK_SUCCESS &&
+                bind_image(ctx.device, rgba8, &rgba8_mem);
+            if (ok8) {
+                vkResetCommandBuffer(ctx.cb, 0);
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+                VkImageCopy ic{};
+                ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                ic.extent = {kW, kH, 1};
+                vkCmdCopyImage(ctx.cb, img,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rgba8,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+                VK_CHECK(vkEndCommandBuffer(ctx.cb));
+                VkSubmitInfo si{};
+                si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &ctx.cb;
+                if (vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE) ==
+                    VK_SUCCESS)
+                    vkQueueWaitIdle(ctx.queue);
+                void* mapped = nullptr;
+                bool untouched = false;
+                if (vkMapMemory(ctx.device, rgba8_mem, 0, VK_WHOLE_SIZE, 0,
+                                &mapped) == VK_SUCCESS) {
+                    untouched = true;
+                    for (size_t i = 0; i < static_cast<size_t>(kW) * kH * 4;
+                         ++i)
+                        if (static_cast<uint8_t*>(mapped)[i] != 0) {
+                            untouched = false;
+                            break;
+                        }
+                    vkUnmapMemory(ctx.device, rgba8_mem);
+                }
+                EXPECT(untouched,
+                       "packed RGBA10X6 8-byte -> RGBA8 4-byte image copy "
+                       "rejected");
+            } else {
+                EXPECT(false, "RGBA8 mismatch-test image created");
+            }
+            if (rgba8) vkDestroyImage(ctx.device, rgba8, nullptr);
+            if (rgba8_mem) vkFreeMemory(ctx.device, rgba8_mem, nullptr);
+        }
+
+        // View shape/type/aspect/conversion negatives on ctx.device.
+        VkImageView view = VK_NULL_HANDLE;
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = img;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = kFmt;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        EXPECT(vkCreateImageView(ctx.device, &vi, nullptr, &view) ==
+                       VK_SUCCESS &&
+                   view != VK_NULL_HANDLE,
+               "packed RGBA10X6 2D sampled view accepted with feature");
+        if (view) {
+            vkDestroyImageView(ctx.device, view, nullptr);
+            view = VK_NULL_HANDLE;
+        }
+        VkImageViewCreateInfo badv = vi;
+        badv.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        EXPECT(vkCreateImageView(ctx.device, &badv, nullptr, &view) !=
+                       VK_SUCCESS &&
+                   view == VK_NULL_HANDLE,
+               "packed RGBA10X6 2D_ARRAY view rejected");
+        badv = vi;
+        badv.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
+        EXPECT(vkCreateImageView(ctx.device, &badv, nullptr, &view) !=
+                       VK_SUCCESS &&
+                   view == VK_NULL_HANDLE,
+               "packed RGBA10X6 cube view rejected");
+        badv = vi;
+        badv.subresourceRange.aspectMask = VK_IMAGE_ASPECT_PLANE_0_BIT;
+        EXPECT(vkCreateImageView(ctx.device, &badv, nullptr, &view) !=
+                       VK_SUCCESS &&
+                   view == VK_NULL_HANDLE,
+               "packed RGBA10X6 PLANE_0 view aspect rejected");
+        badv = vi;
+        badv.format = VK_FORMAT_R8G8B8A8_UNORM;
+        EXPECT(vkCreateImageView(ctx.device, &badv, nullptr, &view) !=
+                       VK_SUCCESS &&
+                   view == VK_NULL_HANDLE,
+               "packed RGBA10X6 mismatched non-mutable view format rejected");
+        VkSamplerYcbcrConversionInfo yinfo{};
+        yinfo.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO;
+        yinfo.conversion = VK_NULL_HANDLE;
+        badv = vi;
+        badv.pNext = &yinfo;
+        EXPECT(vkCreateImageView(ctx.device, &badv, nullptr, &view) !=
+                       VK_SUCCESS &&
+                   view == VK_NULL_HANDLE,
+               "packed RGBA10X6 YCbCr conversion view info rejected");
+
+        // Mutable-format 64-bit compatibility: an RGBA16 view of the packed
+        // image and a packed view of an RGBA16 image both work with feature.
+        VkImageView mut_view = VK_NULL_HANDLE;
+        vi.format = VK_FORMAT_R16G16B16A16_UNORM;
+        vi.pNext = nullptr;
+        // img was not created with MUTABLE_FORMAT, so this must reject.
+        EXPECT(vkCreateImageView(ctx.device, &vi, nullptr, &mut_view) !=
+                       VK_SUCCESS &&
+                   mut_view == VK_NULL_HANDLE,
+               "packed RGBA10X6 view rejects another 8-byte format when "
+               "image is not MUTABLE_FORMAT");
+        VkImage mut = VK_NULL_HANDLE;
+        VkDeviceMemory mut_mem = VK_NULL_HANDLE;
+        const bool mok =
+            make_image_raw(ctx.device, sampled_usage, VK_IMAGE_TILING_LINEAR,
+                           kW, kH, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                           VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, &mut) ==
+                VK_SUCCESS &&
+            bind_image(ctx.device, mut, &mut_mem);
+        if (mok) {
+            VkImageViewCreateInfo mvi{};
+            mvi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            mvi.image = mut;
+            mvi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            mvi.format = VK_FORMAT_R16G16B16A16_UNORM;
+            mvi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkImageView mv = VK_NULL_HANDLE;
+            EXPECT(vkCreateImageView(ctx.device, &mvi, nullptr, &mv) ==
+                           VK_SUCCESS &&
+                       mv != VK_NULL_HANDLE,
+                   "compatible 64-bit view of packed RGBA10X6 image accepted");
+            if (mv) vkDestroyImageView(ctx.device, mv, nullptr);
+        } else {
+            EXPECT(false, "mutable packed RGBA10X6 image created");
+        }
+        if (mut) vkDestroyImage(ctx.device, mut, nullptr);
+        if (mut_mem) vkFreeMemory(ctx.device, mut_mem, nullptr);
+        if (img2) vkDestroyImage(ctx.device, img2, nullptr);
+        if (img2_mem) vkFreeMemory(ctx.device, img2_mem, nullptr);
+    }
+    if (src.buffer) destroy_buffer(ctx, &src);
+    if (dst.buffer) destroy_buffer(ctx, &dst);
+    if (img) vkDestroyImage(ctx.device, img, nullptr);
+    if (img_mem) vkFreeMemory(ctx.device, img_mem, nullptr);
+
+    // Disabled extension/feature gating: sampled image/view use rejects
+    // loudly, while transfer-only image creation remains usable (no COLOR
+    // aspect view without the feature).
+    auto make_dev = [&](const char* ext,
+                        VkPhysicalDeviceRGBA10X6FormatsFeaturesEXT* feat,
+                        bool nested, VkDevice* out) -> VkResult {
+        *out = VK_NULL_HANDLE;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = ext ? 1u : 0u;
+        dci.ppEnabledExtensionNames = ext ? &ext : nullptr;
+        VkPhysicalDeviceFeatures2 wrap{};
+        if (feat && nested) {
+            wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            wrap.pNext = feat;
+            dci.pNext = &wrap;
+        } else if (feat) {
+            dci.pNext = feat;
+        }
+        return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+    };
+    {
+        VkPhysicalDeviceRGBA10X6FormatsFeaturesEXT feat{};
+        feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RGBA10X6_FORMATS_FEATURES_EXT;
+        feat.formatRgba10x6WithoutYCbCrSampler = VK_TRUE;
+        for (bool nested : {false, true}) {
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(make_dev(nullptr, &feat, nested, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   "formatRgba10x6WithoutYCbCrSampler feature without "
+                   "extension rejected");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            VkDevice okay = VK_NULL_HANDLE;
+            EXPECT(make_dev("VK_EXT_rgba10x6_formats", &feat, nested,
+                            &okay) == VK_SUCCESS &&
+                       okay != VK_NULL_HANDLE,
+                   "formatRgba10x6WithoutYCbCrSampler extension+feature "
+                   "device created");
+            if (okay) vkDestroyDevice(okay, nullptr);
+        }
+        feat.formatRgba10x6WithoutYCbCrSampler = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(make_dev("VK_EXT_rgba10x6_formats", &feat, nested,
+                            &bad) == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   "non-boolean formatRgba10x6WithoutYCbCrSampler rejected");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        // Extension only (feature false/missing) rejects sampled image/view.
+        VkDevice nofeat = VK_NULL_HANDLE;
+        EXPECT(make_dev("VK_EXT_rgba10x6_formats", nullptr, false,
+                        &nofeat) == VK_SUCCESS &&
+                   nofeat != VK_NULL_HANDLE,
+               "VK_EXT_rgba10x6_formats extension-only device created");
+        if (nofeat) {
+            VkImage simg = VK_NULL_HANDLE;
+            VkImageCreateInfo sii{};
+            sii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            sii.imageType = VK_IMAGE_TYPE_2D;
+            sii.format = kFmt;
+            sii.extent = {8, 8, 1};
+            sii.mipLevels = 1;
+            sii.arrayLayers = 1;
+            sii.samples = VK_SAMPLE_COUNT_1_BIT;
+            sii.tiling = VK_IMAGE_TILING_LINEAR;
+            sii.usage = sampled_usage;
+            sii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            sii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkDevice dev = nofeat;
+            const VkResult sr =
+                vkCreateImage(dev, &sii, nullptr, &simg);
+            EXPECT(sr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       simg == VK_NULL_HANDLE,
+                   "sampled packed RGBA10X6 image requires extension feature");
+            // Transfer-only image creation is allowed, but its COLOR view is
+            // still gated on the feature.
+            VkImage timg = VK_NULL_HANDLE;
+            VkDeviceMemory tmem = VK_NULL_HANDLE;
+            sii.usage = transfer_usage;
+            const VkResult tr =
+                vkCreateImage(dev, &sii, nullptr, &timg);
+            EXPECT(tr == VK_SUCCESS && timg != VK_NULL_HANDLE,
+                   "transfer-only packed RGBA10X6 image accepted without "
+                   "feature");
+            if (tr == VK_SUCCESS && timg) {
+                const bool bok = bind_image(dev, timg, &tmem);
+                VkImageViewCreateInfo tvi{};
+                tvi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                tvi.image = timg;
+                tvi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                tvi.format = kFmt;
+                tvi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                        1};
+                VkImageView tv = VK_NULL_HANDLE;
+                const VkResult vr = bok
+                                        ? vkCreateImageView(dev, &tvi, nullptr,
+                                                            &tv)
+                                        : VK_ERROR_INITIALIZATION_FAILED;
+                EXPECT(vr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                           tv == VK_NULL_HANDLE,
+                       "packed RGBA10X6 COLOR view requires extension "
+                       "feature");
+                if (tv) vkDestroyImageView(dev, tv, nullptr);
+            }
+            if (timg) vkDestroyImage(dev, timg, nullptr);
+            if (tmem) vkFreeMemory(dev, tmem, nullptr);
+            vkDestroyDevice(nofeat, nullptr);
+        }
+    }
+    std::printf("conformance: VK_EXT_rgba10x6_formats feature/format/gating "
                 "verified\n");
     return true;
 }
@@ -2974,7 +3689,8 @@ int main() {
               test_image_query_matrix(ctx) && test_create_negative_matrix(ctx) &&
               test_sampler_limits(ctx) && test_query_consistency_breadth(ctx) &&
               test_depth_clip_control(ctx) &&
-              test_depth_clip_enable(ctx) && test_4444_formats(ctx);
+              test_depth_clip_enable(ctx) && test_4444_formats(ctx) &&
+              test_rgba10x6_formats(ctx);
     if (!ok) ++g_failures;
     test_device_validation(ctx);
     if (!test_update_after_bind_and_lifetime(ctx, &dump)) {

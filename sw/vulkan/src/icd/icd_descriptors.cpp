@@ -1867,6 +1867,17 @@ bool apply_descriptor_write(
                 images.erase(key);
                 continue;
             }
+            if (is_rgba10x6_format(v->format) &&
+                !format_rgba10x6_usable(dev, v->format)) {
+                ok = false;
+                ICD_ERROR("descriptor write: R10X6G10X6B10X6A10X6_UNORM_4PACK16 "
+                          "view for binding %u element %u requires the enabled "
+                          "VK_EXT_rgba10x6_formats extension and its "
+                          "formatRgba10x6WithoutYCbCrSampler feature",
+                          w.dstBinding, e);
+                images.erase(key);
+                continue;
+            }
             const bool ycbcr_view =
                 is_ycbcr_planar_format(v->image->info.format) &&
                 !v->ycbcr_plane_view;

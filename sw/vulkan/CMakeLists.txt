@@ -3011,7 +3011,8 @@ add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
   shader_image1d_array_sample_frag shader_image1d_lod_array_frag
   shader_image1d_shadow_frag shader_image1d_array_shadow_frag
   shader_image1d_fetch_u shader_image1d_array_fetch_i
-  shader_format_list_sample shader_vk11_fmt_linear_sample)
+  shader_format_list_sample shader_vk11_fmt_linear_sample
+  shader_msaa_fetch)
 add_test(NAME texture_sampling COMMAND test_textures)
 add_test(NAME texture_lod COMMAND test_textures)
 set_tests_properties(texture_lod PROPERTIES

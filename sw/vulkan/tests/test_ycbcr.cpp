@@ -1145,13 +1145,30 @@ bool test_features_and_conversion(Ctx& ctx) {
              VK_FORMAT_B12X4G12X4R12X4G12X4_422_UNORM_4PACK16,
              VK_FORMAT_G16B16G16R16_422_UNORM,
              VK_FORMAT_B16G16R16G16_422_UNORM,
-             VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16,
              VK_FORMAT_R12X4G12X4B12X4A12X4_UNORM_4PACK16}) {
         VkFormatProperties fp{};
         vkGetPhysicalDeviceFormatProperties(ctx.phys, unsupported, &fp);
         EXPECT(fp.linearTilingFeatures == 0 && fp.optimalTilingFeatures == 0 &&
                    fp.bufferFeatures == 0,
                "unadvertised multi-planar/422 format has zero feature bits");
+    }
+    // VK_EXT_rgba10x6_formats exposes the packed 10-bit RGBA format for
+    // sampled/transfer roles (never attachment/storage/vertex); it remains a
+    // non-planar format so YCbCr conversion creation rejects it below.
+    {
+        const VkFormatFeatureFlags need =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(
+            ctx.phys, VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16, &fp);
+        EXPECT(fp.linearTilingFeatures == need &&
+                   fp.optimalTilingFeatures == need &&
+                   fp.bufferFeatures == 0,
+               "VK_EXT_rgba10x6_formats packed format bounded feature bits");
     }
 
     // Device gating: feature disabled rejects conversion creation, the
@@ -1318,6 +1335,13 @@ bool test_features_and_conversion(Ctx& ctx) {
                    VK_FALSE);
     bad_conversion("single-plane packed 422 format rejected",
                    VK_FORMAT_G8B8G8R8_422_UNORM,
+                   VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
+                   VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
+                   VK_CHROMA_LOCATION_COSITED_EVEN,
+                   VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_NEAREST, ident,
+                   VK_FALSE);
+    bad_conversion("packed RGBA10X6 format is non-planar for YCbCr conversion",
+                   VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16,
                    VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
                    VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
                    VK_CHROMA_LOCATION_COSITED_EVEN,

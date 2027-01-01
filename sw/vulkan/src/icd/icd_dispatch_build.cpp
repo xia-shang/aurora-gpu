@@ -783,6 +783,13 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             const VkFormat view_format = img.view->format;
             const uint32_t generic_fmt =
                 aurora::texfmt::generic_id(view_format);
+            if (is_rgba10x6_format(view_format) &&
+                !format_rgba10x6_usable(device, view_format)) {
+                *error = "sampled R10X6G10X6B10X6A10X6_UNORM_4PACK16 requires "
+                         "the enabled VK_EXT_rgba10x6_formats extension and "
+                         "formatRgba10x6WithoutYCbCrSampler feature";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
             if (format_view_rb_alias_swap(view_format, image->info.format) &&
                 (b.count > 1 || b.runtime_array)) {
                 *error = "sampled image descriptor array for set " +
@@ -1075,7 +1082,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             if (device->backend && device->backend->rtl_graphics() &&
                 generic_fmt != 0 && !legacy_r16_compare) {
                 // Bounded RTL TMU generic-format slice (descriptor IDs
-                // 128..165): unfiltered single-mip non-arrayed 2D sampling/
+                // 128..166): unfiltered single-mip non-arrayed 2D sampling/
                 // fetch and sampler2DMS TLD fetches only.  Compare-enabled
                 // R16_UNORM shadow sampling keeps legacy descriptor ID 13.
                 // Host RefBackend keeps its wider generic-table path; the
@@ -1585,6 +1592,16 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                                     static_cast<uint32_t>(view_format));
                     srgb = false;
                     break;
+                case VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16:
+                    // Packed 10-bit RGBA UNORM shares the bounded generic
+                    // descriptor path (ID 166) with the exactly matching
+                    // format_info decode.
+                    format = generic_fmt != 0
+                                 ? generic_fmt
+                                 : (aurora::abi::TEXTURE_FORMAT_VULKAN_MAGIC |
+                                    static_cast<uint32_t>(view_format));
+                    srgb = false;
+                    break;
                 case VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK:
                 case VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK:
                 case VK_FORMAT_ASTC_8x8_SFLOAT_BLOCK:
@@ -1603,7 +1620,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     break;
                 default:
                     if (generic_fmt != 0) {
-                        // Additive bounded generic descriptor IDs 128..165
+                        // Additive bounded generic descriptor IDs 128..166
                         // shared by RefBackend, emulator and the RTL TMU.
                         format = generic_fmt;
                         srgb = false;

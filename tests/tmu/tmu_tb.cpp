@@ -1739,7 +1739,7 @@ static void putBytes(uint64_t a, const uint8_t *b, uint32_t n) {
 }
 
 static void testGenericFormats() {
-  // Additive generic descriptor IDs 128..165: MSAA sample fetch (4x/8x),
+  // Additive generic descriptor IDs 128..166: MSAA sample fetch (4x/8x),
   // uncompressed block-texel view fetch/sampling and loud bounded negatives.
   Desc d;
   d.base = 0x20000;
@@ -1943,11 +1943,11 @@ static void testGenericFormats() {
   pulseInvalidate();
   Sample gn3 = runTmu(false, 0x900, 0x1, u, v);
   check(gn3.fault && gn3.code == 1, "generic multi-mip faults code 1");
-  gb.mipCount = 1; gb.format = 166;
+  gb.mipCount = 1; gb.format = 167;
   writeDesc(0x900, gb);
   pulseInvalidate();
   Sample gn4 = runTmu(false, 0x900, 0x1, u, v);
-  check(gn4.fault && gn4.code == 1, "generic format 166 faults code 1");
+  check(gn4.fault && gn4.code == 1, "generic format 167 faults code 1");
   gb.format = 153;
   gb.pitch = 33;
   writeDesc(0x900, gb);
@@ -2553,6 +2553,234 @@ static void testGenericFormats() {
                       bp.what);
         check(r.fault && r.code == 1, label);
       }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Additive generic ID 166: R10X6G10X6B10X6A10X6_UNORM_4PACK16
+  // (four 10-bit UNORM components in bits 6/22/38/54 of each 8-byte
+  // texel, low 6 bits padding).  2D nearest TEX/TLD, 4x/8x MSAA TLD,
+  // border/swizzle and loud invalid-descriptor rejects.
+  // ------------------------------------------------------------------
+  {
+    auto pack10 = [](uint32_t r, uint32_t g, uint32_t b, uint32_t a,
+                     uint32_t pad) -> uint64_t {
+      const uint32_t c[4] = {r, g, b, a};
+      uint64_t w = 0;
+      for (uint32_t i = 0; i < 4; ++i)
+        w |= static_cast<uint64_t>(((c[i] & 0x3FFu) << 6) |
+                                   (pad & 0x3Fu))
+             << (16u * i);
+      return w;
+    };
+    auto put10 = [&](uint64_t addr, uint64_t w) {
+      putBytes(addr, reinterpret_cast<const uint8_t *>(&w), 8);
+    };
+    auto decode10 = [&](uint64_t w, uint32_t out[4]) {
+      for (uint32_t c = 0; c < 4; ++c)
+        out[c] = unorm_ref_bits(
+            static_cast<uint32_t>((w >> (16u * c + 6u)) & 0x3FFu), 10);
+    };
+    const uint32_t raws[8] = {0, 1, 2, 255, 511, 512, 1022, 1023};
+    uint64_t pat[16];
+    for (uint32_t i = 0; i < 16; ++i)
+      pat[i] = pack10(raws[i & 7u], raws[(i * 3u + 1u) & 7u],
+                      raws[(i * 5u + 2u) & 7u],
+                      raws[(i * 7u + 3u) & 7u], (i * 13u + 5u) & 0x3Fu);
+
+    Desc fd;
+    fd.base = 0x58000;
+    fd.width = 4;
+    fd.height = 4;
+    fd.pitch = 40;  // width * 8 + 8 padding, 8-byte aligned
+    fd.format = 166;
+    fd.mipCount = 1;
+    fd.layerCount = 0;
+    fd.wrapU = 0;
+    fd.wrapV = 0;
+    fd.flags = 0;
+    fd.filter = 0;
+    fd.swizzle = 0;
+    for (uint32_t y = 0; y < 4; ++y)
+      for (uint32_t x = 0; x < 4; ++x)
+        put10(fd.base + y * fd.pitch + x * 8, pat[y * 4 + x]);
+    writeDesc(0x900, fd);
+    pulseInvalidate();
+
+    uint32_t gu[32]{}, gv[32]{};
+    for (uint32_t i = 0; i < 16; ++i) {
+      const float fu = (static_cast<float>(i & 3u) + 0.5f) / 4.0f;
+      const float fv = (static_cast<float>(i >> 2) + 0.5f) / 4.0f;
+      std::memcpy(&gu[i], &fu, 4);
+      std::memcpy(&gv[i], &fv, 4);
+    }
+    Sample tex = runTmu(false, 0x900, 0xffffu, gu, gv);
+    bool texok = !tex.fault;
+    for (uint32_t i = 0; i < 16 && texok; ++i) {
+      uint32_t want[4];
+      decode10(pat[i], want);
+      if (tex.r[i] != want[0] || tex.g[i] != want[1] ||
+          tex.b[i] != want[2] || tex.a[i] != want[3])
+        texok = false;
+    }
+    check(texok, "generic ID 166 RGBA10X6 2D TEX nearest exact decode");
+
+    for (uint32_t i = 0; i < 16; ++i) {
+      gu[i] = i & 3u;
+      gv[i] = i >> 2;
+    }
+    Sample tld = runTmu(true, 0x900, 0xffffu, gu, gv);
+    bool tldok = !tld.fault;
+    for (uint32_t i = 0; i < 16 && tldok; ++i) {
+      uint32_t want[4];
+      decode10(pat[i], want);
+      if (tld.r[i] != want[0] || tld.g[i] != want[1] ||
+          tld.b[i] != want[2] || tld.a[i] != want[3])
+        tldok = false;
+    }
+    check(tldok, "generic ID 166 RGBA10X6 2D TLD fetch exact decode");
+
+    // CLAMP_TO_BORDER white/opaque/transparent and component swizzle.
+    Desc fb = fd;
+    fb.width = 2;
+    fb.height = 2;
+    fb.pitch = 16;
+    fb.wrapU = 3;
+    fb.wrapV = 3;
+    fb.flags = 2u << 2;  // opaque white
+    writeDesc(0x900, fb);
+    pulseInvalidate();
+    float bou = -0.25f, bov = 0.5f;
+    uint32_t bu[32]{}, bv[32]{};
+    std::memcpy(&bu[0], &bou, 4);
+    std::memcpy(&bv[0], &bov, 4);
+    Sample bwhite = runTmu(false, 0x900, 0x1, bu, bv);
+    check(!bwhite.fault && bwhite.r[0] == f2b(1.0f) &&
+              bwhite.g[0] == f2b(1.0f) && bwhite.b[0] == f2b(1.0f) &&
+              bwhite.a[0] == f2b(1.0f),
+          "generic ID 166 RGBA10X6 border white returns 1.0 channels");
+    fb.flags = 0;
+    writeDesc(0x900, fb);
+    pulseInvalidate();
+    Sample bclear = runTmu(false, 0x900, 0x1, bu, bv);
+    check(!bclear.fault && bclear.r[0] == 0 && bclear.g[0] == 0 &&
+              bclear.b[0] == 0 && bclear.a[0] == 0,
+          "generic ID 166 RGBA10X6 transparent border returns zero");
+    Desc sw = fd;
+    sw.swizzle = 1u | (2u << 3) | (3u << 6) | (4u << 9);
+    writeDesc(0x900, sw);
+    pulseInvalidate();
+    gu[0] = 1;
+    gv[0] = 0;
+    Sample swr = runTmu(true, 0x900, 0x1, gu, gv);
+    uint32_t swant[4];
+    decode10(pat[1], swant);
+    check(!swr.fault && swr.r[0] == 0 && swr.g[0] == f2b(1.0f) &&
+              swr.b[0] == swant[0] && swr.a[0] == swant[1],
+          "generic ID 166 RGBA10X6 component swizzle exact");
+
+    // 4x and 8x MSAA TLD sample fetch.
+    for (uint32_t samples : {4u, 8u}) {
+      Desc md;
+      md.base = 0x5a000;
+      md.width = 2;
+      md.height = 2;
+      md.pitch = 2 * 8 * samples;
+      md.format = 166;
+      md.mipCount = 1;
+      md.layerCount = samples;
+      md.wrapU = 0;
+      md.wrapV = 0;
+      md.flags = 0;
+      md.filter = 0;
+      md.swizzle = 0;
+      uint64_t mpat[2][2][8];
+      for (uint32_t y = 0; y < 2; ++y)
+        for (uint32_t x = 0; x < 2; ++x)
+          for (uint32_t sm = 0; sm < samples; ++sm) {
+            const uint32_t b = (x * 3u + y * 5u + sm * 7u) & 7u;
+            mpat[y][x][sm] =
+                pack10(raws[b], raws[(b + 1) & 7u], raws[(b + 2) & 7u],
+                       raws[(b + 3) & 7u],
+                       (sm * 9u + x * 3u + y + 1u) & 0x3Fu);
+            put10(md.base + y * md.pitch + (x * samples + sm) * 8,
+                  mpat[y][x][sm]);
+          }
+      writeDesc(0x900, md);
+      pulseInvalidate();
+      uint32_t mu[32]{}, mv[32]{}, ml[32]{};
+      for (uint32_t sm = 0; sm < samples; ++sm) {
+        mu[sm] = 1;
+        mv[sm] = 1;
+        ml[sm] = sm;
+      }
+      Sample ms = runTmu(true, 0x900, samples == 4 ? 0xfu : 0xffu, mu, mv,
+                         200000, false, nullptr, nullptr, false, nullptr,
+                         nullptr, nullptr, nullptr, ml);
+      bool msok = !ms.fault;
+      for (uint32_t sm = 0; sm < samples && msok; ++sm) {
+        uint32_t want[4];
+        decode10(mpat[1][1][sm], want);
+        if (ms.r[sm] != want[0] || ms.g[sm] != want[1] ||
+            ms.b[sm] != want[2] || ms.a[sm] != want[3])
+          msok = false;
+      }
+      char label[96];
+      std::snprintf(label, sizeof(label),
+                    "generic ID 166 RGBA10X6 %ux MSAA TLD exact", samples);
+      check(msok, label);
+    }
+
+    // Loud invalid generic descriptors for ID 166 (all code 1).
+    Desc nb = fd;
+    nb.width = 2;
+    nb.height = 2;
+    nb.pitch = 16;
+    nb.mipCount = 1;
+    nb.layerCount = 0;
+    nb.wrapU = 0;
+    nb.wrapV = 0;
+    nb.flags = 0;
+    nb.filter = 0;
+    nb.swizzle = 0;
+    struct Bad10 { Desc d; bool tld; const char *what; };
+    Desc nlin = nb; nlin.filter = 1;
+    Desc nmip = nb; nmip.mipCount = 2;
+    Desc narr = nb; narr.flags = 1u << 7; narr.layerCount = 2;
+    Desc ncube = nb; ncube.flags = 1u << 27; ncube.layerCount = 6;
+    Desc nvol = nb; nvol.flags = 1u << 28; nvol.layerCount = 2;
+    Desc ntri = nb; ntri.flags = 1u;
+    Desc naniso = nb; naniso.flags = 1u << 4;
+    Desc nred = nb; nred.flags = 1u << 16;
+    Desc ncmp = nb; ncmp.flags = 1u << 6;
+    Desc npitch = nb; npitch.pitch = 12;
+    Desc nsmall = nb; nsmall.pitch = 8;
+    Desc nbase = nb; nbase.base = 0x58004;
+    Desc nmsbad = nb; nmsbad.layerCount = 4; nmsbad.pitch = 16;
+    Bad10 bads[] = {
+        {nlin, false, "linear filter"},
+        {nmip, false, "multi-mip"},
+        {narr, false, "array flag"},
+        {ncube, false, "cube flag"},
+        {nvol, false, "volume flag"},
+        {ntri, false, "trilinear flag"},
+        {naniso, false, "anisotropy"},
+        {nred, false, "min/max reduction"},
+        {ncmp, false, "compare flag"},
+        {npitch, false, "unaligned rowPitch"},
+        {nsmall, false, "short rowPitch"},
+        {nbase, false, "unaligned base"},
+        {nmsbad, true, "bad MSAA rowPitch"},
+    };
+    uint32_t zu[32]{}, zv[32]{};
+    for (const Bad10 &bp : bads) {
+      writeDesc(0x900, bp.d);
+      pulseInvalidate();
+      Sample r = runTmu(bp.tld, 0x900, 0x1, zu, zv);
+      char label[128];
+      std::snprintf(label, sizeof(label),
+                    "generic ID 166 RGBA10X6 %s faults code 1", bp.what);
+      check(r.fault && r.code == 1, label);
     }
   }
 }
@@ -4109,11 +4337,11 @@ int main(int argc, char **argv) {
         pulseInvalidate();
         r = runTmu(true, 0x900, 0x1, tx, ty);
         check(r.fault && r.code == 1, "input D16 unaligned row pitch fault");
-        d = base; d.format = 166;
+        d = base; d.format = 167;
         writeDesc(0x900, d);
         pulseInvalidate();
         r = runTmu(true, 0x900, 0x1, tx, ty);
-        check(r.fault && r.code == 1, "format ID above 165 fault");
+        check(r.fault && r.code == 1, "format ID above 166 fault");
       }
     }
 
@@ -6973,12 +7201,12 @@ int main(int argc, char **argv) {
       check(s.fault && s.code == 1, "ycbcr high-bit TLD rejected");
     }
     Desc badFmt = bad;
-    badFmt.format = 166;
+    badFmt.format = 167;
     writeDesc(0x900, badFmt);
     pulseInvalidate();
     {
       Sample s = runTmu(false, 0x900, 0x1, zeroU, zeroV);
-      check(s.fault && s.code == 1, "format ID above 165 rejected");
+      check(s.fault && s.code == 1, "format ID above 166 rejected");
     }
   }
   // ------------------------------------------------------------------

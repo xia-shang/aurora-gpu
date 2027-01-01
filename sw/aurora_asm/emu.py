@@ -298,7 +298,7 @@ def _snorm_raw_to_f32_bits(raw: int, bits: int) -> int:
         fb |= 0x80000000
     return fb
 
-# Bounded additive generic TEX descriptor IDs 128..165 (see
+# Bounded additive generic TEX descriptor IDs 128..166 (see
 # sw/vulkan/include/aurora/tex_formats.hpp).  Layout codes enumerate the
 # fixed component widths/offsets; kind 0 UNORM, 1 UINT, 2 SINT, 3 SFLOAT,
 # 4 SNORM, 5 packed B10G11R11 UFLOAT, 6 packed E5B9G9R9 UFLOAT.
@@ -317,6 +317,7 @@ _GENERIC_FORMAT_SPECS = {
     157: (4, 11, 4), 158: (2, 5, 0), 159: (2, 5, 4),
     160: (4, 6, 0), 161: (4, 6, 4), 162: (8, 7, 0), 163: (8, 7, 4),
     164: (4, 12, 5), 165: (4, 13, 6),
+    166: (8, 14, 0),
 }
 # Layout component list: (bits, bit_offset) per channel, None = absent.
 _GENERIC_LAYOUTS = {
@@ -334,6 +335,7 @@ _GENERIC_LAYOUTS = {
     11: [(8, 0), (8, 8), (8, 16), (8, 24)],
     12: [(11, 0), (11, 11), (10, 22), None],
     13: [(9, 0), (9, 9), (9, 18), None],
+    14: [(10, 6), (10, 22), (10, 38), (10, 54)],
 }
 
 
@@ -2278,8 +2280,8 @@ class _Sim:
                          f"width={width} "
                          f"height={height} wrapU={wrap_u} wrapV={wrap_v}; "
                          "1..4096, wrap 0..4)")
-        if 128 <= fmt <= 165:
-            # Bounded additive generic-format path (IDs 128..165): unfiltered
+        if 128 <= fmt <= 166:
+            # Bounded additive generic-format path (IDs 128..166): unfiltered
             # single-mip non-arrayed 2D sampling/fetch and sampler2DMS TLD
             # sample fetches.  Mirrors the RTL TMU texture-wide path exactly;
             # all other generic forms fault code 1 loudly.

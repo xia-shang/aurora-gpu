@@ -310,6 +310,7 @@ int main(int argc, char** argv) {
                "bounded scalar float32 atomic extensions are advertised");
         bool dcc_v1 = false;
         bool dce_v1 = false;
+        bool rgba10x6_v1 = false;
         for (const auto& e : exts) {
             if (std::strcmp(e.extensionName,
                             "VK_EXT_depth_clip_control") == 0)
@@ -317,11 +318,16 @@ int main(int argc, char** argv) {
             if (std::strcmp(e.extensionName,
                             "VK_EXT_depth_clip_enable") == 0)
                 dce_v1 = e.specVersion == 1;
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_rgba10x6_formats") == 0)
+                rgba10x6_v1 = e.specVersion == 1;
         }
         EXPECT(dcc_v1,
                "VK_EXT_depth_clip_control advertised at spec version 1");
         EXPECT(dce_v1,
                "VK_EXT_depth_clip_enable advertised at spec version 1");
+        EXPECT(rgba10x6_v1,
+               "VK_EXT_rgba10x6_formats advertised at spec version 1");
         EXPECT(!has_extension(exts, "VK_EXT_transform_feedback"),
                "unsupported transform-feedback extension stays unadvertised");
         std::printf("  device extensions: %u advertised\n", n);
@@ -455,6 +461,18 @@ int main(int argc, char** argv) {
                "VK_EXT_depth_clip_control depthClipControl advertised true");
         EXPECT(dce.depthClipEnable == VK_TRUE,
                "VK_EXT_depth_clip_enable depthClipEnable advertised true");
+    }
+    {
+        VkPhysicalDeviceRGBA10X6FormatsFeaturesEXT rgba10x6{};
+        rgba10x6.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RGBA10X6_FORMATS_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &rgba10x6;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(rgba10x6.formatRgba10x6WithoutYCbCrSampler == VK_TRUE,
+               "VK_EXT_rgba10x6_formats formatRgba10x6WithoutYCbCrSampler "
+               "advertised true");
     }
 
     // Vulkan 1.2/1.3 core shader-layout and invocation-control features.
@@ -993,6 +1011,72 @@ int main(int argc, char** argv) {
                    bad != VK_NULL_HANDLE,
                "VK_EXT_depth_clip_enable extension without feature created");
         if (bad) vkDestroyDevice(bad, nullptr);
+    }
+    // VK_EXT_rgba10x6_formats extension/feature gating: the feature request
+    // is accepted directly and nested inside VkPhysicalDeviceFeatures2 only
+    // with the extension enabled, non-boolean values are refused, and an
+    // extension-only device is created cleanly.
+    {
+        VkPhysicalDeviceRGBA10X6FormatsFeaturesEXT f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RGBA10X6_FORMATS_FEATURES_EXT;
+        f.formatRgba10x6WithoutYCbCrSampler = VK_TRUE;
+        const char* rgba_ext[] = {"VK_EXT_rgba10x6_formats"};
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested formatRgba10x6WithoutYCbCrSampler feature "
+                            "requires the extension"
+                          : "direct formatRgba10x6WithoutYCbCrSampler feature "
+                            "requires the extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = rgba_ext;
+            bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) == VK_SUCCESS &&
+                       bad != VK_NULL_HANDLE,
+                   nested ? "nested extension+formatRgba10x6 device created"
+                          : "direct extension+formatRgba10x6 device created");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        f.formatRgba10x6WithoutYCbCrSampler = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = rgba_ext;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean formatRgba10x6 feature refused"
+                          : "direct non-boolean formatRgba10x6 feature refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        VkDeviceCreateInfo probe = dci;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = rgba_ext;
+        probe.pNext = nullptr;
+        VkDevice nofeat = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &nofeat) == VK_SUCCESS &&
+                   nofeat != VK_NULL_HANDLE,
+               "VK_EXT_rgba10x6_formats extension-only device created");
+        if (nofeat) vkDestroyDevice(nofeat, nullptr);
     }
 
     // VK_KHR_shader_atomic_int64 / core 1.2 64-bit atomic feature gating:

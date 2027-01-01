@@ -575,7 +575,8 @@ void test_default_api13() {
              "VK_EXT_pipeline_protected_access",
              "VK_KHR_shader_subgroup_rotate",
              "VK_EXT_depth_clip_control",
-             "VK_EXT_primitive_topology_list_restart"})
+             "VK_EXT_primitive_topology_list_restart",
+             "VK_EXT_rgba10x6_formats"})
         EXPECT(has_ext(dexts, name), name);
     uint32_t rotate_ver = 0;
     EXPECT(has_ext(dexts, "VK_KHR_shader_subgroup_rotate", &rotate_ver) &&
@@ -838,6 +839,25 @@ void test_default_api13() {
         }
     }
 
+    // VK_EXT_rgba10x6_formats dependency: (VK_KHR_sampler_ycbcr_conversion)
+    // OR Vulkan 1.1.  A Vulkan 1.0 instance without the sampler_ycbcr
+    // conversion extension rejects enabling it.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10, {"VK_EXT_rgba10x6_formats"}, nullptr,
+                              &dmiss),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 rgba10x6 extension requires "
+                          "VK_KHR_sampler_ycbcr_conversion or Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+    }
     // VK_EXT_depth_clip_control dependency: properties2 or Vulkan 1.1 is
     // required, and the depthClipControl feature requires its extension.
     {
@@ -1494,6 +1514,81 @@ void test_profile11() {
             for (VkFormat fmt : k4444)
                 EXPECT(try_4444(d, fmt) == VK_ERROR_FORMAT_NOT_SUPPORTED,
                        "1.1 4444 extension without feature rejects format");
+            vkDestroyDevice(d, nullptr);
+        }
+    }
+    // VK_EXT_rgba10x6_formats is advertised at 1.1 with the packed 10-bit
+    // RGBA format gated on the extension's feature.
+    {
+        uint32_t ver = 0;
+        EXPECT(has_ext(dexts, "VK_EXT_rgba10x6_formats", &ver) && ver == 1,
+               "1.1 profile advertises VK_EXT_rgba10x6_formats at spec 1");
+        VkPhysicalDeviceRGBA10X6FormatsFeaturesEXT frgba{};
+        frgba.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RGBA10X6_FORMATS_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &frgba;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(frgba.formatRgba10x6WithoutYCbCrSampler == VK_TRUE,
+               "1.1 profile reports formatRgba10x6WithoutYCbCrSampler true");
+        const VkFormat kFmt =
+            VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16;
+        const VkFormatFeatureFlags need =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(phys, kFmt, &fp);
+        EXPECT(fp.linearTilingFeatures == need &&
+                   fp.optimalTilingFeatures == need &&
+                   fp.bufferFeatures == 0,
+               "1.1 profile reports bounded rgba10x6 format features");
+        auto try_image = [&](VkDevice dev, VkImageUsageFlags usage) {
+            VkImageCreateInfo ci{};
+            ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ci.imageType = VK_IMAGE_TYPE_2D;
+            ci.format = kFmt;
+            ci.extent = {8, 8, 1};
+            ci.mipLevels = 1;
+            ci.arrayLayers = 1;
+            ci.samples = VK_SAMPLE_COUNT_1_BIT;
+            ci.tiling = VK_IMAGE_TILING_LINEAR;
+            ci.usage = usage;
+            ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage img = VK_NULL_HANDLE;
+            VkResult r = vkCreateImage(dev, &ci, nullptr, &img);
+            if (img) vkDestroyImage(dev, img, nullptr);
+            return r;
+        };
+        const VkImageUsageFlags sampled =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {}, &frgba, &d),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "rgba10x6 feature requires extension enable at 1.1");
+        d = VK_NULL_HANDLE;
+        EXPECT(create_device(phys, {"VK_EXT_rgba10x6_formats"}, nullptr, &d) ==
+                       VK_SUCCESS &&
+                   d != VK_NULL_HANDLE,
+               "1.1 rgba10x6 extension-only device created");
+        if (d) {
+            EXPECT(try_image(d, sampled) == VK_ERROR_FEATURE_NOT_PRESENT,
+                   "1.1 extension without feature rejects sampled rgba10x6 "
+                   "image");
+            vkDestroyDevice(d, nullptr);
+        }
+        d = VK_NULL_HANDLE;
+        EXPECT(create_device(phys, {"VK_EXT_rgba10x6_formats"}, &frgba, &d) ==
+                       VK_SUCCESS &&
+                   d != VK_NULL_HANDLE,
+               "1.1 rgba10x6 extension + feature device created");
+        if (d) {
+            EXPECT(try_image(d, sampled) == VK_SUCCESS,
+                   "1.1 extension + feature sampled rgba10x6 image positive");
             vkDestroyDevice(d, nullptr);
         }
     }

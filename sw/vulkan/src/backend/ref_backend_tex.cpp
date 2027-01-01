@@ -289,7 +289,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     if (abi::texture_format_is_vulkan_magic(format) || generic_id) {
         // Generic sampled-format path for the mandatory Vulkan 1.1 colour
         // format table.  The descriptor FORMAT word carries either the legacy
-        // Vulkan-magic encoding or an additive bounded ID 128..165 (shared
+        // Vulkan-magic encoding or an additive bounded ID 128..166 (shared
         // with the emulator and RTL TMU); decoded texels are high-precision
         // float or raw integer values.
         const VkFormat vkfmt =

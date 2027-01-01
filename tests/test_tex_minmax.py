@@ -286,7 +286,7 @@ class EmulatorMinMaxTests(unittest.TestCase):
                 self.assertEqual(got, want,
                                  f"int {int_fmt} lane {lane}")
 
-        # Additive bounded generic descriptor IDs 128..165: RGBA32F
+        # Additive bounded generic descriptor IDs 128..166: RGBA32F
         # block-texel-style nearest TEX/TLD on the 8x8 raw kernel.
         image = bytearray(base_image)
         bank = bytearray(base_bank)
@@ -408,7 +408,7 @@ class EmulatorMinMaxTests(unittest.TestCase):
             self.assertEqual(got, want, f"generic MSAA RGBA16F lane {lane}")
         # Bounded generic negatives fault code 1 (linear filter, unsupported
         # format ID, unaligned pitch).
-        for desc in (dict(filt=1), dict(fmt=166), dict(pitch=33)):
+        for desc in (dict(filt=1), dict(fmt=167), dict(pitch=33)):
             nimg = bytearray(msimg)
             nbank = bytearray(msbank)
             kw = dict(filt=0, wu=0, wv=0, width=2, height=2, pitch=64,
@@ -419,7 +419,7 @@ class EmulatorMinMaxTests(unittest.TestCase):
                                    expect_fault=True, tld_oob=False)
             self.assertEqual(res.fault.code, 1, f"generic negative {desc}")
 
-        # Packed UFLOAT generic IDs 164/165: full-emulator nearest TEX/TLD
+        # Packed UFLOAT/RGBA10X6 generic IDs 164..166: full-emulator nearest TEX/TLD
         # decode matches the format_info bit contract (zero/subnormal/inf/NaN
         # edges and shared-exponent E5B9G9R9), and linear rejects loudly.
         def uf_component_bits(raw: int, mant_bits: int) -> int:
@@ -450,6 +450,10 @@ class EmulatorMinMaxTests(unittest.TestCase):
                     uf_component_bits((word >> 11) & 0x7FF, 6),
                     uf_component_bits((word >> 22) & 0x3FF, 5),
                     0x3F800000)
+            if fmt == 166:
+                return tuple(
+                    f32_bits(((word >> (16 * c + 6)) & 0x3FF) / 1023.0)
+                    for c in range(4))
             return (
                 e5_component_bits(word, 0),
                 e5_component_bits(word, 9),
@@ -468,6 +472,13 @@ class EmulatorMinMaxTests(unittest.TestCase):
 
         def u10(e: int, m: int) -> int:
             return (e << 5) | m
+
+        def pack_rgba10(r: int, g: int, b: int, a: int,
+                        pad: int) -> int:
+            word = 0
+            for c, v in enumerate((r, g, b, a)):
+                word |= (((v & 0x3FF) << 6) | (pad & 0x3F)) << (16 * c)
+            return word
 
         uf_edges = {
             164: [
@@ -490,18 +501,30 @@ class EmulatorMinMaxTests(unittest.TestCase):
                 pack_e5(31, 511, 511, 511),
                 pack_e5(31, 1, 0, 511),
             ],
+            166: [
+                pack_rgba10(0, 0, 0, 0, 0),
+                pack_rgba10(1, 2, 4, 8, 0x2A),
+                pack_rgba10(255, 511, 512, 1022, 0x15),
+                pack_rgba10(1023, 1023, 1023, 1023, 0x3F),
+                pack_rgba10(1023, 0, 511, 1, 0x01),
+                pack_rgba10(17, 333, 777, 900, 0x22),
+                pack_rgba10(512, 511, 513, 510, 0x3E),
+                pack_rgba10(999, 1, 1022, 500, 0x07),
+            ],
         }
         for fmt, edges in uf_edges.items():
             uimg = bytearray(base_image)
             ubase = 0x3800
-            if len(uimg) < ubase + 64 * 4:
-                uimg.extend(b"\0" * (ubase + 64 * 4 - len(uimg)))
+            bpp = 8 if fmt == 166 else 4
+            if len(uimg) < ubase + 64 * bpp:
+                uimg.extend(b"\0" * (ubase + 64 * bpp - len(uimg)))
             uwords = [edges[t & 7] for t in range(64)]
+            wfmt = "<Q" if bpp == 8 else "<I"
             for t, w in enumerate(uwords):
-                struct.pack_into("<I", uimg, ubase + t * 4, w)
+                struct.pack_into(wfmt, uimg, ubase + t * bpp, w)
             ubank = bytearray(base_bank)
             rts.put_desc(uimg, ubank, filt=0, wu=0, wv=0, width=8,
-                         height=8, pitch=32, fmt=fmt, base=ubase,
+                         height=8, pitch=8 * bpp, fmt=fmt, base=ubase,
                          mip_count=1)
             uref = self._run(prog, bytes(uimg), ubank)
             for lane in range(32):
@@ -531,12 +554,12 @@ class EmulatorMinMaxTests(unittest.TestCase):
                 self.assertEqual(
                     got_tld, want_tld,
                     f"packed UFLOAT fmt {fmt} TLD lane {lane}")
-            # Linear filtering is RefBackend-only for generic IDs 164/165 and
+            # Linear filtering is RefBackend-only for generic IDs 164..166 and
             # faults code 1 in the bounded emulator.
             nimg = bytearray(uimg)
             nbank = bytearray(ubank)
             rts.put_desc(nimg, nbank, filt=1, wu=0, wv=0, width=8, height=8,
-                         pitch=32, fmt=fmt, base=ubase, mip_count=1)
+                         pitch=8 * bpp, fmt=fmt, base=ubase, mip_count=1)
             res = rts.run_emulator(prog, bytes(nimg), nbank,
                                    expect_fault=True, tld_oob=False)
             self.assertEqual(res.fault.code, 1,

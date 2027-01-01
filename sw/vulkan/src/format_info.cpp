@@ -503,6 +503,13 @@ const FormatDesc* find_format(VkFormat format) {
         add(VK_FORMAT_R10X6G10X6_UNORM_2PACK16, NumericType::UNORM,
             SpecialLayout::None, {10, 10}, {6, 22}, 4, SAIM | BLSR | SIFL,
             VERT);
+        // VK_EXT_rgba10x6_formats: four 10-bit UNORM components in the top
+        // 10 bits of each little-endian 16-bit word (low 6 bits padding).
+        // Transfer/sampled/blit-source roles only; no attachment/storage/
+        // vertex/texel-buffer feature bits.
+        add(VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16, NumericType::UNORM,
+            SpecialLayout::None, {10, 10, 10, 10}, {6, 22, 38, 54}, 8,
+            SAIM | BLSR | SIFL, 0);
         add(VK_FORMAT_R12X4_UNORM_PACK16, NumericType::UNORM,
             SpecialLayout::None, {12}, {4}, 2, SAIM | BLSR | SIFL, VERT);
         add(VK_FORMAT_R12X4G12X4_UNORM_2PACK16, NumericType::UNORM,

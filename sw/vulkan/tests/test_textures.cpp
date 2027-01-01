@@ -382,27 +382,35 @@ struct Ctx {
             sampler_filter_minmax ? VK_TRUE : VK_FALSE;
         v12.samplerMirrorClampToEdge =
             sampler_mirror_clamp ? VK_TRUE : VK_FALSE;
+        VkPhysicalDeviceRGBA10X6FormatsFeaturesEXT rgba10x6{};
+        rgba10x6.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RGBA10X6_FORMATS_FEATURES_EXT;
+        rgba10x6.formatRgba10x6WithoutYCbCrSampler = VK_TRUE;
         const bool use_v12 = sampler_filter_minmax || sampler_mirror_clamp ||
                              v12_struct_always;
-        const char* ext_name = "VK_KHR_sampler_mirror_clamp_to_edge";
+        const char* ext_names[2];
+        uint32_t ext_count = 0;
+        ext_names[ext_count++] = "VK_EXT_rgba10x6_formats";
+        if (mirror_clamp_ext)
+            ext_names[ext_count++] = "VK_KHR_sampler_mirror_clamp_to_edge";
         VkPhysicalDeviceFeatures core{};
         core.imageCubeArray = VK_TRUE;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.features = core;
-        f2.pNext = use_v12 ? &v12 : nullptr;
+        if (use_v12) {
+            v12.pNext = &rgba10x6;
+            f2.pNext = &v12;
+        } else {
+            f2.pNext = &rgba10x6;
+        }
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        if (mirror_clamp_ext) {
-            dci.enabledExtensionCount = 1;
-            dci.ppEnabledExtensionNames = &ext_name;
-        }
-        if (use_v12)
-            dci.pNext = &f2;
-        else
-            dci.pEnabledFeatures = &core;
+        dci.enabledExtensionCount = ext_count;
+        dci.ppEnabledExtensionNames = ext_names;
+        dci.pNext = &f2;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
         VkCommandPoolCreateInfo pci{};
@@ -14944,8 +14952,8 @@ bool test_packed_ufloat(Ctx& ctx, const char* out_path) {
     };
 
     // Additive descriptor ID table/kind/layout metadata checks.
-    EXPECT(aurora::texfmt::GENERIC_ID_MAX == 165,
-           "generic TEX descriptor max ID bumped to 165");
+    EXPECT(aurora::texfmt::GENERIC_ID_MAX == 166,
+           "generic TEX descriptor max ID bumped to 166");
     EXPECT(aurora::texfmt::generic_id(
                VK_FORMAT_B10G11R11_UFLOAT_PACK32) == 164 &&
                aurora::texfmt::generic_id(
@@ -14961,8 +14969,9 @@ bool test_packed_ufloat(Ctx& ctx, const char* out_path) {
            "packed UFLOAT generic descriptor IDs are 4 bytes/texel");
     EXPECT(aurora::texfmt::is_generic_id(164) &&
                aurora::texfmt::is_generic_id(165) &&
-               !aurora::texfmt::is_generic_id(166),
-           "generic ID range covers 164/165 and rejects 166");
+               aurora::texfmt::is_generic_id(166) &&
+               !aurora::texfmt::is_generic_id(167),
+           "generic ID range covers 164..166 and rejects 167");
 
     const VkFormat fmts[2] = {VK_FORMAT_B10G11R11_UFLOAT_PACK32,
                               VK_FORMAT_E5B9G9R9_UFLOAT_PACK32};
@@ -15406,6 +15415,521 @@ bool test_packed_ufloat(Ctx& ctx, const char* out_path) {
     return ok;
 }
 
+// ---------------------------------------------------------------------------
+// VK_EXT_rgba10x6_formats packed 10-bit RGBA coverage
+// (VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16, additive generic TEX
+// descriptor ID 166): host nearest/linear exact decode, RTL SimBackend
+// nearest TEX/TLD and 4x/8x sampler2DMS TLD fetch exact decode, plus loud RTL
+// generic-form rejection gates (linear/aniso/trilinear/min-max reduction).
+// ---------------------------------------------------------------------------
+bool test_rgba10x6(Ctx& ctx, const char* out_path) {
+    bool ok = true;
+    char label[192];
+    const VkFormat kFmt = VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16;
+    auto f2b = [](float f) -> uint32_t {
+        uint32_t b = 0;
+        std::memcpy(&b, &f, 4);
+        return b;
+    };
+    EXPECT(aurora::texfmt::GENERIC_ID_MAX == 166,
+           "generic TEX descriptor max ID includes 166");
+    EXPECT(aurora::texfmt::generic_id(kFmt) == 166 &&
+               aurora::texfmt::generic_vkformat(166) == kFmt &&
+               aurora::texfmt::generic_bpp(166) == 8 &&
+               aurora::texfmt::is_generic_id(166) &&
+               !aurora::texfmt::is_generic_id(167),
+           "packed RGBA10X6 maps to additive generic descriptor ID 166");
+
+    auto pack = [](uint32_t r, uint32_t g, uint32_t b, uint32_t a,
+                   uint32_t pad) -> uint64_t {
+        const uint32_t c[4] = {r, g, b, a};
+        uint64_t w = 0;
+        for (uint32_t i = 0; i < 4; ++i)
+            w |= static_cast<uint64_t>(((c[i] & 0x3FFu) << 6) |
+                                       (pad & 0x3Fu))
+                 << (16u * i);
+        return w;
+    };
+    auto ref_decode = [](uint64_t w, uint32_t out[4]) {
+        for (uint32_t c = 0; c < 4; ++c) {
+            const uint32_t raw =
+                static_cast<uint32_t>((w >> (16u * c + 6u)) & 0x3FFu);
+            const float f =
+                static_cast<float>(static_cast<double>(raw) / 1023.0);
+            std::memcpy(&out[c], &f, 4);
+        }
+    };
+
+    // Format properties and bounded query shape.
+    const VkFormatFeatureFlags need =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(ctx.phys, kFmt, &fp);
+    EXPECT(fp.linearTilingFeatures == need &&
+               fp.optimalTilingFeatures == need &&
+               fp.bufferFeatures == 0,
+           "packed RGBA10X6 advertises exact sampled/blit-src/linear/transfer "
+           "features only");
+    VkImageFormatProperties ifp{};
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, kFmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+               0, &ifp) == VK_SUCCESS &&
+               ifp.maxExtent.width == 4096 &&
+               ifp.maxExtent.height == 4096 &&
+               ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 1 &&
+               (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0 &&
+               (ifp.sampleCounts & VK_SAMPLE_COUNT_8_BIT) != 0,
+           "packed RGBA10X6 bounded 2D query with 4x/8x MSAA");
+
+    const uint32_t raws[8] = {0, 1, 2, 255, 511, 512, 1022, 1023};
+    uint64_t edges[16];
+    for (uint32_t i = 0; i < 16; ++i)
+        edges[i] = pack(raws[i & 7u], raws[(i * 3u + 1u) & 7u],
+                        raws[(i * 5u + 2u) & 7u],
+                        raws[(i * 7u + 3u) & 7u], (i * 13u + 5u) & 0x3Fu);
+
+    const VkImageUsageFlags usage =
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    Image img{};
+    bool made = create_image_format(ctx, &img, 8, 8, usage, kFmt);
+    std::snprintf(label, sizeof(label), "packed RGBA10X6 sampled image/view");
+    EXPECT(made, label);
+    if (!made) return false;
+    std::vector<uint8_t> raw(64 * 8);
+    for (uint32_t i = 0; i < 64; ++i) {
+        const uint64_t w = edges[i & 15u];
+        std::memcpy(raw.data() + i * 8, &w, 8);
+    }
+    const bool up = upload_scalar(ctx, img, kFmt, raw, 8, 8);
+    EXPECT(up, "packed RGBA10X6 raw texel upload");
+    ok = ok && up;
+
+    VkSampler nearest = VK_NULL_HANDLE;
+    const bool smp_ok = create_int_sampler(
+        ctx, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, &nearest);
+    EXPECT(smp_ok, "packed RGBA10X6 nearest sampler created");
+    ok = ok && smp_ok;
+
+    // Nearest 2D TEX (textureLod 0) over all 64 texels.
+    {
+        IntPipeline p{};
+        VkDeviceMemory out_mem = VK_NULL_HANDLE;
+        VkBuffer out = VK_NULL_HANDLE;
+        bool tex_ok = smp_ok &&
+                      create_int_pipeline(ctx, "format_list_sample.spv", &p);
+        if (tex_ok) {
+            out = make_buffer(ctx, 64 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                              &out_mem);
+            tex_ok = out != VK_NULL_HANDLE;
+        }
+        VkResult submit = VK_SUCCESS;
+        if (tex_ok) {
+            update_int_desc(ctx, p, img.view, nearest, out, 64 * 16);
+            tex_ok = dispatch_int(ctx, p, &submit) && submit == VK_SUCCESS;
+        }
+        uint32_t mismatches = 0;
+        if (tex_ok) {
+            void* mapped = nullptr;
+            if (vkMapMemory(ctx.device, out_mem, 0, VK_WHOLE_SIZE, 0,
+                            &mapped) == VK_SUCCESS) {
+                const uint8_t* got = static_cast<const uint8_t*>(mapped);
+                for (uint32_t i = 0; i < 64; ++i) {
+                    uint32_t want[4];
+                    ref_decode(edges[i & 15u], want);
+                    for (int c = 0; c < 4; ++c) {
+                        uint32_t g = 0;
+                        std::memcpy(&g, got + (i * 4 + c) * 4, 4);
+                        if (g != want[c]) {
+                            if (mismatches < 4)
+                                std::fprintf(stderr,
+                                             "  RGBA10X6 TEX lane %u ch %d got "
+                                             "%08x want %08x\n",
+                                             i, c, g, want[c]);
+                            ++mismatches;
+                        }
+                    }
+                }
+                vkUnmapMemory(ctx.device, out_mem);
+            } else {
+                tex_ok = false;
+            }
+        }
+        EXPECT(tex_ok && mismatches == 0,
+               "packed RGBA10X6 nearest 2D TEX exact 10-bit UNORM decode");
+        if (tex_ok && mismatches == 0) {
+            std::printf("ok   packed RGBA10X6 nearest 2D TEX: 64/64 texels "
+                        "exact\n");
+        } else {
+            ok = false;
+        }
+        destroy_buffer(ctx, out, out_mem);
+        destroy_int_pipeline(ctx, &p);
+    }
+
+    // 2D TLD exact fetch spot checks (corners/edges) via the custom fetch
+    // SPIR-V fixture.
+    {
+        const uint32_t coords[4][2] = {{0, 0}, {7, 1}, {3, 5}, {6, 7}};
+        bool tld_ok = smp_ok;
+        for (uint32_t t = 0; t < 4 && tld_ok; ++t) {
+            const int32_t tx = static_cast<int32_t>(coords[t][0]);
+            const int32_t ty = static_cast<int32_t>(coords[t][1]);
+            const std::vector<uint8_t> blob = make_tex2d_fetch_module(tx, ty);
+            IntPipeline tp{};
+            VkDeviceMemory tm = VK_NULL_HANDLE;
+            bool good = create_int_pipeline_blob(ctx, blob, &tp);
+            VkBuffer tb = VK_NULL_HANDLE;
+            if (good) {
+                tb = make_buffer(ctx, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                 &tm);
+                good = tb != VK_NULL_HANDLE;
+            }
+            VkResult ts = VK_SUCCESS;
+            if (good) {
+                update_int_desc(ctx, tp, img.view, nearest, tb, 16);
+                good = dispatch_int(ctx, tp, &ts) && ts == VK_SUCCESS;
+            }
+            if (good) {
+                void* mapped = nullptr;
+                if (vkMapMemory(ctx.device, tm, 0, VK_WHOLE_SIZE, 0,
+                                &mapped) == VK_SUCCESS) {
+                    const uint8_t* got = static_cast<const uint8_t*>(mapped);
+                    uint32_t want[4];
+                    ref_decode(edges[(static_cast<uint32_t>(ty) * 8u +
+                                      static_cast<uint32_t>(tx)) &
+                                     15u],
+                               want);
+                    for (int c = 0; c < 4; ++c) {
+                        uint32_t g = 0;
+                        std::memcpy(&g, got + c * 4, 4);
+                        if (g != want[c]) {
+                            std::fprintf(stderr,
+                                         "  RGBA10X6 TLD (%d,%d) ch %d got "
+                                         "%08x want %08x\n",
+                                         tx, ty, c, g, want[c]);
+                            good = false;
+                        }
+                    }
+                    vkUnmapMemory(ctx.device, tm);
+                } else {
+                    good = false;
+                }
+            } else {
+                good = false;
+            }
+            destroy_buffer(ctx, tb, tm);
+            destroy_int_pipeline(ctx, &tp);
+            tld_ok = tld_ok && good;
+        }
+        EXPECT(tld_ok, "packed RGBA10X6 2D TLD fetch exact decode");
+        if (tld_ok)
+            std::printf("ok   packed RGBA10X6 2D TLD: 4/4 spot texels exact\n");
+        else
+            ok = false;
+    }
+
+    const char* backend_env = std::getenv("AURORA_VK_BACKEND");
+    const bool rtl_sim = backend_env && std::string(backend_env) == "sim";
+
+    if (!rtl_sim) {
+        // Host RefBackend bilinear 2x2 average of 0/1/1/0 across all channels
+        // decodes to 0.5 exactly.
+        Image limg{};
+        bool lin_ok = create_image_format(ctx, &limg, 2, 2, usage, kFmt);
+        const uint32_t vals[4] = {0, 1023, 1023, 0};
+        std::vector<uint8_t> lraw(4 * 8);
+        for (uint32_t i = 0; i < 4; ++i) {
+            const uint64_t w = pack(vals[i], vals[i], vals[i], vals[i],
+                                    0x2A);
+            std::memcpy(lraw.data() + i * 8, &w, 8);
+        }
+        lin_ok = lin_ok && upload_scalar(ctx, limg, kFmt, lraw, 2, 2);
+        VkSampler ls = VK_NULL_HANDLE;
+        lin_ok = lin_ok &&
+                 create_int_sampler(ctx, VK_FILTER_LINEAR,
+                                    VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                                    VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+                                    &ls);
+        IntPipeline lp{};
+        VkDeviceMemory lm = VK_NULL_HANDLE;
+        VkBuffer lb = VK_NULL_HANDLE;
+        lin_ok = lin_ok &&
+                 create_int_pipeline(ctx, "vk11_fmt_linear_sample.spv", &lp);
+        if (lin_ok) {
+            lb = make_buffer(ctx, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &lm);
+            lin_ok = lb != VK_NULL_HANDLE;
+        }
+        VkResult lsub = VK_SUCCESS;
+        if (lin_ok) {
+            update_int_desc(ctx, lp, limg.view, ls, lb, 16);
+            lin_ok = dispatch_int(ctx, lp, &lsub) && lsub == VK_SUCCESS;
+        }
+        uint32_t lgot[4] = {0, 0, 0, 0};
+        if (lin_ok) {
+            void* mapped = nullptr;
+            if (vkMapMemory(ctx.device, lm, 0, VK_WHOLE_SIZE, 0, &mapped) ==
+                VK_SUCCESS) {
+                std::memcpy(lgot, mapped, 16);
+                vkUnmapMemory(ctx.device, lm);
+            } else {
+                lin_ok = false;
+            }
+        }
+        const uint32_t half = f2b(0.5f);
+        const bool lexact = lin_ok && lgot[0] == half && lgot[1] == half &&
+                            lgot[2] == half && lgot[3] == half;
+        EXPECT(lexact,
+               "packed RGBA10X6 host linear 2x2 average 0.5 exact");
+        if (lexact)
+            std::printf("ok   packed RGBA10X6 host linear sample: "
+                        "0.5/0.5/0.5/0.5 exact\n");
+        else
+            std::fprintf(stderr,
+                         "  RGBA10X6 linear got %08x %08x %08x %08x\n",
+                         lgot[0], lgot[1], lgot[2], lgot[3]);
+        ok = ok && lexact;
+        destroy_buffer(ctx, lb, lm);
+        destroy_int_pipeline(ctx, &lp);
+        if (ls) vkDestroySampler(ctx.device, ls, nullptr);
+        destroy_image(ctx, &limg);
+    } else {
+        // RTL SimBackend: bounded generic descriptors reject linear,
+        // anisotropic, trilinear and min/max reduction samplers loudly.
+        auto rtl_reject = [&](const char* what, int mode) {
+            Ctx n;
+            const bool minmax = mode == 3;
+            if (!n.init(false, minmax)) {
+                EXPECT(false, "packed RGBA10X6 RTL negative context");
+                return;
+            }
+            Image nimg{};
+            bool good = create_image_format(n, &nimg, 2, 2, usage, kFmt);
+            std::vector<uint8_t> nraw(4 * 8);
+            for (uint32_t i = 0; i < 4; ++i) {
+                const uint64_t w = edges[i];
+                std::memcpy(nraw.data() + i * 8, &w, 8);
+            }
+            good = good && upload_scalar(n, nimg, kFmt, nraw, 2, 2);
+            VkSampler ns = VK_NULL_HANDLE;
+            if (good) {
+                VkSamplerCreateInfo si{};
+                si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+                si.magFilter = VK_FILTER_NEAREST;
+                si.minFilter = VK_FILTER_NEAREST;
+                si.mipmapMode = mode == 2
+                                    ? VK_SAMPLER_MIPMAP_MODE_LINEAR
+                                    : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+                if (mode == 0) {
+                    si.magFilter = VK_FILTER_LINEAR;
+                    si.minFilter = VK_FILTER_LINEAR;
+                }
+                si.addressModeU = si.addressModeV = si.addressModeW =
+                    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                si.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+                if (mode == 1) {
+                    si.anisotropyEnable = VK_TRUE;
+                    si.maxAnisotropy = 2.0f;
+                }
+                VkSamplerReductionModeCreateInfo ri{};
+                if (mode == 3) {
+                    ri.sType =
+                        VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO;
+                    ri.reductionMode = VK_SAMPLER_REDUCTION_MODE_MIN;
+                    si.pNext = &ri;
+                }
+                good = vkCreateSampler(n.device, &si, nullptr, &ns) ==
+                       VK_SUCCESS;
+            }
+            IntPipeline np{};
+            VkDeviceMemory nm = VK_NULL_HANDLE;
+            VkBuffer nb = VK_NULL_HANDLE;
+            good = good &&
+                   create_int_pipeline(n, "format_list_sample.spv", &np);
+            if (good) {
+                nb = make_buffer(n, 64 * 16,
+                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &nm);
+                good = nb != VK_NULL_HANDLE;
+            }
+            VkResult sr = VK_SUCCESS;
+            if (good) {
+                update_int_desc(n, np, nimg.view, ns, nb, 64 * 16);
+                const bool submitted = dispatch_int(n, np, &sr);
+                good = !submitted && sr == VK_ERROR_FEATURE_NOT_PRESENT;
+            } else {
+                good = false;
+            }
+            EXPECT(good, what);
+            if (good)
+                std::printf("ok   %s\n", what);
+            else
+                std::fprintf(stderr, "  %s failed (sr=%d)\n", what,
+                             static_cast<int>(sr));
+            ok = ok && good;
+            destroy_buffer(n, nb, nm);
+            destroy_int_pipeline(n, &np);
+            if (ns) vkDestroySampler(n.device, ns, nullptr);
+            destroy_image(n, &nimg);
+            n.destroy();
+        };
+        rtl_reject("packed RGBA10X6 RTL linear sampler rejected "
+                   "VK_ERROR_FEATURE_NOT_PRESENT",
+                   0);
+        rtl_reject("packed RGBA10X6 RTL anisotropic sampler rejected "
+                   "VK_ERROR_FEATURE_NOT_PRESENT",
+                   1);
+        rtl_reject("packed RGBA10X6 RTL trilinear sampler rejected "
+                   "VK_ERROR_FEATURE_NOT_PRESENT",
+                   2);
+        rtl_reject("packed RGBA10X6 RTL min-reduction sampler rejected "
+                   "VK_ERROR_FEATURE_NOT_PRESENT",
+                   3);
+    }
+
+    if (nearest) vkDestroySampler(ctx.device, nearest, nullptr);
+
+    // 4x/8x sampler2DMS TLD fetch on both RefBackend and RTL SimBackend.
+    for (uint32_t samples : {4u, 8u}) {
+        Image msimg{};
+        bool ms_ok = create_image_format(ctx, &msimg, 2, 2, usage, kFmt,
+                                         1, samples);
+        const uint32_t ms_width = 2;
+        const uint32_t ms_row_pitch = ms_width * samples * 8;
+        const size_t ms_bytes = static_cast<size_t>(ms_row_pitch) * 2;
+        std::vector<uint8_t> msraw(ms_bytes, 0);
+        uint32_t mswant[2][2][8][4];
+        for (uint32_t y = 0; y < 2; ++y)
+            for (uint32_t x = 0; x < 2; ++x)
+                for (uint32_t sm = 0; sm < samples; ++sm) {
+                    const uint32_t base =
+                        (x * 3u + y * 5u + sm * 7u) & 7u;
+                    const uint64_t w =
+                        pack(raws[(base + 0) & 7u],
+                             raws[(base + 1) & 7u],
+                             raws[(base + 2) & 7u],
+                             raws[(base + 3) & 7u],
+                             (sm * 9u + x * 3u + y + 1u) & 0x3Fu);
+                    ref_decode(w, mswant[y][x][sm]);
+                    const size_t off = y * ms_row_pitch +
+                                       (x * samples + sm) * 8;
+                    std::memcpy(msraw.data() + off, &w, 8);
+                }
+        if (ms_ok) {
+            void* mapped = nullptr;
+            if (vkMapMemory(ctx.device, msimg.memory, 0, VK_WHOLE_SIZE, 0,
+                            &mapped) == VK_SUCCESS) {
+                std::memcpy(mapped, msraw.data(), msraw.size());
+                vkUnmapMemory(ctx.device, msimg.memory);
+            } else {
+                ms_ok = false;
+            }
+        }
+        if (ms_ok) {
+            vkResetCommandBuffer(ctx.cb, 0);
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            VkImageMemoryBarrier bar{};
+            bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex =
+                VK_QUEUE_FAMILY_IGNORED;
+            bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            bar.srcAccessMask = 0;
+            bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            bar.image = msimg.image;
+            bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            ms_ok = vkBeginCommandBuffer(ctx.cb, &bi) == VK_SUCCESS;
+            if (ms_ok) {
+                vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                     0, nullptr, 0, nullptr, 1, &bar);
+                ms_ok = vkEndCommandBuffer(ctx.cb) == VK_SUCCESS;
+            }
+            if (ms_ok) {
+                VkSubmitInfo si{};
+                si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &ctx.cb;
+                ms_ok = vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE) ==
+                            VK_SUCCESS &&
+                        vkQueueWaitIdle(ctx.queue) == VK_SUCCESS;
+            }
+        }
+        IntPipeline mp{};
+        VkDeviceMemory mm = VK_NULL_HANDLE;
+        VkBuffer mb = VK_NULL_HANDLE;
+        VkSampler ms_sampler = VK_NULL_HANDLE;
+        ms_ok = ms_ok && create_int_sampler(
+                            ctx, VK_FILTER_NEAREST,
+                            VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                            VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+                            &ms_sampler) &&
+                create_int_pipeline(ctx, "msaa_fetch.spv", &mp);
+        if (ms_ok) {
+            mb = make_buffer(ctx, 17 * 9 * 16,
+                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &mm);
+            ms_ok = mb != VK_NULL_HANDLE;
+        }
+        VkResult msub = VK_SUCCESS;
+        if (ms_ok) {
+            update_int_desc(ctx, mp, msimg.view, ms_sampler, mb, 17 * 9 * 16);
+            ms_ok = dispatch_int(ctx, mp, &msub) && msub == VK_SUCCESS;
+        }
+        if (ms_ok) {
+            void* mapped = nullptr;
+            if (vkMapMemory(ctx.device, mm, 0, VK_WHOLE_SIZE, 0, &mapped) ==
+                VK_SUCCESS) {
+                const uint8_t* got = static_cast<const uint8_t*>(mapped);
+                for (uint32_t sm = 0; sm < samples && ms_ok; ++sm) {
+                    for (int c = 0; c < 4; ++c) {
+                        uint32_t g = 0;
+                        std::memcpy(&g, got + (sm * 4 + c) * 4, 4);
+                        if (g != mswant[0][0][sm][c]) {
+                            std::fprintf(stderr,
+                                         "  RGBA10X6 %ux MSAA sample %u ch "
+                                         "%d got %08x want %08x\n",
+                                         samples, sm, c, g,
+                                         mswant[0][0][sm][c]);
+                            ms_ok = false;
+                        }
+                    }
+                }
+                if (ms_ok) {
+                    uint32_t count_bits = 0;
+                    std::memcpy(&count_bits, got + 8 * 16, 4);
+                    float count_f = 0.0f;
+                    std::memcpy(&count_f, &count_bits, 4);
+                    if (count_f != static_cast<float>(samples)) ms_ok = false;
+                }
+                vkUnmapMemory(ctx.device, mm);
+            } else {
+                ms_ok = false;
+            }
+        }
+        std::snprintf(label, sizeof(label),
+                      "packed RGBA10X6 %ux sampler2DMS TLD exact decode",
+                      samples);
+        EXPECT(ms_ok, label);
+        if (ms_ok)
+            std::printf("ok   packed RGBA10X6 %ux sampler2DMS TLD exact\n",
+                        samples);
+        else
+            ok = false;
+        destroy_buffer(ctx, mb, mm);
+        destroy_int_pipeline(ctx, &mp);
+        if (ms_sampler) vkDestroySampler(ctx.device, ms_sampler, nullptr);
+        destroy_image(ctx, &msimg);
+    }
+    destroy_image(ctx, &img);
+    (void)out_path;
+    return ok;
+}
+
 int main() {
     const bool minmax_mode =
         std::getenv("AURORA_VK_FILTER_MINMAX_ONLY") ||
@@ -15417,6 +15941,22 @@ int main() {
     if (!ctx.init(true, minmax_mode, mirror_clamp_mode)) {
         std::fprintf(stderr, "test_textures: setup failed\n");
         return 1;
+    }
+
+    if (std::getenv("AURORA_VK_RGBA10X6_ONLY") ||
+        std::getenv("AURORA_VK_RGBA10X6_OUT")) {
+        const char* r10_out = std::getenv("AURORA_VK_RGBA10X6_OUT");
+        const bool r10_ok = test_rgba10x6(ctx, r10_out);
+        ctx.destroy();
+        EXPECT(aurora_icd_live_objects() == 0,
+               "rgba10x6 test leaves no live ICD objects");
+        if (!r10_ok || g_failures) {
+            std::fprintf(stderr, "test_textures rgba10x6: %d failure(s)\n",
+                         g_failures);
+            return 1;
+        }
+        std::printf("test_textures rgba10x6: PASS\n");
+        return 0;
     }
 
     if (std::getenv("AURORA_VK_PACKED_UFLOAT_ONLY") ||
@@ -16662,6 +17202,13 @@ int main() {
             const bool packed_ok = test_packed_ufloat(ctx, nullptr);
             EXPECT(packed_ok, "packed UFLOAT generic descriptor coverage");
             ok = ok && packed_ok;
+        }
+        // VK_EXT_rgba10x6_formats packed 10-bit RGBA generic ID 166:
+        // nearest/linear exact decode and bounded RTL/MSAA coverage.
+        {
+            const bool rgba10x6_ok = test_rgba10x6(ctx, nullptr);
+            EXPECT(rgba10x6_ok, "VK_EXT_rgba10x6_formats generic coverage");
+            ok = ok && rgba10x6_ok;
         }
 
         // G6.6g: integer sampled-image compute cases on the host backend.

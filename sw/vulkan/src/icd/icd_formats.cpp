@@ -502,6 +502,7 @@ bool is_minmax_filter_format(VkFormat format) {
 // footprints (internal descriptors 44..59), HDR-profile volumes and ASTC
 // HDR *SFLOAT formats are rejected loudly.
 bool is_volume_image_format(VkFormat format) {
+    if (is_rgba10x6_format(format)) return false;  // 2D single-mip/layer only
     if (is_compressed_image_format(format))
         return is_astc_image_format(format) || is_bc_image_format(format);
     if (is_table_color_format(format)) return true;
@@ -520,6 +521,7 @@ bool is_volume_image_format(VkFormat format) {
 // depth/stencil-attachment and narrow R8/R8G8 colour-attachment formats are
 // rejected loudly for 1D.
 bool is_1d_image_format(VkFormat format) {
+    if (is_rgba10x6_format(format)) return false;  // 2D single-mip/layer only
     if (is_table_color_format(format)) return true;
     return format == VK_FORMAT_R8G8B8A8_UNORM ||
            format == VK_FORMAT_B8G8R8A8_UNORM ||
@@ -645,6 +647,8 @@ bool is_s8_uint_format(VkFormat format) {
 }
 
 bool format_single_mip_for_usage(VkFormat format, VkImageUsageFlags usage) {
+    if (is_rgba10x6_format(format))
+        return true;  // bounded packed 10-bit RGBA stays single-mip
     if (is_rgba32f_image_format(format))
         return true;  // bounded RGBA32F render target stays single-mip
     if (is_shadow_sample_format(format)) {

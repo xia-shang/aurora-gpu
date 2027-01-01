@@ -219,6 +219,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool ycbcr_2plane444_requested = false;
     bool format_a4r4g4b4_requested = false;
     bool format_a4b4g4r4_requested = false;
+    bool format_rgba10x6_requested = false;
     bool inherited_queries_requested = false;
     bool occlusion_query_precise_requested = false;
     bool index_type_uint8_requested = false;
@@ -470,6 +471,26 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         return VK_SUCCESS;
     };
+    auto capture_rgba10x6 =
+        [&](const VkPhysicalDeviceRGBA10X6FormatsFeaturesEXT* f)
+        -> VkResult {
+        if (f->formatRgba10x6WithoutYCbCrSampler != VK_FALSE &&
+            f->formatRgba10x6WithoutYCbCrSampler != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: formatRgba10x6WithoutYCbCrSampler must "
+                      "be a boolean value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->formatRgba10x6WithoutYCbCrSampler) {
+            if (enabled_ext_names.count("VK_EXT_rgba10x6_formats") == 0) {
+                ICD_ERROR("vkCreateDevice: formatRgba10x6WithoutYCbCrSampler "
+                          "requires the VK_EXT_rgba10x6_formats extension to "
+                          "be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            format_rgba10x6_requested = true;
+        }
+        return VK_SUCCESS;
+    };
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
          s; s = s->pNext) {
@@ -551,6 +572,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT) {
                         VkResult rr = capture_depth_clip_enable(
                             reinterpret_cast<const VkPhysicalDeviceDepthClipEnableFeaturesEXT*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RGBA10X6_FORMATS_FEATURES_EXT) {
+                        VkResult rr = capture_rgba10x6(
+                            reinterpret_cast<const VkPhysicalDeviceRGBA10X6FormatsFeaturesEXT*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     }
@@ -1206,6 +1233,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     if (f->formatA4R4G4B4) format_a4r4g4b4_requested = true;
                     if (f->formatA4B4G4R4) format_a4b4g4r4_requested = true;
                 }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RGBA10X6_FORMATS_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceRGBA10X6FormatsFeaturesEXT*>(s);
+                VkResult rr = capture_rgba10x6(f);
+                if (rr != VK_SUCCESS) return rr;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES: {
@@ -2070,6 +2104,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->ycbcr_2plane_444_formats = ycbcr_2plane444_requested;
     dev->format_a4r4g4b4 = format_a4r4g4b4_requested;
     dev->format_a4b4g4r4 = format_a4b4g4r4_requested;
+    dev->format_rgba10x6 = format_rgba10x6_requested;
     dev->inherited_queries = inherited_queries_requested;
     dev->occlusion_query_precise = occlusion_query_precise_requested;
     dev->index_type_uint8 = index_type_uint8_requested;

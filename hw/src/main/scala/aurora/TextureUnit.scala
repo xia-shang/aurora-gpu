@@ -672,7 +672,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
   require(!c.textureMmu || (c.useMmu && c.addrBits == MMU.PA_BITS),
     "textureMmu requires useMmu with 40-bit physical addresses")
 
-  /** Additive generic descriptor format metadata (IDs 128..165, see
+  /** Additive generic descriptor format metadata (IDs 128..166, see
     * sw/vulkan/include/aurora/tex_formats.hpp): packed
     * {bpp[4:0], layout[3:0], kind[2:0]} where kind is 0 UNORM, 1 UINT,
     * 2 SINT, 3 SFLOAT, 4 SNORM, 5 packed B10G11R11 UFLOAT, 6 packed
@@ -692,7 +692,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
     (154, 1, 2, 4), (155, 2, 3, 0), (156, 2, 3, 4),
     (157, 4, 11, 4), (158, 2, 5, 0), (159, 2, 5, 4),
     (160, 4, 6, 0), (161, 4, 6, 4), (162, 8, 7, 0), (163, 8, 7, 4),
-    (164, 4, 12, 5), (165, 4, 13, 6))
+    (164, 4, 12, 5), (165, 4, 13, 6), (166, 8, 14, 0))
   private def genMetaFor(fmt: UInt): UInt =
     MuxLookup(fmt, 0.U(12.W))(genFormatSpecs.map { case (id, bpp, lay, kind) =>
       id.U -> Cat(bpp.U(5.W), lay.U(4.W), kind.U(3.W))
@@ -855,14 +855,14 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val texBorderMode = RegInit(0.U(2.W))
   /** Bytes per texel of the sampled format (1/2/4/8/16 for the supported
     * uncompressed formats, including the bounded depth/stencil input
-    * layouts and the additive generic formats 128..165). */
+    * layouts and the additive generic formats 128..166). */
   val texBpp = RegInit(4.U(5.W))
   /** Bounded RTL depth/stencil input-attachment read (additive format IDs
     * 120..127): TLD-only decode of the selected aspect from the linear
     * depth/stencil image layout, matching the RefBackend semantics. */
   val texDepthInput = RegInit(false.B)
   val texInputStencil = RegInit(false.B)
-  /** Additive generic-format fetch path (descriptor IDs 128..165): bounded
+  /** Additive generic-format fetch path (descriptor IDs 128..166): bounded
     * unfiltered single-mip 2D / multisampled TLD decode with 32-bit output
     * words shared with RefBackend/emulator. */
   val texGeneric = RegInit(false.B)
@@ -2830,7 +2830,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
      pick(texSwzB, b0), pick(texSwzA, a0))
   }
 
-  /** Bounded additive generic-format decode (descriptor IDs 128..165):
+  /** Bounded additive generic-format decode (descriptor IDs 128..166):
     * extracts one 1/2/4/8/16-byte texel from the fetched 64-byte line,
     * decodes the fixed layout/numeric class to four 32-bit output words
     * (IEEE F32 bits for UNORM/SNORM/SFLOAT, raw extended words for
@@ -2991,7 +2991,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
       fw(162, c16r, c16g, c16b, c16a),
       fw(163, c16r, c16g, c16b, c16a),
       fw(164, b10R, b10G, b10B, oneF),
-      fw(165, e5R, e5G, e5B, oneF)
+      fw(165, e5R, e5G, e5B, oneF),
+      fw(166,
+        unormLut(s(15, 6), 10), unormLut(s(31, 22), 10),
+        unormLut(s(47, 38), 10), unormLut(s(63, 54), 10))
     ))
     val isIntKind = texGenKind === 1.U || texGenKind === 2.U
     val borderOne = Mux(isIntKind, oneI, oneF)
@@ -3345,7 +3348,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
         height > 4096.U || rowPitch < rowBytes || filterBad ||
         addressUWord(15, 8).orR || addressUWord(31, 28).orR ||
         swizzleBad || wrapU > 4.U || wrapV > 4.U ||
-        (format > 165.U && !isMagic4444) ||
+        (format > 166.U && !isMagic4444) ||
         (isMagic4444 && (flags(0) || rowPitch(0) || base(0))) ||
         (format >= 60.U && format <= 63.U) ||
         (format >= 92.U && format <= 95.U) ||

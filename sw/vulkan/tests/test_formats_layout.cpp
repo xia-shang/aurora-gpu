@@ -110,6 +110,7 @@ struct Ctx {
             "VK_KHR_relaxed_block_layout",
             "VK_KHR_maintenance1",
             "VK_KHR_maintenance2",
+            "VK_EXT_rgba10x6_formats",
         };
         bool all_exts = true;
         for (const char* w : wanted)
@@ -125,8 +126,13 @@ struct Ctx {
         qci.queueFamilyIndex = 0;
         qci.queueCount = 1;
         qci.pQueuePriorities = &prio;
+        VkPhysicalDeviceRGBA10X6FormatsFeaturesEXT rgba10x6{};
+        rgba10x6.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RGBA10X6_FORMATS_FEATURES_EXT;
+        rgba10x6.formatRgba10x6WithoutYCbCrSampler = VK_TRUE;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.pNext = &rgba10x6;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount =
@@ -1095,6 +1101,199 @@ int main() {
         info.pNext = nullptr;
     }
     std::printf("formats_layout extension/feature contract PASS\n");
+
+    // ---- VK_EXT_rgba10x6_formats packed 10-bit RGBA layout/transfer ----
+    {
+        const VkFormat kFmt =
+            VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16;
+        const VkFormatFeatureFlags need =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(c.phys, kFmt, &fp);
+        CHECK(fp.linearTilingFeatures == need &&
+                  fp.optimalTilingFeatures == need &&
+                  fp.bufferFeatures == 0,
+              "rgba10x6 bounded feature bits exact (no attachment/storage/"
+              "vertex)");
+        const VkImageUsageFlags sampled = VK_IMAGE_USAGE_SAMPLED_BIT |
+                                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                          VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VkImageFormatProperties ifp{};
+        CHECK(vkGetPhysicalDeviceImageFormatProperties(
+                  c.phys, kFmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+                  sampled, 0, &ifp) == VK_SUCCESS &&
+                  ifp.maxExtent.width == 4096 &&
+                  ifp.maxExtent.height == 4096 &&
+                  ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 1 &&
+                  (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0 &&
+                  (ifp.sampleCounts & VK_SAMPLE_COUNT_8_BIT) != 0,
+              "rgba10x6 2D single-mip/layer 4x/8x query");
+        CHECK(vkGetPhysicalDeviceImageFormatProperties(
+                  c.phys, kFmt, VK_IMAGE_TYPE_1D, VK_IMAGE_TILING_LINEAR,
+                  sampled, 0, &ifp) == VK_ERROR_FORMAT_NOT_SUPPORTED &&
+                  vkGetPhysicalDeviceImageFormatProperties(
+                      c.phys, kFmt, VK_IMAGE_TYPE_3D,
+                      VK_IMAGE_TILING_LINEAR, sampled, 0, &ifp) ==
+                      VK_ERROR_FORMAT_NOT_SUPPORTED &&
+                  vkGetPhysicalDeviceImageFormatProperties(
+                      c.phys, kFmt, VK_IMAGE_TYPE_2D,
+                      VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_STORAGE_BIT, 0,
+                      &ifp) == VK_ERROR_FORMAT_NOT_SUPPORTED &&
+                  vkGetPhysicalDeviceImageFormatProperties(
+                      c.phys, kFmt, VK_IMAGE_TYPE_2D,
+                      VK_IMAGE_TILING_LINEAR,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &ifp) ==
+                      VK_ERROR_FORMAT_NOT_SUPPORTED,
+              "rgba10x6 1D/3D/storage/attachment queries rejected");
+
+        Image im{};
+        CHECK(try_create_image(c, kFmt, 4, 2, sampled, 0, {},
+                               VK_IMAGE_LAYOUT_UNDEFINED, &im) == VK_SUCCESS,
+              "rgba10x6 4x2 linear 2D image created");
+        if (im.image) {
+            VkMemoryRequirements mr{};
+            vkGetImageMemoryRequirements(c.device, im.image, &mr);
+            CHECK(mr.size == 4u * 2u * 8u && mr.alignment == 16,
+                  "rgba10x6 memory requirements exact 8 bytes/texel");
+            VkSubresourceLayout lay{};
+            VkImageSubresource sr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+            vkGetImageSubresourceLayout(c.device, im.image, &sr, &lay);
+            CHECK(lay.offset == 0 && lay.rowPitch == 4u * 8u &&
+                      lay.size == 4u * 2u * 8u &&
+                      lay.arrayPitch == 4u * 2u * 8u &&
+                      lay.depthPitch == 4u * 2u * 8u,
+                  "rgba10x6 subresource layout tightly packed 8 bytes/texel");
+            std::vector<uint8_t> data(4 * 2 * 8);
+            for (size_t i = 0; i < data.size(); ++i)
+                data[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xffu);
+            upload_image(c, im, data, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            Buffer rb = make_buffer(c, data.size(),
+                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            c.begin();
+            VkBufferImageCopy r{};
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.imageExtent = {4, 2, 1};
+            vkCmdCopyImageToBuffer(c.cb, im.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   rb.buffer, 1, &r);
+            c.submit();
+            const std::vector<uint8_t> got =
+                read_buffer(c, rb, data.size());
+            CHECK(got == data, "rgba10x6 linear transfer/readback exact");
+            destroy_buffer(c, rb);
+
+            // Blit-source role: decode the packed 10-bit UNORM texels into
+            // RGBA8_UNORM destination bytes.
+            Image dst8{};
+            const VkImageUsageFlags bi_usage =
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            const bool blit_ok =
+                try_create_image(c, VK_FORMAT_R8G8B8A8_UNORM, 4, 2, bi_usage,
+                                 0, {}, VK_IMAGE_LAYOUT_GENERAL,
+                                 &dst8) == VK_SUCCESS;
+            if (blit_ok) {
+                Buffer ob = make_buffer(c, 4 * 2 * 4,
+                                        VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+                c.begin();
+                VkImageBlit bl{};
+                bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                bl.srcOffsets[1] = {4, 2, 1};
+                bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                bl.dstOffsets[1] = {4, 2, 1};
+                vkCmdBlitImage(c.cb, im.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               dst8.image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
+                               VK_FILTER_NEAREST);
+                VkBufferImageCopy br{};
+                br.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                br.imageExtent = {4, 2, 1};
+                vkCmdCopyImageToBuffer(c.cb, dst8.image,
+                                       VK_IMAGE_LAYOUT_GENERAL, ob.buffer, 1,
+                                       &br);
+                c.submit();
+                const std::vector<uint8_t> got8 =
+                    read_buffer(c, ob, 4 * 2 * 4);
+                std::vector<uint8_t> want8(4 * 2 * 4, 0);
+                for (size_t px = 0; px < 8; ++px) {
+                    for (size_t ch = 0; ch < 4; ++ch) {
+                        const uint32_t raw =
+                            (static_cast<uint32_t>(data[px * 8 + ch * 2]) |
+                             (static_cast<uint32_t>(
+                                  data[px * 8 + ch * 2 + 1])
+                              << 8)) >>
+                            6 & 0x3FFu;
+                        const float f = static_cast<float>(
+                            static_cast<double>(raw) / 1023.0);
+                        const uint8_t code =
+                            !(f > 0.0f)
+                                ? 0
+                                : (f >= 1.0f
+                                       ? 255
+                                       : static_cast<uint8_t>(
+                                             std::lround(f * 255.0f)));
+                        want8[px * 4 + ch] = code;
+                    }
+                }
+                CHECK(got8 == want8,
+                      "rgba10x6 blit source -> RGBA8_UNORM exact decode");
+                destroy_buffer(c, ob);
+            } else {
+                CHECK(false, "rgba10x6 blit destination image created");
+            }
+            destroy_image(c, dst8);
+        }
+        destroy_image(c, im);
+
+        // Shape/usage and mutable-format list compatibility negatives.
+        Image tmp{};
+        CHECK(try_create_image(c, kFmt, 4, 2, sampled, 0, {},
+                               VK_IMAGE_LAYOUT_UNDEFINED, &tmp, 1, 2, 1) ==
+                  VK_ERROR_FEATURE_NOT_PRESENT,
+              "rgba10x6 mipLevels=2 rejected");
+        CHECK(try_create_image(c, kFmt, 4, 2, sampled, 0, {},
+                               VK_IMAGE_LAYOUT_UNDEFINED, &tmp, 1, 1, 2) ==
+                  VK_ERROR_FEATURE_NOT_PRESENT,
+              "rgba10x6 arrayLayers=2 rejected");
+        CHECK(try_create_image(c, kFmt, 4, 2, sampled, 0, {},
+                               VK_IMAGE_LAYOUT_UNDEFINED, &tmp, 1, 1, 1,
+                               VK_IMAGE_TYPE_3D, 1) != VK_SUCCESS,
+              "rgba10x6 3D image creation rejected");
+        CHECK(try_create_image(c, kFmt, 4, 2,
+                               VK_IMAGE_USAGE_STORAGE_BIT, 0, {},
+                               VK_IMAGE_LAYOUT_UNDEFINED, &tmp) != VK_SUCCESS,
+              "rgba10x6 storage image rejected");
+        CHECK(try_create_image(c, kFmt, 4, 2,
+                               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, {},
+                               VK_IMAGE_LAYOUT_UNDEFINED, &tmp) != VK_SUCCESS,
+              "rgba10x6 colour attachment image rejected");
+        const auto mut = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        CHECK(try_create_image(c, kFmt, 4, 2, sampled, mut,
+                               {VK_FORMAT_R8G8B8A8_UNORM},
+                               VK_IMAGE_LAYOUT_UNDEFINED, &tmp) != VK_SUCCESS,
+              "rgba10x6 incompatible 4-byte view format list rejected");
+        CHECK(try_create_image(c, kFmt, 4, 2, sampled, mut,
+                               {VK_FORMAT_R16G16B16A16_UNORM},
+                               VK_IMAGE_LAYOUT_UNDEFINED, &tmp) == VK_SUCCESS,
+              "rgba10x6 compatible 8-byte view format list accepted");
+        if (tmp.image) destroy_image(c, tmp);
+        CHECK(try_create_image(c, VK_FORMAT_R16G16B16A16_UNORM, 4, 2, sampled,
+                               mut, {kFmt}, VK_IMAGE_LAYOUT_UNDEFINED,
+                               &tmp) == VK_SUCCESS,
+              "64-bit image with rgba10x6 view format list accepted");
+        if (tmp.image) destroy_image(c, tmp);
+        VkImageView badv = VK_NULL_HANDLE;
+        Image plain = make_image(c, kFmt, 4, 2, sampled, 0, {});
+        CHECK(try_create_view(c, plain, VK_FORMAT_R16G16B16A16_UNORM, nullptr,
+                              &badv) != VK_SUCCESS,
+              "rgba10x6 non-mutable image rejects other 8-byte view format");
+        destroy_image(c, plain);
+    }
+    std::printf("formats_layout rgba10x6 format/layout/transfer PASS\n");
 
     // ---- image creation format-list / mutable / extended usage matrix ---
     {

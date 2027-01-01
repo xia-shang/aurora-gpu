@@ -2366,6 +2366,9 @@ struct VkDevice_T {
     // struct was not promoted; each bit gates its packed 4-bit format).
     bool format_a4r4g4b4 = false;
     bool format_a4b4g4r4 = false;
+    // VK_EXT_rgba10x6_formats formatRgba10x6WithoutYCbCrSampler feature enabled
+    // at device creation (gates non-YCbCr use of the packed 10-bit RGBA format).
+    bool format_rgba10x6 = false;
     // Lazy 64-byte zero-load and discard-store scratch allocations backing
     // guarded buffer accesses, plus a 4 KiB zero texture backing null
     // sampled image descriptors.  Released in vkDestroyDevice.

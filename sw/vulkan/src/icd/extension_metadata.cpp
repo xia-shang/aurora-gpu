@@ -58,6 +58,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_KHR_sampler_ycbcr_conversion", 14},
     {"VK_EXT_ycbcr_2plane_444_formats", 1},
     {"VK_EXT_4444_formats", 1},
+    {"VK_EXT_rgba10x6_formats", 1},
     {"VK_EXT_index_type_uint8", 1},
     {"VK_KHR_index_type_uint8", 1},
     {"VK_EXT_extended_dynamic_state", 1},
@@ -264,6 +265,9 @@ const DepAtom kDepAtoms[] = {
     // VK_EXT_4444_formats: (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_get_physical_device_properties2", 0u, true},
     {"VK_VERSION_1_1", 0x00401000u, false},
+    // VK_EXT_rgba10x6_formats: (VK_KHR_sampler_ycbcr_conversion) OR (VK_VERSION_1_1)
+    {"VK_KHR_sampler_ycbcr_conversion", 0u, false},
+    {"VK_VERSION_1_1", 0x00401000u, false},
 };
 const DepTerm kDepTerms[] = {
     {0, 1},  // VK_KHR_get_physical_device_properties2
@@ -384,6 +388,8 @@ const DepTerm kDepTerms[] = {
     {130, 1},  // VK_VERSION_1_1
     {131, 1},  // VK_KHR_get_physical_device_properties2
     {132, 1},  // VK_VERSION_1_1
+    {133, 1},  // VK_KHR_sampler_ycbcr_conversion
+    {134, 1},  // VK_VERSION_1_1
 };
 const DepExtension kDepExtensions[] = {
     {"VK_EXT_color_write_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
@@ -451,6 +457,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_EXT_ycbcr_2plane_444_formats", 112, 2},  // (VK_KHR_sampler_ycbcr_conversion) OR (VK_VERSION_1_1)
     {"VK_EXT_vertex_input_dynamic_state", 114, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_4444_formats", 116, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_EXT_rgba10x6_formats", 118, 2},  // (VK_KHR_sampler_ycbcr_conversion) OR (VK_VERSION_1_1)
 };
 
 struct CommandEntry {

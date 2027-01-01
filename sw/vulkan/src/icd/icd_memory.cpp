@@ -797,6 +797,14 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                   static_cast<int>(pCreateInfo->format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
+    if (is_rgba10x6_format(pCreateInfo->format) &&
+        (pCreateInfo->usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0 &&
+        !format_rgba10x6_usable(dev, pCreateInfo->format)) {
+        ICD_ERROR("vkCreateImage: sampled R10X6G10X6B10X6A10X6_UNORM_4PACK16 "
+                  "requires the enabled VK_EXT_rgba10x6_formats extension and "
+                  "its formatRgba10x6WithoutYCbCrSampler feature");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     if ((pCreateInfo->flags & VK_IMAGE_CREATE_PROTECTED_BIT) != 0 &&
         !dev->protected_memory) {
         ICD_ERROR("vkCreateImage: VK_IMAGE_CREATE_PROTECTED_BIT requires "
@@ -1060,6 +1068,13 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                           static_cast<int>(vf));
                 return VK_ERROR_FORMAT_NOT_SUPPORTED;
             }
+            if (is_rgba10x6_format(vf) && !format_rgba10x6_usable(dev, vf)) {
+                ICD_ERROR("vkCreateImage: view format %d requires the enabled "
+                          "VK_EXT_rgba10x6_formats extension and its "
+                          "formatRgba10x6WithoutYCbCrSampler feature",
+                          static_cast<int>(vf));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
         }
         std::string diag;
         if (!validate_view_format_list(pCreateInfo->format,
@@ -1090,6 +1105,40 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                       pCreateInfo->arrayLayers, pCreateInfo->mipLevels,
                       static_cast<int>(pCreateInfo->samples),
                       static_cast<unsigned>(pCreateInfo->flags));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
+    if (is_rgba10x6_format(pCreateInfo->format)) {
+        const VkImageCreateFlags allowed_rgba10x6_flags =
+            VK_IMAGE_CREATE_PROTECTED_BIT |
+            VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+            VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
+            VK_IMAGE_CREATE_ALIAS_BIT;
+        const VkImageUsageFlags rgba10x6_allowed_usage =
+            VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (pCreateInfo->imageType != VK_IMAGE_TYPE_2D ||
+            pCreateInfo->mipLevels != 1 || pCreateInfo->arrayLayers != 1 ||
+            pCreateInfo->extent.depth != 1 ||
+            (pCreateInfo->flags & ~allowed_rgba10x6_flags) != 0) {
+            ICD_ERROR("vkCreateImage: R10X6G10X6B10X6A10X6_UNORM_4PACK16 is "
+                      "bounded to 2D single-layer, single-mip images with "
+                      "flags=MUTABLE_FORMAT/EXTENDED_USAGE/PROTECTED/ALIAS "
+                      "(got type %d, %u layers, %u mips, depth %u, flags "
+                      "0x%x)",
+                      static_cast<int>(pCreateInfo->imageType),
+                      pCreateInfo->arrayLayers, pCreateInfo->mipLevels,
+                      pCreateInfo->extent.depth,
+                      static_cast<unsigned>(pCreateInfo->flags));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (pCreateInfo->usage == 0 ||
+            (pCreateInfo->usage & ~rgba10x6_allowed_usage) != 0) {
+            ICD_ERROR("vkCreateImage: R10X6G10X6B10X6A10X6_UNORM_4PACK16 "
+                      "supports only SAMPLED/TRANSFER_SRC/TRANSFER_DST usage "
+                      "(no attachment/storage roles; got usage 0x%x)",
+                      static_cast<unsigned>(pCreateInfo->usage));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
@@ -1784,6 +1833,14 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                   static_cast<int>(pCreateInfo->format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
+    if (is_rgba10x6_format(pCreateInfo->format) &&
+        !format_rgba10x6_usable(view_dev, pCreateInfo->format)) {
+        ICD_ERROR("vkCreateImageView: R10X6G10X6B10X6A10X6_UNORM_4PACK16 "
+                  "COLOR aspect image views without a YCbCr conversion require "
+                  "the enabled VK_EXT_rgba10x6_formats extension and its "
+                  "formatRgba10x6WithoutYCbCrSampler feature");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     if (pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_1D &&
         pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_1D_ARRAY &&
         pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_2D &&
@@ -2049,6 +2106,15 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
          resolved_layers != 1)) {
         ICD_ERROR("vkCreateImageView: ASTC HDR SFLOAT views are bounded to a "
                   "single 2D layer/mip");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (is_rgba10x6_format(view_format) &&
+        (pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_2D ||
+         resolved_levels != 1 || r.baseMipLevel != 0 ||
+         r.baseArrayLayer != 0 || resolved_layers != 1)) {
+        ICD_ERROR("vkCreateImageView: R10X6G10X6B10X6A10X6_UNORM_4PACK16 "
+                  "views are bounded to a 2D single-mip single-layer single-"
+                  "aspect view");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (cube_view || cube_array_view) {
