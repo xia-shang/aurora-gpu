@@ -217,6 +217,7 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_depth_clip_enable",
     "VK_EXT_robustness2",
     "VK_EXT_pipeline_robustness",
+    "VK_EXT_mutable_descriptor_type",
     "VK_KHR_buffer_device_address",
     "VK_EXT_scalar_block_layout",
     "VK_KHR_uniform_buffer_standard_layout",
@@ -322,6 +323,7 @@ int main(int argc, char** argv) {
         bool pipeline_robustness_v1 = false;
         uint32_t pipeline_robustness_count = 0;
         bool sliced_v1 = false;
+        bool mutable_descriptor_v1 = false;
         for (const auto& e : exts) {
             if (std::strcmp(e.extensionName,
                             "VK_EXT_depth_bias_control") == 0)
@@ -349,6 +351,9 @@ int main(int argc, char** argv) {
             if (std::strcmp(e.extensionName,
                             "VK_EXT_image_sliced_view_of_3d") == 0)
                 sliced_v1 = e.specVersion == 1;
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_mutable_descriptor_type") == 0)
+                mutable_descriptor_v1 = e.specVersion == 1;
         }
         EXPECT(dbc_v1,
                "VK_EXT_depth_bias_control advertised at spec version 1");
@@ -367,6 +372,8 @@ int main(int argc, char** argv) {
                "VK_EXT_pipeline_robustness advertised once at spec version 1");
         EXPECT(sliced_v1,
                "VK_EXT_image_sliced_view_of_3d advertised at spec version 1");
+        EXPECT(mutable_descriptor_v1,
+               "VK_EXT_mutable_descriptor_type advertised at spec version 1");
         EXPECT(n == exts.size(),
                "device extension count matches enumerated entries");
         EXPECT(!has_extension(exts, "VK_EXT_transform_feedback"),
@@ -416,6 +423,9 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceImageSlicedViewOf3DFeaturesEXT sliced_feat{};
         sliced_feat.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT;
+        VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mdt{};
+        mdt.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
         f16i8.pNext = &s16;
         s16.pNext = &s8;
         s8.pNext = &dot;
@@ -429,6 +439,7 @@ int main(int argc, char** argv) {
         plr.pNext = &tba;
         tba.pNext = &prf;
         prf.pNext = &sliced_feat;
+        sliced_feat.pNext = &mdt;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &f16i8;
@@ -503,6 +514,8 @@ int main(int argc, char** argv) {
                "VK_EXT_pipeline_robustness feature advertised true");
         EXPECT(sliced_feat.imageSlicedViewOf3D == VK_TRUE,
                "VK_EXT_image_sliced_view_of_3d feature advertised true");
+        EXPECT(mdt.mutableDescriptorType == VK_TRUE,
+               "VK_EXT_mutable_descriptor_type feature advertised true");
     }
     {
         VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{};
@@ -1490,6 +1503,114 @@ int main(int argc, char** argv) {
                    "device created");
             if (d) vkDestroyDevice(d, nullptr);
             vkDestroyInstance(i10p, nullptr);
+        }
+    }
+    // VK_EXT_mutable_descriptor_type feature/extension gating: direct and
+    // VkPhysicalDeviceFeatures2-nested chains require the extension, validate
+    // the boolean, and allow extension-only devices (feature off).
+    {
+        VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
+        f.mutableDescriptorType = VK_TRUE;
+        const char* mut_ext[] = {"VK_EXT_mutable_descriptor_type"};
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested mutableDescriptorType feature requires "
+                            "the extension"
+                          : "direct mutableDescriptorType feature requires "
+                            "the extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = mut_ext;
+            bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) == VK_SUCCESS &&
+                       bad != VK_NULL_HANDLE,
+                   nested ? "nested extension+mutableDescriptorType device "
+                            "created"
+                          : "direct extension+mutableDescriptorType device "
+                            "created");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        f.mutableDescriptorType = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = mut_ext;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean mutableDescriptorType refused"
+                          : "direct non-boolean mutableDescriptorType refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        VkDeviceCreateInfo probe = dci;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = mut_ext;
+        probe.pNext = nullptr;
+        VkDevice nofeat = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &nofeat) == VK_SUCCESS &&
+                   nofeat != VK_NULL_HANDLE,
+               "VK_EXT_mutable_descriptor_type extension-only device created");
+        if (nofeat) {
+            VkDescriptorSetLayoutBinding mb{};
+            mb.binding = 0;
+            mb.descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+            mb.descriptorCount = 1;
+            mb.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            VkDescriptorType allowed[2] = {
+                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
+            VkMutableDescriptorTypeListEXT ml{2, allowed};
+            VkMutableDescriptorTypeCreateInfoEXT mci{};
+            mci.sType =
+                VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT;
+            mci.mutableDescriptorTypeListCount = 1;
+            mci.pMutableDescriptorTypeLists = &ml;
+            VkDescriptorSetLayoutCreateInfo lci{};
+            lci.sType =
+                VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+            lci.pNext = &mci;
+            lci.bindingCount = 1;
+            lci.pBindings = &mb;
+            VkDescriptorSetLayout bad_layout = VK_NULL_HANDLE;
+            EXPECT(vkCreateDescriptorSetLayout(nofeat, &lci, nullptr,
+                                               &bad_layout) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad_layout == VK_NULL_HANDLE,
+                   "extension-only device still rejects mutable layout when "
+                   "feature is off");
+            VkDescriptorPoolSize mps{VK_DESCRIPTOR_TYPE_MUTABLE_EXT, 1};
+            VkDescriptorPoolCreateInfo pci{};
+            pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+            pci.maxSets = 1;
+            pci.poolSizeCount = 1;
+            pci.pPoolSizes = &mps;
+            VkDescriptorPool bad_pool = VK_NULL_HANDLE;
+            EXPECT(vkCreateDescriptorPool(nofeat, &pci, nullptr,
+                                          &bad_pool) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad_pool == VK_NULL_HANDLE,
+                   "extension-only device rejects mutable pool size when "
+                   "feature is off");
+            vkDestroyDevice(nofeat, nullptr);
         }
     }
     // VK_EXT_depth_bias_control feature/extension gating and dependency

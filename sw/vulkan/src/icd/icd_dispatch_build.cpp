@@ -39,15 +39,28 @@ VkResult assign_pipeline_layout_slots(VkPipelineLayout_T* layout) {
                   if (x.set != y.set) return x.set < y.set;
                   return x.binding < y.binding;
               });
-    auto image_array_extra = [](const LayoutBinding* lb) -> uint32_t {
-        const bool image_array =
-            (lb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
-             lb->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
-             lb->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
-             lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
-             lb->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) &&
-            lb->count > 1;
-        return image_array ? 1u : 0u;
+    auto layout_has_mutable_type = [](const LayoutBinding* lb,
+                                      VkDescriptorType type) -> bool {
+        return lb->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+               std::find(lb->mutable_types.begin(), lb->mutable_types.end(),
+                         type) != lb->mutable_types.end();
+    };
+    auto image_array_extra = [&](const LayoutBinding* lb) -> uint32_t {
+        bool image_or_texel_array_type = false;
+        const VkDescriptorType image_texel_types[] = {
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+            VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+        };
+        for (VkDescriptorType t : image_texel_types) {
+            if (lb->type == t || layout_has_mutable_type(lb, t)) {
+                image_or_texel_array_type = true;
+                break;
+            }
+        }
+        return (image_or_texel_array_type && lb->count > 1) ? 1u : 0u;
     };
     uint32_t slots = 0;
     for (const B& b : bindings) {
@@ -133,19 +146,33 @@ VkResult assign_pipeline_layout_slots(VkPipelineLayout_T* layout) {
         }
         const uint32_t stride =
             (lb->count ? lb->count : 1) + image_array_extra(lb);
-        if (lb->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+        const bool needs_tex_table =
+            lb->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
             lb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
-            lb->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
-            if (cursor + stride > aurora::abi::TEXTURE_DESCRIPTOR_MAX) {
-                ICD_ERROR("pipeline layout sampled-image descriptors end at "
-                          "slot %u, max is %u", cursor + stride,
-                          aurora::abi::TEXTURE_DESCRIPTOR_MAX);
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
+            lb->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ||
+            layout_has_mutable_type(
+                lb, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) ||
+            layout_has_mutable_type(
+                lb, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) ||
+            layout_has_mutable_type(
+                lb, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT);
+        if (needs_tex_table &&
+            cursor + stride > aurora::abi::TEXTURE_DESCRIPTOR_MAX) {
+            ICD_ERROR("pipeline layout sampled-image descriptors end at "
+                      "slot %u, max is %u", cursor + stride,
+                      aurora::abi::TEXTURE_DESCRIPTOR_MAX);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if ((lb->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
-             lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
-             lb->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) &&
+        const bool needs_storage_table =
+            lb->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+            lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+            lb->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ||
+            layout_has_mutable_type(lb, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) ||
+            layout_has_mutable_type(
+                lb, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) ||
+            layout_has_mutable_type(
+                lb, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
+        if (needs_storage_table &&
             cursor + stride > aurora::abi::STORAGE_IMAGE_DESCRIPTOR_MAX) {
             ICD_ERROR("pipeline layout storage-image/texel-buffer descriptors "
                       "end at slot %u, max is %u", cursor + stride,
@@ -295,52 +322,63 @@ bool validate_used_binding_kinds(const VkPipelineLayout_T* layout,
                      "layout";
             return false;
         }
+        const bool mutable_binding =
+            lb->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+        auto accepts = [&](VkDescriptorType concrete) {
+            if (mutable_binding)
+                return std::find(lb->mutable_types.begin(),
+                                 lb->mutable_types.end(),
+                                 concrete) != lb->mutable_types.end();
+            return lb->type == concrete;
+        };
         bool ok = false;
         const char* want = "";
         switch (b.kind) {
             case aurora::BindingSlot::Kind::Buffer:
-                ok = lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
-                     lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+                ok = accepts(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) ||
+                     (!mutable_binding &&
+                      lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC);
                 want = "storage buffer";
                 break;
             case aurora::BindingSlot::Kind::UniformBuffer:
-                ok = lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
-                     lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+                ok = accepts(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ||
+                     (!mutable_binding &&
+                      lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC);
                 want = "uniform buffer";
                 break;
             case aurora::BindingSlot::Kind::InlineUniformBlock:
-                ok = lb->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+                ok = accepts(VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK);
                 want = "inline uniform block";
                 break;
             case aurora::BindingSlot::Kind::SampledImage:
                 if (b.separate_image) {
-                    ok = lb->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                    ok = accepts(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
                     want = "separate sampled image (SAMPLED_IMAGE)";
                 } else {
-                    ok = lb->type ==
-                             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
-                         lb->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                    ok = accepts(
+                             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) ||
+                         accepts(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
                     want = "combined/sampled image";
                 }
                 break;
             case aurora::BindingSlot::Kind::Sampler:
-                ok = lb->type == VK_DESCRIPTOR_TYPE_SAMPLER;
+                ok = accepts(VK_DESCRIPTOR_TYPE_SAMPLER);
                 want = "separate sampler";
                 break;
             case aurora::BindingSlot::Kind::StorageImage:
-                ok = lb->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                ok = accepts(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
                 want = "storage image";
                 break;
             case aurora::BindingSlot::Kind::InputAttachment:
-                ok = lb->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+                ok = accepts(VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT);
                 want = "input attachment";
                 break;
             case aurora::BindingSlot::Kind::UniformTexelBuffer:
-                ok = lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+                ok = accepts(VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
                 want = "uniform texel buffer";
                 break;
             case aurora::BindingSlot::Kind::StorageTexelBuffer:
-                ok = lb->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+                ok = accepts(VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
                 want = "storage texel buffer";
                 break;
         }
@@ -348,6 +386,10 @@ bool validate_used_binding_kinds(const VkPipelineLayout_T* layout,
             *error = "descriptor set " + std::to_string(b.set) + " binding " +
                      std::to_string(b.binding) + " is declared with type " +
                      std::to_string(static_cast<int>(lb->type)) +
+                     (mutable_binding
+                          ? " (mutable descriptor type list does not allow "
+                            "the shader's consuming type)"
+                          : "") +
                      " but the shader uses it as a " + want;
             return false;
         }
@@ -392,10 +434,20 @@ uint32_t pipeline_layout_reserved_tex_slots(
         const VkDescriptorSetLayout_T* sl = layout->set_layouts[s];
         if (!sl) continue;
         for (const LayoutBinding& lb : sl->bindings) {
-            if (lb.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
-                lb.type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
-                lb.type != VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
-                continue;
+            const bool mutable_types = lb.type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+            auto has_type = [&](VkDescriptorType t) {
+                return lb.type == t ||
+                       (mutable_types &&
+                        std::find(lb.mutable_types.begin(),
+                                  lb.mutable_types.end(),
+                                  t) != lb.mutable_types.end());
+            };
+            const bool sampled_family =
+                has_type(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) ||
+                has_type(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
+            const bool tex_table_used =
+                sampled_family || has_type(VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT);
+            if (!tex_table_used) continue;
             auto it = layout->slot_offsets.find({s, lb.binding});
             if (it == layout->slot_offsets.end() ||
                 it->second < aurora::abi::DESCRIPTOR_TABLE)
@@ -404,9 +456,7 @@ uint32_t pipeline_layout_reserved_tex_slots(
                 (it->second - aurora::abi::DESCRIPTOR_TABLE) /
                 aurora::abi::DESCRIPTOR_SLOT_BYTES;
             uint32_t span = lb.count ? lb.count : 1u;
-            if ((lb.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
-                 lb.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) &&
-                lb.count > 1)
+            if (sampled_family && lb.count > 1)
                 span += 1u;  // trailing null descriptor slot
             for (uint32_t k = 0; k < span; ++k) {
                 const uint32_t idx = slot_index + k;
@@ -2264,6 +2314,90 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
         auto allow_null_at = [&](uint32_t e) {
             return partially_bound || device->null_descriptor || e >= effective;
         };
+        if (b.kind != aurora::BindingSlot::Kind::InlineUniformBlock) {
+            VkDescriptorSet_T* ds = nullptr;
+            for (const BoundDescriptorSet& kv : cmd.sets) {
+                if (kv.set == b.set && !kv.pushed && kv.descriptor_set) {
+                    ds = kv.descriptor_set;
+                    break;
+                }
+            }
+            const LayoutBinding* lb = nullptr;
+            if (ds && ds->h.magic == kMagic && ds->layout) {
+                for (const LayoutBinding& candidate : ds->layout->bindings)
+                    if (candidate.binding == b.binding) lb = &candidate;
+            }
+            if (lb && lb->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+                for (uint32_t e = 0; e < bc; ++e) {
+                    const uint64_t key =
+                        (static_cast<uint64_t>(b.binding) << 32) | e;
+                    auto ait = ds->active_descriptor_types.find(key);
+                    if (ait == ds->active_descriptor_types.end()) continue;
+                    const VkDescriptorType active = ait->second;
+                    if (active == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) continue;
+                    bool compatible = false;
+                    switch (b.kind) {
+                        case aurora::BindingSlot::Kind::Buffer:
+                            compatible =
+                                active == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+                                active ==
+                                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+                            break;
+                        case aurora::BindingSlot::Kind::UniformBuffer:
+                            compatible =
+                                active == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                                active ==
+                                    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+                            break;
+                        case aurora::BindingSlot::Kind::SampledImage:
+                            compatible =
+                                b.separate_image
+                                    ? active ==
+                                          VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                                    : (active ==
+                                           VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                                       active ==
+                                           VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
+                            break;
+                        case aurora::BindingSlot::Kind::Sampler:
+                            compatible =
+                                active == VK_DESCRIPTOR_TYPE_SAMPLER;
+                            break;
+                        case aurora::BindingSlot::Kind::StorageImage:
+                            compatible =
+                                active == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                            break;
+                        case aurora::BindingSlot::Kind::InputAttachment:
+                            compatible =
+                                active ==
+                                VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+                            break;
+                        case aurora::BindingSlot::Kind::UniformTexelBuffer:
+                            compatible =
+                                active ==
+                                VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+                            break;
+                        case aurora::BindingSlot::Kind::StorageTexelBuffer:
+                            compatible =
+                                active ==
+                                VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+                            break;
+                        case aurora::BindingSlot::Kind::InlineUniformBlock:
+                            break;
+                    }
+                    if (!compatible) {
+                        *error = "descriptor set " + std::to_string(b.set) +
+                                 " binding " + std::to_string(b.binding) +
+                                 " element " + std::to_string(e) +
+                                 " has active mutable descriptor type " +
+                                 std::to_string(static_cast<int>(active)) +
+                                 " which is incompatible with the consuming "
+                                 "shader descriptor type";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                }
+            }
+        }
         if (b.kind == aurora::BindingSlot::Kind::InlineUniformBlock) {
             // Vulkan 1.3 inline uniform block: copy the descriptor-set bytes
             // into the pipeline constant bank at the compiler-assigned

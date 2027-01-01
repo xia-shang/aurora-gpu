@@ -2783,7 +2783,7 @@ target_link_libraries(test_descriptors11 PRIVATE vulkan_aurora)
 target_compile_definitions(test_descriptors11 PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_descriptors11 shader_integer_sample_u
-  shader_conformance_update)
+  shader_conformance_update shader_uniform_robust shader_sep_integer)
 # NOTE: kept as a buildable manual target so the repository's fixed CTest row
 # count contract (352 rows) is preserved; run test_descriptors11 directly or
 # through tests/run_descriptors11_rtl.py.
@@ -2866,7 +2866,8 @@ target_compile_definitions(test_maintenance123 PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_maintenance123 shader_provoking_vert
   shader_provoking_frag shader_format_list_sample shader_array_fetch
-  shader_integer_fetch_u shader_storage_image shader_maint_block_texel)
+  shader_integer_fetch_u shader_storage_image shader_maint_block_texel
+  shader_texture_vert shader_texture_sample_frag)
 add_test(NAME maintenance123_host COMMAND test_maintenance123)
 add_test(NAME formats_layout_compiler
   COMMAND Python3::Interpreter

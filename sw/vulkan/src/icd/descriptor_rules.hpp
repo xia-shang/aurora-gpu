@@ -21,6 +21,14 @@ bool is_dynamic_buffer(VkDescriptorType type);
 bool is_image_info(VkDescriptorType type);
 bool is_texel_buffer(VkDescriptorType type);
 bool is_inline_uniform_block(VkDescriptorType type);
+// VK_DESCRIPTOR_TYPE_MUTABLE_EXT (VK_EXT_mutable_descriptor_type): a layout
+// binding or pool size whose active concrete type is selected by writes/copies.
+bool is_mutable_descriptor_type(VkDescriptorType type);
+// True when a concrete descriptor type is a supported element of a
+// VkMutableDescriptorTypeListEXT / pool list for this ICD.  Dynamic buffers,
+// inline uniform blocks and MUTABLE_EXT itself are forbidden by the spec; types
+// outside the bounded Aurora descriptor subset are rejected loudly.
+bool mutable_list_type_supported(VkDescriptorType type);
 // VK_DESCRIPTOR_TYPE_SAMPLER / COMBINED_IMAGE_SAMPLER support immutable
 // samplers in VkDescriptorSetLayoutBinding::pImmutableSamplers.
 bool supports_immutable_samplers(VkDescriptorType type);

@@ -1420,6 +1420,18 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                     core13_unavailable ? VK_FALSE : VK_TRUE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
+                f->mutableDescriptorType =
+                    find_device_extension(
+                        "VK_EXT_mutable_descriptor_type") != nullptr
+                        ? VK_TRUE
+                        : VK_FALSE;
+                break;
+            }
             default:
                 break;  // unknown chains are left untouched
         }

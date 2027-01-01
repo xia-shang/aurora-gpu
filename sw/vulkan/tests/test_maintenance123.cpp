@@ -132,7 +132,7 @@ struct Ctx {
         vkGetPhysicalDeviceMemoryProperties(phys, &mem);
         const char* exts[] = {
             "VK_KHR_maintenance1", "VK_KHR_maintenance2",
-            "VK_KHR_maintenance3",
+            "VK_KHR_maintenance3", "VK_EXT_mutable_descriptor_type",
         };
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
@@ -142,11 +142,16 @@ struct Ctx {
         qci.pQueuePriorities = &prio;
         VkPhysicalDeviceFeatures feat{};
         feat.largePoints = VK_TRUE;
+        VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mdt{};
+        mdt.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
+        mdt.mutableDescriptorType = VK_TRUE;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.pNext = &mdt;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 3;
+        dci.enabledExtensionCount = 4;
         dci.ppEnabledExtensionNames = exts;
         dci.pEnabledFeatures = &feat;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
@@ -2596,6 +2601,242 @@ void test_maintenance3(Ctx& c) {
     std::printf("maintenance3 contract PASS\n");
 }
 
+// ---------------------------------------------------------------------------
+// VK_EXT_mutable_descriptor_type graphics usage (fragment sampled image)
+// ---------------------------------------------------------------------------
+void test_mutable_descriptor_graphics(Ctx& c) {
+    Image src = c.make_image(
+        VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {4, 4, 1}, 1, 1,
+        VK_IMAGE_USAGE_SAMPLED_BIT, 0, {}, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    std::vector<uint8_t> texels(4 * 4 * 4);
+    for (size_t i = 0; i < 16; ++i) {
+        texels[i * 4 + 0] = 0x40;
+        texels[i * 4 + 1] = 0x80;
+        texels[i * 4 + 2] = 0xC0;
+        texels[i * 4 + 3] = 0xFF;
+    }
+    c.fill_image(src, texels);
+    VkImageView src_view = c.make_view(
+        src.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
+    VkSampler sampler = make_sampler(c);
+
+    Image target = c.make_image(
+        VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {4, 4, 1}, 1, 1,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        0);
+    VkImageView target_view = c.make_view(
+        target.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
+
+    VkRect2D sc{{0, 0}, {4, 4}};
+    VkAttachmentDescription att{};
+    att.format = VK_FORMAT_R8G8B8A8_UNORM;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &ref;
+    VkRenderPassCreateInfo rci{};
+    rci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rci.attachmentCount = 1;
+    rci.pAttachments = &att;
+    rci.subpassCount = 1;
+    rci.pSubpasses = &sub;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateRenderPass(c.device, &rci, nullptr, &rp));
+    VkFramebufferCreateInfo fbi{};
+    fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fbi.renderPass = rp;
+    fbi.attachmentCount = 1;
+    fbi.pAttachments = &target_view;
+    fbi.width = 4;
+    fbi.height = 4;
+    fbi.layers = 1;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateFramebuffer(c.device, &fbi, nullptr, &fb));
+
+    VkDescriptorSetLayoutBinding binding0{};
+    binding0.binding = 0;
+    binding0.descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+    binding0.descriptorCount = 1;
+    binding0.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorType allowed[2] = {
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE};
+    VkMutableDescriptorTypeListEXT list{2, allowed};
+    VkMutableDescriptorTypeCreateInfoEXT mi{};
+    mi.sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT;
+    mi.mutableDescriptorTypeListCount = 1;
+    mi.pMutableDescriptorTypeLists = &list;
+    VkDescriptorSetLayoutCreateInfo dli{};
+    dli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dli.pNext = &mi;
+    dli.bindingCount = 1;
+    dli.pBindings = &binding0;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorSetLayout(c.device, &dli, nullptr, &dsl));
+    VkPipelineLayout pl = c.make_layout({dsl});
+
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_MUTABLE_EXT, 2};
+    VkDescriptorPoolCreateInfo pci{};
+    pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pci.maxSets = 1;
+    pci.poolSizeCount = 1;
+    pci.pPoolSizes = &ps;
+    VkDescriptorPool dp = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorPool(c.device, &pci, nullptr, &dp));
+    VkDescriptorSetAllocateInfo dsai{};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = dp;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &dsl;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VK_CHECK(vkAllocateDescriptorSets(c.device, &dsai, &set));
+    VkDescriptorImageInfo ii{sampler, src_view,
+                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w{};
+    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w.dstSet = set;
+    w.dstBinding = 0;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = &ii;
+    vkUpdateDescriptorSets(c.device, 1, &w, 0, nullptr);
+
+    struct MutableVertex {
+        float pos[2];
+        float uv[2];
+    };
+    const MutableVertex verts[4] = {
+        {{-1.0f, -1.0f}, {0.0f, 0.0f}},
+        {{1.0f, -1.0f}, {1.0f, 0.0f}},
+        {{-1.0f, 1.0f}, {0.0f, 1.0f}},
+        {{1.0f, 1.0f}, {1.0f, 1.0f}},
+    };
+    Buffer vb = c.make_buffer(sizeof verts, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    c.write_buffer(vb, verts, sizeof verts);
+    VkShaderModule vs = make_module(c.device, "texture.vert.spv");
+    VkShaderModule fs = make_module(c.device, "texture_sample.frag.spv");
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs;
+    stages[0].pName = "main";
+    stages[1] = stages[0];
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs;
+    VkVertexInputBindingDescription vbd{0, sizeof(MutableVertex),
+                                        VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription vat[2] = {
+        {0, 0, VK_FORMAT_R32G32_SFLOAT, 0},
+        {1, 0, VK_FORMAT_R32G32_SFLOAT, 8}};
+    VkPipelineVertexInputStateCreateInfo vi{};
+    vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vi.vertexBindingDescriptionCount = 1;
+    vi.pVertexBindingDescriptions = &vbd;
+    vi.vertexAttributeDescriptionCount = 2;
+    vi.pVertexAttributeDescriptions = vat;
+    VkPipelineInputAssemblyStateCreateInfo ia{};
+    ia.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+    VkViewport vp{0, 0, 4, 4, 0, 1};
+    VkPipelineViewportStateCreateInfo vps{};
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = 1;
+    vps.pViewports = &vp;
+    vps.scissorCount = 1;
+    vps.pScissors = &sc;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo cbs{};
+    cbs.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbs.attachmentCount = 1;
+    cbs.pAttachments = &cba;
+    VkGraphicsPipelineCreateInfo gp{};
+    gp.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gp.stageCount = 2;
+    gp.pStages = stages;
+    gp.pVertexInputState = &vi;
+    gp.pInputAssemblyState = &ia;
+    gp.pViewportState = &vps;
+    gp.pRasterizationState = &rs;
+    gp.pMultisampleState = &ms;
+    gp.pColorBlendState = &cbs;
+    gp.layout = pl;
+    gp.renderPass = rp;
+    gp.subpass = 0;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateGraphicsPipelines(c.device, VK_NULL_HANDLE, 1, &gp,
+                                       nullptr, &pipe));
+    c.begin();
+    VkClearValue clear{};
+    clear.color.float32[3] = 1.0f;
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    rbi.renderArea = sc;
+    rbi.clearValueCount = 1;
+    rbi.pClearValues = &clear;
+    vkCmdBeginRenderPass(c.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdBindDescriptorSets(c.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1,
+                            &set, 0, nullptr);
+    VkDeviceSize off = 0;
+    vkCmdBindVertexBuffers(c.cb, 0, 1, &vb.buffer, &off);
+    vkCmdDraw(c.cb, 4, 1, 0, 0);
+    vkCmdEndRenderPass(c.cb);
+    c.submit();
+    std::vector<uint8_t> got = c.map_image(target, 4 * 4 * 4);
+    bool pixels_ok = true;
+    for (size_t i = 0; i < 16; ++i) {
+        if (got[i * 4 + 0] != 0x40 || got[i * 4 + 1] != 0x80 ||
+            got[i * 4 + 2] != 0xC0 || got[i * 4 + 3] != 0xFF)
+            pixels_ok = false;
+    }
+    EXPECT(pixels_ok,
+           "mutable combined image sampler graphics draw samples expected "
+           "pixels");
+
+    vkDestroyPipeline(c.device, pipe, nullptr);
+    vkDestroyShaderModule(c.device, fs, nullptr);
+    vkDestroyShaderModule(c.device, vs, nullptr);
+    c.destroy_buffer(vb);
+    vkDestroyDescriptorPool(c.device, dp, nullptr);
+    vkDestroyPipelineLayout(c.device, pl, nullptr);
+    vkDestroyDescriptorSetLayout(c.device, dsl, nullptr);
+    vkDestroyFramebuffer(c.device, fb, nullptr);
+    vkDestroyRenderPass(c.device, rp, nullptr);
+    vkDestroyImageView(c.device, target_view, nullptr);
+    vkDestroyImageView(c.device, src_view, nullptr);
+    c.destroy_image(target);
+    c.destroy_image(src);
+    vkDestroySampler(c.device, sampler, nullptr);
+    std::printf("mutable descriptor graphics usage PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2607,6 +2848,7 @@ int main() {
     test_maintenance2_block_texel(c);
     test_maintenance2_input_aspect(c);
     test_maintenance3(c);
+    test_mutable_descriptor_graphics(c);
     c.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD leaves no live objects");
     if (g_failures) {

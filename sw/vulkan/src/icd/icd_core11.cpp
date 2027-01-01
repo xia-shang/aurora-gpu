@@ -724,6 +724,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorUpdateTemplate(
         }
         layout_flags = layout->flags;
         layout_bindings = layout->bindings;
+        for (const LayoutBinding& lb : layout_bindings) {
+            if (lb.type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+                // VUID-VkDescriptorUpdateTemplateCreateInfo-templateType-
+                // 04615.
+                ICD_ERROR("vkCreateDescriptorUpdateTemplate: "
+                          "DESCRIPTOR_SET template layout must not contain a "
+                          "VK_DESCRIPTOR_TYPE_MUTABLE_EXT binding (binding "
+                          "%u)", lb.binding);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
     } else {
         if (dev->enabled_extensions.count("VK_KHR_push_descriptor") == 0) {
             ICD_ERROR("vkCreateDescriptorUpdateTemplate: "

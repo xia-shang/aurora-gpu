@@ -825,6 +825,7 @@ bool apply_descriptor_write(
     std::map<uint64_t, AuroraBufferDesc>& buffers,
     std::map<uint64_t, AuroraImageDesc>& images,
     std::map<uint64_t, AuroraTexelDesc>& texel_buffers,
+    std::map<uint64_t, VkDescriptorType>* active_descriptor_types,
     std::map<uint32_t, std::vector<uint8_t>>* inline_data,
     const VkWriteDescriptorSet& w, const char* api, uint32_t write_index,
     bool push_descriptor);
@@ -2163,9 +2164,11 @@ bool queue_has_pending_submission(VkDevice_T* d, VkQueue_T* queue);
 
 VkResult wait_for_pending_idle(VkDevice_T* d, VkQueue_T* queue);
 
-void subtract_pool_usage(VkDescriptorPool_T* pool,
-                         const std::map<VkDescriptorType, uint32_t>& usage,
-                         uint32_t inline_bindings, uint32_t inline_bytes);
+void subtract_pool_usage(
+    VkDescriptorPool_T* pool,
+    const std::map<VkDescriptorType, uint32_t>& usage,
+    const std::map<uint32_t, uint32_t>& mutable_usage,
+    uint32_t inline_bindings, uint32_t inline_bytes);
 
 void release_descriptor_set_object(VkDescriptorPool_T* pool,
                                    VkDescriptorSet_T* s);

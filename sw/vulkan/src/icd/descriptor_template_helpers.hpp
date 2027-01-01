@@ -11,12 +11,23 @@
 #include <string>
 #include <vector>
 
+inline bool mutable_type_lists_equal(const std::vector<VkDescriptorType>& a,
+                                     const std::vector<VkDescriptorType>& b) {
+    if (a.size() != b.size()) return false;
+    std::vector<VkDescriptorType> as = a;
+    std::vector<VkDescriptorType> bs = b;
+    std::sort(as.begin(), as.end());
+    std::sort(bs.begin(), bs.end());
+    return as == bs;
+}
+
 inline bool layout_bindings_equivalent(const LayoutBinding& a,
                                        const LayoutBinding& b) {
     return a.binding == b.binding && a.type == b.type &&
            a.count == b.count && a.stages == b.stages &&
            a.flags == b.flags && a.variable_count == b.variable_count &&
-           a.immutable_samplers == b.immutable_samplers;
+           a.immutable_samplers == b.immutable_samplers &&
+           mutable_type_lists_equal(a.mutable_types, b.mutable_types);
 }
 
 inline bool layout_bindings_vector_equivalent(std::vector<LayoutBinding> a,
@@ -108,7 +119,9 @@ inline uint32_t effective_layout_binding_count(
 inline bool consecutive_bindings_consistent(const LayoutBinding& a,
                                             const LayoutBinding& b) {
     return a.type == b.type && a.stages == b.stages && a.flags == b.flags &&
-           a.immutable_samplers.empty() == b.immutable_samplers.empty();
+           a.variable_count == b.variable_count &&
+           a.immutable_samplers.empty() == b.immutable_samplers.empty() &&
+           mutable_type_lists_equal(a.mutable_types, b.mutable_types);
 }
 
 inline std::vector<const LayoutBinding*> sorted_layout_bindings(

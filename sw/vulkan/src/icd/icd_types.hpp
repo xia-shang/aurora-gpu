@@ -928,6 +928,7 @@ struct PushedDescriptorSet {
     std::map<uint64_t, AuroraBufferDesc> buffers;
     std::map<uint64_t, AuroraImageDesc> images;
     std::map<uint64_t, AuroraTexelDesc> texel_buffers;
+    std::map<uint64_t, VkDescriptorType> active_descriptor_types;
 };
 
 struct VkShaderModule_T {
@@ -945,6 +946,11 @@ struct LayoutBinding {
     VkShaderStageFlags stages = 0;
     VkDescriptorBindingFlags flags = 0;
     bool variable_count = false;
+    // VK_EXT_mutable_descriptor_type: for a VK_DESCRIPTOR_TYPE_MUTABLE_EXT
+    // binding, the explicit non-empty set of concrete descriptor types the
+    // binding may hold (stored in layout-declaration order).  Empty for all
+    // non-mutable bindings.
+    std::vector<VkDescriptorType> mutable_types;
     // Non-empty when the layout binding declares immutable samplers
     // (descriptorCount valid VkSampler handles copied from pImmutableSamplers).
     // Only VK_DESCRIPTOR_TYPE_SAMPLER and COMBINED_IMAGE_SAMPLER can carry
@@ -988,6 +994,17 @@ struct VkPipelineLayout_T {
     std::vector<VkPushConstantRange> push_ranges;
 };
 
+// One VK_DESCRIPTOR_TYPE_MUTABLE_EXT descriptor-pool capacity entry.  The
+// effective supported type set (sorted, unique) is the VkMutableDescriptorType-
+// ListEXT for this VkDescriptorPoolSize when one is provided in range, or the
+// full set of mutable-capable types supported by this ICD when the pool size
+// has no corresponding list entry.
+struct MutablePoolEntry {
+    std::vector<VkDescriptorType> types;
+    uint32_t capacity = 0;
+    uint32_t used = 0;
+};
+
 struct VkDescriptorPool_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
@@ -999,6 +1016,11 @@ struct VkDescriptorPool_T {
     // VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK the count is bytes.
     std::map<VkDescriptorType, uint32_t> capacity;
     std::map<VkDescriptorType, uint32_t> used;
+    // VK_DESCRIPTOR_TYPE_MUTABLE_EXT pool entries.  Partial-overlap validation
+    // (VUID-VkDescriptorPoolCreateInfo-pPoolSizes-04787) guarantees that at
+    // most one entry is compatible with any non-empty mutable layout list;
+    // fully-overlapping identical entries are merged by summing capacity.
+    std::vector<MutablePoolEntry> mutable_pool_entries;
     // Vulkan 1.3 inline uniform block pool capacity: total data bytes and
     // maximum number of inline uniform block bindings that can be allocated.
     uint32_t inline_byte_capacity = 0;
@@ -1034,6 +1056,13 @@ struct VkDescriptorSet_T {
     // Exact per-type descriptor pool charge recorded at allocation so free /
     // reset return the same counts even for variable-count bindings.
     std::map<VkDescriptorType, uint32_t> pool_usage;
+    // VK_DESCRIPTOR_TYPE_MUTABLE_EXT pool charges keyed by index into
+    // VkDescriptorPool_T::mutable_pool_entries.
+    std::map<uint32_t, uint32_t> mutable_pool_usage;
+    // Active concrete descriptor type of each mutable descriptor element,
+    // keyed by (binding << 32) | element.  A missing entry means the mutable
+    // descriptor is uninitialized (active descriptor type MUTABLE_EXT).
+    std::map<uint64_t, VkDescriptorType> active_descriptor_types;
 };
 
 // One validated VkDescriptorUpdateTemplateEntry.  The layout binding
@@ -2200,6 +2229,9 @@ struct VkDevice_T {
     // compute pipeline create pNext chains and resolved into per-pipeline
     // compiler robustness options.
     bool pipeline_robustness = false;
+    // VK_EXT_mutable_descriptor_type: extension enabled and
+    // mutableDescriptorType feature enabled at device creation.
+    bool mutable_descriptor_type = false;
     // Vulkan 1.3 inline uniform block feature state (core or
     // VK_EXT_inline_uniform_block feature chain).
     bool inline_uniform_block = false;

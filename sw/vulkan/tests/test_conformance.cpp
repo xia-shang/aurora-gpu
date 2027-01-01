@@ -245,6 +245,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_shader_atomic_float2",
         "VK_EXT_memory_budget",
         "VK_EXT_image_sliced_view_of_3d",
+        "VK_EXT_mutable_descriptor_type",
     };
     for (const char* name : required) {
         const bool found = has_extension(exts, name);
@@ -290,6 +291,9 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR subrot{};
     subrot.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR;
+    VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mutf{};
+    mutf.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
     f16i8.pNext = &s16;
     s16.pNext = &s8;
     s8.pNext = &subsg;
@@ -300,6 +304,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     bda.pNext = &v12;
     v12.pNext = &v13;
     v13.pNext = &sliced_feat;
+    sliced_feat.pNext = &mutf;
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext = &f16i8;
@@ -335,6 +340,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         v13.synchronization2, v13.shaderIntegerDotProduct,
         v13.dynamicRendering,
         sliced_feat.imageSlicedViewOf3D,
+        mutf.mutableDescriptorType,
     };
     for (uint32_t v : feat_checks) dump_word(dump, v ? 1u : 0u);
     EXPECT(f2.features.shaderInt16 == VK_TRUE,
@@ -370,6 +376,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
            "subgroup extended types feature true");
     EXPECT(sliced_feat.imageSlicedViewOf3D == VK_TRUE,
            "VK_EXT_image_sliced_view_of_3d feature true");
+    EXPECT(mutf.mutableDescriptorType == VK_TRUE,
+           "VK_EXT_mutable_descriptor_type feature true");
 
     VkPhysicalDeviceSubgroupProperties sg{};
     sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
@@ -2969,6 +2977,18 @@ bool test_limits_and_features(Ctx& ctx) {
     vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
     EXPECT(hf.textureCompressionASTC_HDR == VK_TRUE,
            "ASTC HDR extension feature advertised");
+    {
+        VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mf{};
+        mf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
+        mf.mutableDescriptorType = VK_FALSE;
+        VkPhysicalDeviceFeatures2 mf2{};
+        mf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        mf2.pNext = &mf;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &mf2);
+        EXPECT(mf.mutableDescriptorType == VK_TRUE,
+               "mutable descriptor type feature advertised");
+    }
     uint32_t n = 0;
     vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n, nullptr);
     std::vector<VkExtensionProperties> exts(n);
@@ -2983,6 +3003,7 @@ bool test_limits_and_features(Ctx& ctx) {
         "VK_KHR_buffer_device_address", "VK_KHR_shader_non_semantic_info",
         "VK_EXT_texture_compression_astc_hdr",
         "VK_KHR_descriptor_update_template",
+        "VK_EXT_mutable_descriptor_type",
     };
     for (const char* want : must_have) {
         bool found = false;
@@ -3149,11 +3170,16 @@ bool test_query_consistency_breadth(Ctx& ctx) {
         VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT tb{};
         tb.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT;
+        VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mut{};
+        mut.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
+        mut.mutableDescriptorType = VK_FALSE;
         m4.pNext = &iub;
         iub.pNext = &pd;
         pd.pNext = &ir;
         ir.pNext = &mv;
         mv.pNext = &tb;
+        tb.pNext = &mut;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &m4;
@@ -3167,7 +3193,8 @@ bool test_query_consistency_breadth(Ctx& ctx) {
                    mv.multiview == VK_TRUE &&
                    mv.multiviewGeometryShader == VK_FALSE &&
                    mv.multiviewTessellationShader == VK_FALSE &&
-                   tb.texelBufferAlignment == VK_TRUE,
+                   tb.texelBufferAlignment == VK_TRUE &&
+                   mut.mutableDescriptorType == VK_TRUE,
                "standalone feature structs are deterministic and truthful");
     }
 

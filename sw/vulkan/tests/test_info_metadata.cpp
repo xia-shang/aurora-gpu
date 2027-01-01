@@ -725,6 +725,7 @@ void test_default_api13() {
              "VK_EXT_primitive_topology_list_restart",
              "VK_EXT_texel_buffer_alignment",
              "VK_EXT_image_sliced_view_of_3d",
+             "VK_EXT_mutable_descriptor_type",
              "VK_EXT_rgba10x6_formats"})
         EXPECT(has_ext(dexts, name), name);
     uint32_t rotate_ver = 0;
@@ -751,6 +752,22 @@ void test_default_api13() {
     EXPECT(has_ext(dexts, "VK_EXT_image_sliced_view_of_3d", &sliced_ver) &&
                sliced_ver == 1,
            "VK_EXT_image_sliced_view_of_3d advertised at spec version 1");
+    uint32_t mut_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_mutable_descriptor_type", &mut_ver) &&
+               mut_ver == 1,
+           "VK_EXT_mutable_descriptor_type advertised at spec version 1");
+    {
+        VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mut{};
+        mut.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
+        mut.mutableDescriptorType = VK_FALSE;
+        VkPhysicalDeviceFeatures2 mf2{};
+        mf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        mf2.pNext = &mut;
+        vkGetPhysicalDeviceFeatures2(phys, &mf2);
+        EXPECT(mut.mutableDescriptorType == VK_TRUE,
+               "VK_EXT_mutable_descriptor_type feature queried true");
+    }
     EXPECT(!has_ext(dexts, "VK_KHR_cooperative_matrix"),
            "cooperative matrix is not advertised");
     {
@@ -1126,6 +1143,58 @@ void test_default_api13() {
         }
     }
 
+    // VK_EXT_mutable_descriptor_type dependency: VK_KHR_maintenance3 or
+    // Vulkan 1.1.  The feature requires the extension; extension-only and
+    // extension+feature devices are accepted when the dependency is met.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10, {"VK_EXT_mutable_descriptor_type"},
+                              nullptr, &dmiss),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 mutable descriptor extension requires "
+                          "VK_KHR_maintenance3 or Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10p));
+        if (i10p) {
+            VkPhysicalDevice p10 = get_single_phys(i10p);
+            VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mut{};
+            mut.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
+            mut.mutableDescriptorType = VK_TRUE;
+            VkDevice d = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10,
+                {"VK_KHR_maintenance3",
+                 "VK_EXT_mutable_descriptor_type"},
+                &mut, &d));
+            if (d) vkDestroyDevice(d, nullptr);
+            VkDevice dnoext = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10, {"VK_KHR_maintenance3"}, &mut, &dnoext),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "mutableDescriptorType feature requires the "
+                          "extension");
+            if (dnoext) vkDestroyDevice(dnoext, nullptr);
+            VkDevice dextonly = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10,
+                {"VK_KHR_maintenance3",
+                 "VK_EXT_mutable_descriptor_type"},
+                nullptr, &dextonly));
+            if (dextonly) vkDestroyDevice(dextonly, nullptr);
+            vkDestroyInstance(i10p, nullptr);
+        }
+    }
     // VK_EXT_memory_budget dependency: properties2 or Vulkan 1.1.  The
     // extension adds no feature struct or command; Properties2 and the KHR
     // alias both expose the budget struct on a 1.0+properties2 instance.
@@ -1535,7 +1604,8 @@ void test_profile11() {
                has_ext(dexts, "VK_KHR_shader_subgroup_rotate") &&
                has_ext(dexts, "VK_EXT_texel_buffer_alignment") &&
                has_ext(dexts, "VK_EXT_pipeline_robustness") &&
-               has_ext(dexts, "VK_EXT_image_sliced_view_of_3d"),
+               has_ext(dexts, "VK_EXT_image_sliced_view_of_3d") &&
+               has_ext(dexts, "VK_EXT_mutable_descriptor_type"),
            "1.1 profile advertises pre-1.2 EXT extensions and promoted KHR "
            "extensions plus subgroup rotate");
     uint32_t pr11_ver = 0;
@@ -1543,6 +1613,23 @@ void test_profile11() {
                pr11_ver == 1,
            "1.1 profile advertises VK_EXT_pipeline_robustness at spec "
            "version 1");
+    uint32_t mut11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_mutable_descriptor_type", &mut11_ver) &&
+               mut11_ver == 1,
+           "1.1 profile advertises VK_EXT_mutable_descriptor_type at spec "
+           "version 1");
+    {
+        VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mut{};
+        mut.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
+        mut.mutableDescriptorType = VK_FALSE;
+        VkPhysicalDeviceFeatures2 mf2{};
+        mf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        mf2.pNext = &mut;
+        vkGetPhysicalDeviceFeatures2(phys, &mf2);
+        EXPECT(mut.mutableDescriptorType == VK_TRUE,
+               "1.1 profile reports mutableDescriptorType feature true");
+    }
     {
         VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR rot{};
         rot.sType =

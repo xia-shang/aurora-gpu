@@ -26,6 +26,8 @@ MARKERS = (
     "descriptors11 layout feature gating PASS",
     "descriptors11 layout/support validation PASS",
     "descriptors11 pool/set accounting PASS",
+    "descriptors11 mutable layout/pool validation PASS",
+    "descriptors11 mutable execution/copies PASS",
     "descriptors11 immutable samplers host PASS",
     "descriptors11 immutable/push execution PASS",
     "test_descriptors11: PASS",

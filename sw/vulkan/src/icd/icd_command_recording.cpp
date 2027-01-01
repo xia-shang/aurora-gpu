@@ -3312,10 +3312,11 @@ bool apply_push_writes(VkCommandBuffer_T* cb, VkPipelineBindPoint bind_point,
             return false;
         }
         for (const ExpandedDescriptorWrite& ew : segments) {
-            if (!apply_descriptor_write(dev, set_layout, empty_variable_counts,
-                                        next->buffers, next->images,
-                                        next->texel_buffers, nullptr, ew.write,
-                                        api, i, true)) {
+            if (!apply_descriptor_write(
+                    dev, set_layout, empty_variable_counts, next->buffers,
+                    next->images, next->texel_buffers,
+                    &next->active_descriptor_types, nullptr, ew.write, api, i,
+                    true)) {
                 ICD_ERROR("%s: write %u rejected; push descriptor set %u "
                           "state is unchanged", api, i, set);
                 return false;

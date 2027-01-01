@@ -82,6 +82,86 @@ vkDestroyShaderModule(VkDevice device, VkShaderModule shaderModule,
 // Descriptors
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// Validate one VkMutableDescriptorTypeListEXT and copy its concrete types.
+bool parse_mutable_descriptor_list(const VkMutableDescriptorTypeListEXT& list,
+                                   std::vector<VkDescriptorType>* out,
+                                   std::string* error) {
+    if (out) out->clear();
+    auto fail = [&](const std::string& msg) {
+        if (error) *error = msg;
+        return false;
+    };
+    if (list.descriptorTypeCount > 0 && !list.pDescriptorTypes)
+        return fail("descriptorTypeCount is " +
+                    std::to_string(list.descriptorTypeCount) +
+                    " but pDescriptorTypes is null");
+    std::vector<VkDescriptorType> types;
+    types.reserve(list.descriptorTypeCount);
+    for (uint32_t k = 0; k < list.descriptorTypeCount; ++k) {
+        const VkDescriptorType t = list.pDescriptorTypes[k];
+        if (t == VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
+            return fail("pDescriptorTypes[" + std::to_string(k) +
+                        "] contains VK_DESCRIPTOR_TYPE_MUTABLE_EXT");
+        if (t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+            t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
+            return fail("pDescriptorTypes[" + std::to_string(k) +
+                        "] contains a forbidden dynamic buffer type");
+        if (t == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+            return fail("pDescriptorTypes[" + std::to_string(k) +
+                        "] contains VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK");
+        if (!aurora::descriptors::mutable_list_type_supported(t))
+            return fail("pDescriptorTypes[" + std::to_string(k) +
+                        "] contains unsupported descriptor type " +
+                        std::to_string(static_cast<int>(t)));
+        for (VkDescriptorType seen : types)
+            if (seen == t)
+                return fail("pDescriptorTypes[" + std::to_string(k) +
+                            "] duplicates descriptor type " +
+                            std::to_string(static_cast<int>(t)));
+        types.push_back(t);
+    }
+    if (out) *out = std::move(types);
+    return true;
+}
+
+std::vector<VkDescriptorType> supported_mutable_type_universe() {
+    return {
+        VK_DESCRIPTOR_TYPE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+    };
+}
+
+bool mutable_type_set_contains(const std::vector<VkDescriptorType>& types,
+                               VkDescriptorType type) {
+    return std::find(types.begin(), types.end(), type) != types.end();
+}
+
+bool mutable_type_set_subset(const std::vector<VkDescriptorType>& sub,
+                             const std::vector<VkDescriptorType>& super) {
+    for (VkDescriptorType t : sub)
+        if (!mutable_type_set_contains(super, t)) return false;
+    return true;
+}
+
+// True when the binding exposes `type` either directly or through its
+// VK_DESCRIPTOR_TYPE_MUTABLE_EXT list.
+bool layout_binding_allows_type(const LayoutBinding& lb,
+                                VkDescriptorType type) {
+    if (lb.type != VK_DESCRIPTOR_TYPE_MUTABLE_EXT) return lb.type == type;
+    return mutable_type_set_contains(lb.mutable_types, type);
+}
+
+}  // namespace
+
 // Internal reference counting for descriptor set layouts.  Public handles
 // become invalid (and stale-handle calls reject) as soon as
 // vkDestroyDescriptorSetLayout runs, but pipeline layouts and descriptor sets
@@ -158,6 +238,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     const VkDescriptorSetLayoutBindingFlagsCreateInfo* flags_info = nullptr;
+    const VkMutableDescriptorTypeCreateInfoEXT* mutable_info = nullptr;
     for (const VkBaseInStructure* s = reinterpret_cast<const VkBaseInStructure*>(
              pCreateInfo->pNext);
          s; s = s->pNext) {
@@ -170,10 +251,52 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
             }
             flags_info = reinterpret_cast<
                 const VkDescriptorSetLayoutBindingFlagsCreateInfo*>(s);
+        } else if (s->sType ==
+                   VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT) {
+            if (mutable_info) {
+                ICD_ERROR("vkCreateDescriptorSetLayout: duplicate "
+                          "VkMutableDescriptorTypeCreateInfoEXT in pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (!dev->mutable_descriptor_type) {
+                ICD_ERROR("vkCreateDescriptorSetLayout: "
+                          "VkMutableDescriptorTypeCreateInfoEXT requires the "
+                          "VK_EXT_mutable_descriptor_type extension and "
+                          "mutableDescriptorType feature to be enabled at "
+                          "device creation");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            mutable_info = reinterpret_cast<
+                const VkMutableDescriptorTypeCreateInfoEXT*>(s);
         } else {
             ICD_ERROR("vkCreateDescriptorSetLayout: unsupported pNext "
                       "structure sType %u", static_cast<unsigned>(s->sType));
             return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
+    std::vector<std::vector<VkDescriptorType>> mutable_lists;
+    if (mutable_info) {
+        if (mutable_info->mutableDescriptorTypeListCount > 0 &&
+            !mutable_info->pMutableDescriptorTypeLists) {
+            ICD_ERROR("vkCreateDescriptorSetLayout: null "
+                      "pMutableDescriptorTypeLists with count %u",
+                      mutable_info->mutableDescriptorTypeListCount);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        mutable_lists.reserve(mutable_info->mutableDescriptorTypeListCount);
+        for (uint32_t j = 0;
+             j < mutable_info->mutableDescriptorTypeListCount; ++j) {
+            std::vector<VkDescriptorType> types;
+            std::string list_error;
+            if (!parse_mutable_descriptor_list(
+                    mutable_info->pMutableDescriptorTypeLists[j], &types,
+                    &list_error)) {
+                ICD_ERROR("vkCreateDescriptorSetLayout: mutable descriptor "
+                          "type list %u is invalid: %s",
+                          j, list_error.c_str());
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            mutable_lists.push_back(std::move(types));
         }
     }
     if (flags_info &&
@@ -216,16 +339,79 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
                 free_obj(l);
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-        if (!aurora::descriptors::type_supported(b.descriptorType)) {
+        const bool mutable_binding =
+            aurora::descriptors::is_mutable_descriptor_type(b.descriptorType);
+        if (!aurora::descriptors::type_supported(b.descriptorType) &&
+            !mutable_binding) {
             ICD_ERROR("vkCreateDescriptorSetLayout: descriptor type %d is not "
                       "supported (storage/uniform buffer, dynamic storage/"
                       "uniform buffer, combined/sampled/storage image, "
                       "uniform/storage texel buffer, input attachment, "
-                      "sampler and inline uniform block)",
+                      "sampler, inline uniform block and mutable)",
                       static_cast<int>(b.descriptorType));
             l->destroyed = true;
             free_obj(l);
             return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (mutable_binding) {
+            if (!dev->mutable_descriptor_type) {
+                // VUID-VkDescriptorSetLayoutCreateInfo-mutableDescriptorType-
+                // 04595.
+                ICD_ERROR("vkCreateDescriptorSetLayout: binding %u uses "
+                          "VK_DESCRIPTOR_TYPE_MUTABLE_EXT but the "
+                          "mutableDescriptorType feature (and "
+                          "VK_EXT_mutable_descriptor_type) is not enabled at "
+                          "device creation", b.binding);
+                l->destroyed = true;
+                free_obj(l);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (push_descriptor) {
+                // VUID-VkDescriptorSetLayoutCreateInfo-flags-04591.
+                ICD_ERROR("vkCreateDescriptorSetLayout: a push descriptor "
+                          "layout binding %u must not use "
+                          "VK_DESCRIPTOR_TYPE_MUTABLE_EXT", b.binding);
+                l->destroyed = true;
+                free_obj(l);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (b.pImmutableSamplers != nullptr) {
+                // VUID-VkDescriptorSetLayoutCreateInfo-descriptorType-04594
+                // and VUID-VkDescriptorSetLayoutBinding-descriptorType-04605.
+                ICD_ERROR("vkCreateDescriptorSetLayout: mutable binding %u "
+                          "must have pImmutableSamplers == NULL", b.binding);
+                l->destroyed = true;
+                free_obj(l);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (!mutable_info || i >= mutable_lists.size()) {
+                // VUID-VkDescriptorSetLayoutCreateInfo-pBindings-07303.
+                ICD_ERROR("vkCreateDescriptorSetLayout: mutable binding %u "
+                          "requires VkMutableDescriptorTypeCreateInfoEXT with "
+                          "mutableDescriptorTypeListCount > %u",
+                          b.binding, i);
+                l->destroyed = true;
+                free_obj(l);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (mutable_lists[i].empty()) {
+                // VUID-VkMutableDescriptorTypeListEXT-descriptorTypeCount-
+                // 04597.
+                ICD_ERROR("vkCreateDescriptorSetLayout: mutable binding %u "
+                          "requires a non-empty descriptor type list",
+                          b.binding);
+                l->destroyed = true;
+                free_obj(l);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        } else if (i < mutable_lists.size() && !mutable_lists[i].empty()) {
+            // VUID-VkMutableDescriptorTypeListEXT-descriptorTypeCount-04599.
+            ICD_ERROR("vkCreateDescriptorSetLayout: non-mutable binding %u "
+                      "must have an empty descriptor type list in "
+                      "VkMutableDescriptorTypeCreateInfoEXT", b.binding);
+            l->destroyed = true;
+            free_obj(l);
+            return VK_ERROR_INITIALIZATION_FAILED;
         }
         const bool inline_type =
             aurora::descriptors::is_inline_uniform_block(b.descriptorType);
@@ -372,6 +558,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
         lb.type = b.descriptorType;
         lb.count = b.descriptorCount;
         lb.stages = b.stageFlags;
+        if (mutable_binding && i < mutable_lists.size())
+            lb.mutable_types = mutable_lists[i];
         // Immutable samplers (VUID-VkDescriptorSetLayoutBinding-
         // descriptorType-00282).  pImmutableSamplers is ignored for other
         // descriptor types and for zero-count reserved bindings.
@@ -479,27 +667,42 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
                     free_obj(l);
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
-                const bool uab_type_supported =
-                    (b.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
-                     b.descriptorType ==
-                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
-                     b.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
-                        ? dev->descriptor_binding_sampled_image_update_after_bind
-                    : b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-                        ? dev->descriptor_binding_storage_image_update_after_bind
-                    : b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
-                        ? dev->descriptor_binding_storage_buffer_update_after_bind
-                    : b.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
-                        ? dev->descriptor_binding_uniform_buffer_update_after_bind
-                    : b.descriptorType ==
-                              VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
-                        ? dev->descriptor_binding_uniform_texel_buffer_update_after_bind
-                    : b.descriptorType ==
-                              VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
-                        ? dev->descriptor_binding_storage_texel_buffer_update_after_bind
-                    : inline_type
-                        ? dev->descriptor_binding_inline_uniform_block_update_after_bind
-                        : false;
+                auto uab_concrete_supported = [&](VkDescriptorType type) {
+                    return (type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+                            type ==
+                                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                            type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
+                               ? dev->descriptor_binding_sampled_image_update_after_bind
+                           : type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                               ? dev->descriptor_binding_storage_image_update_after_bind
+                           : type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                               ? dev->descriptor_binding_storage_buffer_update_after_bind
+                           : type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                               ? dev->descriptor_binding_uniform_buffer_update_after_bind
+                           : type ==
+                                     VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                               ? dev->descriptor_binding_uniform_texel_buffer_update_after_bind
+                           : type ==
+                                     VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
+                               ? dev->descriptor_binding_storage_texel_buffer_update_after_bind
+                           : type ==
+                                     VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK
+                               ? dev->descriptor_binding_inline_uniform_block_update_after_bind
+                               : false;
+                };
+                bool uab_type_supported = false;
+                if (mutable_binding) {
+                    // VK_EXT_mutable_descriptor_type: UPDATE_AFTER_BIND with
+                    // MUTABLE_EXT requires the corresponding update-after-bind
+                    // feature for every listed concrete descriptor type.
+                    uab_type_supported = !lb.mutable_types.empty();
+                    for (VkDescriptorType t : lb.mutable_types)
+                        if (!uab_concrete_supported(t))
+                            uab_type_supported = false;
+                } else {
+                    uab_type_supported =
+                        uab_concrete_supported(b.descriptorType);
+                }
                 if (!uab_type_supported) {
                     ICD_ERROR("vkCreateDescriptorSetLayout: binding %u "
                               "descriptorType %d cannot use UPDATE_AFTER_BIND "
@@ -669,6 +872,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(
     }
     uint32_t inline_binding_capacity = 0;
     bool inline_pool_info_seen = false;
+    const VkMutableDescriptorTypeCreateInfoEXT* mutable_info = nullptr;
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
          s; s = s->pNext) {
@@ -684,19 +888,76 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(
             const auto* iub = reinterpret_cast<
                 const VkDescriptorPoolInlineUniformBlockCreateInfo*>(s);
             inline_binding_capacity = iub->maxInlineUniformBlockBindings;
+        } else if (s->sType ==
+                   VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT) {
+            if (mutable_info) {
+                ICD_ERROR("vkCreateDescriptorPool: duplicate "
+                          "VkMutableDescriptorTypeCreateInfoEXT in pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (!dev->mutable_descriptor_type) {
+                ICD_ERROR("vkCreateDescriptorPool: "
+                          "VkMutableDescriptorTypeCreateInfoEXT requires the "
+                          "VK_EXT_mutable_descriptor_type extension and "
+                          "mutableDescriptorType feature to be enabled at "
+                          "device creation");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            mutable_info = reinterpret_cast<
+                const VkMutableDescriptorTypeCreateInfoEXT*>(s);
         } else {
             ICD_ERROR("vkCreateDescriptorPool: unsupported pNext structure "
                       "sType %u", static_cast<unsigned>(s->sType));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
+    std::vector<std::vector<VkDescriptorType>> mutable_lists;
+    if (mutable_info) {
+        if (mutable_info->mutableDescriptorTypeListCount > 0 &&
+            !mutable_info->pMutableDescriptorTypeLists) {
+            ICD_ERROR("vkCreateDescriptorPool: null "
+                      "pMutableDescriptorTypeLists with count %u",
+                      mutable_info->mutableDescriptorTypeListCount);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        mutable_lists.reserve(mutable_info->mutableDescriptorTypeListCount);
+        for (uint32_t j = 0;
+             j < mutable_info->mutableDescriptorTypeListCount; ++j) {
+            std::vector<VkDescriptorType> types;
+            std::string list_error;
+            if (!parse_mutable_descriptor_list(
+                    mutable_info->pMutableDescriptorTypeLists[j], &types,
+                    &list_error)) {
+                ICD_ERROR("vkCreateDescriptorPool: mutable descriptor type "
+                          "list %u is invalid: %s", j, list_error.c_str());
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            std::sort(types.begin(), types.end());
+            mutable_lists.push_back(std::move(types));
+        }
+    }
     std::map<VkDescriptorType, uint32_t> capacity;
+    std::vector<MutablePoolEntry> mutable_pool_entries;
+    struct MutablePoolSet {
+        std::vector<VkDescriptorType> types;
+        bool has_list = false;
+    };
+    std::vector<MutablePoolSet> mutable_pool_sets;
     uint32_t inline_byte_capacity = 0;
     for (uint32_t i = 0; i < pCreateInfo->poolSizeCount; ++i) {
         const VkDescriptorPoolSize& ps = pCreateInfo->pPoolSizes[i];
-        if (!aurora::descriptors::type_supported(ps.type)) {
+        const bool mutable_size =
+            aurora::descriptors::is_mutable_descriptor_type(ps.type);
+        if (!aurora::descriptors::type_supported(ps.type) && !mutable_size) {
             ICD_ERROR("vkCreateDescriptorPool: unsupported pool descriptor "
                       "type %d", static_cast<int>(ps.type));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (mutable_size && !dev->mutable_descriptor_type) {
+            // VUID-VkDescriptorPoolCreateInfo-mutableDescriptorType-04608.
+            ICD_ERROR("vkCreateDescriptorPool: poolSize %u uses "
+                      "VK_DESCRIPTOR_TYPE_MUTABLE_EXT but the "
+                      "mutableDescriptorType feature is not enabled", i);
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         const bool inline_type =
@@ -727,6 +988,68 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(
                       "must be non-zero", i);
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+        if (mutable_size) {
+            std::vector<VkDescriptorType> types;
+            const bool has_list =
+                mutable_info && i < mutable_lists.size();
+            if (has_list)
+                types = mutable_lists[i];
+            else
+                types = supported_mutable_type_universe();
+            std::sort(types.begin(), types.end());
+            // VUID-VkDescriptorPoolCreateInfo-pPoolSizes-04787: mutable pool
+            // entries must be fully overlapping (equal lists, or both without
+            // lists) or disjoint.  A pool entry without a list is considered
+            // to partially overlap any entry with a list.
+            for (const MutablePoolSet& prev : mutable_pool_sets) {
+                if (prev.has_list != has_list) {
+                    ICD_ERROR("vkCreateDescriptorPool: poolSize %u mutable "
+                              "entry with%s a descriptor type list partially "
+                              "overlaps a mutable entry %s a list", i,
+                              has_list ? "" : "out",
+                              prev.has_list ? "with" : "without");
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (prev.types == types) continue;  // fully overlap
+                bool disjoint = true;
+                for (VkDescriptorType t : types)
+                    if (mutable_type_set_contains(prev.types, t)) {
+                        disjoint = false;
+                        break;
+                    }
+                if (!disjoint) {
+                    ICD_ERROR("vkCreateDescriptorPool: poolSize %u mutable "
+                              "type list partially overlaps another "
+                              "VK_DESCRIPTOR_TYPE_MUTABLE_EXT pool size "
+                              "entry", i);
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+            }
+            mutable_pool_sets.push_back({types, has_list});
+            bool merged = false;
+            for (MutablePoolEntry& entry : mutable_pool_entries) {
+                if (entry.types == types) {
+                    const uint64_t sum =
+                        static_cast<uint64_t>(entry.capacity) +
+                        ps.descriptorCount;
+                    if (sum > UINT32_MAX) {
+                        ICD_ERROR("vkCreateDescriptorPool: poolSize %u "
+                                  "mutable count overflow", i);
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    entry.capacity = static_cast<uint32_t>(sum);
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged) {
+                MutablePoolEntry entry;
+                entry.types = std::move(types);
+                entry.capacity = ps.descriptorCount;
+                mutable_pool_entries.push_back(std::move(entry));
+            }
+            continue;
+        }
         uint64_t sum = capacity[ps.type];
         sum += ps.descriptorCount;
         if (sum > UINT32_MAX) {
@@ -752,6 +1075,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(
     p->max_sets = pCreateInfo->maxSets;
     p->flags = pCreateInfo->flags;
     p->capacity = std::move(capacity);
+    p->mutable_pool_entries = std::move(mutable_pool_entries);
     p->inline_byte_capacity = inline_byte_capacity;
     p->inline_binding_capacity = inline_binding_capacity;
     *pDescriptorPool = reinterpret_cast<VkDescriptorPool>(p);
@@ -759,9 +1083,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(
 }
 
 namespace aurora_icd {
-void subtract_pool_usage(VkDescriptorPool_T* pool,
-                         const std::map<VkDescriptorType, uint32_t>& usage,
-                         uint32_t inline_bindings, uint32_t inline_bytes) {
+void subtract_pool_usage(
+    VkDescriptorPool_T* pool,
+    const std::map<VkDescriptorType, uint32_t>& usage,
+    const std::map<uint32_t, uint32_t>& mutable_usage,
+    uint32_t inline_bindings, uint32_t inline_bytes) {
     for (const auto& kv : usage) {
         auto it = pool->used.find(kv.first);
         if (it == pool->used.end()) continue;
@@ -769,6 +1095,14 @@ void subtract_pool_usage(VkDescriptorPool_T* pool,
             it->second -= kv.second;
         else
             it->second = 0;
+    }
+    for (const auto& kv : mutable_usage) {
+        if (kv.first >= pool->mutable_pool_entries.size()) continue;
+        MutablePoolEntry& entry = pool->mutable_pool_entries[kv.first];
+        if (entry.used >= kv.second)
+            entry.used -= kv.second;
+        else
+            entry.used = 0;
     }
     if (pool->inline_bindings_used >= inline_bindings)
         pool->inline_bindings_used -= inline_bindings;
@@ -785,8 +1119,8 @@ void release_descriptor_set_object(VkDescriptorPool_T* pool,
     if (!s) return;
     auto it = std::find(pool->sets.begin(), pool->sets.end(), s);
     if (it != pool->sets.end()) pool->sets.erase(it);
-    subtract_pool_usage(pool, s->pool_usage, s->inline_binding_count,
-                        s->inline_byte_size);
+    subtract_pool_usage(pool, s->pool_usage, s->mutable_pool_usage,
+                        s->inline_binding_count, s->inline_byte_size);
     if (s->layout) release_descriptor_set_layout_ref(s->layout);
     if (s->device) {
         std::lock_guard<std::recursive_mutex> lock(
@@ -839,6 +1173,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetDescriptorPool(
     for (VkDescriptorSet_T* s : sets) release_descriptor_set_object(p, s);
     p->sets.clear();
     p->used.clear();
+    for (MutablePoolEntry& entry : p->mutable_pool_entries) entry.used = 0;
     p->inline_bytes_used = 0;
     p->inline_bindings_used = 0;
     return VK_SUCCESS;
@@ -914,9 +1249,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateDescriptorSets(
     const uint32_t count = pAllocateInfo->descriptorSetCount;
     std::vector<std::map<uint32_t, uint32_t>> effective_counts(count);
     std::vector<std::map<VkDescriptorType, uint32_t>> set_usage(count);
+    std::vector<std::map<uint32_t, uint32_t>> set_mutable_usage(count);
     std::vector<uint32_t> set_inline_bindings(count, 0);
     std::vector<uint32_t> set_inline_bytes(count, 0);
     std::map<VkDescriptorType, uint32_t> total_usage;
+    std::vector<uint32_t> sim_mutable_used;
+    sim_mutable_used.reserve(pool->mutable_pool_entries.size());
+    for (const MutablePoolEntry& entry : pool->mutable_pool_entries)
+        sim_mutable_used.push_back(entry.used);
     uint64_t total_inline_bindings = 0;
     uint64_t total_inline_bytes = 0;
     for (uint32_t i = 0; i < count; ++i) {
@@ -982,6 +1322,58 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateDescriptorSets(
                 set_inline_bytes[i] += usage.inline_bytes;
             }
             if (usage.count > 0) {
+                if (aurora::descriptors::is_mutable_descriptor_type(
+                        lb.type)) {
+                    if (lb.mutable_types.empty()) {
+                        ICD_ERROR("vkAllocateDescriptorSets: mutable binding "
+                                  "%u has no allowed descriptor type list",
+                                  lb.binding);
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    size_t match = pool->mutable_pool_entries.size();
+                    for (size_t ei = 0;
+                         ei < pool->mutable_pool_entries.size(); ++ei) {
+                        const MutablePoolEntry& entry =
+                            pool->mutable_pool_entries[ei];
+                        if (mutable_type_set_subset(lb.mutable_types,
+                                                   entry.types)) {
+                            match = ei;
+                            break;
+                        }
+                    }
+                    if (match == pool->mutable_pool_entries.size()) {
+                        ICD_ERROR("vkAllocateDescriptorSets: no "
+                                  "VK_DESCRIPTOR_TYPE_MUTABLE_EXT pool entry "
+                                  "supports layout %u binding %u's allowed "
+                                  "descriptor type list", i, lb.binding);
+                        return VK_ERROR_OUT_OF_POOL_MEMORY;
+                    }
+                    const MutablePoolEntry& entry =
+                        pool->mutable_pool_entries[match];
+                    uint64_t next = static_cast<uint64_t>(sim_mutable_used[match]) +
+                                    usage.count;
+                    if (next > entry.capacity) {
+                        ICD_ERROR("vkAllocateDescriptorSets: mutable pool "
+                                  "entry %zu capacity exhausted (need %llu, "
+                                  "available %lld)", match,
+                                  static_cast<unsigned long long>(next),
+                                  static_cast<long long>(entry.capacity) -
+                                      static_cast<long long>(
+                                          sim_mutable_used[match]));
+                        return VK_ERROR_OUT_OF_POOL_MEMORY;
+                    }
+                    sim_mutable_used[match] = static_cast<uint32_t>(next);
+                    uint64_t mu = set_mutable_usage[i][static_cast<uint32_t>(match)];
+                    mu += usage.count;
+                    if (mu > UINT32_MAX) {
+                        ICD_ERROR("vkAllocateDescriptorSets: mutable "
+                                  "descriptor usage overflow");
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    set_mutable_usage[i][static_cast<uint32_t>(match)] =
+                        static_cast<uint32_t>(mu);
+                    continue;
+                }
                 uint64_t u = set_usage[i][lb.type];
                 u += usage.count;
                 if (u > UINT32_MAX) {
@@ -1064,6 +1456,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateDescriptorSets(
         s->layout = layout;
         s->variable_counts = effective_counts[i];
         s->pool_usage = set_usage[i];
+        s->mutable_pool_usage = set_mutable_usage[i];
         s->inline_binding_count = set_inline_bindings[i];
         s->inline_byte_size = set_inline_bytes[i];
         for (const LayoutBinding& lb : layout->bindings) {
@@ -1104,6 +1497,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateDescriptorSets(
         pool->inline_bytes_used += s->inline_byte_size;
         for (const auto& kv : s->pool_usage)
             pool->used[kv.first] += kv.second;
+        for (const auto& kv : s->mutable_pool_usage) {
+            if (kv.first < pool->mutable_pool_entries.size())
+                pool->mutable_pool_entries[kv.first].used += kv.second;
+        }
         pDescriptorSets[i] = reinterpret_cast<VkDescriptorSet>(s);
     }
     return VK_SUCCESS;
@@ -1218,12 +1615,15 @@ bool expand_descriptor_write(
     if (start->count == 0)
         return bad("binding " + std::to_string(w.dstBinding) +
                    " has descriptorCount 0 (reserved) and cannot be updated");
-    if (start->type != w.descriptorType)
+    if (!layout_binding_allows_type(*start, w.descriptorType))
         return bad("binding " + std::to_string(w.dstBinding) +
                    " has layout type " +
                    std::to_string(static_cast<int>(start->type)) +
                    " but is updated as type " +
-                   std::to_string(static_cast<int>(w.descriptorType)));
+                   std::to_string(static_cast<int>(w.descriptorType)) +
+                   (start->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT
+                        ? " which is not in its mutable descriptor type list"
+                        : ""));
     const VkWriteDescriptorSetInlineUniformBlock* inline_info = nullptr;
     if (!inline_type) {
         if (w.pNext != nullptr) return bad("has unsupported pNext");
@@ -1316,6 +1716,7 @@ bool apply_descriptor_write(
     std::map<uint64_t, AuroraBufferDesc>& buffers,
     std::map<uint64_t, AuroraImageDesc>& images,
     std::map<uint64_t, AuroraTexelDesc>& texel_buffers,
+    std::map<uint64_t, VkDescriptorType>* active_descriptor_types,
     std::map<uint32_t, std::vector<uint8_t>>* inline_data,
     const VkWriteDescriptorSet& w, const char* api, uint32_t write_index,
     bool push_descriptor) {
@@ -1376,14 +1777,31 @@ bool apply_descriptor_write(
                   "(reserved) and cannot be updated", w.dstBinding);
         return false;
     }
-    if (lb->type != w.descriptorType) {
+    if (!layout_binding_allows_type(*lb, w.descriptorType)) {
         ok = false;
         ICD_ERROR("descriptor write: binding %u has layout type %d "
-                  "but is updated as type %d", w.dstBinding,
+                  "but is updated as type %d%s", w.dstBinding,
                   static_cast<int>(lb->type),
-                  static_cast<int>(w.descriptorType));
+                  static_cast<int>(w.descriptorType),
+                  lb->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT
+                      ? " (not in its mutable descriptor type list)"
+                      : "");
         return false;
     }
+    const bool mutable_binding =
+        lb->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+    auto reset_mutable_element = [&](uint64_t key) {
+        if (!mutable_binding) return;
+        buffers.erase(key);
+        images.erase(key);
+        texel_buffers.erase(key);
+        if (active_descriptor_types)
+            active_descriptor_types->erase(key);
+    };
+    auto mark_mutable_element = [&](uint64_t key) {
+        if (mutable_binding && active_descriptor_types)
+            (*active_descriptor_types)[key] = w.descriptorType;
+    };
     uint32_t max_count = lb->count;
     auto vit = variable_counts.find(w.dstBinding);
     if (vit != variable_counts.end()) max_count = vit->second;
@@ -1487,6 +1905,7 @@ bool apply_descriptor_write(
             const uint32_t elem = w.dstArrayElement + e;
             const uint64_t key =
                 (static_cast<uint64_t>(w.dstBinding) << 32) | elem;
+            reset_mutable_element(key);
             AuroraTexelDesc d;
             d.type = w.descriptorType;
             if (w.pTexelBufferView[e] == VK_NULL_HANDLE) {
@@ -1501,6 +1920,7 @@ bool apply_descriptor_write(
                 }
                 stamp_texel_descriptor(&d);
                 texel_buffers[key] = d;
+                mark_mutable_element(key);
                 continue;
             }
             VkBufferView_T* v = reinterpret_cast<VkBufferView_T*>(
@@ -1546,6 +1966,7 @@ bool apply_descriptor_write(
             d.valid = true;
             stamp_texel_descriptor(&d);
             texel_buffers[key] = d;
+            mark_mutable_element(key);
         }
         return ok;
     }
@@ -1559,6 +1980,7 @@ bool apply_descriptor_write(
             const uint32_t elem = w.dstArrayElement + e;
             const uint64_t key =
                 (static_cast<uint64_t>(w.dstBinding) << 32) | elem;
+            reset_mutable_element(key);
             const VkDescriptorImageInfo& ii = w.pImageInfo[e];
             AuroraImageDesc d;
             d.type = w.descriptorType;
@@ -1598,6 +2020,7 @@ bool apply_descriptor_write(
                     d.valid = true;
                     stamp_image_descriptor(&d);
                     images[key] = d;
+                    mark_mutable_element(key);
                     continue;
                 }
                 VkSampler_T* s =
@@ -1625,6 +2048,7 @@ bool apply_descriptor_write(
                 d.valid = true;
                 stamp_image_descriptor(&d);
                 images[key] = d;
+                mark_mutable_element(key);
                 continue;
             }
             const bool view_null = ii.imageView == VK_NULL_HANDLE;
@@ -1659,6 +2083,7 @@ bool apply_descriptor_write(
                 d.valid = false;
                 stamp_image_descriptor(&d);
                 images[key] = d;
+                mark_mutable_element(key);
                 continue;
             }
             VkImageView_T* v =
@@ -1747,6 +2172,7 @@ bool apply_descriptor_write(
                 d.valid = true;
                 stamp_image_descriptor(&d);
                 images[key] = d;
+                mark_mutable_element(key);
                 continue;
             }
             if (w.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
@@ -1847,6 +2273,7 @@ bool apply_descriptor_write(
                 d.valid = true;
                 stamp_image_descriptor(&d);
                 images[key] = d;
+                mark_mutable_element(key);
                 continue;
             }
             if (!(v->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
@@ -1947,6 +2374,7 @@ bool apply_descriptor_write(
             d.valid = true;
             stamp_image_descriptor(&d);
             images[key] = d;
+            mark_mutable_element(key);
         }
         return ok;
     }
@@ -1971,6 +2399,7 @@ bool apply_descriptor_write(
         const uint32_t elem = w.dstArrayElement + e;
         const uint64_t key =
             (static_cast<uint64_t>(w.dstBinding) << 32) | elem;
+        reset_mutable_element(key);
         const VkDescriptorBufferInfo& bi = w.pBufferInfo[e];
         if (bi.buffer == VK_NULL_HANDLE) {
             if (allow_null) {
@@ -1984,6 +2413,7 @@ bool apply_descriptor_write(
                 }
                 AuroraBufferDesc nd;
                 buffers[key] = nd;  // explicit valid=false null
+                mark_mutable_element(key);
                 continue;
             }
             ok = false;
@@ -2067,6 +2497,7 @@ bool apply_descriptor_write(
         d.valid = true;
         d.protected_resource = b->protected_resource;
         buffers[key] = d;
+        mark_mutable_element(key);
     }
     return ok;
 }
@@ -2107,12 +2538,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
             continue;
         }
         for (const ExpandedDescriptorWrite& ew : segments) {
-            apply_descriptor_write(reinterpret_cast<VkDevice_T*>(device),
-                                   set->layout, set->variable_counts,
-                                   set->buffers, set->images,
-                                   set->texel_buffers, &set->inline_data,
-                                   ew.write, "vkUpdateDescriptorSets", i,
-                                   false);
+            apply_descriptor_write(
+                reinterpret_cast<VkDevice_T*>(device), set->layout,
+                set->variable_counts, set->buffers, set->images,
+                set->texel_buffers, &set->active_descriptor_types,
+                &set->inline_data, ew.write, "vkUpdateDescriptorSets", i,
+                false);
         }
     }
     // Spec vkUpdateDescriptorSets ordering: all writes are performed first,
@@ -2160,10 +2591,36 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
                       "not present in its descriptor set layout", i);
             continue;
         }
-        if (slb->type != dlb->type) {
+        const bool src_mutable_layout =
+            aurora::descriptors::is_mutable_descriptor_type(slb->type);
+        const bool dst_mutable_layout =
+            aurora::descriptors::is_mutable_descriptor_type(dlb->type);
+        if (!src_mutable_layout && !dst_mutable_layout &&
+            slb->type != dlb->type) {
+            // VUID-VkCopyDescriptorSet-dstBinding-02632.
             ICD_ERROR("vkUpdateDescriptorSets: copy %u types differ (src %d, "
                       "dst %d)", i, static_cast<int>(slb->type),
                       static_cast<int>(dlb->type));
+            continue;
+        }
+        if (dst_mutable_layout && !src_mutable_layout &&
+            !mutable_type_set_contains(dlb->mutable_types, slb->type)) {
+            // VUID-VkCopyDescriptorSet-dstSet-04612.
+            ICD_ERROR("vkUpdateDescriptorSets: copy %u destination mutable "
+                      "binding %u does not allow source descriptor type %d",
+                      i, c.dstBinding, static_cast<int>(slb->type));
+            continue;
+        }
+        if (src_mutable_layout && dst_mutable_layout &&
+            !mutable_type_lists_equal(slb->mutable_types,
+                                      dlb->mutable_types)) {
+            // VUID-VkCopyDescriptorSet-dstSet-04614 (verified conservatively
+            // for all mutable-to-mutable copies, matching the validation
+            // contract for the mutable type-list pairing).
+            ICD_ERROR("vkUpdateDescriptorSets: copy %u mutable source binding "
+                      "%u and destination binding %u have different "
+                      "descriptor type lists", i, c.srcBinding,
+                      c.dstBinding);
             continue;
         }
         // VUID-VkCopyDescriptorSet-srcSet-01918/01920 and 04885/04887 require
@@ -2271,6 +2728,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
             const uint32_t dst_left = ds.count - doff;
             const uint32_t chunk = std::min(remaining,
                                             std::min(src_left, dst_left));
+            const bool src_is_mutable =
+                aurora::descriptors::is_mutable_descriptor_type(
+                    ss.binding->type);
+            const bool dst_is_mutable =
+                aurora::descriptors::is_mutable_descriptor_type(
+                    ds.binding->type);
             if (inline_type) {
                 const uint32_t src_cap = effective_layout_binding_count(
                     *ss.binding, src->variable_counts);
@@ -2306,6 +2769,122 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
                 }
                 std::memcpy(dit->second.data() + dst_off,
                             sit->second.data() + src_off, chunk);
+            } else if (src_is_mutable || dst_is_mutable) {
+                for (uint32_t j = 0; j < chunk; ++j) {
+                    const uint32_t dst_elem =
+                        ds.array_element + doff + j;
+                    const uint64_t sk =
+                        (static_cast<uint64_t>(ss.binding->binding) << 32) |
+                        (ss.array_element + soff + j);
+                    const uint64_t dk =
+                        (static_cast<uint64_t>(ds.binding->binding) << 32) |
+                        dst_elem;
+                    VkDescriptorType src_type = ss.binding->type;
+                    bool src_uninitialized = false;
+                    if (src_is_mutable) {
+                        auto ait = src->active_descriptor_types.find(sk);
+                        if (ait == src->active_descriptor_types.end() ||
+                            ait->second == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+                            src_uninitialized = true;
+                            src_type = VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+                        } else {
+                            src_type = ait->second;
+                        }
+                    }
+                    VkDescriptorType new_active =
+                        VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+                    if (dst_is_mutable) {
+                        if (src_uninitialized) {
+                            if (!mutable_type_lists_equal(
+                                    ss.binding->mutable_types,
+                                    ds.binding->mutable_types)) {
+                                // VUID-VkCopyDescriptorSet-dstSet-04614.
+                                ICD_ERROR("vkUpdateDescriptorSets: copy %u "
+                                          "copies an uninitialized mutable "
+                                          "descriptor to a mutable binding "
+                                          "%u with a different descriptor "
+                                          "type list", i, c.dstBinding);
+                                failed = true;
+                                break;
+                            }
+                            new_active = VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+                        } else {
+                            new_active = src_type;
+                            if (!mutable_type_set_contains(
+                                    ds.binding->mutable_types,
+                                    new_active)) {
+                                // VUID-VkCopyDescriptorSet-dstSet-04612.
+                                ICD_ERROR("vkUpdateDescriptorSets: copy %u "
+                                          "new active descriptor type %d is "
+                                          "not allowed by destination "
+                                          "mutable binding %u", i,
+                                          static_cast<int>(new_active),
+                                          c.dstBinding);
+                                failed = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        if (src_uninitialized || src_type != ds.binding->type) {
+                            // VUID-VkCopyDescriptorSet-srcSet-04613.
+                            ICD_ERROR("vkUpdateDescriptorSets: copy %u "
+                                      "source mutable descriptor active type "
+                                      "%d does not match destination binding "
+                                      "%u type %d", i,
+                                      static_cast<int>(src_type), c.dstBinding,
+                                      static_cast<int>(ds.binding->type));
+                            failed = true;
+                            break;
+                        }
+                        new_active = ds.binding->type;
+                    }
+                    dst->buffers.erase(dk);
+                    dst->images.erase(dk);
+                    dst->texel_buffers.erase(dk);
+                    dst->active_descriptor_types.erase(dk);
+                    if (new_active == VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
+                        continue;  // uninitialized mutable descriptor
+                    if (aurora::descriptors::is_buffer(new_active)) {
+                        auto it = src->buffers.find(sk);
+                        if (it != src->buffers.end())
+                            dst->buffers[dk] = it->second;
+                    } else if (aurora::descriptors::is_image_info(new_active)) {
+                        auto it = src->images.find(sk);
+                        if (it != src->images.end()) {
+                            AuroraImageDesc value = it->second;
+                            if (new_active ==
+                                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+                                !ds.binding->immutable_samplers.empty() &&
+                                dst_elem <
+                                    ds.binding->immutable_samplers.size()) {
+                                value.sampler =
+                                    ds.binding->immutable_samplers[dst_elem];
+                                value.sampler_id =
+                                    dst_elem <
+                                            ds.binding
+                                                ->immutable_sampler_ids.size()
+                                        ? ds.binding->immutable_sampler_ids
+                                              [dst_elem]
+                                        : 0;
+                                stamp_image_descriptor(&value);
+                            }
+                            dst->images[dk] = value;
+                        }
+                    } else if (aurora::descriptors::is_texel_buffer(
+                                   new_active)) {
+                        auto it = src->texel_buffers.find(sk);
+                        if (it != src->texel_buffers.end())
+                            dst->texel_buffers[dk] = it->second;
+                    } else {
+                        ICD_ERROR("vkUpdateDescriptorSets: descriptor copies "
+                                  "for active type %d are not supported",
+                                  static_cast<int>(new_active));
+                        failed = true;
+                        break;
+                    }
+                    if (dst_is_mutable)
+                        dst->active_descriptor_types[dk] = new_active;
+                }
             } else if (buffer_type) {
                 for (uint32_t j = 0; j < chunk; ++j) {
                     const uint64_t sk =
