@@ -109,10 +109,10 @@ semantics. Candidate families:
   (`basic.cube.{rgba8,depth32f}`) `basic`/`filter_mode`/`size_pot`/
   `size_npot`/`no_corners`/`texture_swizzle`/`compare_*` cases
   (CubeArray coverage is verified by compiler/differential tests; the local
-  glsl.txt has no cube-array gather leaves).  Still excluded: `rgba8ui`/`rgba8i`
-  cube and 2D leaves (existing single-mip integer sampled-image contract),
-  2D-array/cube `base_level` (baseMipLevel > 0) view restrictions, sparse
-  variants and AMD bias/LOD variants.  Candidate cases only until a pinned
+  glsl.txt has no cube-array gather leaves).  `rgba8ui`/`rgba8i` feasibility and
+  sampled `base_level` (baseMipLevel > 0) views are now covered by the
+  multi-mip integer and sampled-view slices; sparse variants and AMD
+  bias/LOD variants remain excluded.  Candidate cases only until a pinned
   dEQP run records results;
 - `dEQP-VK.glsl.atomic_operations.{add,exchange,min,max}_float32_compute{,_shared}`
   — bounded scalar float32 compute atomics for the advertised
@@ -142,13 +142,14 @@ semantics. Candidate families:
   selection (`imm18=0x20|GPR`, signed per-lane i32 Lod, out-of-range code-3
   fault) on RefBackend and RTL. Excluded/deferred: integer sampled multi-mip
   `vkCreateImage` cases (existing one-mip integer contract; nonzero fetch Lod
-  on integer images rejects loudly), cube/texel-buffer/multisampled fetch Lod,
-  cube/cube-array `baseMipLevel>0` sampled view restrictions and other
-  cube/3D sampling forms outside the bounded slice, sparse cases, and
+  on non-legacy single-mip integer formats rejects loudly), cube/texel-buffer/multisampled fetch Lod,
+  other cube/3D sampling forms outside the bounded slice, sparse cases, and
   `shaderResourceMinLod` feature forms outside the bounded sampled-image
-  subset; `imageCubeArray` is advertised/gated and cube/cube-array/3D
-  gradient LOD selection is covered by host/RTL probes rather than claimed
-  as full CTS coverage;
+  subset; legacy multi-mip RGBA8 integer sampled images, sampled views with
+  `baseMipLevel>0`/`levelCount` subsets and `OpImageQueryLod` on bounded
+  spatial coordinates are supported and covered by host/RTL probes rather
+  than claimed as full CTS coverage; `imageCubeArray` is advertised/gated and
+  cube/cube-array/3D gradient LOD selection is covered by host/RTL probes;
 - `dEQP-VK.synchronization.*` — only the timeline/synchronization2 cases that
   match the advertised feature set.
 
@@ -184,9 +185,11 @@ work as the advertised path. Candidate families:
   tracked list until a pinned dEQP run records results;
 - `dEQP-VK.texture.*` and `dEQP-VK.image.*` — sampled images, filtering,
   wrap modes and TEX/TLD paths, including the bounded RGBA8 UINT/SINT
-  `usampler2D`/`isampler2D` `texelFetch` and explicit Lod 0 nearest subset
-  (integer sampling is nearest-only, one mip, no implicit LOD; R8/RG8 integer
-  formats and integer attachments are not advertised);
+  `usampler2D`/`isampler2D` `texelFetch`, explicit Lod and nearest implicit
+  LOD subset (integer sampling is nearest-only with multi-mip packed ladders
+  on legacy RGBA8 UINT/SINT/A8B8G8R8 aliases, no linear/trilinear filtering,
+  anisotropy or compare; non-legacy integer formats stay single-mip; R8/RG8
+  integer formats and integer attachments are not advertised);
 - `dEQP-VK.compute.*` — general compute dispatch, shared memory and barriers,
   including the bounded `vkCmdDispatchIndirect` path;
 - `dEQP-VK.subgroups.shuffle.compute.subgrouprotate_*` and
@@ -428,8 +431,8 @@ errors.
 | Graphics | RTL triangle/cube and TEX/TLD paths via the ICD and `tests/graphics/`/`tests/run_tex_sim.py`; host graphics/texture/MSAA CTests; no CTS result |
 | Clip/cull distances | `shaderClipDistance`/`shaderCullDistance` advertised with limits 8/8/8; vertex-only `gl_ClipDistance`/`gl_CullDistance` staged, clipped/interpolated and culled on host RefBackend and RTL PrimitiveAssembler (`clip_distance_host`/`clip_distance_rtl`, `test_primitive_assembler_model`); fragment reads and >8/combined>8 reject loudly; bounded local `clipping.user_defined` leaf proposal (32 host leaves: `clip_distance.vert.1..8`, `clip_cull_distance.vert.*`, and the matching `*_dynamic_index.vert.*` groups without `_fragmentshader_read`) is not yet in the pinned tracked list and has no CTS result |
 | Layered framebuffers | Non-multiview 2D/2D_ARRAY layered render-pass and inline dynamic rendering with `maxFramebufferLayers = 256` (per-layer clear/load/store and colour/depth-stencil resolve loops, base-layer offsets, default relative layer-0 draws). `shaderOutputLayer` and `VK_EXT_shader_viewport_index_layer` are advertised and gated: vertex `BuiltIn Layer` routes primitives to relative layers (out-of-range discarded), fragment `BuiltIn Layer` input stages the selected layer, existing Position/PointSize/ViewportIndex layouts are preserved, and unsupported stages/multiview combinations reject loudly. Host tests, 8-dump ViewportIndex/Layer RTL differential and 11-dump layered/multiview RTL differential pass (`docs/06-verification.md` §82/§97); targeted official `shader_layer.vertex_shader_1..8/256` and `shader_viewport_index.vertex_shader_1/4/16` host probes pass 12/12. Layered dynamic secondaries and RTL `EarlyFragmentTests`+shader Layer+D32 scratch depth combinations remain loud rejects; no full CTS result |
-| Texture integer formats | RGBA8 UINT/SINT (`R8G8B8A8_UINT/SINT`) sampled through `usampler2D`/`isampler2D` with raw `uvec4`/`ivec4` results; `texture_integer_rtl` compares RefBackend vs RTL words exactly, and the ICD rejects linear/mipmap/implicit-LOD/mismatched-format/wrong-view cases loudly. R8/RG8 integer formats, integer render targets and integer storage images are out of scope |
-| Texture offset/projection/MinLod breadth | Compiler/ICD additions lower `ConstOffset`/`Offset`, `OpImageSampleProj*`, `MinLod` (advertised `shaderResourceMinLod`, gated, constant/dynamic operand via per-selected-mip shader `TXL`/compare `TEX.GRAD`/`TEX.CUBE`), nonzero/dynamic Dref explicit Lod (compare `TEX.GRAD` synthetic footprint for 1D/2D/array/3D), and shader-side normalized array/cube-array layer clamping onto existing AISA/TEX instructions with no new ISA/TMU/ABI/RTL contract; RefBackend also accepts volume W `MIRROR_CLAMP_TO_EDGE` and exact CLAMP_TO_BORDER on legacy RGBA8/BC. Bounded `OpImageFetch` constant/dynamic non-integer Lod is supported on 1D/1D-array/2D/2D-array/3D sampled images via the existing TLD instruction (`imm18=0x20|GPR`, signed per-lane i32 Lod, selected-mip geometry/bounds, out-of-range code-3 fault; legacy Lod 0/omitted unchanged) on RefBackend and RTL. Remaining loud rejects/deferred gaps: cube/texel-buffer/multisampled fetch Lod, integer sampled multi-mip images (existing one-mip contract), cube/cube-array explicit nonzero Dref Lod, ConstOffsets/Sample operands, cube/3D sampling forms outside the bounded slice and sampled `baseMipLevel>0` array/cube views. `imageCubeArray` is now advertised/gated through legacy and Features2 device creation, and cube/cube-array/3D gradient LOD selection (face-local derivative projection, 3D W derivatives, signed Q16.16 LOD) is covered by host/RTL differentials and probes. Bounded host probes are diagnostic only, not a full CTS claim |
+| Texture integer formats | RGBA8 UINT/SINT (`R8G8B8A8_UINT/SINT` and A8B8G8R8 aliases) sampled through `usampler2D`/`isampler2D` with raw `uvec4`/`ivec4` results; legacy aliases support packed multi-mip ladders and nearest implicit/explicit LOD plus `texelFetch` (`TEX.GRAD`/`TXL`/`TLD`), while non-legacy integer formats stay single-mip; `texture_integer_rtl` compares RefBackend vs RTL words exactly, and the ICD rejects linear filtering, linear mipmapMode, trilinear, anisotropy, compare, mismatched-format/wrong-view and malformed multi-mip cases loudly. R8/RG8 integer formats, integer render targets and integer storage images are out of scope |
+| Texture offset/projection/MinLod breadth | Compiler/ICD additions lower `ConstOffset`/`Offset`, `OpImageSampleProj*`, `MinLod` (advertised `shaderResourceMinLod`, gated, constant/dynamic operand via per-selected-mip shader `TXL`/compare `TEX.GRAD`/`TEX.CUBE`), nonzero/dynamic Dref explicit Lod (compare `TEX.GRAD` synthetic footprint for 1D/2D/array/3D), and shader-side normalized array/cube-array layer clamping onto existing AISA/TEX instructions with no new ISA/TMU/ABI/RTL contract; RefBackend also accepts volume W `MIRROR_CLAMP_TO_EDGE` and exact CLAMP_TO_BORDER on legacy RGBA8/BC. Bounded `OpImageFetch` constant/dynamic non-integer Lod is supported on 1D/1D-array/2D/2D-array/3D sampled images via the existing TLD instruction (`imm18=0x20|GPR`, signed per-lane i32 Lod, selected-mip geometry/bounds, out-of-range code-3 fault; legacy Lod 0/omitted unchanged) on RefBackend and RTL. Sampled views with `baseMipLevel>0`/`levelCount` subsets use view-relative LOD 0 and the backward-compatible `MIP_COUNT` bit-15 layer-stride mode (`MIP_STRIDE` = absolute full-image layer stride) for partial array/cube ranges; `OpImageQueryLod` supports bounded spatial 1D/1DArray/2D/2DArray/3D/Cube/CubeArray and shadow forms with shared L-infinity LOD math, bias/minLod/maxLod and nearest-vs-linear rounding. Remaining loud rejects/deferred gaps: cube/texel-buffer/multisampled fetch Lod, non-legacy single-mip integer multi-mip use, cube/cube-array explicit nonzero Dref Lod, ConstOffsets/Sample operands, other cube/3D sampling forms outside the bounded slice and anisotropic/multisampled queryLod. `imageCubeArray` is now advertised/gated through legacy and Features2 device creation, and cube/cube-array/3D gradient LOD selection (face-local derivative projection, 3D W derivatives, signed Q16.16 LOD) is covered by host/RTL differentials and probes. Bounded host probes are diagnostic only, not a full CTS claim |
 | Tensor/cooperative matrix | legacy, out of scope and not advertised; excluded from the tracked list, and the harness rejects such case names |
 
 V5 exit still needs: a pinned (unpatched upstream) dEQP build, full
