@@ -1766,6 +1766,22 @@ single-mip 2D TEX/TLD and 4x/8x `sampler2DMS` TLD) on the RTL TMU; generic
 RTL linear/aniso/trilinear/multi-mip/array/cube/volume forms reject loudly.
 No new MMIO/ISA opcode or block port is added.
 
+**Memory budget.** `VK_EXT_memory_budget` (spec version 1; dependency
+metadata `(VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)`) is
+advertised and reports `VkPhysicalDeviceMemoryBudgetPropertiesEXT` through
+`vkGetPhysicalDeviceProperties2` (and the KHR alias), with duplicate/unknown
+chain handling consistent with existing property queries (`docs/06` §119).
+The single 256 MiB UMA heap reports `heapBudget[0] = 256 MiB` and
+`heapUsage[0]` equal to the exact process-wide live `VkDeviceMemory` bytes
+across devices/instances (external import/export allocations counted, failed
+allocations rolled back, device teardown releases leaked accounting);
+unsupported heap entries remain zero. Allocation reservation enforces the
+global 256 MiB heap bound across devices, including external import/export
+paths, without changing the memory type/heap properties or allocation
+semantics for successful allocations. Internal non-`VkDeviceMemory` staging
+is excluded and the budget is a fixed full-heap estimate; no RTL source,
+MMIO, ABI or CTest row is added.
+
 **Primitive topology list restart.** `VK_EXT_primitive_topology_list_restart`
 (spec version 1) is implemented on host RefBackend and default RTL SimBackend:
 feature query reports `primitiveTopologyListRestart=TRUE` and
