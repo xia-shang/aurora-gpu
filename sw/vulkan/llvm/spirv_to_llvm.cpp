@@ -68,6 +68,8 @@ namespace spirv_detail {
             requires_shader_draw_parameters_;
         r.uses_subgroup_rotate = uses_subgroup_rotate_;
         r.uses_subgroup_rotate_clustered = uses_subgroup_rotate_clustered_;
+        r.uses_subgroup_uniform_control_flow =
+            uses_subgroup_uniform_control_flow_;
         r.uses_image_gather_extended = uses_image_gather_extended_;
         r.uses_shader_clip_distance =
             uses_clip_distance_ || has_clip_distance_;
@@ -344,6 +346,20 @@ namespace spirv_detail {
                 // match the default IEEE/FPU behavior and require no lowering.
                 // Other float-controls modes are rejected at parse time.
                 return true;
+            case ExecutionModeSubgroupUniformControlFlowKHR:
+                // SPV_KHR_subgroup_uniform_control_flow: the declaration
+                // extends the uniform-control-flow contract to each
+                // subgroup instance.  Aurora's wave32 compute lowering
+                // already reconverges structured control flow at merge
+                // blocks and the mode does not alter the AISA instruction
+                // stream; record the feature requirement for pipeline
+                // creation gating.
+                if (uses_subgroup_uniform_control_flow_)
+                    return fail(error,
+                                "SubgroupUniformControlFlowKHR execution "
+                                "mode is declared more than once");
+                uses_subgroup_uniform_control_flow_ = true;
+                return true;
             default:
                 return fail(error, "unsupported execution mode " +
                                        std::to_string(mode.mode));
@@ -582,6 +598,42 @@ namespace spirv_detail {
                     return fail(error,
                                 "RoundingModeRTZ execution mode is not "
                                 "supported (rounding mode is RTE)");
+                } else if (a[1] ==
+                           ExecutionModeSubgroupUniformControlFlowKHR) {
+                    if (a.size() != 2)
+                        return fail(error,
+                                    "malformed SubgroupUniformControlFlowKHR "
+                                    "execution mode");
+                    if (!env_.has_extension(
+                            "SPV_KHR_subgroup_uniform_control_flow"))
+                        return fail(error,
+                                    "SubgroupUniformControlFlowKHR execution "
+                                    "mode requires OpExtension "
+                                    "\"SPV_KHR_subgroup_uniform_control_flow\"");
+                    if (env_.version() < kSpirvVersion13)
+                        return fail(error,
+                                    "SubgroupUniformControlFlowKHR execution "
+                                    "mode requires SPIR-V 1.3 or later");
+                    if (!env_.has_capability(CapShader))
+                        return fail(error,
+                                    "SubgroupUniformControlFlowKHR execution "
+                                    "mode requires the Shader capability");
+                    if (target_model != ExecutionModelGLCompute)
+                        return fail(error,
+                                    "SubgroupUniformControlFlowKHR execution "
+                                    "mode is only valid in compute shaders "
+                                    "(subgroup operations are supported in "
+                                    "the compute stage only)");
+                    for (const ExecutionModeSpec& existing :
+                         execution_modes_) {
+                        if (existing.target == a[0] &&
+                            existing.mode ==
+                                ExecutionModeSubgroupUniformControlFlowKHR)
+                            return fail(error,
+                                        "SubgroupUniformControlFlowKHR "
+                                        "execution mode is declared more "
+                                        "than once");
+                    }
                 } else {
                     return fail(error, "unsupported execution mode " +
                                            std::to_string(a[1]));

@@ -17,6 +17,8 @@
 #include <unistd.h>
 #include <vector>
 
+#include "spirv13_modules.hpp"
+
 extern "C" int aurora_icd_live_objects(void);
 int run_info_metadata_default();
 int run_info_metadata_profile11();
@@ -271,6 +273,7 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_copy_commands2",
     "VK_KHR_shader_subgroup_extended_types",
     "VK_KHR_shader_subgroup_rotate",
+    "VK_KHR_shader_subgroup_uniform_control_flow",
     "VK_KHR_descriptor_update_template",
     "VK_EXT_descriptor_indexing",
     "VK_EXT_depth_bias_control",
@@ -371,6 +374,15 @@ int main(int argc, char** argv) {
                 rotate_v2 = e.specVersion == 2;
         EXPECT(rotate_v2,
                "VK_KHR_shader_subgroup_rotate advertised at spec version 2");
+        bool uniform_cf_v1 = false;
+        for (const auto& e : exts)
+            if (std::strcmp(e.extensionName,
+                            "VK_KHR_shader_subgroup_uniform_control_flow") ==
+                0)
+                uniform_cf_v1 = e.specVersion == 1;
+        EXPECT(uniform_cf_v1,
+               "VK_KHR_shader_subgroup_uniform_control_flow advertised at "
+               "spec version 1");
         EXPECT(!has_extension(exts, "VK_EXT_subgroup_size_control"),
                "variable subgroup size control is not advertised");
         EXPECT(has_extension(exts, "VK_EXT_primitive_topology_list_restart"),
@@ -728,6 +740,19 @@ int main(int argc, char** argv) {
                "shaderSubgroupRotate feature advertised");
         EXPECT(rot.shaderSubgroupRotateClustered == VK_TRUE,
                "shaderSubgroupRotateClustered feature advertised");
+    }
+    // VK_KHR_shader_subgroup_uniform_control_flow feature query (wave32
+    // compute declaration acceptance).
+    {
+        VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR ucf{};
+        ucf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &ucf;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(ucf.shaderSubgroupUniformControlFlow == VK_TRUE,
+               "shaderSubgroupUniformControlFlow feature advertised");
     }
     {
         VkPhysicalDeviceVulkan12Features f12{};
@@ -1106,6 +1131,11 @@ int main(int argc, char** argv) {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR;
     rotate.shaderSubgroupRotate = VK_TRUE;
     rotate.shaderSubgroupRotateClustered = VK_TRUE;
+    VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR
+        subgroup_ucf{};
+    subgroup_ucf.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR;
+    subgroup_ucf.shaderSubgroupUniformControlFlow = VK_TRUE;
     VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT plr{};
     plr.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT;
@@ -1167,7 +1197,8 @@ int main(int argc, char** argv) {
     term.pNext = &zinit;
     zinit.pNext = &a64;
     a64.pNext = &rotate;
-    rotate.pNext = &fa;
+    rotate.pNext = &subgroup_ucf;
+    subgroup_ucf.pNext = &fa;
     fa.pNext = &fa2;
     fa2.pNext = &prf_create;
     prf_create.pNext = &plr;
@@ -2236,6 +2267,143 @@ int main(int argc, char** argv) {
                    VK_ERROR_FEATURE_NOT_PRESENT,
                "shaderSubgroupRotate feature requires the extension");
         if (bad_dev) vkDestroyDevice(bad_dev, nullptr);
+    }
+
+    // VK_KHR_shader_subgroup_uniform_control_flow feature gating: device
+    // creation validates the boolean and requires the extension; pipelines
+    // using SubgroupUniformControlFlowKHR require the enabled feature.
+    {
+        const std::vector<uint8_t> blob =
+            aurora_spirv13_test::subgroup_uniform_control_flow_module();
+        std::vector<uint32_t> spv(blob.size() / sizeof(uint32_t));
+        std::memcpy(spv.data(), blob.data(), blob.size());
+        EXPECT(!spv.empty(),
+               "subgroup uniform control flow SPIR-V module available");
+        VkPipeline p_ok = VK_NULL_HANDLE;
+        VkResult rr = create_typed_compute_pipeline(
+            dev, spv, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, &p_ok);
+        EXPECT(rr == VK_SUCCESS && p_ok != VK_NULL_HANDLE,
+               "SubgroupUniformControlFlowKHR pipeline accepted when "
+               "feature enabled");
+        if (p_ok) vkDestroyPipeline(dev, p_ok, nullptr);
+
+        const char* ucf_ext[] = {
+            "VK_KHR_shader_subgroup_uniform_control_flow"};
+        VkDevice no_feature = VK_NULL_HANDLE;
+        VkDeviceCreateInfo d_no = dci;
+        d_no.pNext = nullptr;
+        d_no.enabledExtensionCount = 1;
+        d_no.ppEnabledExtensionNames = ucf_ext;
+        EXPECT(vkCreateDevice(phys, &d_no, nullptr, &no_feature) ==
+                   VK_SUCCESS,
+               "uniform-control-flow extension-only device created");
+        if (no_feature) {
+            VkPipeline p_bad = VK_NULL_HANDLE;
+            const VkResult badr = create_typed_compute_pipeline(
+                no_feature, spv, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                &p_bad);
+            EXPECT(badr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p_bad == VK_NULL_HANDLE,
+                   "SubgroupUniformControlFlowKHR pipeline rejected without "
+                   "shaderSubgroupUniformControlFlow");
+            vkDestroyDevice(no_feature, nullptr);
+        }
+
+        VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR;
+        f.shaderSubgroupUniformControlFlow = VK_TRUE;
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested shaderSubgroupUniformControlFlow feature "
+                            "requires the extension"
+                          : "direct shaderSubgroupUniformControlFlow feature "
+                            "requires the extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = ucf_ext;
+            bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) == VK_SUCCESS &&
+                       bad != VK_NULL_HANDLE,
+                   nested ? "nested extension+shaderSubgroupUniformControlFlow "
+                            "device created"
+                          : "direct extension+shaderSubgroupUniformControlFlow "
+                            "device created");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        f.shaderSubgroupUniformControlFlow = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = ucf_ext;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean shaderSubgroupUniformControlFlow "
+                            "refused"
+                          : "direct non-boolean shaderSubgroupUniformControlFlow "
+                            "refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        VkDeviceCreateInfo probe = dci;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = ucf_ext;
+        probe.pNext = nullptr;
+        VkDevice nofeat = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &nofeat) == VK_SUCCESS &&
+                   nofeat != VK_NULL_HANDLE,
+               "VK_KHR_shader_subgroup_uniform_control_flow extension-only "
+               "device created");
+        if (nofeat) vkDestroyDevice(nofeat, nullptr);
+
+        // Dependency metadata: the extension requires Vulkan 1.1 (not only
+        // VK_KHR_get_physical_device_properties2), so a 1.0 instance cannot
+        // enable it even with properties2 enabled.
+        VkApplicationInfo a10{};
+        a10.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        a10.apiVersion = VK_API_VERSION_1_0;
+        VkInstanceCreateInfo iici{};
+        iici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        iici.pApplicationInfo = &a10;
+        const char* props2[] = {"VK_KHR_get_physical_device_properties2"};
+        iici.enabledExtensionCount = 1;
+        iici.ppEnabledExtensionNames = props2;
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateInstance(&iici, nullptr, &i10));
+        if (i10) {
+            uint32_t pn = 1;
+            VkPhysicalDevice p10 = VK_NULL_HANDLE;
+            VK_CHECK(vkEnumeratePhysicalDevices(i10, &pn, &p10));
+            VkDeviceCreateInfo d10 = dci;
+            d10.pNext = nullptr;
+            d10.enabledExtensionCount = 1;
+            d10.ppEnabledExtensionNames = ucf_ext;
+            VkDevice d = VK_NULL_HANDLE;
+            const VkResult dr = vkCreateDevice(p10, &d10, nullptr, &d);
+            EXPECT((dr == VK_ERROR_FEATURE_NOT_PRESENT ||
+                    dr == VK_ERROR_EXTENSION_NOT_PRESENT) &&
+                       d == VK_NULL_HANDLE,
+                   "uniform-control-flow extension requires Vulkan 1.1");
+            if (d) vkDestroyDevice(d, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
     }
 
     // Core shaderImageGatherExtended feature gating: the enabled device

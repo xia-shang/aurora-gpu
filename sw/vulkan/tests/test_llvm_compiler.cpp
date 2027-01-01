@@ -6510,6 +6510,43 @@ void test_subgroups() {
         }
     }
 
+    // ---- VK_KHR_shader_subgroup_uniform_control_flow execution mode ------
+    {
+        const std::vector<uint8_t> mode_blob =
+            aurora_spirv13_test::subgroup_uniform_control_flow_module(true,
+                                                                      true);
+        const std::vector<uint8_t> base_blob =
+            aurora_spirv13_test::subgroup_uniform_control_flow_module(false,
+                                                                      false);
+        aurora::LlvmCompileResult mlr = aurora::compile_spirv_llvm(
+            mode_blob.data(), mode_blob.size(), {});
+        aurora::LlvmCompileResult blr = aurora::compile_spirv_llvm(
+            base_blob.data(), base_blob.size(), {});
+        CHECK(mlr.result.ok,
+              ("subgroup uniform control flow: " + mlr.result.error).c_str());
+        CHECK(blr.result.ok,
+              ("baseline subgroup shader: " + blr.result.error).c_str());
+        CHECK(mlr.result.ok &&
+                  mlr.result.uses_subgroup_uniform_control_flow,
+              "SubgroupUniformControlFlowKHR metadata recorded");
+        CHECK(blr.result.ok &&
+                  !blr.result.uses_subgroup_uniform_control_flow,
+              "baseline shader has no uniform-control-flow requirement");
+        CHECK(mlr.result.ok && blr.result.ok &&
+                  mlr.result.code == blr.result.code,
+              "SubgroupUniformControlFlowKHR preserves AISA words");
+        const std::vector<uint8_t> noext_blob =
+            aurora_spirv13_test::subgroup_uniform_control_flow_module(true,
+                                                                      false);
+        aurora::LlvmCompileResult nr = aurora::compile_spirv_llvm(
+            noext_blob.data(), noext_blob.size(), {});
+        CHECK(!nr.result.ok &&
+                  nr.result.error.find(
+                      "SPV_KHR_subgroup_uniform_control_flow") !=
+                      std::string::npos,
+              "SubgroupUniformControlFlowKHR without extension rejected");
+    }
+
     // ---- negative subgroup cases stay loud -------------------------------
     {
         for (const auto& c : std::vector<std::pair<const char*, const char*>>{

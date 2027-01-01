@@ -298,6 +298,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool shader_image_float32_atomic_minmax_requested = false;
     bool shader_subgroup_rotate_requested = false;
     bool shader_subgroup_rotate_clustered_requested = false;
+    bool shader_subgroup_uniform_control_flow_requested = false;
     bool shader_image_gather_extended_requested = false;
     bool shader_clip_distance_requested = false;
     bool shader_cull_distance_requested = false;
@@ -608,6 +609,28 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         return VK_SUCCESS;
     };
+    auto capture_subgroup_uniform_control_flow =
+        [&](const VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR*
+                f) -> VkResult {
+        if (f->shaderSubgroupUniformControlFlow != VK_FALSE &&
+            f->shaderSubgroupUniformControlFlow != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: shaderSubgroupUniformControlFlow must "
+                      "be a boolean value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->shaderSubgroupUniformControlFlow) {
+            if (enabled_ext_names.count(
+                    "VK_KHR_shader_subgroup_uniform_control_flow") == 0) {
+                ICD_ERROR("vkCreateDevice: shaderSubgroupUniformControlFlow "
+                          "requires the "
+                          "VK_KHR_shader_subgroup_uniform_control_flow "
+                          "extension to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            shader_subgroup_uniform_control_flow_requested = true;
+        }
+        return VK_SUCCESS;
+    };
     auto capture_depth_bias_control =
         [&](const VkPhysicalDeviceDepthBiasControlFeaturesEXT* f)
         -> VkResult {
@@ -762,6 +785,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT) {
                         VkResult rr = capture_mutable_descriptor_type(
                             reinterpret_cast<const VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR) {
+                        VkResult rr = capture_subgroup_uniform_control_flow(
+                            reinterpret_cast<const VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     }
@@ -1066,6 +1095,14 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     shader_subgroup_rotate_requested = true;
                 if (f->shaderSubgroupRotateClustered)
                     shader_subgroup_rotate_clustered_requested = true;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR*>(
+                    s);
+                VkResult rr = capture_subgroup_uniform_control_flow(f);
+                if (rr != VK_SUCCESS) return rr;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {
@@ -2404,6 +2441,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->shader_subgroup_rotate = shader_subgroup_rotate_requested;
     dev->shader_subgroup_rotate_clustered =
         shader_subgroup_rotate_clustered_requested;
+    dev->shader_subgroup_uniform_control_flow =
+        shader_subgroup_uniform_control_flow_requested;
     dev->shader_image_gather_extended =
         shader_image_gather_extended_requested;
     dev->shader_clip_distance = shader_clip_distance_requested;

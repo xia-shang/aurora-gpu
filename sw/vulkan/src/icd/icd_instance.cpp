@@ -668,6 +668,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
         !find_device_extension("VK_KHR_separate_depth_stencil_layouts");
     const bool subgroup_rotate_hidden =
         !find_device_extension("VK_KHR_shader_subgroup_rotate");
+    const bool subgroup_uniform_control_flow_hidden =
+        !find_device_extension(
+            "VK_KHR_shader_subgroup_uniform_control_flow");
     const bool core13_unavailable = effective_api_version() < VK_API_VERSION_1_3;
     for (VkBaseOutStructure* s = reinterpret_cast<VkBaseOutStructure*>(
              pFeatures->pNext);
@@ -821,6 +824,16 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                     subgroup_rotate_hidden ? VK_FALSE : VK_TRUE;
                 f->shaderSubgroupRotateClustered =
                     subgroup_rotate_hidden ? VK_FALSE : VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR;
+                f->shaderSubgroupUniformControlFlow =
+                    subgroup_uniform_control_flow_hidden ? VK_FALSE : VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {

@@ -97,6 +97,9 @@ int main() {
                      aurora_spirv13_test::copy_logical_module(), 42u});
     cases.push_back({"device_index",
                      aurora_spirv13_test::device_index_module(), 0u});
+    cases.push_back({"subgroup_uniform_control_flow",
+                     aurora_spirv13_test::subgroup_uniform_control_flow_module(),
+                     496u});
     for (const Case& c : cases) {
         aurora::CompileResult cr =
             aurora::compile_spirv(c.blob.data(), c.blob.size(), opts);

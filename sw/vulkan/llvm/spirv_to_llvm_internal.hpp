@@ -511,6 +511,10 @@ enum SpvScope : uint32_t {
 
 constexpr uint32_t kSemanticsOrderMask = 0x1E;  // Acquire/Release/AcqRel/SC
 
+enum ExecutionMode : uint32_t {
+    ExecutionModeSubgroupUniformControlFlowKHR = 4421,
+};
+
 enum ExecutionModel : uint32_t {
     ExecutionModelVertex = 0,
     ExecutionModelFragment = 4,
@@ -2211,6 +2215,7 @@ private:
     bool requires_shader_draw_parameters_ = false;
     bool uses_subgroup_rotate_ = false;
     bool uses_subgroup_rotate_clustered_ = false;
+    bool uses_subgroup_uniform_control_flow_ = false;
     bool uses_image_gather_extended_ = false;
     bool uses_clip_distance_ = false;
     bool uses_cull_distance_ = false;

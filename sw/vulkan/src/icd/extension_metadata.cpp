@@ -39,6 +39,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_KHR_imageless_framebuffer", 1},
     {"VK_KHR_shader_subgroup_extended_types", 1},
     {"VK_KHR_shader_subgroup_rotate", 2},
+    {"VK_KHR_shader_subgroup_uniform_control_flow", 1},
     {"VK_KHR_draw_indirect_count", 1},
     {"VK_EXT_vertex_attribute_divisor", 3},
     {"VK_KHR_vertex_attribute_divisor", 1},
@@ -293,6 +294,8 @@ const DepAtom kDepAtoms[] = {
     {"VK_KHR_maintenance1", 0u, false},
     {"VK_KHR_get_physical_device_properties2", 0u, true},
     {"VK_VERSION_1_1", 0x00401000u, false},
+    // VK_KHR_shader_subgroup_uniform_control_flow: VK_VERSION_1_1
+    {"VK_VERSION_1_1", 0x00401000u, false},
 };
 const DepTerm kDepTerms[] = {
     {0, 1},  // VK_KHR_get_physical_device_properties2
@@ -425,6 +428,7 @@ const DepTerm kDepTerms[] = {
     {143, 1},  // VK_VERSION_1_1
     {144, 2},  // VK_KHR_maintenance1 AND VK_KHR_get_physical_device_properties2
     {146, 1},  // VK_VERSION_1_1
+    {147, 1},  // VK_VERSION_1_1
 };
 const DepExtension kDepExtensions[] = {
     {"VK_EXT_color_write_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
@@ -500,6 +504,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_EXT_image_sliced_view_of_3d", 124, 2},  // (VK_KHR_maintenance1 & VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_mutable_descriptor_type", 126, 2},  // (VK_KHR_maintenance3) OR (VK_VERSION_1_1)
     {"VK_EXT_image_2d_view_of_3d", 128, 2},  // (VK_KHR_maintenance1 & VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_KHR_shader_subgroup_uniform_control_flow", 130, 1},  // (VK_VERSION_1_1)
 };
 
 struct CommandEntry {
@@ -1118,7 +1123,9 @@ bool atom_satisfied(const DepAtom& a, uint32_t api_version,
 bool extension_hidden_for_api_profile(const char* name, uint32_t api_version) {
     if (!name) return true;
     if (api_version != 0 && api_version < VK_API_VERSION_1_1 &&
-        std::strcmp(name, "VK_KHR_shader_subgroup_rotate") == 0)
+        (std::strcmp(name, "VK_KHR_shader_subgroup_rotate") == 0 ||
+         std::strcmp(name,
+                     "VK_KHR_shader_subgroup_uniform_control_flow") == 0))
         return true;  // requires the SPIR-V 1.3 subgroup environment
     if (api_version == 0 || api_version >= VK_API_VERSION_1_2) return false;
     for (const char* hidden : kHiddenBelow12)

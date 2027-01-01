@@ -629,6 +629,12 @@ struct CompileResult {
     // shaderSubgroupRotateClustered features.
     bool uses_subgroup_rotate = false;
     bool uses_subgroup_rotate_clustered = false;
+    // VK_KHR_shader_subgroup_uniform_control_flow feature gating: the selected
+    // entry point declares the SPIR-V execution mode
+    // SubgroupUniformControlFlowKHR (4421).  Pipeline creation requires the
+    // enabled shaderSubgroupUniformControlFlow feature; the AISA instruction
+    // stream is unchanged because the mode is a shader declaration.
+    bool uses_subgroup_uniform_control_flow = false;
     // Core shaderImageGatherExtended feature gating: the module declares the
     // SPIR-V ImageGatherExtended capability and/or uses Offset/ConstOffsets.
     bool uses_image_gather_extended = false;

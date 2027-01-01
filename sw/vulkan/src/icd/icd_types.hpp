@@ -2366,6 +2366,9 @@ struct VkDevice_T {
     // VK_KHR_shader_subgroup_rotate features enabled at device creation.
     bool shader_subgroup_rotate = false;
     bool shader_subgroup_rotate_clustered = false;
+    // VK_KHR_shader_subgroup_uniform_control_flow feature enabled at device
+    // creation (gates pipelines using SubgroupUniformControlFlowKHR).
+    bool shader_subgroup_uniform_control_flow = false;
     // Core shaderImageGatherExtended feature enabled at device creation.
     bool shader_image_gather_extended = false;
     // Core Vulkan 1.0 shaderClipDistance / shaderCullDistance features

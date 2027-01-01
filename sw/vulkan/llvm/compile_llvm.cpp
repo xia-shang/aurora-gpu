@@ -133,6 +133,8 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
     r.requires_shader_draw_parameters = fe.requires_shader_draw_parameters;
     r.uses_subgroup_rotate = fe.uses_subgroup_rotate;
     r.uses_subgroup_rotate_clustered = fe.uses_subgroup_rotate_clustered;
+    r.uses_subgroup_uniform_control_flow =
+        fe.uses_subgroup_uniform_control_flow;
     r.uses_image_gather_extended = fe.uses_image_gather_extended;
     r.uses_shader_clip_distance = fe.uses_shader_clip_distance;
     r.uses_shader_cull_distance = fe.uses_shader_cull_distance;

@@ -239,6 +239,7 @@ const char* const kSupportedExtensions[] = {
     "SPV_KHR_shader_subgroup_arithmetic",
     "SPV_KHR_subgroup_rotate",
     "SPV_KHR_shader_subgroup_rotate",
+    "SPV_KHR_subgroup_uniform_control_flow",
     "SPV_KHR_non_semantic_info",
     "SPV_EXT_demote_to_helper_invocation",
     "SPV_KHR_demote_to_helper_invocation",

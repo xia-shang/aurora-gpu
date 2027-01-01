@@ -730,6 +730,7 @@ void test_default_api13() {
              "VK_EXT_pipeline_robustness",
              "VK_EXT_pipeline_creation_feedback",
              "VK_KHR_shader_subgroup_rotate",
+             "VK_KHR_shader_subgroup_uniform_control_flow",
              "VK_EXT_depth_bias_control",
              "VK_EXT_memory_budget",
              "VK_EXT_depth_clip_control",
@@ -744,6 +745,12 @@ void test_default_api13() {
     EXPECT(has_ext(dexts, "VK_KHR_shader_subgroup_rotate", &rotate_ver) &&
                rotate_ver == 2,
            "VK_KHR_shader_subgroup_rotate advertised at spec version 2");
+    uint32_t uniform_cf_ver = 0;
+    EXPECT(has_ext(dexts, "VK_KHR_shader_subgroup_uniform_control_flow",
+                   &uniform_cf_ver) &&
+               uniform_cf_ver == 1,
+           "VK_KHR_shader_subgroup_uniform_control_flow advertised at spec "
+           "version 1");
     uint32_t dbc_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_depth_bias_control", &dbc_ver) &&
                dbc_ver == 1,
@@ -846,6 +853,9 @@ void test_default_api13() {
         VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR rot{};
         rot.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR;
+        VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR ucf{};
+        ucf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR;
         VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT plr{};
         plr.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT;
@@ -855,12 +865,15 @@ void test_default_api13() {
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &rot;
-        rot.pNext = &plr;
+        rot.pNext = &ucf;
+        ucf.pNext = &plr;
         plr.pNext = &dbc;
         vkGetPhysicalDeviceFeatures2(phys, &f2);
         EXPECT(rot.shaderSubgroupRotate == VK_TRUE &&
                    rot.shaderSubgroupRotateClustered == VK_TRUE,
                "subgroup rotate feature struct reports both bits true");
+        EXPECT(ucf.shaderSubgroupUniformControlFlow == VK_TRUE,
+               "shaderSubgroupUniformControlFlow feature struct reports true");
         EXPECT(plr.primitiveTopologyListRestart == VK_TRUE &&
                    plr.primitiveTopologyPatchListRestart == VK_FALSE,
                "list restart feature reports list true and patch-list false");
@@ -1725,6 +1738,8 @@ void test_profile11() {
                has_ext(dexts, "VK_KHR_shader_atomic_int64") &&
                has_ext(dexts, "VK_KHR_spirv_1_4") &&
                has_ext(dexts, "VK_KHR_shader_subgroup_rotate") &&
+               has_ext(dexts,
+                       "VK_KHR_shader_subgroup_uniform_control_flow") &&
                has_ext(dexts, "VK_EXT_texel_buffer_alignment") &&
                has_ext(dexts, "VK_EXT_pipeline_robustness") &&
                has_ext(dexts, "VK_EXT_pipeline_creation_feedback") &&
@@ -1784,6 +1799,20 @@ void test_profile11() {
         EXPECT(rot.shaderSubgroupRotate == VK_TRUE &&
                    rot.shaderSubgroupRotateClustered == VK_TRUE,
                "1.1 profile reports subgroup rotate features true");
+        VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR ucf{};
+        ucf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 uf2{};
+        uf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        uf2.pNext = &ucf;
+        vkGetPhysicalDeviceFeatures2(phys, &uf2);
+        EXPECT(ucf.shaderSubgroupUniformControlFlow == VK_TRUE,
+               "1.1 profile reports shaderSubgroupUniformControlFlow true");
+        VkDevice ucfd = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_KHR_shader_subgroup_uniform_control_flow"}, &ucf,
+            &ucfd));
+        if (ucfd) vkDestroyDevice(ucfd, nullptr);
         VkPhysicalDeviceImageSlicedViewOf3DFeaturesEXT sliced_feat{};
         sliced_feat.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT;

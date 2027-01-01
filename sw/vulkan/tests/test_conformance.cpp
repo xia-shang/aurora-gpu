@@ -18,6 +18,8 @@
 #include <string>
 #include <vector>
 
+#include "spirv13_modules.hpp"
+
 extern "C" int aurora_icd_live_objects(void);
 
 namespace {
@@ -245,6 +247,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_KHR_buffer_device_address",
         "VK_KHR_shader_subgroup_extended_types",
         "VK_KHR_shader_subgroup_rotate",
+        "VK_KHR_shader_subgroup_uniform_control_flow",
         "VK_KHR_driver_properties",
         "VK_KHR_shader_atomic_int64",
         "VK_KHR_spirv_1_4",
@@ -303,6 +306,9 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR subrot{};
     subrot.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR;
+    VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR subucf{};
+    subucf.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR;
     VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mutf{};
     mutf.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
@@ -310,7 +316,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     s16.pNext = &s8;
     s8.pNext = &subsg;
     subsg.pNext = &subrot;
-    subrot.pNext = &di;
+    subrot.pNext = &subucf;
+    subucf.pNext = &di;
     di.pNext = &r2;
     r2.pNext = &bda;
     bda.pNext = &v12;
@@ -337,6 +344,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         s8.storageBuffer8BitAccess, s8.storagePushConstant8,
         subsg.shaderSubgroupExtendedTypes,
         subrot.shaderSubgroupRotate, subrot.shaderSubgroupRotateClustered,
+        subucf.shaderSubgroupUniformControlFlow,
         di.shaderStorageBufferArrayNonUniformIndexing,
         di.shaderStorageImageArrayNonUniformIndexing,
         di.descriptorBindingStorageBufferUpdateAfterBind,
@@ -383,6 +391,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     EXPECT(subrot.shaderSubgroupRotate == VK_TRUE &&
                subrot.shaderSubgroupRotateClustered == VK_TRUE,
            "subgroup rotate and clustered rotate features true");
+    EXPECT(subucf.shaderSubgroupUniformControlFlow == VK_TRUE,
+           "subgroup uniform control flow feature true");
     EXPECT(r2.nullDescriptor == VK_TRUE &&
                r2.robustBufferAccess2 == VK_TRUE &&
                r2.robustImageAccess2 == VK_TRUE,
@@ -2451,6 +2461,175 @@ bool test_pipeline_creation_feedback(Ctx& ctx) {
     vkDestroyDescriptorSetLayout(ctx.device, set_layout, nullptr);
     std::printf("conformance: VK_EXT_pipeline_creation_feedback advertised "
                 "and measured feedback verified\n");
+    return true;
+}
+
+bool test_subgroup_uniform_control_flow(Ctx& ctx) {
+    // VK_KHR_shader_subgroup_uniform_control_flow metadata, feature query,
+    // device-create gating and pipeline feature gating shared by RefBackend
+    // and the RTL SimBackend.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    bool found = false, spec1 = false;
+    for (const VkExtensionProperties& e : exts)
+        if (std::strcmp(
+                e.extensionName,
+                "VK_KHR_shader_subgroup_uniform_control_flow") == 0) {
+            found = true;
+            spec1 = e.specVersion == 1;
+        }
+    EXPECT(found && spec1,
+           "VK_KHR_shader_subgroup_uniform_control_flow advertised at spec "
+           "version 1");
+    VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR q{};
+    q.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR;
+    VkPhysicalDeviceFeatures2 qf2{};
+    qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    qf2.pNext = &q;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &qf2);
+    EXPECT(q.shaderSubgroupUniformControlFlow == VK_TRUE,
+           "shaderSubgroupUniformControlFlow feature advertised true on both "
+           "backends");
+
+    auto make_dev = [&](const char* ext,
+                        VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR*
+                            feat,
+                        bool nested, VkDevice* out) -> VkResult {
+        *out = VK_NULL_HANDLE;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = ext ? 1u : 0u;
+        dci.ppEnabledExtensionNames = ext ? &ext : nullptr;
+        VkPhysicalDeviceFeatures2 wrap{};
+        if (feat && nested) {
+            wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            wrap.pNext = feat;
+            dci.pNext = &wrap;
+        } else if (feat) {
+            dci.pNext = feat;
+        }
+        return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+    };
+    const char* ucf_ext[] = {
+        "VK_KHR_shader_subgroup_uniform_control_flow"};
+    auto make_pipeline = [&](VkDevice dev, VkPipeline* out) -> VkResult {
+        *out = VK_NULL_HANDLE;
+        const std::vector<uint8_t> bytes =
+            aurora_spirv13_test::subgroup_uniform_control_flow_module();
+        VkShaderModuleCreateInfo smi{};
+        smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        smi.codeSize = bytes.size();
+        smi.pCode = reinterpret_cast<const uint32_t*>(bytes.data());
+        VkShaderModule mod = VK_NULL_HANDLE;
+        VkResult r = vkCreateShaderModule(dev, &smi, nullptr, &mod);
+        if (r != VK_SUCCESS) return r;
+        VkDescriptorSetLayoutBinding binding{};
+        binding.binding = 0;
+        binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        binding.descriptorCount = 1;
+        binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        VkDescriptorSetLayoutCreateInfo dli{};
+        dli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dli.bindingCount = 1;
+        dli.pBindings = &binding;
+        VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+        r = vkCreateDescriptorSetLayout(dev, &dli, nullptr, &dsl);
+        if (r != VK_SUCCESS) {
+            vkDestroyShaderModule(dev, mod, nullptr);
+            return r;
+        }
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        pli.setLayoutCount = 1;
+        pli.pSetLayouts = &dsl;
+        VkPipelineLayout pl = VK_NULL_HANDLE;
+        r = vkCreatePipelineLayout(dev, &pli, nullptr, &pl);
+        if (r != VK_SUCCESS) {
+            vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
+            vkDestroyShaderModule(dev, mod, nullptr);
+            return r;
+        }
+        VkComputePipelineCreateInfo cpi{};
+        cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpi.stage.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpi.stage.module = mod;
+        cpi.stage.pName = "main";
+        cpi.layout = pl;
+        r = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, nullptr,
+                                     out);
+        vkDestroyPipelineLayout(dev, pl, nullptr);
+        vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
+        vkDestroyShaderModule(dev, mod, nullptr);
+        return r;
+    };
+    {
+        VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR feat{};
+        feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR;
+        feat.shaderSubgroupUniformControlFlow = VK_TRUE;
+        for (bool nested : {false, true}) {
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(make_dev(nullptr, &feat, nested, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   "shaderSubgroupUniformControlFlow feature without "
+                   "extension rejected");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            VkDevice okay = VK_NULL_HANDLE;
+            VK_CHECK(make_dev(
+                "VK_KHR_shader_subgroup_uniform_control_flow", &feat, nested,
+                &okay));
+            if (okay) {
+                VkPipeline pipe = VK_NULL_HANDLE;
+                const VkResult pr = make_pipeline(okay, &pipe);
+                EXPECT(pr == VK_SUCCESS && pipe != VK_NULL_HANDLE,
+                       "SubgroupUniformControlFlowKHR pipeline accepted with "
+                       "feature");
+                if (pipe) vkDestroyPipeline(okay, pipe, nullptr);
+                vkDestroyDevice(okay, nullptr);
+            }
+        }
+        feat.shaderSubgroupUniformControlFlow = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkDevice badval = VK_NULL_HANDLE;
+            EXPECT(make_dev(ucf_ext[0], &feat, nested, &badval) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       badval == VK_NULL_HANDLE,
+                   "non-boolean shaderSubgroupUniformControlFlow rejected");
+            if (badval) vkDestroyDevice(badval, nullptr);
+        }
+        VkDevice nofeat = VK_NULL_HANDLE;
+        EXPECT(make_dev(ucf_ext[0], nullptr, false, &nofeat) == VK_SUCCESS &&
+                   nofeat != VK_NULL_HANDLE,
+               "uniform-control-flow extension-only device accepted");
+        if (nofeat) {
+            VkPipeline badpipe = VK_NULL_HANDLE;
+            const VkResult br = make_pipeline(nofeat, &badpipe);
+            EXPECT(br == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       badpipe == VK_NULL_HANDLE,
+                   "SubgroupUniformControlFlowKHR pipeline rejected when "
+                   "feature is disabled");
+            vkDestroyDevice(nofeat, nullptr);
+        }
+    }
+    std::printf("conformance: "
+                "VK_KHR_shader_subgroup_uniform_control_flow "
+                "feature/gating verified\n");
     return true;
 }
 
@@ -4851,7 +5030,9 @@ int main() {
               test_image_query_matrix(ctx) && test_create_negative_matrix(ctx) &&
               test_sampler_limits(ctx) && test_query_consistency_breadth(ctx) &&
               test_depth_clip_control(ctx) &&
-              test_depth_clip_enable(ctx) && test_depth_bias_control(ctx) &&
+              test_depth_clip_enable(ctx) &&
+              test_subgroup_uniform_control_flow(ctx) &&
+              test_depth_bias_control(ctx) &&
               test_4444_formats(ctx) && test_rgba10x6_formats(ctx) &&
               test_texel_buffer_alignment(ctx) &&
               test_pipeline_robustness_query(ctx) &&

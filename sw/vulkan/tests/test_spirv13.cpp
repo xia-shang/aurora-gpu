@@ -222,6 +222,17 @@ void test_environment() {
     }
     {
         MinimalSpec s;
+        s.exts = {"SPV_KHR_subgroup_uniform_control_flow"};
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(r.ok, ("SPV_KHR_subgroup_uniform_control_flow extension "
+                     "accepted: " +
+                     r.error)
+                        .c_str());
+        CHECK(!r.uses_subgroup_uniform_control_flow,
+              "extension declaration alone does not require the feature");
+    }
+    {
+        MinimalSpec s;
         s.exts = {"SPV_KHR_ray_tracing"};
         aurora::CompileResult r = compile_words(minimal_module(s));
         CHECK(error_has(r, "extension") && error_has(r, "ray_tracing"),
@@ -583,6 +594,110 @@ void test_entry_and_execution_modes() {
         CHECK(error_has(r, "unsupported execution mode"),
               "unsupported execution mode rejected");
     }
+    // VK_KHR_shader_subgroup_uniform_control_flow execution mode validation.
+    {
+        auto make_ucf = [&](uint32_t version, uint32_t model,
+                            bool with_ext, bool with_shader_cap,
+                            uint32_t fn_id, uint32_t mode_target,
+                            std::initializer_list<uint32_t> mode_operands,
+                            bool duplicate) {
+            Module m(version);
+            if (with_shader_cap)
+                m.ins(17, {1});
+            else
+                m.ins(17, {0});  // Matrix: module without Shader capability
+            if (with_ext)
+                m.ins(10, Module::str_words(
+                              "SPV_KHR_subgroup_uniform_control_flow"));
+            m.ins(14, {0, 1});
+            m.entry_point(model, fn_id, "main");
+            if (model == 5) m.ins(16, {fn_id, 17, 1, 1, 1});
+            if (mode_target) {
+                std::vector<uint32_t> args = {mode_target, 4421};
+                args.insert(args.end(), mode_operands.begin(),
+                            mode_operands.end());
+                m.ins(16, args);
+                if (duplicate) m.ins(16, {mode_target, 4421});
+            }
+            m.ins(19, {1});
+            m.ins(33, {2, 1});
+            m.ins(54, {1, fn_id, 0, 2});
+            m.ins(248, {6});
+            m.ins(253, {});
+            m.ins(56, {});
+            m.set_bound(7);
+            return m.w;
+        };
+        aurora::CompileResult r =
+            compile_words(make_ucf(kVersion13, 5, true, true, 5, 5, {}, false));
+        CHECK(r.ok, ("compute SubgroupUniformControlFlowKHR accepted: " +
+                     r.error)
+                        .c_str());
+        CHECK(r.uses_subgroup_uniform_control_flow,
+              "SubgroupUniformControlFlowKHR metadata recorded");
+        // Extension-only module does not set feature metadata.
+        r = compile_words(make_ucf(kVersion13, 5, true, true, 5, 0, {}, false));
+        CHECK(r.ok, ("compute shader with extension only accepted: " + r.error)
+                         .c_str());
+        CHECK(!r.uses_subgroup_uniform_control_flow,
+              "extension without execution mode does not require feature");
+        // Missing OpExtension declaration.
+        r = compile_words(
+            make_ucf(kVersion13, 5, false, true, 5, 5, {}, false));
+        CHECK(error_has(r, "SPV_KHR_subgroup_uniform_control_flow"),
+              "SubgroupUniformControlFlowKHR without extension rejected");
+        // SPV_KHR_subgroup_uniform_control_flow requires SPIR-V 1.3.
+        r = compile_words(make_ucf(kVersion12, 5, true, true, 5, 5, {}, false));
+        CHECK(error_has(r, "SPIR-V 1.3"),
+              "SubgroupUniformControlFlowKHR in SPIR-V 1.2 rejected");
+        // Shader capability is required.
+        r = compile_words(
+            make_ucf(kVersion13, 5, true, false, 5, 5, {}, false));
+        CHECK(error_has(r, "Shader capability"),
+              "SubgroupUniformControlFlowKHR without Shader capability "
+              "rejected");
+        // Only compute stages advertise subgroup support.
+        r = compile_words(make_ucf(kVersion13, 0, true, true, 5, 5, {}, false));
+        CHECK(error_has(r, "compute"),
+              "SubgroupUniformControlFlowKHR on vertex rejected");
+        r = compile_words(make_ucf(kVersion13, 4, true, true, 5, 5, {}, false));
+        CHECK(error_has(r, "compute"),
+              "SubgroupUniformControlFlowKHR on fragment rejected");
+        // Malformed extra operand, duplicate mode, non-entry target.
+        r = compile_words(
+            make_ucf(kVersion13, 5, true, true, 5, 5, {0}, false));
+        CHECK(error_has(r, "malformed"),
+              "malformed SubgroupUniformControlFlowKHR rejected");
+        r = compile_words(
+            make_ucf(kVersion13, 5, true, true, 5, 5, {}, true));
+        CHECK(error_has(r, "more than once") || error_has(r, "duplicate"),
+              "duplicate SubgroupUniformControlFlowKHR rejected");
+        r = compile_words(
+            make_ucf(kVersion13, 5, true, true, 5, 9, {}, false));
+        CHECK(error_has(r, "not the entry point"),
+              "SubgroupUniformControlFlowKHR targeting non-entry id rejected");
+        // OpExecutionModeId cannot encode SubgroupUniformControlFlowKHR.
+        {
+            Module idm;
+            idm.ins(17, {1});
+            idm.ins(10, Module::str_words(
+                            "SPV_KHR_subgroup_uniform_control_flow"));
+            idm.ins(14, {0, 1});
+            idm.entry_point(5, 5, "main");
+            idm.ins(16, {5, 17, 1, 1, 1});
+            idm.ins(331, {5, 4421});
+            idm.ins(19, {1});
+            idm.ins(33, {2, 1});
+            idm.ins(54, {1, 5, 0, 2});
+            idm.ins(248, {6});
+            idm.ins(253, {});
+            idm.ins(56, {});
+            idm.set_bound(7);
+            r = compile_words(idm.w);
+            CHECK(error_has(r, "OpExecutionModeId"),
+                  "OpExecutionModeId SubgroupUniformControlFlowKHR rejected");
+        }
+    }
 }
 
 void test_entry_interface() {
@@ -828,6 +943,34 @@ void test_subgroup_and_copy_logical() {
         aurora::CompileResult br = compile_words(badc.w);
         CHECK(error_has(br, "ClusterSize"),
               ("non-power-of-two ClusterSize rejected: " + br.error).c_str());
+    }
+    // SPV_KHR_subgroup_uniform_control_flow: the execution mode declaration
+    // preserves subgroup lowering and executes unchanged on RefBackend.
+    {
+        const std::vector<uint8_t> mode_blob =
+            aurora_spirv13_test::subgroup_uniform_control_flow_module(true,
+                                                                      true);
+        const std::vector<uint8_t> base_blob =
+            aurora_spirv13_test::subgroup_uniform_control_flow_module(false,
+                                                                      false);
+        aurora::CompileResult mr = compile_bytes(mode_blob);
+        aurora::CompileResult br = compile_bytes(base_blob);
+        CHECK(mr.ok, ("uniform-control-flow subgroup shader accepted: " +
+                      mr.error)
+                         .c_str());
+        CHECK(br.ok, ("baseline subgroup shader accepted: " + br.error)
+                         .c_str());
+        CHECK(mr.uses_subgroup_uniform_control_flow,
+              "SubgroupUniformControlFlowKHR metadata recorded");
+        CHECK(!br.uses_subgroup_uniform_control_flow,
+              "baseline shader has no uniform-control-flow requirement");
+        CHECK(mr.code == br.code,
+              "SubgroupUniformControlFlowKHR leaves AISA words unchanged");
+        uint32_t word = 0;
+        CHECK(run_compute_word(mr, &word),
+              "uniform-control-flow subgroup dispatch");
+        CHECK(word == 496u,
+              "uniform-control-flow subgroup reduction result");
     }
     // OpCopyLogical positive and execution.
     {

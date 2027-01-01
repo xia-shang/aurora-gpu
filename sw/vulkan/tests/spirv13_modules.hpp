@@ -306,4 +306,49 @@ inline std::vector<uint8_t> graphics_8bit_interface_module(
     return m.bytes();
 }
 
+// Minimal wave32 compute shader using SPV_KHR_subgroup_uniform_control_flow
+// and the SubgroupUniformControlFlowKHR execution mode.  Each lane loads
+// gl_SubgroupLocalInvocationId (0..31), performs a subgroup integer reduction,
+// and stores the sum (496 for a 32-lane subgroup) into out.v.  The optional
+// flags let tests construct baseline/negative variants (mode without the
+// extension declaration, or extension-only without the mode).
+inline std::vector<uint8_t> subgroup_uniform_control_flow_module(
+    bool with_mode = true, bool with_extension = true) {
+    Module m(kVersion13);
+    m.ins(17, {1});   // OpCapability Shader
+    m.ins(17, {61});  // OpCapability GroupNonUniform
+    if (with_extension)
+        m.ins(10, Module::str_words("SPV_KHR_subgroup_uniform_control_flow"));
+    m.ins(14, {0, 1});  // OpMemoryModel Logical GLSL450
+    m.entry_point(5, 13, "main", {11, 12});  // GLCompute, out + lid
+    m.ins(16, {13, 17, 32, 1, 1});  // LocalSize 32 1 1
+    if (with_mode) m.ins(16, {13, 4421});  // SubgroupUniformControlFlowKHR
+    m.ins(71, {6, 2});        // %out_struct Block
+    m.ins(72, {6, 0, 35, 0});  // member 0 Offset 0
+    m.ins(71, {11, 34, 0});   // %out DescriptorSet 0
+    m.ins(71, {11, 33, 0});   // %out Binding 0
+    m.ins(71, {12, 11, 41});  // %lid BuiltIn SubgroupLocalInvocationId
+    m.ins(19, {1});           // OpTypeVoid %1
+    m.ins(33, {2, 1});        // OpTypeFunction %2 %1
+    m.ins(21, {3, 32, 0});    // OpTypeInt %3 uint 32
+    m.ins(43, {3, 4, 3});     // %4 = uint 3 (Scope Subgroup)
+    m.ins(43, {3, 5, 0});     // %5 = uint 0
+    m.ins(30, {6, 3});        // OpTypeStruct %6 uint
+    m.ins(32, {9, 12, 6});    // ptr StorageBuffer %6
+    m.ins(32, {10, 12, 3});   // ptr StorageBuffer uint
+    m.ins(32, {7, 1, 3});     // ptr Input uint
+    m.ins(59, {9, 11, 12});   // %out = OpVariable ptr StorageBuffer %6
+    m.ins(59, {7, 12, 1});    // %lid = OpVariable ptr Input uint
+    m.ins(54, {1, 13, 0, 2});  // OpFunction %void %main None %fn
+    m.ins(248, {14});         // OpLabel
+    m.ins(61, {3, 15, 12});   // %15 = OpLoad uint %lid
+    m.ins(349, {3, 16, 4, 0, 15});  // %16 = IAdd Reduce scope Subgroup %15
+    m.ins(65, {10, 17, 11, 5});  // %17 = &out.v
+    m.ins(62, {17, 16});      // OpStore
+    m.ins(253, {});           // OpReturn
+    m.ins(56, {});            // OpFunctionEnd
+    m.set_bound(18);
+    return m.bytes();
+}
+
 }  // namespace aurora_spirv13_test

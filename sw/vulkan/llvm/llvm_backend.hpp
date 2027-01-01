@@ -65,6 +65,10 @@ struct FrontendResult {
     // ClusterSize operand of OpGroupNonUniformRotateKHR.
     bool uses_subgroup_rotate = false;
     bool uses_subgroup_rotate_clustered = false;
+    // VK_KHR_shader_subgroup_uniform_control_flow feature gating: the
+    // selected entry point declares the SubgroupUniformControlFlowKHR
+    // execution mode (SPV_KHR_subgroup_uniform_control_flow).
+    bool uses_subgroup_uniform_control_flow = false;
     // Module declares SPIR-V capability ImageGatherExtended and/or uses the
     // Offset/ConstOffsets gather image operands.  Pipeline creation requires
     // the core shaderImageGatherExtended feature to be enabled.
