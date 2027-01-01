@@ -40,6 +40,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_KHR_shader_subgroup_extended_types", 1},
     {"VK_KHR_shader_subgroup_rotate", 2},
     {"VK_KHR_shader_subgroup_uniform_control_flow", 1},
+    {"VK_KHR_shader_maximal_reconvergence", 1},
     {"VK_KHR_draw_indirect_count", 1},
     {"VK_EXT_vertex_attribute_divisor", 3},
     {"VK_KHR_vertex_attribute_divisor", 1},
@@ -307,6 +308,8 @@ const DepAtom kDepAtoms[] = {
     {"VK_VERSION_1_1", 0x00401000u, false},
     {"VK_EXT_pipeline_creation_cache_control", 0u, false},
     {"VK_VERSION_1_3", 0x00403000u, false},
+    // VK_KHR_shader_maximal_reconvergence: VK_VERSION_1_1
+    {"VK_VERSION_1_1", 0x00401000u, false},
 };
 const DepTerm kDepTerms[] = {
     {0, 1},  // VK_KHR_get_physical_device_properties2
@@ -443,6 +446,7 @@ const DepTerm kDepTerms[] = {
     {148, 2},  // VK_KHR_get_physical_device_properties2 AND VK_EXT_pipeline_creation_cache_control
     {150, 2},  // VK_VERSION_1_1 AND VK_EXT_pipeline_creation_cache_control
     {152, 1},  // VK_VERSION_1_3
+    {153, 1},  // VK_VERSION_1_1
 };
 const DepExtension kDepExtensions[] = {
     {"VK_EXT_color_write_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
@@ -521,6 +525,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_EXT_image_2d_view_of_3d", 128, 2},  // (VK_KHR_maintenance1 & VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_shader_subgroup_uniform_control_flow", 130, 1},  // (VK_VERSION_1_1)
     {"VK_EXT_shader_module_identifier", 131, 3},  // ((VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)) AND (VK_EXT_pipeline_creation_cache_control) OR (VK_VERSION_1_3)
+    {"VK_KHR_shader_maximal_reconvergence", 134, 1},  // (VK_VERSION_1_1)
 };
 
 struct CommandEntry {
@@ -1147,8 +1152,10 @@ bool extension_hidden_for_api_profile(const char* name, uint32_t api_version) {
     if (api_version != 0 && api_version < VK_API_VERSION_1_1 &&
         (std::strcmp(name, "VK_KHR_shader_subgroup_rotate") == 0 ||
          std::strcmp(name,
-                     "VK_KHR_shader_subgroup_uniform_control_flow") == 0))
-        return true;  // requires the SPIR-V 1.3 subgroup environment
+                     "VK_KHR_shader_subgroup_uniform_control_flow") == 0 ||
+         std::strcmp(name,
+                     "VK_KHR_shader_maximal_reconvergence") == 0))
+        return true;  // requires the Vulkan 1.1 / SPIR-V 1.3 environment
     if (api_version == 0 || api_version >= VK_API_VERSION_1_2) return false;
     for (const char* hidden : kHiddenBelow12)
         if (std::strcmp(name, hidden) == 0) return true;

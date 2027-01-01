@@ -251,6 +251,15 @@ bool validate_vulkan12_shader_features(VkDevice_T* d,
         *error = VK_ERROR_FEATURE_NOT_PRESENT;
         return false;
     }
+    if (cr.uses_maximal_reconvergence &&
+        !d->shader_maximal_reconvergence) {
+        ICD_ERROR("%s: %s stage '%s' declares the "
+                  "MaximallyReconvergesKHR execution mode but the "
+                  "shaderMaximalReconvergence feature is not enabled",
+                  api, stage, entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
     if (cr.uses_image_gather_extended && !d->shader_image_gather_extended) {
         ICD_ERROR("%s: %s stage '%s' uses the SPIR-V ImageGatherExtended "
                   "capability or gather Offset/ConstOffsets operands but the "

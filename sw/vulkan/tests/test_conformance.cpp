@@ -141,6 +141,10 @@ struct Ctx {
         smi.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
         smi.shaderModuleIdentifier = VK_TRUE;
+        VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maxreconv{};
+        maxreconv.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
+        maxreconv.shaderMaximalReconvergence = VK_TRUE;
         di.pNext = &m4;
         m4.pNext = &pd;
         pd.pNext = &pccc;
@@ -151,6 +155,7 @@ struct Ctx {
         dbc.pNext = &sliced_feat;
         sliced_feat.pNext = &image_2d_view;
         image_2d_view.pNext = &smi;
+        smi.pNext = &maxreconv;
         f2.pNext = &di;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -165,8 +170,9 @@ struct Ctx {
                               "VK_EXT_image_sliced_view_of_3d",
                               "VK_EXT_image_2d_view_of_3d",
                               "VK_EXT_load_store_op_none",
-                              "VK_EXT_shader_module_identifier"};
-        dci.enabledExtensionCount = 9;
+                              "VK_EXT_shader_module_identifier",
+                              "VK_KHR_shader_maximal_reconvergence"};
+        dci.enabledExtensionCount = 10;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -257,6 +263,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_KHR_shader_subgroup_extended_types",
         "VK_KHR_shader_subgroup_rotate",
         "VK_KHR_shader_subgroup_uniform_control_flow",
+        "VK_KHR_shader_maximal_reconvergence",
         "VK_KHR_driver_properties",
         "VK_KHR_shader_atomic_int64",
         "VK_KHR_spirv_1_4",
@@ -318,6 +325,9 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR subucf{};
     subucf.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR;
+    VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maxreconv_q{};
+    maxreconv_q.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
     VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mutf{};
     mutf.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
@@ -332,7 +342,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     s8.pNext = &subsg;
     subsg.pNext = &subrot;
     subrot.pNext = &subucf;
-    subucf.pNext = &di;
+    subucf.pNext = &maxreconv_q;
+    maxreconv_q.pNext = &di;
     di.pNext = &r2;
     r2.pNext = &bda;
     bda.pNext = &v12;
@@ -362,6 +373,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         subsg.shaderSubgroupExtendedTypes,
         subrot.shaderSubgroupRotate, subrot.shaderSubgroupRotateClustered,
         subucf.shaderSubgroupUniformControlFlow,
+        maxreconv_q.shaderMaximalReconvergence,
         di.shaderStorageBufferArrayNonUniformIndexing,
         di.shaderStorageImageArrayNonUniformIndexing,
         di.descriptorBindingStorageBufferUpdateAfterBind,
@@ -412,6 +424,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
            "subgroup rotate and clustered rotate features true");
     EXPECT(subucf.shaderSubgroupUniformControlFlow == VK_TRUE,
            "subgroup uniform control flow feature true");
+    EXPECT(maxreconv_q.shaderMaximalReconvergence == VK_TRUE,
+           "shader maximal reconvergence feature true");
     EXPECT(r2.nullDescriptor == VK_TRUE &&
                r2.robustBufferAccess2 == VK_TRUE &&
                r2.robustImageAccess2 == VK_TRUE,
@@ -2654,6 +2668,107 @@ bool test_subgroup_uniform_control_flow(Ctx& ctx) {
                 "VK_KHR_shader_subgroup_uniform_control_flow "
                 "feature/gating verified\n");
     return true;
+}
+
+bool test_maximal_reconvergence(Ctx& ctx) {
+    const std::vector<uint8_t> bytes =
+        aurora_spirv13_test::maximal_reconvergence_module();
+    EXPECT(!bytes.empty(), "maximal reconvergence SPIR-V module available");
+    if (bytes.empty()) return false;
+    VkDescriptorSetLayoutBinding binding{};
+    binding.binding = 0;
+    binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binding.descriptorCount = 1;
+    binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo dli{};
+    dli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dli.bindingCount = 1;
+    dli.pBindings = &binding;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &dli, nullptr, &dsl));
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &dsl;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+    VkShaderModuleCreateInfo smi{};
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi.codeSize = bytes.size();
+    smi.pCode = reinterpret_cast<const uint32_t*>(bytes.data());
+    VkShaderModule mod = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateShaderModule(ctx.device, &smi, nullptr, &mod));
+    VkComputePipelineCreateInfo cpi{};
+    cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = mod;
+    cpi.stage.pName = "main";
+    cpi.layout = layout;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &cpi,
+                                      nullptr, &pipe));
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    VkDescriptorPoolCreateInfo pool_ci{};
+    pool_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool_ci.maxSets = 1;
+    pool_ci.poolSizeCount = 1;
+    pool_ci.pPoolSizes = &ps;
+    VkDescriptorPool dpool = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorPool(ctx.device, &pool_ci, nullptr, &dpool));
+    VkDescriptorSetAllocateInfo dsai{};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = dpool;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &dsl;
+    VkDescriptorSet dset = VK_NULL_HANDLE;
+    VK_CHECK(vkAllocateDescriptorSets(ctx.device, &dsai, &dset));
+    Buffer out{};
+    if (!make_buffer(ctx, 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &out)) {
+        ++g_failures;
+        return false;
+    }
+    VkDescriptorBufferInfo dbi{out.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet write{};
+    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstSet = dset;
+    write.dstBinding = 0;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.pBufferInfo = &dbi;
+    vkUpdateDescriptorSets(ctx.device, 1, &write, 0, nullptr);
+    vkResetCommandBuffer(ctx.cb, 0);
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout,
+                            0, 1, &dset, 0, nullptr);
+    vkCmdDispatch(ctx.cb, 1, 1, 1);
+    vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 0,
+                         nullptr, 0, nullptr);
+    VK_CHECK(vkEndCommandBuffer(ctx.cb));
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &ctx.cb;
+    VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(ctx.queue));
+    uint32_t value = 0;
+    std::memcpy(&value, out.mapped, 4);
+    EXPECT(value == 5296u,
+           "MaximallyReconvergesKHR divergent compute dispatch output");
+    if (value == 5296u)
+        std::printf("conformance: VK_KHR_shader_maximal_reconvergence "
+                    "feature/gating/dispatch verified (5296)\n");
+    destroy_buffer(ctx, &out);
+    vkDestroyDescriptorPool(ctx.device, dpool, nullptr);
+    vkDestroyPipeline(ctx.device, pipe, nullptr);
+    vkDestroyShaderModule(ctx.device, mod, nullptr);
+    vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    vkDestroyDescriptorSetLayout(ctx.device, dsl, nullptr);
+    return value == 5296u;
 }
 
 bool test_image_sliced_view(Ctx& ctx) {
@@ -5443,6 +5558,7 @@ int main() {
               test_depth_clip_control(ctx) &&
               test_depth_clip_enable(ctx) &&
               test_subgroup_uniform_control_flow(ctx) &&
+              test_maximal_reconvergence(ctx) &&
               test_depth_bias_control(ctx) &&
               test_4444_formats(ctx) && test_rgba10x6_formats(ctx) &&
               test_texel_buffer_alignment(ctx) &&

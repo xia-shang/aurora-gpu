@@ -274,6 +274,7 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_shader_subgroup_extended_types",
     "VK_KHR_shader_subgroup_rotate",
     "VK_KHR_shader_subgroup_uniform_control_flow",
+    "VK_KHR_shader_maximal_reconvergence",
     "VK_KHR_descriptor_update_template",
     "VK_EXT_descriptor_indexing",
     "VK_EXT_depth_bias_control",
@@ -310,6 +311,59 @@ const char* kEnabledExtensions[] = {
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "profile11") == 0)
         return run_info_metadata_profile11();
+    if (argc > 1 && std::strcmp(argv[1], "profile10") == 0) {
+        int failures = 0;
+        VkApplicationInfo app{};
+        app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        app.apiVersion = VK_API_VERSION_1_0;
+        const char* props2[] = {"VK_KHR_get_physical_device_properties2"};
+        VkInstanceCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ici.pApplicationInfo = &app;
+        ici.enabledExtensionCount = 1;
+        ici.ppEnabledExtensionNames = props2;
+        VkInstance inst = VK_NULL_HANDLE;
+        if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS || !inst) {
+            std::fprintf(stderr,
+                         "FAIL: 1.0 profile instance creation failed\n");
+            return 1;
+        }
+        uint32_t pn = 1;
+        VkPhysicalDevice phys = VK_NULL_HANDLE;
+        vkEnumeratePhysicalDevices(inst, &pn, &phys);
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(phys, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> exts(n);
+        if (n)
+            vkEnumerateDeviceExtensionProperties(phys, nullptr, &n,
+                                                exts.data());
+        bool present = false;
+        for (const auto& e : exts)
+            if (std::strcmp(e.extensionName,
+                            "VK_KHR_shader_maximal_reconvergence") == 0)
+                present = true;
+        if (present) {
+            std::fprintf(stderr,
+                         "FAIL: maximal reconvergence extension visible at "
+                         "Vulkan 1.0 profile\n");
+            ++failures;
+        }
+        VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &f;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        if (f.shaderMaximalReconvergence != VK_FALSE) {
+            std::fprintf(stderr,
+                         "FAIL: shaderMaximalReconvergence true at Vulkan "
+                         "1.0 profile\n");
+            ++failures;
+        }
+        vkDestroyInstance(inst, nullptr);
+        return failures ? 1 : 0;
+    }
     EXPECT(aurora_icd_live_objects() == 0, "ICD starts with live objects");
     if (run_info_metadata_default() != 0) ++g_failures;
     {
@@ -326,6 +380,23 @@ int main(int argc, char** argv) {
             !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
             std::fprintf(stderr,
                          "FAIL: info metadata 1.1 profile child failed\n");
+            ++g_failures;
+        }
+    }
+    {
+        // Vulkan 1.1 dependency metadata hides the extension below 1.1.
+        const pid_t pid = fork();
+        if (pid == 0) {
+            setenv("AURORA_VK_FORCE_API_VERSION", "1.0", 1);
+            execl(argv[0], argv[0], "profile10", static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        int status = 0;
+        if (pid < 0 || waitpid(pid, &status, 0) != pid ||
+            !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            std::fprintf(stderr,
+                         "FAIL: maximal reconvergence 1.0 profile child "
+                         "failed\n");
             ++g_failures;
         }
     }
@@ -386,6 +457,17 @@ int main(int argc, char** argv) {
         EXPECT(uniform_cf_v1,
                "VK_KHR_shader_subgroup_uniform_control_flow advertised at "
                "spec version 1");
+        bool maximal_v1 = false;
+        uint32_t maximal_count = 0;
+        for (const auto& e : exts)
+            if (std::strcmp(e.extensionName,
+                            "VK_KHR_shader_maximal_reconvergence") == 0) {
+                maximal_v1 = e.specVersion == 1;
+                ++maximal_count;
+            }
+        EXPECT(maximal_v1 && maximal_count == 1,
+               "VK_KHR_shader_maximal_reconvergence advertised once at spec "
+               "version 1");
         EXPECT(!has_extension(exts, "VK_EXT_subgroup_size_control"),
                "variable subgroup size control is not advertised");
         EXPECT(has_extension(exts, "VK_EXT_primitive_topology_list_restart"),
@@ -549,6 +631,9 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceImage2DViewOf3DFeaturesEXT image2dview_feat{};
         image2dview_feat.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT;
+        VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maxreconv_q{};
+        maxreconv_q.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
         VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mdt{};
         mdt.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
@@ -572,7 +657,8 @@ int main(int argc, char** argv) {
         tba.pNext = &prf;
         prf.pNext = &sliced_feat;
         sliced_feat.pNext = &image2dview_feat;
-        image2dview_feat.pNext = &mdt;
+        image2dview_feat.pNext = &maxreconv_q;
+        maxreconv_q.pNext = &mdt;
         mdt.pNext = &ir;
         ir.pNext = &smi;
         VkPhysicalDeviceFeatures2 f2{};
@@ -659,6 +745,8 @@ int main(int argc, char** argv) {
                "VK_EXT_image_robustness robustImageAccess advertised true");
         EXPECT(smi.shaderModuleIdentifier == VK_TRUE,
                "VK_EXT_shader_module_identifier feature advertised true");
+        EXPECT(maxreconv_q.shaderMaximalReconvergence == VK_TRUE,
+               "shaderMaximalReconvergence feature advertised");
     }
     {
         VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{};
@@ -796,6 +884,19 @@ int main(int argc, char** argv) {
         vkGetPhysicalDeviceFeatures2(phys, &f2);
         EXPECT(ucf.shaderSubgroupUniformControlFlow == VK_TRUE,
                "shaderSubgroupUniformControlFlow feature advertised");
+    }
+    // VK_KHR_shader_maximal_reconvergence feature query (standalone struct
+    // through vkGetPhysicalDeviceFeatures2, core 1.3 device/profile).
+    {
+        VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maxreconv{};
+        maxreconv.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &maxreconv;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(maxreconv.shaderMaximalReconvergence == VK_TRUE,
+               "shaderMaximalReconvergence feature advertised");
     }
     {
         VkPhysicalDeviceVulkan12Features f12{};
@@ -1200,6 +1301,10 @@ int main(int argc, char** argv) {
     subgroup_ucf.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR;
     subgroup_ucf.shaderSubgroupUniformControlFlow = VK_TRUE;
+    VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maxreconv{};
+    maxreconv.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
+    maxreconv.shaderMaximalReconvergence = VK_TRUE;
     VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT plr{};
     plr.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT;
@@ -1270,7 +1375,8 @@ int main(int argc, char** argv) {
     zinit.pNext = &a64;
     a64.pNext = &rotate;
     rotate.pNext = &subgroup_ucf;
-    subgroup_ucf.pNext = &fa;
+    subgroup_ucf.pNext = &maxreconv;
+    maxreconv.pNext = &fa;
     fa.pNext = &fa2;
     fa2.pNext = &prf_create;
     prf_create.pNext = &plr;
@@ -2475,6 +2581,141 @@ int main(int argc, char** argv) {
                     dr == VK_ERROR_EXTENSION_NOT_PRESENT) &&
                        d == VK_NULL_HANDLE,
                    "uniform-control-flow extension requires Vulkan 1.1");
+            if (d) vkDestroyDevice(d, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+    }
+
+    // VK_KHR_shader_maximal_reconvergence feature gating: device creation
+    // validates the boolean and requires the extension; pipelines using
+    // MaximallyReconvergesKHR require the enabled feature.
+    {
+        const std::vector<uint8_t> blob =
+            aurora_spirv13_test::maximal_reconvergence_module();
+        std::vector<uint32_t> spv(blob.size() / sizeof(uint32_t));
+        std::memcpy(spv.data(), blob.data(), blob.size());
+        EXPECT(!spv.empty(),
+               "maximal reconvergence SPIR-V module available");
+        VkPipeline p_ok = VK_NULL_HANDLE;
+        VkResult rr = create_typed_compute_pipeline(
+            dev, spv, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, &p_ok);
+        EXPECT(rr == VK_SUCCESS && p_ok != VK_NULL_HANDLE,
+               "MaximallyReconvergesKHR pipeline accepted when feature "
+               "enabled");
+        if (p_ok) vkDestroyPipeline(dev, p_ok, nullptr);
+
+        const char* max_ext[] = {
+            "VK_KHR_shader_maximal_reconvergence"};
+        VkDevice no_feature = VK_NULL_HANDLE;
+        VkDeviceCreateInfo d_no = dci;
+        d_no.pNext = nullptr;
+        d_no.enabledExtensionCount = 1;
+        d_no.ppEnabledExtensionNames = max_ext;
+        EXPECT(vkCreateDevice(phys, &d_no, nullptr, &no_feature) ==
+                   VK_SUCCESS,
+               "maximal-reconvergence extension-only device created");
+        if (no_feature) {
+            VkPipeline p_bad = VK_NULL_HANDLE;
+            const VkResult badr = create_typed_compute_pipeline(
+                no_feature, spv, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                &p_bad);
+            EXPECT(badr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p_bad == VK_NULL_HANDLE,
+                   "MaximallyReconvergesKHR pipeline rejected without "
+                   "shaderMaximalReconvergence");
+            vkDestroyDevice(no_feature, nullptr);
+        }
+
+        VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
+        f.shaderMaximalReconvergence = VK_TRUE;
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested shaderMaximalReconvergence feature "
+                            "requires the extension"
+                          : "direct shaderMaximalReconvergence feature "
+                            "requires the extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = max_ext;
+            bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) == VK_SUCCESS &&
+                       bad != VK_NULL_HANDLE,
+                   nested ? "nested extension+shaderMaximalReconvergence "
+                            "device created"
+                          : "direct extension+shaderMaximalReconvergence "
+                            "device created");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        f.shaderMaximalReconvergence = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = max_ext;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean shaderMaximalReconvergence "
+                            "refused"
+                          : "direct non-boolean shaderMaximalReconvergence "
+                            "refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        VkDeviceCreateInfo probe = dci;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = max_ext;
+        probe.pNext = nullptr;
+        VkDevice nofeat = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &nofeat) == VK_SUCCESS &&
+                   nofeat != VK_NULL_HANDLE,
+               "VK_KHR_shader_maximal_reconvergence extension-only device "
+               "created");
+        if (nofeat) vkDestroyDevice(nofeat, nullptr);
+
+        // Dependency metadata: requires Vulkan 1.1 (not only properties2).
+        VkApplicationInfo a10{};
+        a10.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        a10.apiVersion = VK_API_VERSION_1_0;
+        VkInstanceCreateInfo iici{};
+        iici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        iici.pApplicationInfo = &a10;
+        const char* props2[] = {"VK_KHR_get_physical_device_properties2"};
+        iici.enabledExtensionCount = 1;
+        iici.ppEnabledExtensionNames = props2;
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateInstance(&iici, nullptr, &i10));
+        if (i10) {
+            uint32_t pn = 1;
+            VkPhysicalDevice p10 = VK_NULL_HANDLE;
+            VK_CHECK(vkEnumeratePhysicalDevices(i10, &pn, &p10));
+            VkDeviceCreateInfo d10 = dci;
+            d10.pNext = nullptr;
+            d10.enabledExtensionCount = 1;
+            d10.ppEnabledExtensionNames = max_ext;
+            VkDevice d = VK_NULL_HANDLE;
+            const VkResult dr = vkCreateDevice(p10, &d10, nullptr, &d);
+            EXPECT((dr == VK_ERROR_FEATURE_NOT_PRESENT ||
+                    dr == VK_ERROR_EXTENSION_NOT_PRESENT) &&
+                       d == VK_NULL_HANDLE,
+                   "maximal-reconvergence extension requires Vulkan 1.1");
             if (d) vkDestroyDevice(d, nullptr);
             vkDestroyInstance(i10, nullptr);
         }

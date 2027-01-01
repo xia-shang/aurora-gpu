@@ -229,6 +229,10 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     smi.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
 
+    VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maxreconv{};
+    maxreconv.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
+    smi.pNext = &maxreconv;
     v11.pNext = &s16;
     s16.pNext = &mv;
     mv.pNext = &vp;
@@ -296,6 +300,8 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     EXPECT(core_f.imageCubeArray == VK_TRUE &&
                f2.features.imageCubeArray == core_f.imageCubeArray,
            "core features2 imageCubeArray matches standalone");
+    EXPECT(maxreconv.shaderMaximalReconvergence == VK_TRUE,
+           "shaderMaximalReconvergence feature true through Features2");
 
     EXPECT(v11.storageBuffer16BitAccess == s16.storageBuffer16BitAccess &&
                v11.uniformAndStorageBuffer16BitAccess ==
@@ -775,6 +781,7 @@ void test_default_api13() {
              "VK_EXT_pipeline_creation_feedback",
              "VK_KHR_shader_subgroup_rotate",
              "VK_KHR_shader_subgroup_uniform_control_flow",
+             "VK_KHR_shader_maximal_reconvergence",
              "VK_EXT_depth_bias_control",
              "VK_EXT_memory_budget",
              "VK_EXT_depth_clip_control",
@@ -796,6 +803,11 @@ void test_default_api13() {
                uniform_cf_ver == 1,
            "VK_KHR_shader_subgroup_uniform_control_flow advertised at spec "
            "version 1");
+    uint32_t maximal_ver = 0;
+    EXPECT(has_ext(dexts, "VK_KHR_shader_maximal_reconvergence",
+                   &maximal_ver) &&
+               maximal_ver == 1,
+           "VK_KHR_shader_maximal_reconvergence advertised at spec version 1");
     uint32_t dbc_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_depth_bias_control", &dbc_ver) &&
                dbc_ver == 1,
@@ -940,6 +952,9 @@ void test_default_api13() {
         VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR ucf{};
         ucf.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR;
+        VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maxreconv{};
+        maxreconv.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
         VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT plr{};
         plr.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT;
@@ -950,7 +965,8 @@ void test_default_api13() {
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &rot;
         rot.pNext = &ucf;
-        ucf.pNext = &plr;
+        ucf.pNext = &maxreconv;
+        maxreconv.pNext = &plr;
         plr.pNext = &dbc;
         vkGetPhysicalDeviceFeatures2(phys, &f2);
         EXPECT(rot.shaderSubgroupRotate == VK_TRUE &&
@@ -958,6 +974,8 @@ void test_default_api13() {
                "subgroup rotate feature struct reports both bits true");
         EXPECT(ucf.shaderSubgroupUniformControlFlow == VK_TRUE,
                "shaderSubgroupUniformControlFlow feature struct reports true");
+        EXPECT(maxreconv.shaderMaximalReconvergence == VK_TRUE,
+               "shaderMaximalReconvergence feature struct reports true");
         EXPECT(plr.primitiveTopologyListRestart == VK_TRUE &&
                    plr.primitiveTopologyPatchListRestart == VK_FALSE,
                "list restart feature reports list true and patch-list false");
@@ -1961,6 +1979,8 @@ void test_profile11() {
                has_ext(dexts, "VK_KHR_shader_subgroup_rotate") &&
                has_ext(dexts,
                        "VK_KHR_shader_subgroup_uniform_control_flow") &&
+               has_ext(dexts,
+                       "VK_KHR_shader_maximal_reconvergence") &&
                has_ext(dexts, "VK_EXT_texel_buffer_alignment") &&
                has_ext(dexts, "VK_EXT_image_robustness") &&
                has_ext(dexts, "VK_EXT_shader_module_identifier") &&
@@ -1972,6 +1992,12 @@ void test_profile11() {
                has_ext(dexts, "VK_EXT_load_store_op_none"),
            "1.1 profile advertises pre-1.2 EXT extensions and promoted KHR "
            "extensions plus subgroup rotate");
+    uint32_t maximal11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_KHR_shader_maximal_reconvergence",
+                   &maximal11_ver) &&
+               maximal11_ver == 1,
+           "1.1 profile advertises VK_KHR_shader_maximal_reconvergence at "
+           "spec version 1");
     uint32_t image_rob11_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_image_robustness", &image_rob11_ver) &&
                image_rob11_ver == 1,
@@ -2158,6 +2184,20 @@ void test_profile11() {
             phys, {"VK_KHR_shader_subgroup_uniform_control_flow"}, &ucf,
             &ucfd));
         if (ucfd) vkDestroyDevice(ucfd, nullptr);
+        VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maxreconv{};
+        maxreconv.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 mf2{};
+        mf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        mf2.pNext = &maxreconv;
+        vkGetPhysicalDeviceFeatures2(phys, &mf2);
+        EXPECT(maxreconv.shaderMaximalReconvergence == VK_TRUE,
+               "1.1 profile reports shaderMaximalReconvergence true");
+        VkDevice maxd = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_KHR_shader_maximal_reconvergence"}, &maxreconv,
+            &maxd));
+        if (maxd) vkDestroyDevice(maxd, nullptr);
         VkPhysicalDeviceImageSlicedViewOf3DFeaturesEXT sliced_feat{};
         sliced_feat.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT;

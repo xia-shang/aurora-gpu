@@ -513,6 +513,7 @@ constexpr uint32_t kSemanticsOrderMask = 0x1E;  // Acquire/Release/AcqRel/SC
 
 enum ExecutionMode : uint32_t {
     ExecutionModeSubgroupUniformControlFlowKHR = 4421,
+    ExecutionModeMaximallyReconvergesKHR = 6023,
 };
 
 enum ExecutionModel : uint32_t {
@@ -1009,6 +1010,8 @@ private:
     bool parse(std::string* error);
 
     bool validate_entry_point_interface(std::string* error);
+
+    bool validate_maximal_reconvergence(std::string* error);
 
     bool handle_instruction(uint16_t op, const std::vector<uint32_t>& a,
                             std::string* error);
@@ -2216,6 +2219,7 @@ private:
     bool uses_subgroup_rotate_ = false;
     bool uses_subgroup_rotate_clustered_ = false;
     bool uses_subgroup_uniform_control_flow_ = false;
+    bool uses_maximal_reconvergence_ = false;
     bool uses_image_gather_extended_ = false;
     bool uses_clip_distance_ = false;
     bool uses_cull_distance_ = false;

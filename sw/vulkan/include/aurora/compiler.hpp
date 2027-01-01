@@ -635,6 +635,13 @@ struct CompileResult {
     // enabled shaderSubgroupUniformControlFlow feature; the AISA instruction
     // stream is unchanged because the mode is a shader declaration.
     bool uses_subgroup_uniform_control_flow = false;
+    // VK_KHR_shader_maximal_reconvergence feature gating: the selected entry
+    // point declares the SPIR-V execution mode MaximallyReconvergesKHR
+    // (6023, SPV_KHR_maximal_reconvergence).  Compute pipeline creation
+    // requires the enabled shaderMaximalReconvergence feature.  The mode is
+    // satisfied by the existing structured BSSY/BSYNC mask-stack
+    // reconvergence lowering and leaves AISA words byte-identical.
+    bool uses_maximal_reconvergence = false;
     // Core shaderImageGatherExtended feature gating: the module declares the
     // SPIR-V ImageGatherExtended capability and/or uses Offset/ConstOffsets.
     bool uses_image_gather_extended = false;

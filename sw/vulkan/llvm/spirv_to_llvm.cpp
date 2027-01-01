@@ -70,6 +70,7 @@ namespace spirv_detail {
         r.uses_subgroup_rotate_clustered = uses_subgroup_rotate_clustered_;
         r.uses_subgroup_uniform_control_flow =
             uses_subgroup_uniform_control_flow_;
+        r.uses_maximal_reconvergence = uses_maximal_reconvergence_;
         r.uses_image_gather_extended = uses_image_gather_extended_;
         r.uses_shader_clip_distance =
             uses_clip_distance_ || has_clip_distance_;
@@ -258,6 +259,92 @@ namespace spirv_detail {
             if (mode.target != entry_id_) continue;
             if (!apply_execution_mode(mode, error)) return false;
         }
+        if (uses_maximal_reconvergence_ &&
+            !validate_maximal_reconvergence(error))
+            return false;
+        return true;
+    }
+
+    // SPV_KHR_maximal_reconvergence modifies structured control flow in any
+    // function reachable from an entry point carrying MaximallyReconvergesKHR:
+    //   * OpBranchConditional True Label and False Label must differ.
+    //   * The only basic blocks with multiple unique predecessors may be a
+    //     loop header (block containing OpLoopMerge), a declared merge block
+    //     (OpSelectionMerge/OpLoopMerge), a declared continue target, or an
+    //     OpSwitch target/default.
+    // These module-level constraints are independent of the runtime mask
+    // stack; validate them before LLVM emission so malformed modules reject
+    // loudly with an explicit diagnostic.
+    bool Frontend::validate_maximal_reconvergence(std::string* error) {
+        if (!uses_maximal_reconvergence_) return true;
+        std::set<uint32_t> reachable;
+        collect_reachable_functions(entry_id_, &reachable);
+        for (const Function& f : functions_) {
+            if (!reachable.count(f.id)) continue;
+            std::set<uint32_t> allowed_multi_pred;
+            std::map<uint32_t, std::set<uint32_t>> preds;
+            for (const Block& b : f.blocks) {
+                for (const Insn& ins : b.insns) {
+                    if (ins.op == OpLoopMerge) {
+                        // Block containing OpLoopMerge is the loop header.
+                        allowed_multi_pred.insert(b.id);
+                        if (!ins.args.empty())
+                            allowed_multi_pred.insert(ins.args[0]);
+                        if (ins.args.size() >= 2)
+                            allowed_multi_pred.insert(ins.args[1]);
+                    } else if (ins.op == OpSelectionMerge) {
+                        if (!ins.args.empty())
+                            allowed_multi_pred.insert(ins.args[0]);
+                    } else if (ins.op == OpBranchConditional) {
+                        if (ins.args.size() < 3)
+                            return fail(error,
+                                        "malformed OpBranchConditional in "
+                                        "MaximallyReconvergesKHR function");
+                        if (ins.args[1] == ins.args[2])
+                            return fail(error,
+                                        "MaximallyReconvergesKHR requires "
+                                        "OpBranchConditional True Label and "
+                                        "False Label to be different");
+                    } else if (ins.op == OpSwitch) {
+                        if (ins.args.size() >= 2) {
+                            allowed_multi_pred.insert(ins.args[1]);
+                            for (size_t k = 3; k < ins.args.size(); k += 2)
+                                allowed_multi_pred.insert(ins.args[k]);
+                        }
+                    }
+                }
+                for (const Insn& ins : b.insns) {
+                    if (ins.op == OpBranch) {
+                        if (!ins.args.empty())
+                            preds[ins.args[0]].insert(b.id);
+                    } else if (ins.op == OpBranchConditional) {
+                        if (ins.args.size() >= 3) {
+                            preds[ins.args[1]].insert(b.id);
+                            preds[ins.args[2]].insert(b.id);
+                        }
+                    } else if (ins.op == OpSwitch) {
+                        if (ins.args.size() >= 2) {
+                            preds[ins.args[1]].insert(b.id);
+                            for (size_t k = 3; k < ins.args.size(); k += 2)
+                                preds[ins.args[k]].insert(b.id);
+                        }
+                    }
+                }
+            }
+            for (const auto& kv : preds) {
+                if (kv.second.size() <= 1) continue;
+                if (allowed_multi_pred.count(kv.first)) continue;
+                return fail(
+                    error,
+                    "MaximallyReconvergesKHR structured control-flow "
+                    "violation: basic block %" +
+                        std::to_string(kv.first) + " in function %" +
+                        std::to_string(f.id) +
+                        " has multiple unique predecessors but is not a loop "
+                        "header, merge block, continue target, or switch "
+                        "target");
+            }
+        }
         return true;
     }
 
@@ -359,6 +446,19 @@ namespace spirv_detail {
                                 "SubgroupUniformControlFlowKHR execution "
                                 "mode is declared more than once");
                 uses_subgroup_uniform_control_flow_ = true;
+                return true;
+            case ExecutionModeMaximallyReconvergesKHR:
+                // SPV_KHR_maximal_reconvergence: Aurora's structured wave32
+                // lowering already reconverges divergent selections/loops at
+                // their SPIR-V merge/continue points through BSSY/BSYNC (and
+                // rejects unsupported divergent CFG shapes loudly); validate
+                // the extension's structured-CFG rules above and record the
+                // feature requirement without changing AISA words.
+                if (uses_maximal_reconvergence_)
+                    return fail(error,
+                                "MaximallyReconvergesKHR execution mode is "
+                                "declared more than once");
+                uses_maximal_reconvergence_ = true;
                 return true;
             default:
                 return fail(error, "unsupported execution mode " +
@@ -633,6 +733,43 @@ namespace spirv_detail {
                                         "SubgroupUniformControlFlowKHR "
                                         "execution mode is declared more "
                                         "than once");
+                    }
+                } else if (a[1] ==
+                           ExecutionModeMaximallyReconvergesKHR) {
+                    // SPV_KHR_maximal_reconvergence mode 6023 has no extra
+                    // operands, requires the Shader capability and the
+                    // SPV_KHR_maximal_reconvergence OpExtension, and the
+                    // SPV extension itself only requires SPIR-V 1.0 (mode
+                    // grammar version None; the Vulkan implementation-level
+                    // SPIR-V 1.3 dependency is enforced by the Vulkan 1.1
+                    // device-extension dependency).  Aurora executes the
+                    // compute stage only.
+                    if (a.size() != 2)
+                        return fail(error,
+                                    "malformed MaximallyReconvergesKHR "
+                                    "execution mode");
+                    if (!env_.has_extension(
+                            "SPV_KHR_maximal_reconvergence"))
+                        return fail(error,
+                                    "MaximallyReconvergesKHR execution mode "
+                                    "requires OpExtension "
+                                    "\"SPV_KHR_maximal_reconvergence\"");
+                    if (!env_.has_capability(CapShader))
+                        return fail(error,
+                                    "MaximallyReconvergesKHR execution mode "
+                                    "requires the Shader capability");
+                    if (target_model != ExecutionModelGLCompute)
+                        return fail(error,
+                                    "MaximallyReconvergesKHR execution mode "
+                                    "is only supported in compute shaders");
+                    for (const ExecutionModeSpec& existing :
+                         execution_modes_) {
+                        if (existing.target == a[0] &&
+                            existing.mode ==
+                                ExecutionModeMaximallyReconvergesKHR)
+                            return fail(error,
+                                        "MaximallyReconvergesKHR execution "
+                                        "mode is declared more than once");
                     }
                 } else {
                     return fail(error, "unsupported execution mode " +

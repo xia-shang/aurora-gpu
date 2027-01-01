@@ -69,6 +69,10 @@ struct FrontendResult {
     // selected entry point declares the SubgroupUniformControlFlowKHR
     // execution mode (SPV_KHR_subgroup_uniform_control_flow).
     bool uses_subgroup_uniform_control_flow = false;
+    // VK_KHR_shader_maximal_reconvergence feature gating: the selected entry
+    // point declares the MaximallyReconvergesKHR execution mode
+    // (SPV_KHR_maximal_reconvergence).
+    bool uses_maximal_reconvergence = false;
     // Module declares SPIR-V capability ImageGatherExtended and/or uses the
     // Offset/ConstOffsets gather image operands.  Pipeline creation requires
     // the core shaderImageGatherExtended feature to be enabled.

@@ -100,6 +100,9 @@ int main() {
     cases.push_back({"subgroup_uniform_control_flow",
                      aurora_spirv13_test::subgroup_uniform_control_flow_module(),
                      496u});
+    cases.push_back({"maximal_reconvergence",
+                     aurora_spirv13_test::maximal_reconvergence_module(),
+                     5296u});
     for (const Case& c : cases) {
         aurora::CompileResult cr =
             aurora::compile_spirv(c.blob.data(), c.blob.size(), opts);

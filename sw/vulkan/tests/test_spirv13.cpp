@@ -698,6 +698,190 @@ void test_entry_and_execution_modes() {
                   "OpExecutionModeId SubgroupUniformControlFlowKHR rejected");
         }
     }
+    // VK_KHR_shader_maximal_reconvergence execution mode validation
+    // (SPV_KHR_maximal_reconvergence, MaximallyReconvergesKHR = 6023).
+    {
+        aurora::CompileResult r = compile_bytes(
+            aurora_spirv13_test::maximal_reconvergence_module());
+        CHECK(r.ok, ("compute MaximallyReconvergesKHR accepted: " + r.error)
+                        .c_str());
+        CHECK(r.uses_maximal_reconvergence,
+              "MaximallyReconvergesKHR metadata recorded");
+        // Extension declaration alone (no execution mode) is accepted but does
+        // not require the feature.
+        r = compile_bytes(aurora_spirv13_test::maximal_reconvergence_module(
+            false, true));
+        CHECK(r.ok, ("extension-only maximal reconvergence module accepted: " +
+                     r.error)
+                        .c_str());
+        CHECK(!r.uses_maximal_reconvergence,
+              "extension without execution mode does not require feature");
+        // SPV_KHR_maximal_reconvergence requires only SPIR-V 1.0 (mode grammar
+        // version None); accept the execution mode in a SPIR-V 1.0 module.
+        {
+            Module m(kVersion10);
+            m.ins(17, {1});
+            m.ins(10,
+                  Module::str_words("SPV_KHR_maximal_reconvergence"));
+            m.ins(14, {0, 1});
+            m.entry_point(5, 5, "main");
+            m.ins(16, {5, 17, 1, 1, 1});
+            m.ins(16, {5, 6023});
+            m.ins(19, {1});
+            m.ins(33, {2, 1});
+            m.ins(54, {1, 5, 0, 2});
+            m.ins(248, {6});
+            m.ins(253, {});
+            m.ins(56, {});
+            m.set_bound(7);
+            r = compile_words(m.w);
+            CHECK(r.ok, ("SPIR-V 1.0 MaximallyReconvergesKHR accepted: " +
+                         r.error)
+                            .c_str());
+            CHECK(r.uses_maximal_reconvergence,
+                  "SPIR-V 1.0 mode records metadata");
+        }
+        // Missing OpExtension "SPV_KHR_maximal_reconvergence".
+        r = compile_bytes(aurora_spirv13_test::maximal_reconvergence_module(
+            true, false));
+        CHECK(error_has(r, "SPV_KHR_maximal_reconvergence"),
+              "MaximallyReconvergesKHR without extension rejected");
+        // Shader capability is required.
+        r = compile_bytes(aurora_spirv13_test::maximal_reconvergence_module(
+            true, true, kVersion13, 5, false, false));
+        CHECK(error_has(r, "Shader capability"),
+              "MaximallyReconvergesKHR without Shader capability rejected");
+        // Only the supported compute stage is accepted.
+        r = compile_bytes(aurora_spirv13_test::maximal_reconvergence_module(
+            true, true, kVersion13, 0));
+        CHECK(error_has(r, "compute"),
+              "MaximallyReconvergesKHR on vertex rejected");
+        r = compile_bytes(aurora_spirv13_test::maximal_reconvergence_module(
+            true, true, kVersion13, 4));
+        CHECK(error_has(r, "compute"),
+              "MaximallyReconvergesKHR on fragment rejected");
+        // Malformed extra operand and duplicate mode.
+        r = compile_bytes(aurora_spirv13_test::maximal_reconvergence_module(
+            true, true, kVersion13, 5, false, true, 6023, {0}));
+        CHECK(error_has(r, "malformed"),
+              "malformed MaximallyReconvergesKHR rejected");
+        r = compile_bytes(aurora_spirv13_test::maximal_reconvergence_module(
+            true, true, kVersion13, 5, true));
+        CHECK(error_has(r, "more than once") || error_has(r, "duplicate"),
+              "duplicate MaximallyReconvergesKHR rejected");
+        // Unknown execution mode number stays a loud unsupported-mode error.
+        r = compile_bytes(aurora_spirv13_test::maximal_reconvergence_module(
+            true, true, kVersion13, 5, false, true, 6022));
+        CHECK(error_has(r, "unsupported execution mode"),
+              "unknown maximal-reconvergence mode number rejected");
+        // Non-entry target.
+        {
+            Module m;
+            m.ins(17, {1});
+            m.ins(10,
+                  Module::str_words("SPV_KHR_maximal_reconvergence"));
+            m.ins(14, {0, 1});
+            m.entry_point(5, 5, "main");
+            m.ins(16, {5, 17, 1, 1, 1});
+            m.ins(16, {9, 6023});
+            m.ins(19, {1});
+            m.ins(33, {2, 1});
+            m.ins(54, {1, 5, 0, 2});
+            m.ins(248, {6});
+            m.ins(253, {});
+            m.ins(56, {});
+            m.set_bound(7);
+            r = compile_words(m.w);
+            CHECK(error_has(r, "not the entry point"),
+                  "MaximallyReconvergesKHR targeting non-entry id rejected");
+        }
+        // OpExecutionModeId cannot encode the operand-less mode 6023.
+        {
+            Module idm;
+            idm.ins(17, {1});
+            idm.ins(10,
+                    Module::str_words("SPV_KHR_maximal_reconvergence"));
+            idm.ins(14, {0, 1});
+            idm.entry_point(5, 5, "main");
+            idm.ins(16, {5, 17, 1, 1, 1});
+            idm.ins(331, {5, 6023});
+            idm.ins(19, {1});
+            idm.ins(33, {2, 1});
+            idm.ins(54, {1, 5, 0, 2});
+            idm.ins(248, {6});
+            idm.ins(253, {});
+            idm.ins(56, {});
+            idm.set_bound(7);
+            r = compile_words(idm.w);
+            CHECK(error_has(r, "OpExecutionModeId"),
+                  "OpExecutionModeId MaximallyReconvergesKHR rejected");
+        }
+        // SPV_KHR_maximal_reconvergence requires OpBranchConditional True
+        // Label and False Label to differ in reachable functions.
+        {
+            Module m;
+            m.ins(17, {1});
+            m.ins(10,
+                  Module::str_words("SPV_KHR_maximal_reconvergence"));
+            m.ins(14, {0, 1});
+            m.entry_point(5, 5, "main");
+            m.ins(16, {5, 17, 1, 1, 1});
+            m.ins(16, {5, 6023});
+            m.ins(19, {1});
+            m.ins(33, {2, 1});
+            m.ins(20, {3});       // bool %3
+            m.ins(41, {3, 4});    // OpConstantTrue %4
+            m.ins(54, {1, 5, 0, 2});
+            m.ins(248, {10});
+            m.ins(247, {11, 0});  // OpSelectionMerge %11 None
+            m.ins(250, {4, 11, 11});  // identical true/false labels
+            m.ins(248, {11});
+            m.ins(253, {});
+            m.ins(56, {});
+            m.set_bound(12);
+            r = compile_words(m.w);
+            CHECK(error_has(r, "True Label") ||
+                      error_has(r, "False Label") ||
+                      error_has(r, "different"),
+                  "MaximallyReconvergesKHR same branch labels rejected");
+        }
+        // SPV_KHR_maximal_reconvergence structured-CFG rule: a block with
+        // multiple unique predecessors must be a loop header, merge block,
+        // continue target or switch target/default.
+        {
+            Module m;
+            m.ins(17, {1});
+            m.ins(10,
+                  Module::str_words("SPV_KHR_maximal_reconvergence"));
+            m.ins(14, {0, 1});
+            m.entry_point(5, 5, "main");
+            m.ins(16, {5, 17, 1, 1, 1});
+            m.ins(16, {5, 6023});
+            m.ins(19, {1});
+            m.ins(33, {2, 1});
+            m.ins(20, {3});
+            m.ins(41, {3, 4});
+            m.ins(54, {1, 5, 0, 2});
+            m.ins(248, {20});
+            m.ins(247, {24, 0});  // declared merge is %24, not %23
+            m.ins(250, {4, 21, 22});
+            m.ins(248, {21});
+            m.ins(249, {23});
+            m.ins(248, {22});
+            m.ins(249, {23});     // %23 has two unique predecessors
+            m.ins(248, {23});
+            m.ins(249, {24});
+            m.ins(248, {24});
+            m.ins(253, {});
+            m.ins(56, {});
+            m.set_bound(25);
+            r = compile_words(m.w);
+            CHECK(error_has(r, "structured control-flow") ||
+                      error_has(r, "multiple unique predecessors"),
+                  "MaximallyReconvergesKHR invalid multi-predecessor block "
+                  "rejected");
+        }
+    }
 }
 
 void test_entry_interface() {

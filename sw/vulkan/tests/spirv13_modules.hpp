@@ -351,4 +351,81 @@ inline std::vector<uint8_t> subgroup_uniform_control_flow_module(
     return m.bytes();
 }
 
+// Minimal wave32 compute shader using SPV_KHR_maximal_reconvergence and the
+// MaximallyReconvergesKHR execution mode.  Lanes diverge on (lid & 1), join at
+// the declared selection merge via OpPhi, then perform a subgroup integer
+// reduction over the reconverged tangle and store the sum into out.v.
+// Even lanes contribute 100+lid and odd lanes 200+lid, so the expected
+// reconverged full-warp sum is 496 + 1600 + 3200 = 5296.
+inline std::vector<uint8_t> maximal_reconvergence_module(
+    bool with_mode = true, bool with_extension = true,
+    uint32_t version = kVersion13, uint32_t exec_model = 5,
+    bool duplicate_mode = false, bool with_shader_cap = true,
+    uint32_t mode_value = 6023,
+    std::initializer_list<uint32_t> extra_mode_operands = {}) {
+    Module m(version);
+    if (with_shader_cap)
+        m.ins(17, {1});   // OpCapability Shader
+    else
+        m.ins(17, {0});   // OpCapability Matrix (no Shader)
+    m.ins(17, {61});      // OpCapability GroupNonUniform
+    m.ins(17, {63});      // OpCapability GroupNonUniformArithmetic
+    if (with_extension)
+        m.ins(10, Module::str_words("SPV_KHR_maximal_reconvergence"));
+    m.ins(14, {0, 1});    // OpMemoryModel Logical GLSL450
+    // SPIR-V 1.3 interface lists only Input/Output variables (the StorageBuffer
+    // descriptor variable is not part of the 1.3 interface list).
+    m.entry_point(exec_model, 13, "main", {12});
+    if (exec_model == 5) m.ins(16, {13, 17, 32, 1, 1});  // LocalSize 32 1 1
+    if (with_mode) {
+        std::vector<uint32_t> a = {13, mode_value};
+        a.insert(a.end(), extra_mode_operands.begin(),
+                 extra_mode_operands.end());
+        m.ins(16, a);
+        if (duplicate_mode) m.ins(16, {13, mode_value});
+    }
+    m.ins(71, {6, 2});       // %out_struct Block
+    m.ins(72, {6, 0, 35, 0});  // member 0 Offset 0
+    m.ins(71, {11, 34, 0});  // %out DescriptorSet 0
+    m.ins(71, {11, 33, 0});  // %out Binding 0
+    m.ins(71, {12, 11, 41});  // %lid BuiltIn SubgroupLocalInvocationId
+    m.ins(19, {1});          // OpTypeVoid %1
+    m.ins(33, {2, 1});       // OpTypeFunction %2 %1
+    m.ins(21, {3, 32, 0});   // OpTypeInt %3 uint 32
+    m.ins(20, {8});          // OpTypeBool %8
+    m.ins(43, {3, 4, 3});    // %4 = uint 3 (Scope Subgroup)
+    m.ins(43, {3, 5, 0});    // %5 = uint 0
+    m.ins(43, {3, 16, 1});   // %16 = uint 1
+    m.ins(43, {3, 19, 100}); // %19 = uint 100
+    m.ins(43, {3, 20, 200}); // %20 = uint 200
+    m.ins(30, {6, 3});       // OpTypeStruct %6 uint
+    m.ins(32, {9, 12, 6});   // ptr StorageBuffer %6
+    m.ins(32, {10, 12, 3});  // ptr StorageBuffer uint
+    m.ins(32, {7, 1, 3});    // ptr Input uint
+    m.ins(59, {9, 11, 12});  // %out = OpVariable ptr StorageBuffer %6
+    m.ins(59, {7, 12, 1});   // %lid = OpVariable ptr Input uint
+    m.ins(54, {1, 13, 0, 2});  // OpFunction %void %main None %fn
+    m.ins(248, {14});        // %entry = OpLabel
+    m.ins(61, {3, 15, 12});  // %15 = OpLoad uint %lid
+    m.ins(199, {3, 17, 15, 16});  // %17 = lid & 1
+    m.ins(170, {8, 18, 17, 5});   // %18 = (%17 == 0)
+    m.ins(247, {21, 0});     // OpSelectionMerge %21 None
+    m.ins(250, {18, 22, 23});  // OpBranchConditional %18 %22 %23
+    m.ins(248, {22});        // %true = OpLabel
+    m.ins(128, {3, 24, 15, 19});  // %24 = lid + 100
+    m.ins(249, {21});        // OpBranch %merge
+    m.ins(248, {23});        // %false = OpLabel
+    m.ins(128, {3, 25, 15, 20});  // %25 = lid + 200
+    m.ins(249, {21});        // OpBranch %merge
+    m.ins(248, {21});        // %merge = OpLabel
+    m.ins(245, {3, 26, 24, 22, 25, 23});  // %26 = OpPhi
+    m.ins(349, {3, 27, 4, 0, 26});  // %27 = IAdd Reduce scope Subgroup
+    m.ins(65, {10, 28, 11, 5});     // %28 = &out.v
+    m.ins(62, {28, 27});     // OpStore
+    m.ins(253, {});          // OpReturn
+    m.ins(56, {});           // OpFunctionEnd
+    m.set_bound(30);
+    return m.bytes();
+}
+
 }  // namespace aurora_spirv13_test

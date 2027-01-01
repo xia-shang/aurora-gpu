@@ -300,6 +300,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool shader_subgroup_rotate_requested = false;
     bool shader_subgroup_rotate_clustered_requested = false;
     bool shader_subgroup_uniform_control_flow_requested = false;
+    bool shader_maximal_reconvergence_requested = false;
     bool shader_image_gather_extended_requested = false;
     bool shader_clip_distance_requested = false;
     bool shader_cull_distance_requested = false;
@@ -632,6 +633,27 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         return VK_SUCCESS;
     };
+    auto capture_maximal_reconvergence =
+        [&](const VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR* f)
+        -> VkResult {
+        if (f->shaderMaximalReconvergence != VK_FALSE &&
+            f->shaderMaximalReconvergence != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: shaderMaximalReconvergence must be a "
+                      "boolean value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->shaderMaximalReconvergence) {
+            if (enabled_ext_names.count(
+                    "VK_KHR_shader_maximal_reconvergence") == 0) {
+                ICD_ERROR("vkCreateDevice: shaderMaximalReconvergence requires "
+                          "the VK_KHR_shader_maximal_reconvergence extension "
+                          "to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            shader_maximal_reconvergence_requested = true;
+        }
+        return VK_SUCCESS;
+    };
     auto capture_depth_bias_control =
         [&](const VkPhysicalDeviceDepthBiasControlFeaturesEXT* f)
         -> VkResult {
@@ -829,6 +851,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR) {
                         VkResult rr = capture_subgroup_uniform_control_flow(
                             reinterpret_cast<const VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR) {
+                        VkResult rr = capture_maximal_reconvergence(
+                            reinterpret_cast<const VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
@@ -1159,6 +1187,14 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     const VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR*>(
                     s);
                 VkResult rr = capture_subgroup_uniform_control_flow(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR*>(
+                    s);
+                VkResult rr = capture_maximal_reconvergence(f);
                 if (rr != VK_SUCCESS) return rr;
                 break;
             }
@@ -2505,6 +2541,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         shader_subgroup_rotate_clustered_requested;
     dev->shader_subgroup_uniform_control_flow =
         shader_subgroup_uniform_control_flow_requested;
+    dev->shader_maximal_reconvergence =
+        shader_maximal_reconvergence_requested;
     dev->shader_image_gather_extended =
         shader_image_gather_extended_requested;
     dev->shader_clip_distance = shader_clip_distance_requested;
