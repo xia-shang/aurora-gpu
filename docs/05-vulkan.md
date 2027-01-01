@@ -1117,6 +1117,22 @@ still substitute `(0,0,0,1)`) without a host fallback. Core
 device; in-range storage-image behavior keeps the existing defined
 clamp/zero/discard contract.
 
+**Pipeline creation feedback.** `VK_EXT_pipeline_creation_feedback` (spec
+version 1; no feature struct or dependency metadata) is advertised on the
+default Vulkan 1.3 and forced 1.1/1.0 profiles. `VkPipelineCreationFeedbackCreateInfo`
+is accepted as core Vulkan 1.3; below 1.3 it requires the enabled extension
+(otherwise rejected with `VK_ERROR_FEATURE_NOT_PRESENT`). Null/duplicate/
+excess-stage-count/unknown-pNext validation is preserved. Successful compute
+and graphics pipeline creations populate `VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT`
+with host `std::chrono::steady_clock` nanosecond pipeline creation durations
+and per-stage SPIR-V→AISA compile/lower durations (zero stage feedback count
+with a null array works, and multiple pipelines in one graphics call receive
+independent feedback). Cache-hit and base-pipeline acceleration bits are
+never claimed because the bounded pipeline cache stores no serialized blobs
+and always recompiles; rejected creations leave caller feedback storage
+untouched. No RTL/TMU/compiler/ISA/MMIO/ABI source change; both backends use
+the shared ICD pipeline creation path (`docs/06` §127).
+
 **Pipeline robustness.** `VK_EXT_pipeline_robustness` (spec version 1;
 dependency metadata `(VK_KHR_get_physical_device_properties2) OR
 (VK_VERSION_1_1)`) is advertised with `pipelineRobustness = TRUE` through
@@ -1948,7 +1964,7 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
 `VK_EXT_mesh_shader`,
