@@ -1632,6 +1632,24 @@ paths.
 
 **Texel buffers.** Bounded core `VkBufferView` + `VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER`/`STORAGE_TEXEL_BUFFER` support is implemented on host RefBackend and RTL SimBackend (`docs/06` §47). Uniform fetch (`samplerBuffer`/`usamplerBuffer`/`isamplerBuffer` + `OpImageFetch`) covers R32_SFLOAT/UINT/SINT; storage read/write (`imageBuffer` + `OpImageRead`/`OpImageWrite`) covers R32_SFLOAT/UINT/SINT, RGBA8_UNORM and RGBA16F, with `OpImageTexelPointer` R32_UINT/SINT integer atomics and scalar R32_SFLOAT float32 load/store/exchange/add/min/max atomics. Format queries advertise `bufferFeatures` uniformly; SPIR-V `OpTypeImage Dim=Buffer` lowers to the existing storage-image descriptor table and guarded `LDG`/`STG`/`ATOM` path with no RTL/MMIO/ISA/backend change. Unsupported formats/usages/operations reject loudly; out-of-range/null R32 fetches return the shared zero-word expansion and writes/atomics are discarded safely.
 
+**Texel buffer alignment.** `VK_EXT_texel_buffer_alignment` (spec version 1;
+dependency metadata `(VK_KHR_get_physical_device_properties2) OR
+(VK_VERSION_1_1)`) is advertised with
+`VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT::texelBufferAlignment =
+TRUE` through direct and `VkPhysicalDeviceFeatures2`-nested device creation
+gating (extension required, boolean validation) (`docs/06` §120).
+`vkGetPhysicalDeviceProperties2` reports truthful
+`VkPhysicalDeviceTexelBufferAlignmentProperties` (and EXT/core-1.3
+aggregate) values of 16-byte base alignment with
+`singleTexelAlignment = TRUE` for both uniform and storage texel buffers.
+`vkCreateBufferView` enforces the core 4-byte `minTexelBufferOffsetAlignment`
+when the feature is disabled, and per-role offset alignment
+`min(advertised alignment, texel element size)` (single-texel relaxation)
+for the bounded supported texel formats when the feature is enabled;
+misaligned offsets, bad ranges, unsupported formats and non-texel usages
+reject loudly, and execution uses the existing host/RTL descriptor paths
+with no RTL source, MMIO or ABI change.
+
 **Filter minmax.** `VK_EXT_sampler_filter_minmax` (spec version 2) and core
 Vulkan 1.2 `samplerFilterMinmax` are implemented on host RefBackend and the
 RTL TMU (`docs/06` §49): `VkSamplerReductionModeCreateInfo` selects
