@@ -2344,6 +2344,7 @@ struct VkDevice_T {
     bool storage_input_output_16 = false;
     bool shader_float16 = false;
     bool shader_int16 = false;
+    bool shader_int8 = false;
     // VK_KHR_shader_atomic_int64 / Vulkan 1.2 shaderBufferInt64Atomics and
     // shaderSharedInt64Atomics.  Pipelines using 64-bit atomic operations are
     // gated on the matching enabled feature.

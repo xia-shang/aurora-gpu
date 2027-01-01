@@ -149,4 +149,161 @@ inline std::vector<uint8_t> device_index_module() {
     return m.bytes();
 }
 
+// Minimal valid vertex shader that writes gl_Position.  With declare_int8 the
+// module also declares the SPIR-V Int8 capability (legal under shaderInt8 for
+// Private/Function arithmetic; no 8-bit interface variable is declared).
+inline std::vector<uint8_t> minimal_vertex_module(bool declare_int8 = false) {
+    Module m(kVersion13);
+    m.ins(17, {1});  // Shader
+    if (declare_int8) m.ins(17, {39});  // Int8
+    m.ins(14, {0, 1});  // OpMemoryModel Logical GLSL450
+    // ids: 1 void, 2 fn, 3 float, 4 v4float, 5 gl_PerVertex, 6 ptr Output
+    // gl_PerVertex, 7 ptr Output v4float, 8 int, 9 int 0, 10 float 0,
+    // 11 float 1, 12 v4(0,0,0,1), 13 Position var, 14 main, 15 i8, 16 label,
+    // 17 chain.
+    m.entry_point(0, 14, "main", {13});  // Vertex
+    m.ins(72, {5, 0, 11, 0});  // MemberDecorate gl_PerVertex 0 BuiltIn Position
+    m.ins(71, {5, 2});         // Decorate gl_PerVertex Block
+    m.ins(19, {1});
+    m.ins(33, {2, 1});
+    m.ins(22, {3, 32});
+    m.ins(23, {4, 3, 4});
+    m.ins(30, {5, 4});
+    m.ins(32, {6, 3, 5});
+    m.ins(32, {7, 3, 4});
+    m.ins(21, {8, 32, 1});
+    m.ins(43, {8, 9, 0});
+    m.ins(43, {3, 10, 0x00000000u});
+    m.ins(43, {3, 11, 0x3F800000u});
+    m.ins(44, {4, 12, 10, 10, 10, 11});
+    m.ins(59, {6, 13, 3});  // OpVariable %13 %ptr Output %gl_PerVertex
+    if (declare_int8) m.ins(21, {15, 8, 1});  // OpTypeInt %15 8 1
+    m.ins(54, {1, 14, 0, 2});
+    m.ins(248, {16});
+    m.ins(65, {7, 17, 13, 9});
+    m.ins(62, {17, 12});
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(18);
+    return m.bytes();
+}
+
+// Minimal valid fragment shader with a Location-0 vec4 output and no inputs.
+inline std::vector<uint8_t> minimal_fragment_module() {
+    Module m(kVersion13);
+    m.ins(17, {1});  // Shader
+    m.ins(14, {0, 1});
+    // ids: 1 void, 2 fn, 3 float, 4 v4float, 5 ptr Output v4float,
+    // 6 out var, 7 float 0, 8 float 1, 9 v4(1,0,0,1), 10 main, 11 label.
+    m.entry_point(4, 10, "main", {6});  // Fragment
+    m.ins(16, {10, 7});  // OriginUpperLeft
+    m.ins(71, {6, 30, 0});  // Location 0
+    m.ins(19, {1});
+    m.ins(33, {2, 1});
+    m.ins(22, {3, 32});
+    m.ins(23, {4, 3, 4});
+    m.ins(32, {5, 3, 4});
+    m.ins(43, {3, 7, 0x00000000u});
+    m.ins(43, {3, 8, 0x3F800000u});
+    m.ins(44, {4, 9, 8, 7, 7, 8});
+    m.ins(59, {5, 6, 3});
+    m.ins(54, {1, 10, 0, 2});
+    m.ins(248, {11});
+    m.ins(62, {6, 9});
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(12);
+    return m.bytes();
+}
+
+// Graphics module with an 8-bit integer Input/Output variable to exercise
+// Vulkan VUID-RuntimeSpirv-None-10980 rejection.  `fragment` selects stage;
+// `output` selects Output (true) vs Input; `components` 1..4; shape 0 =
+// scalar/vector location variable, 1 = location array, 2 = interface block
+// with an 8-bit member, 3 = 8-bit BuiltIn FragCoord input (fragment only).
+// `flat` adds the Flat decoration on scalar/vector/array variables.
+inline std::vector<uint8_t> graphics_8bit_interface_module(
+    bool fragment, bool output, bool is_signed, uint32_t components,
+    bool flat = true, int shape = 0, bool declare_int8 = true) {
+    Module m(kVersion13);
+    m.ins(17, {1});  // Shader
+    if (declare_int8) m.ins(17, {39});  // Int8
+    m.ins(14, {0, 1});
+    // ids: 1 void, 2 fn, 3 float, 4 v4float, 5 gl_PerVertex, 6 ptr Output
+    // gl_PerVertex, 7 ptr Output v4float, 8 int32, 9 int 0, 10 int 2,
+    // 11 float 0, 12 float 1, 13 v4(0,0,0,1), 14 i8 scalar, 15 i8 vector,
+    // 16 array, 17 struct block, 18 ptr to 8-bit var pointee, 19 unused,
+    // 20 stage main output var, 21 8-bit interface var, 22 chain temp,
+    // 23 label, 24 main.
+    m.entry_point_vec(fragment ? 4u : 0u, 24, "main", {20, 21});
+    if (fragment) m.ins(16, {24, 7});  // OriginUpperLeft
+    // Annotations.
+    if (!fragment) {
+        m.ins(72, {5, 0, 11, 0});  // gl_PerVertex Position
+        m.ins(71, {5, 2});         // Block
+    } else {
+        m.ins(71, {20, 30, 0});  // color Location 0
+    }
+    if (shape == 3) {
+        m.ins(71, {21, 11, 15});  // BuiltIn FragCoord
+    } else if (shape != 2) {
+        m.ins(71, {21, 30, output ? 1u : 0u});  // Location 0 or 1
+    }
+    if (flat && (shape == 0 || shape == 1))
+        m.ins(71, {21, 14});  // Flat
+    if (shape == 2) {
+        m.ins(71, {17, 2});          // Block
+        m.ins(72, {17, 0, 30, 0});   // member 0 Location 0
+        m.ins(72, {17, 0, 14});      // member 0 Flat
+    }
+    // Types and constants in SPIR-V layout order.
+    m.ins(19, {1});
+    m.ins(33, {2, 1});
+    m.ins(22, {3, 32});
+    m.ins(23, {4, 3, 4});
+    m.ins(30, {5, 4});
+    m.ins(32, {6, 3, 5});
+    m.ins(32, {7, 3, 4});
+    m.ins(21, {8, 32, 1});
+    m.ins(43, {8, 9, 0});
+    m.ins(43, {8, 10, 2});
+    m.ins(43, {3, 11, 0x00000000u});
+    m.ins(43, {3, 12, 0x3F800000u});
+    m.ins(44, {4, 13, 12, 11, 11, 12});
+    m.ins(21, {14, 8, is_signed ? 1u : 0u});
+    uint32_t pointee = 14;
+    if (shape == 1) {
+        m.ins(28, {16, 14, 10});  // array [2] of i8
+        pointee = 16;
+    } else if (shape == 2) {
+        m.ins(30, {17, 14});  // struct { i8 }
+        pointee = 17;
+    } else if (components > 1) {
+        m.ins(23, {15, 14, components});
+        pointee = 15;
+    } else if (shape == 3) {
+        // BuiltIn FragCoord is always vec4; use the scalar-vs-vector pointee.
+        m.ins(23, {15, 14, 4});
+        pointee = 15;
+    }
+    const uint32_t inner_storage = output ? 3u : 1u;
+    m.ins(32, {18, inner_storage, pointee});
+    // Global variables: stage main output + 8-bit interface variable.
+    m.ins(59, {fragment ? 7u : 6u, 20, 3u});
+    m.ins(59, {18, 21, inner_storage});
+    // Function.
+    m.ins(54, {1, 24, 0, 2});
+    m.ins(248, {23});
+    if (fragment) {
+        m.ins(62, {20, 13});
+    } else {
+        m.ins(65, {7, 22, 20, 9});
+        m.ins(62, {22, 13});
+    }
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(25);
+    return m.bytes();
+}
+
 }  // namespace aurora_spirv13_test

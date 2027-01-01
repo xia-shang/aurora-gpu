@@ -1232,6 +1232,12 @@ private:
                                   int depth = 0) const;
     bool type_contains_16bit(uint32_t type_id, int depth = 0) const;
 
+    // Recursively detect an 8-bit integer scalar anywhere in a type.  Vulkan
+    // VUID-RuntimeSpirv-None-10980 forbids objects containing 8-bit integer
+    // elements in the Input and Output storage classes, so any such stage
+    // interface variable is rejected before per-kind stage registration.
+    bool type_contains_8bit(uint32_t type_id, int depth = 0) const;
+
     // Full arithmetic on 16-bit values requires the Int16/Float16
     // capabilities; the 16-bit storage capabilities without those only allow
     // memory interface loads/stores and width-only conversions.

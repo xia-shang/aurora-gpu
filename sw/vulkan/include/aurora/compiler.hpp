@@ -588,6 +588,13 @@ struct CompileResult {
     bool uses_storage_input_output_16 = false;
     bool uses_int16_capability = false;
     bool uses_float16_capability = false;
+    // Vulkan 1.2 / VK_KHR_shader_float16_int8 shaderInt8 gating: set when the
+    // SPIR-V module declares the Int8 capability.  Vulkan forbids 8-bit
+    // integer elements in Input/Output storage classes regardless of this
+    // feature (VUID-RuntimeSpirv-None-10980); 8-bit stage interface variables
+    // are rejected by the compiler and this bit gates the legal non-interface
+    // 8-bit integer uses on the enabled device shaderInt8 feature.
+    bool uses_int8_capability = false;
     // Vulkan 1.2 / VK_KHR_shader_atomic_int64 feature gating: 64-bit atomic
     // operations on storage/physical buffers versus Workgroup memory.
     bool uses_int64_buffer_atomics = false;

@@ -198,6 +198,13 @@ bool validate_vulkan12_shader_features(VkDevice_T* d,
                                        const char* api, const char* stage,
                                        const char* entry_point,
                                        VkResult* error) {
+    if (cr.uses_int8_capability && !d->shader_int8) {
+        ICD_ERROR("%s: %s stage '%s' declares the SPIR-V Int8 capability but "
+                  "the shaderInt8 feature is not enabled", api, stage,
+                  entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
     if (cr.uses_int64_buffer_atomics && !d->shader_buffer_int64_atomics) {
         ICD_ERROR("%s: %s stage '%s' uses 64-bit buffer atomics but the "
                   "shaderBufferInt64Atomics feature is not enabled", api,

@@ -113,6 +113,7 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
     r.uses_storage_input_output_16 = fe.uses_storage_input_output_16;
     r.uses_int16_capability = fe.uses_int16_capability;
     r.uses_float16_capability = fe.uses_float16_capability;
+    r.uses_int8_capability = fe.uses_int8_capability;
     r.uses_int64_buffer_atomics = fe.uses_int64_buffer_atomics;
     r.uses_int64_shared_atomics = fe.uses_int64_shared_atomics;
     r.uses_float32_buffer_atomics = fe.uses_float32_buffer_atomics;

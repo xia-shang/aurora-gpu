@@ -43,6 +43,7 @@ struct FrontendResult {
     bool uses_storage_input_output_16 = false;
     bool uses_int16_capability = false;
     bool uses_float16_capability = false;
+    bool uses_int8_capability = false;
     bool uses_int64_buffer_atomics = false;
     bool uses_int64_shared_atomics = false;
     bool uses_float32_buffer_atomics = false;

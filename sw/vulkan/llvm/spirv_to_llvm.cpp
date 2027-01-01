@@ -47,6 +47,7 @@ namespace spirv_detail {
         r.uses_storage_input_output_16 = storage16_.uses_input_output;
         r.uses_int16_capability = storage16_.int16_cap;
         r.uses_float16_capability = storage16_.float16_cap;
+        r.uses_int8_capability = env_.has_capability(CapInt8);
         r.uses_int64_buffer_atomics = uses_int64_buffer_atomics_;
         r.uses_int64_shared_atomics = uses_int64_shared_atomics_;
         r.uses_float32_buffer_atomics = uses_float32_buffer_atomics_;

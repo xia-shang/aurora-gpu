@@ -284,6 +284,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool storage_input_output_16_requested = false;
     bool shader_float16_requested = false;
     bool shader_int16_requested = false;
+    bool shader_int8_requested = false;
     bool shader_buffer_int64_atomics_requested = false;
     bool shader_shared_int64_atomics_requested = false;
     bool shader_buffer_float32_atomics_requested = false;
@@ -859,6 +860,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed.shaderFloat16 = VK_TRUE;
                 allowed.shaderInt8 = VK_TRUE;
                 if (f->shaderFloat16) shader_float16_requested = true;
+                if (f->shaderInt8) shader_int8_requested = true;
                 allowed.storageBuffer8BitAccess = VK_TRUE;
                 allowed.uniformAndStorageBuffer8BitAccess = VK_TRUE;
                 allowed.storagePushConstant8 = VK_TRUE;
@@ -1024,6 +1026,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                         "shaderFloat16/shaderInt8"))
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 if (f->shaderFloat16) shader_float16_requested = true;
+                if (f->shaderInt8) shader_int8_requested = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES: {
@@ -2375,6 +2378,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->storage_input_output_16 = storage_input_output_16_requested;
     dev->shader_float16 = shader_float16_requested;
     dev->shader_int16 = shader_int16_requested;
+    dev->shader_int8 = shader_int8_requested;
     dev->shader_buffer_int64_atomics =
         shader_buffer_int64_atomics_requested;
     dev->shader_shared_int64_atomics =

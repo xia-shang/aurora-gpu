@@ -6544,6 +6544,8 @@ void test_int16_breadth() {
     maybe_dump("int16_ops.after.ll", lr.optimized_ir);
     CHECK(lr.result.ok, ("int16_ops: " + lr.result.error).c_str());
     if (!lr.result.ok) return;
+    CHECK(lr.result.uses_int8_capability,
+          "int16_ops records Int8 capability for shaderInt8 pipeline gating");
     CHECK(lr.result.bindings.size() == 2, "int16_ops bindings");
     aurora::Memory mem;
     std::string err;
@@ -6640,8 +6642,77 @@ void test_int16_breadth() {
                   "16-bit subgroup reduction emits AISA words");
         }
     }
+    // Vulkan VUID-RuntimeSpirv-None-10980 unconditionally forbids 8-bit
+    // integer elements in Input/Output storage classes.  The compiler rejects
+    // every 8-bit stage interface form even with Int8 declared, while a legal
+    // Int8 capability module records the shaderInt8 gating metadata.
+    {
+        auto compile_bytes = [](const std::vector<uint8_t>& b) {
+            return aurora::compile_spirv_llvm(b.data(), b.size(), {});
+        };
+        struct I8Case {
+            const char* label;
+            std::vector<uint8_t> module;
+        };
+        const I8Case cases[] = {
+            {"8-bit vertex output",
+             aurora_spirv13_test::graphics_8bit_interface_module(
+                 false, true, true, 1, true, 0)},
+            {"8-bit vertex input",
+             aurora_spirv13_test::graphics_8bit_interface_module(
+                 false, false, false, 3, true, 0)},
+            {"8-bit fragment input",
+             aurora_spirv13_test::graphics_8bit_interface_module(
+                 true, false, true, 4, false, 0)},
+            {"8-bit fragment output",
+             aurora_spirv13_test::graphics_8bit_interface_module(
+                 true, true, false, 2, true, 0)},
+            {"8-bit interface array",
+             aurora_spirv13_test::graphics_8bit_interface_module(
+                 true, false, true, 1, true, 1)},
+            {"8-bit interface block",
+             aurora_spirv13_test::graphics_8bit_interface_module(
+                 true, false, false, 1, true, 2)},
+            {"8-bit fragment builtin",
+             aurora_spirv13_test::graphics_8bit_interface_module(
+                 true, false, true, 4, true, 3)},
+        };
+        for (const I8Case& c : cases) {
+            const aurora::LlvmCompileResult r = compile_bytes(c.module);
+            CHECK(!r.result.ok,
+                  (std::string(c.label) + " rejected").c_str());
+            CHECK(r.result.error.find("VUID-RuntimeSpirv-None-10980") !=
+                      std::string::npos,
+                  (std::string(c.label) + " VUID diagnostic: " +
+                   r.result.error)
+                      .c_str());
+            CHECK(r.result.error.find("Int8") != std::string::npos &&
+                      r.result.error.find("8-bit") != std::string::npos,
+                  (std::string(c.label) + " 8-bit/Int8 diagnostic: " +
+                   r.result.error)
+                      .c_str());
+        }
+        {
+            const std::vector<uint8_t> mod =
+                aurora_spirv13_test::minimal_vertex_module(true);
+            const aurora::LlvmCompileResult r = compile_bytes(mod);
+            CHECK(r.result.ok,
+                  ("Int8 vertex module: " + r.result.error).c_str());
+            if (r.result.ok)
+                CHECK(r.result.uses_int8_capability,
+                      "Int8 capability metadata recorded");
+            const std::vector<uint8_t> mod_no =
+                aurora_spirv13_test::minimal_vertex_module(false);
+            const aurora::LlvmCompileResult rn = compile_bytes(mod_no);
+            CHECK(rn.result.ok,
+                  ("non-Int8 vertex module: " + rn.result.error).c_str());
+            if (rn.result.ok)
+                CHECK(!rn.result.uses_int8_capability,
+                      "non-Int8 capability metadata clear");
+        }
+    }
     std::printf("  int16_ops/LLVM: %zu AISA words, directed 32-lane "
-                "16/8-bit matrix exact\n",
+                "16/8-bit matrix exact, 8-bit stage I/O rejected\n",
                 lr.result.code.size());
 }
 

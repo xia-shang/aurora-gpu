@@ -421,6 +421,31 @@ namespace spirv_detail {
                 !storage16_.allow_float16_type(error))
                 return false;
         }
+        // Vulkan VUID-RuntimeSpirv-None-10980 unconditionally forbids 8-bit
+        // integer (and floating-point) elements in the Input and Output
+        // storage classes.  This is not enabled by the Int8 capability,
+        // shaderInt8, or any storage extension, so reject every 8-bit stage
+        // interface form (scalars/vectors/arrays/structs/builtins, vertex or
+        // fragment, input or output) with an explicit spec-accurate message.
+        for (const auto& kv : variables_) {
+            const Variable& v = kv.second;
+            if (v.storage != StorageInput && v.storage != StorageOutput)
+                continue;
+            const Type* vt = type_of(v.type);
+            if (!vt || vt->kind != Type::Pointer || !type_contains_8bit(vt->elem))
+                continue;
+            return fail(
+                error,
+                std::string("8-bit integer elements are not allowed in the ") +
+                    (v.storage == StorageInput ? "Input" : "Output") +
+                    " storage class (variable " + std::to_string(kv.first) +
+                    "): Vulkan VUID-RuntimeSpirv-None-10980 forbids objects "
+                    "containing 8-bit integer elements in Input or Output "
+                    "storage classes; the Int8 capability and shaderInt8 "
+                    "feature do not enable 8-bit stage interfaces; use 32-bit "
+                    "stage interface variables and pack/unpack 8-bit values "
+                    "in shader code");
+        }
         for (const auto& kv : variables_) {
             const Variable& v = kv.second;
             const Type* vt = type_of(v.type);
@@ -1875,6 +1900,27 @@ namespace spirv_detail {
     }
     bool Frontend::type_contains_16bit(uint32_t type_id, int depth) const {
         return type_contains_16bit_kind(type_id, true, true, depth);
+    }
+
+    bool Frontend::type_contains_8bit(uint32_t type_id, int depth) const {
+        if (depth > 8) return false;
+        const Type* t = type_of(type_id);
+        if (!t) return false;
+        switch (t->kind) {
+            case Type::Int:
+                return t->width == 8;
+            case Type::Vector:
+            case Type::Matrix:
+            case Type::Array:
+            case Type::RuntimeArray:
+                return type_contains_8bit(t->elem, depth + 1);
+            case Type::Struct:
+                for (uint32_t m : t->members)
+                    if (type_contains_8bit(m, depth + 1)) return true;
+                return false;
+            default:
+                return false;
+        }
     }
 
     // Full arithmetic on 16-bit values requires the Int16/Float16

@@ -18,6 +18,7 @@
 #include "aurora/compiler.hpp"
 #include "aurora/compiler_llvm.hpp"
 #include "spirv_patch.hpp"
+#include "spirv13_modules.hpp"
 
 namespace {
 
@@ -492,6 +493,8 @@ void test_llm_features() {
     if (!cr.ok) return;
     CHECK(cr.bindings.size() == 17, "llm_features binding count");
     CHECK(cr.local_size[0] == 64, "llm_features local size");
+    CHECK(cr.uses_int8_capability,
+          "llm_features records the Int8 capability for shaderInt8 gating");
 
     aurora::Memory mem;
     std::string err;
@@ -2266,7 +2269,108 @@ void test_storage_input_output_16() {
         CHECK(cr.error.find(n.needle) != std::string::npos,
               (std::string(n.label) + ": " + cr.error).c_str());
     }
-    std::printf("  storage_input_output_16: metadata/layout + negatives ok\n");
+    // Vulkan unconditionally forbids 8-bit integer elements in Input/Output
+    // storage classes (VUID-RuntimeSpirv-None-10980); shaderInt8/Int8 do not
+    // enable 8-bit stage interfaces.  Every form rejects loudly even when the
+    // module declares the Int8 capability.
+    {
+        auto compile_bytes = [](const std::vector<uint8_t>& b) {
+            return aurora::compile_spirv(b.data(), b.size(), {});
+        };
+        struct I8Neg {
+            const char* label;
+            std::vector<uint8_t> module;
+            const char* needle;
+        };
+        const std::vector<uint8_t> vs_i8 =
+            aurora_spirv13_test::graphics_8bit_interface_module(
+                false, true, true, 1, true, 0);
+        const std::vector<uint8_t> vs_u8v4 =
+            aurora_spirv13_test::graphics_8bit_interface_module(
+                false, true, false, 4, true, 0);
+        const std::vector<uint8_t> vs_i8in =
+            aurora_spirv13_test::graphics_8bit_interface_module(
+                false, false, true, 2, true, 0);
+        const std::vector<uint8_t> fs_i8in =
+            aurora_spirv13_test::graphics_8bit_interface_module(
+                true, false, true, 4, true, 0);
+        const std::vector<uint8_t> fs_u8out =
+            aurora_spirv13_test::graphics_8bit_interface_module(
+                true, true, false, 3, true, 0);
+        const std::vector<uint8_t> fs_i8arr =
+            aurora_spirv13_test::graphics_8bit_interface_module(
+                true, false, true, 1, true, 1);
+        const std::vector<uint8_t> fs_u8block =
+            aurora_spirv13_test::graphics_8bit_interface_module(
+                true, false, false, 1, true, 2);
+        const std::vector<uint8_t> fs_i8builtin =
+            aurora_spirv13_test::graphics_8bit_interface_module(
+                true, false, true, 4, true, 3);
+        const std::vector<uint8_t> vs_i8_nocap =
+            aurora_spirv13_test::graphics_8bit_interface_module(
+                false, true, true, 1, true, 0, false);
+        const I8Neg i8negs[] = {
+            {"8-bit vertex output rejected", vs_i8,
+             "VUID-RuntimeSpirv-None-10980"},
+            {"8-bit uint8 vec4 vertex output rejected", vs_u8v4,
+             "VUID-RuntimeSpirv-None-10980"},
+            {"8-bit vertex input rejected", vs_i8in,
+             "VUID-RuntimeSpirv-None-10980"},
+            {"8-bit fragment input rejected", fs_i8in,
+             "VUID-RuntimeSpirv-None-10980"},
+            {"8-bit fragment output rejected", fs_u8out,
+             "VUID-RuntimeSpirv-None-10980"},
+            {"8-bit array interface rejected", fs_i8arr,
+             "VUID-RuntimeSpirv-None-10980"},
+            {"8-bit interface block rejected", fs_u8block,
+             "VUID-RuntimeSpirv-None-10980"},
+            {"8-bit BuiltIn rejected", fs_i8builtin,
+             "VUID-RuntimeSpirv-None-10980"},
+            {"8-bit stage I/O without Int8 rejected", vs_i8_nocap,
+             "Int8"},
+        };
+        for (const I8Neg& n : i8negs) {
+            aurora::CompileResult r = compile_bytes(n.module);
+            CHECK(!r.ok, n.label);
+            CHECK(r.error.find(n.needle) != std::string::npos,
+                  (std::string(n.label) + ": " + r.error).c_str());
+            CHECK(r.error.find("8-bit") != std::string::npos,
+                  (std::string(n.label) + " diagnostic names 8-bit: " +
+                   r.error)
+                      .c_str());
+            if (std::string(n.needle) == "VUID-RuntimeSpirv-None-10980") {
+                CHECK(r.error.find("Input") != std::string::npos &&
+                          r.error.find("Output") != std::string::npos,
+                      (std::string(n.label) +
+                       " diagnostic names Input/Output: " + r.error)
+                          .c_str());
+            }
+        }
+        // A legal Int8-capability module with no 8-bit interface variable
+        // compiles and exposes the pipeline feature-gating metadata.
+        {
+            const std::vector<uint8_t> mod =
+                aurora_spirv13_test::minimal_vertex_module(true);
+            aurora::CompileResult r = compile_bytes(mod);
+            CHECK(r.ok, ("Int8 vertex module: " + r.error).c_str());
+            if (r.ok) {
+                CHECK(r.uses_int8_capability,
+                      "Int8 capability recorded for shaderInt8 gating");
+                CHECK(r.graphics.stage == aurora::GraphicsInfo::Vertex,
+                      "Int8 vertex shader keeps vertex stage");
+            }
+            const std::vector<uint8_t> mod_no =
+                aurora_spirv13_test::minimal_vertex_module(false);
+            aurora::CompileResult rn = compile_bytes(mod_no);
+            CHECK(rn.ok,
+                  ("non-Int8 vertex module: " + rn.error).c_str());
+            if (rn.ok)
+                CHECK(!rn.uses_int8_capability,
+                      "non-Int8 shader leaves shaderInt8 metadata clear");
+        }
+    }
+    std::printf("  storage_input_output_16: metadata/layout + negatives + "
+                "8-bit VUID rejection ok\n");
 }
 
 // Bounded scalar float32 atomics (VK_EXT_shader_atomic_float / float2):

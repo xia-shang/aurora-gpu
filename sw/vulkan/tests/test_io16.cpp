@@ -17,6 +17,8 @@
 #include <string>
 #include <vector>
 
+#include "spirv13_modules.hpp"
+
 extern "C" int aurora_icd_live_objects(void);
 
 namespace {
@@ -144,11 +146,12 @@ double q24_value(double v) {
 uint16_t f16_q24(double v) { return f16_from_double(q24_value(v)); }
 
 VkDevice make_device(VkPhysicalDevice phys, bool shader_f16, bool shader_i16,
-                     bool storage16) {
+                     bool storage16, bool shader_i8 = false) {
     VkPhysicalDeviceShaderFloat16Int8Features f16i8{};
     f16i8.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
     f16i8.shaderFloat16 = shader_f16 ? VK_TRUE : VK_FALSE;
+    f16i8.shaderInt8 = shader_i8 ? VK_TRUE : VK_FALSE;
     VkPhysicalDevice16BitStorageFeatures s16{};
     s16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
     s16.storageInputOutput16 = storage16 ? VK_TRUE : VK_FALSE;
@@ -213,8 +216,12 @@ struct GfxContext {
         EXPECT(count == 1, "exactly one physical device");
         VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, &phys));
 
+        VkPhysicalDeviceShaderFloat16Int8Features qf16{};
+        qf16.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
         VkPhysicalDevice16BitStorageFeatures q16{};
         q16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+        q16.pNext = &qf16;
         VkPhysicalDeviceVulkan11Features q11{};
         q11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
         q11.pNext = &q16;
@@ -226,8 +233,10 @@ struct GfxContext {
                "16BitStorageFeatures advertises storageInputOutput16");
         EXPECT(q11.storageInputOutput16 == VK_TRUE,
                "Vulkan11Features advertises storageInputOutput16");
+        EXPECT(qf16.shaderInt8 == VK_TRUE,
+               "ShaderFloat16Int8Features advertises shaderInt8");
 
-        device = make_device(phys, true, true, true);
+        device = make_device(phys, true, true, true, true);
         if (!device) return false;
         vkGetDeviceQueue(device, 0, 0, &queue);
         VkCommandPoolCreateInfo pci{};
@@ -279,10 +288,10 @@ VkRenderPass create_render_pass(VkDevice device) {
     return rp;
 }
 
-VkShaderModule make_module(VkDevice device, const std::string& name) {
-    const std::string path = std::string(AURORA_SPV_DIR) + "/" + name;
-    std::vector<uint8_t> blob = read_file_bytes(path);
-    EXPECT(!blob.empty(), ("read shader " + path).c_str());
+VkShaderModule make_module_bytes(VkDevice device,
+                                 const std::vector<uint8_t>& blob,
+                                 const char* label) {
+    EXPECT(!blob.empty(), (std::string("empty shader ") + label).c_str());
     if (blob.empty()) return VK_NULL_HANDLE;
     VkShaderModuleCreateInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -296,21 +305,23 @@ VkShaderModule make_module(VkDevice device, const std::string& name) {
     return m;
 }
 
+VkShaderModule make_module(VkDevice device, const std::string& name) {
+    const std::string path = std::string(AURORA_SPV_DIR) + "/" + name;
+    return make_module_bytes(device, read_file_bytes(path), path.c_str());
+}
+
 struct Vertex16 {
     float pos[4];
     float attr[4];
 };
 
-VkResult create_pipeline_vis(
-    VkDevice device, VkRenderPass rp, const std::string& vert,
-    const std::string& frag,
+VkResult create_pipeline_modules(
+    VkDevice device, VkRenderPass rp, VkShaderModule vs, VkShaderModule fs,
     const VkPipelineVertexInputStateCreateInfo& vis,
     uint32_t color_attachment_count, VkPipelineLayout* layout_out,
     VkPipeline* pipeline_out) {
     *layout_out = VK_NULL_HANDLE;
     *pipeline_out = VK_NULL_HANDLE;
-    VkShaderModule vs = make_module(device, vert);
-    VkShaderModule fs = make_module(device, frag);
     if (!vs || !fs) return VK_ERROR_INITIALIZATION_FAILED;
     VkPushConstantRange pcr{};
     pcr.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -321,11 +332,7 @@ VkResult create_pipeline_vis(
     pli.pushConstantRangeCount = 1;
     pli.pPushConstantRanges = &pcr;
     VkResult r = vkCreatePipelineLayout(device, &pli, nullptr, layout_out);
-    if (r != VK_SUCCESS) {
-        vkDestroyShaderModule(device, vs, nullptr);
-        vkDestroyShaderModule(device, fs, nullptr);
-        return r;
-    }
+    if (r != VK_SUCCESS) return r;
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -380,8 +387,42 @@ VkResult create_pipeline_vis(
     ci.renderPass = rp;
     r = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr,
                                   pipeline_out);
-    vkDestroyShaderModule(device, vs, nullptr);
-    vkDestroyShaderModule(device, fs, nullptr);
+    return r;
+}
+
+VkResult create_pipeline_vis(
+    VkDevice device, VkRenderPass rp, const std::string& vert,
+    const std::string& frag,
+    const VkPipelineVertexInputStateCreateInfo& vis,
+    uint32_t color_attachment_count, VkPipelineLayout* layout_out,
+    VkPipeline* pipeline_out) {
+    *layout_out = VK_NULL_HANDLE;
+    *pipeline_out = VK_NULL_HANDLE;
+    VkShaderModule vs = make_module(device, vert);
+    VkShaderModule fs = make_module(device, frag);
+    VkResult r = create_pipeline_modules(device, rp, vs, fs, vis,
+                                         color_attachment_count, layout_out,
+                                         pipeline_out);
+    if (vs) vkDestroyShaderModule(device, vs, nullptr);
+    if (fs) vkDestroyShaderModule(device, fs, nullptr);
+    return r;
+}
+
+VkResult create_pipeline_words(
+    VkDevice device, VkRenderPass rp, const std::vector<uint8_t>& vert,
+    const std::vector<uint8_t>& frag,
+    const VkPipelineVertexInputStateCreateInfo& vis,
+    uint32_t color_attachment_count, VkPipelineLayout* layout_out,
+    VkPipeline* pipeline_out) {
+    *layout_out = VK_NULL_HANDLE;
+    *pipeline_out = VK_NULL_HANDLE;
+    VkShaderModule vs = make_module_bytes(device, vert, "vertex words");
+    VkShaderModule fs = make_module_bytes(device, frag, "fragment words");
+    VkResult r = create_pipeline_modules(device, rp, vs, fs, vis,
+                                         color_attachment_count, layout_out,
+                                         pipeline_out);
+    if (vs) vkDestroyShaderModule(device, vs, nullptr);
+    if (fs) vkDestroyShaderModule(device, fs, nullptr);
     return r;
 }
 
@@ -1236,6 +1277,63 @@ bool test_pipeline_negatives(GfxContext& ctx) {
         if (pipeline) vkDestroyPipeline(ctx.device, pipeline, nullptr);
         if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
     }
+    // Vulkan VUID-RuntimeSpirv-None-10980 forbids 8-bit integer elements in
+    // Input/Output storage classes even with Int8 capability and shaderInt8
+    // enabled.  Every 8-bit graphics stage interface direction/form must be
+    // rejected loudly at pipeline creation (no fake non-spec acceptance).
+    {
+        using namespace aurora_spirv13_test;
+        VkPipelineVertexInputStateCreateInfo empty_vis{};
+        empty_vis.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        const std::vector<uint8_t> vs_min = minimal_vertex_module();
+        const std::vector<uint8_t> fs_min = minimal_fragment_module();
+        struct I8Case {
+            const char* label;
+            std::vector<uint8_t> vs;
+            std::vector<uint8_t> fs;
+        };
+        const I8Case cases[] = {
+            {"8-bit vertex output rejected",
+             graphics_8bit_interface_module(false, true, true, 1, true, 0),
+             fs_min},
+            {"8-bit uint8 vec4 vertex output rejected",
+             graphics_8bit_interface_module(false, true, false, 4, true, 0),
+             fs_min},
+            {"8-bit vertex input rejected",
+             graphics_8bit_interface_module(false, false, true, 2, true, 0),
+             fs_min},
+            {"8-bit fragment input rejected", vs_min,
+             graphics_8bit_interface_module(true, false, true, 4, true, 0)},
+            {"8-bit non-flat fragment input rejected", vs_min,
+             graphics_8bit_interface_module(true, false, true, 2, false, 0)},
+            {"8-bit fragment output rejected", vs_min,
+             graphics_8bit_interface_module(true, true, false, 3, true, 0)},
+            {"8-bit array varying rejected", vs_min,
+             graphics_8bit_interface_module(true, false, true, 1, true, 1)},
+            {"8-bit interface block rejected", vs_min,
+             graphics_8bit_interface_module(true, false, false, 1, true, 2)},
+            {"8-bit builtin rejected", vs_min,
+             graphics_8bit_interface_module(true, false, true, 4, true, 3)},
+        };
+        for (const I8Case& c : cases) {
+            VkPipelineLayout layout = VK_NULL_HANDLE;
+            VkPipeline pipeline = VK_NULL_HANDLE;
+            const VkResult r = create_pipeline_words(
+                ctx.device, rp, c.vs, c.fs, empty_vis, 1, &layout, &pipeline);
+            const bool rejected = r != VK_SUCCESS && pipeline == VK_NULL_HANDLE;
+            EXPECT(rejected, c.label);
+            if (!rejected) {
+                std::fprintf(stderr,
+                             "FAIL: %s (pipeline unexpectedly created)\n",
+                             c.label);
+                ok = false;
+            }
+            if (pipeline) vkDestroyPipeline(ctx.device, pipeline, nullptr);
+            if (layout)
+                vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+        }
+    }
     vkDestroyRenderPass(ctx.device, rp, nullptr);
     if (ok) std::printf("io16: pipeline negatives PASS\n");
     return ok;
@@ -1331,6 +1429,57 @@ bool test_feature_gating(GfxContext& ctx) {
             vkDestroyDevice(dev, nullptr);
         } else {
             ok = false;
+        }
+    }
+    // shaderInt8 device feature gating for legal Int8-capability shaders (no
+    // 8-bit Input/Output): disabled device rejects, enabled device accepts.
+    {
+        const std::vector<uint8_t> vs =
+            aurora_spirv13_test::minimal_vertex_module(true);
+        const std::vector<uint8_t> fs =
+            aurora_spirv13_test::minimal_fragment_module();
+        VkPipelineVertexInputStateCreateInfo vis{};
+        vis.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        {
+            VkDevice dev = make_device(ctx.phys, true, true, true, false);
+            EXPECT(dev != VK_NULL_HANDLE, "device without shaderInt8");
+            if (dev) {
+                VkRenderPass rp = create_render_pass(dev);
+                VkPipelineLayout layout = VK_NULL_HANDLE;
+                VkPipeline pipeline = VK_NULL_HANDLE;
+                const VkResult r = create_pipeline_words(
+                    dev, rp, vs, fs, vis, 1, &layout, &pipeline);
+                EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT,
+                       "Int8 capability requires the shaderInt8 feature");
+                if (r != VK_ERROR_FEATURE_NOT_PRESENT) ok = false;
+                if (pipeline) vkDestroyPipeline(dev, pipeline, nullptr);
+                if (layout) vkDestroyPipelineLayout(dev, layout, nullptr);
+                if (rp) vkDestroyRenderPass(dev, rp, nullptr);
+                vkDestroyDevice(dev, nullptr);
+            } else {
+                ok = false;
+            }
+        }
+        {
+            VkDevice dev = make_device(ctx.phys, true, true, true, true);
+            EXPECT(dev != VK_NULL_HANDLE, "device with shaderInt8");
+            if (dev) {
+                VkRenderPass rp = create_render_pass(dev);
+                VkPipelineLayout layout = VK_NULL_HANDLE;
+                VkPipeline pipeline = VK_NULL_HANDLE;
+                const VkResult r = create_pipeline_words(
+                    dev, rp, vs, fs, vis, 1, &layout, &pipeline);
+                EXPECT(r == VK_SUCCESS && pipeline != VK_NULL_HANDLE,
+                       "enabled shaderInt8 accepts Int8-capability pipeline");
+                if (r != VK_SUCCESS) ok = false;
+                if (pipeline) vkDestroyPipeline(dev, pipeline, nullptr);
+                if (layout) vkDestroyPipelineLayout(dev, layout, nullptr);
+                if (rp) vkDestroyRenderPass(dev, rp, nullptr);
+                vkDestroyDevice(dev, nullptr);
+            } else {
+                ok = false;
+            }
         }
     }
     if (ok) std::printf("io16: feature gating negatives PASS\n");
