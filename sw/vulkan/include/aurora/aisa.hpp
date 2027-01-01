@@ -284,6 +284,8 @@ enum : uint8_t {
 //   ra/ra+1 = (u,v) as F32 bits (TEX) or integer x/y (TLD)
 //   ra+7    = additive coordinate operand (array layer, volume W/z or
 //             signed multisampled sample index for sampler2DMS TLD)
+//   cube TLD uses additive ra+6 (direction z / signed flattened face layer)
+//   and ra+2 selector 0..3 (direction gather) or 4 (integer (u,v,layer) fetch)
 //   rb      = 32-bit descriptor offset in the constant bank
 //   rd..rd+3 = RGBA as F32 bits (or raw integer words for integer formats)
 namespace tex {

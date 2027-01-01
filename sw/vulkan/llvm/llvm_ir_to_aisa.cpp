@@ -3313,6 +3313,46 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.texture_fetch_cube_texel" ||
+        name == "@aurora.texture_fetch_cube_texel_lod" ||
+        name == "@aurora.texture_fetch_cube_texel_i32" ||
+        name == "@aurora.texture_fetch_cube_texel_lod_i32") {
+        // Bounded cube/cube-array integer texel fetch (OpImageFetch): the
+        // additive TLD selector 4 in ra+2 distinguishes it from the cube
+        // gather tap selector 0..3.  ra+0/1 carry signed i32 (u,v), ra+6 the
+        // signed i32 flattened face/layer index (0..5 single cube, 0..6*N-1
+        // cube array), ra+3 the descriptor offset (rb = ra+3), and the
+        // optional _lod form places the signed i32 Lod in ra+4 while imm18
+        // bit 5 + GPR names that same per-lane operand.  No new AISA opcode,
+        // descriptor word or MMIO/ABI change.
+        const bool with_lod =
+            name == "@aurora.texture_fetch_cube_texel_lod" ||
+            name == "@aurora.texture_fetch_cube_texel_lod_i32";
+        int64_t comp = 0;
+        if (!int_arg(with_lod ? 5 : 4, &comp)) return false;
+        if (comp < 0 || comp > 3)
+            return fail("LLVM backend: cube TEXEL TLD component out of range");
+        if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2) ||
+            !put_arg(kArrBlock + 6, 3))
+            return false;
+        materialize_u32(kArrBlock + 2, 4u);
+        if (!put_desc(kArrBlock + 3, 0)) return false;
+        aisa::Instr tex = aisa::make_tld(kArrRd, kArrBlock, kArrBlock + 3);
+        if (with_lod) {
+            if (!put_arg(kArrBlock + 4, 4)) return false;
+            tex.imm18 = 0x20u | static_cast<uint32_t>(kArrBlock + 4);
+        }
+        b_.emit(tex);
+        const int out = alloc_regs(1);
+        if (out < 0) return false;
+        b_.emit(aisa::make_mov(out, kArrRd + static_cast<int>(comp)));
+        if (!emit_tex_alias_swap(out, kArrRd, comp, args[0])) {
+            free_regs(out, 1);
+            return false;
+        }
+        vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.texture_fetch_cube" ||
         name == "@aurora.texture_fetch_cube_array" ||
         name == "@aurora.texture_fetch_i32_cube" ||

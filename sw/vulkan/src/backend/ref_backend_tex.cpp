@@ -802,43 +802,68 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 const uint32_t lh = g_lh(static_cast<uint32_t>(lod));
                 const uint32_t ld = g_ld(static_cast<uint32_t>(lod));
                 if (g_cube) {
-                    const uint32_t u_bits = w.r[i.ra][lane];
-                    const uint32_t v_bits = w.r[(i.ra + 1) & 31][lane];
-                    const uint32_t z_bits = w.r[(i.ra + 6) & 31][lane];
-                    abi::TextureCubeCoord cc{};
-                    if (!abi::texture_cube_map(u_bits, v_bits, z_bits, &cc)) {
-                        return fault(ctx, w, pc, FaultCode::PageFault, lane,
-                                     "cube direction is zero/NaN");
-                    }
                     const int32_t tap = static_cast<int32_t>(
                         w.r[(i.ra + 2) & 31][lane]);
-                    if (tap < 0 || tap > 3) {
-                        return fault(ctx, w, pc,
-                                     FaultCode::IllegalInstruction, lane,
-                                     "cube TLD tap selector outside 0..3");
-                    }
-                    uint32_t cube_base = 0;
-                    if (g_arrayed) {
-                        const int32_t ci = static_cast<int32_t>(
-                            w.r[(i.ra + 7) & 31][lane]);
-                        const uint32_t cube_count =
-                            g_layer_count / abi::TEXTURE_CUBE_FACES;
-                        if (ci < 0 ||
-                            static_cast<uint32_t>(ci) >= cube_count) {
+                    if (tap == 4) {
+                        // Bounded cube/cube-array integer texel fetch:
+                        // ra+0/1 signed (u,v), ra+6 signed flattened face/
+                        // layer selector.
+                        const int32_t li = static_cast<int32_t>(
+                            w.r[(i.ra + 6) & 31][lane]);
+                        if (li < 0 ||
+                            static_cast<uint32_t>(li) >= g_layer_count) {
                             return fault(ctx, w, pc, FaultCode::PageFault,
                                          lane,
-                                         "TLD cube array index outside "
-                                         "array");
+                                         "TLD cube layer outside cube/array");
                         }
-                        cube_base = static_cast<uint32_t>(ci) *
-                                    abi::TEXTURE_CUBE_FACES;
+                        x = static_cast<int32_t>(w.r[i.ra][lane]);
+                        y = static_cast<int32_t>(w.r[(i.ra + 1) & 31][lane]);
+                        if (x < 0 || y < 0 ||
+                            static_cast<uint32_t>(x) >= lw ||
+                            static_cast<uint32_t>(y) >= lh) {
+                            return fault(ctx, w, pc, FaultCode::PageFault,
+                                         lane, "TLD texel outside image");
+                        }
+                        layer = static_cast<uint32_t>(li);
+                    } else {
+                        if (tap < 0 || tap > 3) {
+                            return fault(ctx, w, pc,
+                                         FaultCode::IllegalInstruction, lane,
+                                         "cube TLD tap selector outside 0..4 "
+                                         "(4 = integer texel fetch)");
+                        }
+                        const uint32_t u_bits = w.r[i.ra][lane];
+                        const uint32_t v_bits = w.r[(i.ra + 1) & 31][lane];
+                        const uint32_t z_bits = w.r[(i.ra + 6) & 31][lane];
+                        abi::TextureCubeCoord cc{};
+                        if (!abi::texture_cube_map(u_bits, v_bits, z_bits,
+                                                   &cc)) {
+                            return fault(ctx, w, pc, FaultCode::PageFault,
+                                         lane, "cube direction is zero/NaN");
+                        }
+                        uint32_t cube_base = 0;
+                        if (g_arrayed) {
+                            const int32_t ci = static_cast<int32_t>(
+                                w.r[(i.ra + 7) & 31][lane]);
+                            const uint32_t cube_count =
+                                g_layer_count / abi::TEXTURE_CUBE_FACES;
+                            if (ci < 0 ||
+                                static_cast<uint32_t>(ci) >= cube_count) {
+                                return fault(ctx, w, pc, FaultCode::PageFault,
+                                             lane,
+                                             "TLD cube array index outside "
+                                             "array");
+                            }
+                            cube_base = static_cast<uint32_t>(ci) *
+                                        abi::TEXTURE_CUBE_FACES;
+                        }
+                        const auto ct = abi::texture_cube_gather_tap(
+                            cc.face, cc.s_q16, cc.t_q16, lw,
+                            static_cast<uint32_t>(tap));
+                        x = static_cast<int32_t>(ct.x);
+                        y = static_cast<int32_t>(ct.y);
+                        layer = cube_base + ct.face;
                     }
-                    const auto ct = abi::texture_cube_gather_tap(
-                        cc.face, cc.s_q16, cc.t_q16, lw,
-                        static_cast<uint32_t>(tap));
-                    x = static_cast<int32_t>(ct.x);
-                    y = static_cast<int32_t>(ct.y);
-                    layer = cube_base + ct.face;
                 } else {
                     x = static_cast<int32_t>(w.r[i.ra][lane]);
                     y = static_cast<int32_t>(w.r[(i.ra + 1) & 31][lane]);
@@ -2485,45 +2510,74 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             const uint32_t lh = level_height(static_cast<uint32_t>(lod));
             const uint32_t ld = level_depth(static_cast<uint32_t>(lod));
             if (cube) {
-                const uint32_t u_bits = w.r[i.ra][lane];
-                const uint32_t v_bits = w.r[(i.ra + 1) & 31][lane];
-                const uint32_t z_bits = w.r[(i.ra + 6) & 31][lane];
-                abi::TextureCubeCoord cc{};
-                if (!abi::texture_cube_map(u_bits, v_bits, z_bits, &cc)) {
-                    return fault(ctx, w, pc, FaultCode::PageFault, lane,
-                                 "cube direction is zero/NaN");
-                }
                 const int32_t tap = static_cast<int32_t>(
                     w.r[(i.ra + 2) & 31][lane]);
-                if (tap < 0 || tap > 3) {
-                    return fault(ctx, w, pc, FaultCode::IllegalInstruction,
-                                 lane,
-                                 "cube TLD tap selector " +
-                                     std::to_string(tap) +
-                                     " is outside 0..3");
-                }
-                uint32_t cube_base = 0;
-                if (arrayed) {
-                    const int32_t ci = static_cast<int32_t>(
-                        w.r[(i.ra + 7) & 31][lane]);
-                    const uint32_t cube_count =
-                        layer_count / abi::TEXTURE_CUBE_FACES;
-                    if (ci < 0 ||
-                        static_cast<uint32_t>(ci) >= cube_count) {
+                if (tap == 4) {
+                    // Bounded cube/cube-array integer texel fetch:
+                    // ra+0/1 signed (u,v), ra+6 signed flattened face/layer
+                    // selector (0..5 cube, 0..6N-1 cube array).
+                    const int32_t li = static_cast<int32_t>(
+                        w.r[(i.ra + 6) & 31][lane]);
+                    if (li < 0 || static_cast<uint32_t>(li) >= layer_count) {
                         return fault(ctx, w, pc, FaultCode::PageFault, lane,
-                                     "TLD cube array index " +
-                                         std::to_string(ci) + " outside 0.." +
-                                         std::to_string(cube_count - 1));
+                                     "TLD cube layer " +
+                                         std::to_string(li) + " outside 0.." +
+                                         std::to_string(layer_count - 1));
                     }
-                    cube_base = static_cast<uint32_t>(ci) *
-                                abi::TEXTURE_CUBE_FACES;
+                    x = static_cast<int32_t>(w.r[i.ra][lane]);
+                    y = static_cast<int32_t>(w.r[(i.ra + 1) & 31][lane]);
+                    if (x < 0 || y < 0 ||
+                        static_cast<uint32_t>(x) >= lw ||
+                        static_cast<uint32_t>(y) >= lh) {
+                        return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                     "TLD texel (" + std::to_string(x) + "," +
+                                         std::to_string(y) + ") outside " +
+                                         std::to_string(lw) + "x" +
+                                         std::to_string(lh));
+                    }
+                    layer = static_cast<uint32_t>(li);
+                } else {
+                    if (tap < 0 || tap > 3) {
+                        return fault(ctx, w, pc,
+                                     FaultCode::IllegalInstruction, lane,
+                                     "cube TLD tap selector " +
+                                         std::to_string(tap) +
+                                         " is outside 0..4 (4 = integer "
+                                         "texel fetch)");
+                    }
+                    const uint32_t u_bits = w.r[i.ra][lane];
+                    const uint32_t v_bits = w.r[(i.ra + 1) & 31][lane];
+                    const uint32_t z_bits = w.r[(i.ra + 6) & 31][lane];
+                    abi::TextureCubeCoord cc{};
+                    if (!abi::texture_cube_map(u_bits, v_bits, z_bits, &cc)) {
+                        return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                     "cube direction is zero/NaN");
+                    }
+                    uint32_t cube_base = 0;
+                    if (arrayed) {
+                        const int32_t ci = static_cast<int32_t>(
+                            w.r[(i.ra + 7) & 31][lane]);
+                        const uint32_t cube_count =
+                            layer_count / abi::TEXTURE_CUBE_FACES;
+                        if (ci < 0 ||
+                            static_cast<uint32_t>(ci) >= cube_count) {
+                            return fault(ctx, w, pc, FaultCode::PageFault,
+                                         lane,
+                                         "TLD cube array index " +
+                                             std::to_string(ci) +
+                                             " outside 0.." +
+                                             std::to_string(cube_count - 1));
+                        }
+                        cube_base = static_cast<uint32_t>(ci) *
+                                    abi::TEXTURE_CUBE_FACES;
+                    }
+                    const auto ct = abi::texture_cube_gather_tap(
+                        cc.face, cc.s_q16, cc.t_q16, lw,
+                        static_cast<uint32_t>(tap));
+                    x = static_cast<int32_t>(ct.x);
+                    y = static_cast<int32_t>(ct.y);
+                    layer = cube_base + ct.face;
                 }
-                const auto ct = abi::texture_cube_gather_tap(
-                    cc.face, cc.s_q16, cc.t_q16, lw,
-                    static_cast<uint32_t>(tap));
-                x = static_cast<int32_t>(ct.x);
-                y = static_cast<int32_t>(ct.y);
-                layer = cube_base + ct.face;
             } else {
                 x = static_cast<int32_t>(w.r[i.ra][lane]);
                 y = static_cast<int32_t>(w.r[(i.ra + 1) & 31][lane]);

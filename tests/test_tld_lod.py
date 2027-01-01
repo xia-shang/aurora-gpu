@@ -223,3 +223,208 @@ class TldLodEmulatorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+CUBE_FETCH_SRC = ROOT / "tests/programs/tex_cube_fetch.s"
+CUBE_DESC_IMAGE = 0x1000
+CUBE_TEX_ADDR = 0x1500
+CUBE_UV_ADDR = 0x1100
+CUBE_LAYER_ADDR = 0x1200
+CUBE_LOD_ADDR = 0x1300
+CUBE_SEL_ADDR = 0x1400
+CUBE_OUT_ADDR = 0x3000
+
+
+def build_cube_descriptor(width=8, height=8, pitch=32, mip_count=3,
+                          layer_count=6, flags=1 << 27, fmt=0):
+    d = bytearray(48)
+    struct.pack_into("<QIIIIIIIIII", d, 0, CUBE_TEX_ADDR, width, height,
+                     pitch, 0, 0, 0, fmt, mip_count, 0, flags)
+    struct.pack_into("<I", d, 36, mip_count | (layer_count << 16))
+    return d
+
+
+class CubeFetchEmulatorTests(unittest.TestCase):
+    """Bounded cube/cube-array OpImageFetch through TLD selector 4."""
+
+    M32 = 0xFFFFFFFF
+
+    def _make_image(self, layers, mips=3):
+        out = {}
+        off = 0
+        for layer in range(layers):
+            for mip in range(mips):
+                w = max(1, 8 >> mip)
+                pitch = w * 4
+                base = CUBE_TEX_ADDR + off
+                for y in range(w):
+                    for x in range(w):
+                        p = base + y * pitch + x * 4
+                        vals = [
+                            (layer * 29 + mip * 11 + x * 7 + y * 5 + c * 47)
+                            & 0xFF
+                            for c in range(4)
+                        ]
+                        out[p] = vals
+                off += pitch * w
+        return out
+
+    def _run(self, prog, desc, lanes, *, imm18=0x20 | 23,
+             markers=None, image=None):
+        mem = bytearray(0x4000)
+        bank = bytearray(0x10000)
+        struct.pack_into("<III", bank, 0, 1, 1, 1)
+        struct.pack_into("<III", bank, 0x0C, 32, 1, 1)
+        struct.pack_into("<I", bank, 0x20, 1024)
+        mem[CUBE_DESC_IMAGE:CUBE_DESC_IMAGE + 48] = desc
+        bank[DESC_BANK:DESC_BANK + 48] = desc
+        layers = (len(desc) and struct.unpack_from("<I", desc, 36)[0] >> 16)
+        for p, vals in (image or {}).items():
+            mem[p:p + 4] = bytes(vals)
+        for lane in range(32):
+            x, y, layer, lod = lanes[lane]
+            struct.pack_into("<ii", mem, CUBE_UV_ADDR + lane * 8, x, y)
+            struct.pack_into("<i", mem, CUBE_LAYER_ADDR + lane * 4, layer)
+            struct.pack_into("<i", mem, CUBE_LOD_ADDR + lane * 4, lod)
+            marker = 4 if markers is None else markers[lane]
+            struct.pack_into("<i", mem, CUBE_SEL_ADDR + lane * 4, marker)
+        if imm18 is not None:
+            p = patch_tld_lod(prog, imm18)
+        else:
+            p = prog
+        p.write_image(mem)
+        return emu.run(p, grid=(1, 1, 1), block=(32, 1, 1), memory=mem,
+                       const=bytes(bank), load_image=False), mem
+
+    def test_cube_float_fetch_faces_mips_and_lod(self):
+        prog = assembler.assemble_file(CUBE_FETCH_SRC)
+        desc = build_cube_descriptor()
+        image = self._make_image(6)
+        lanes = []
+        for lane in range(32):
+            mip = lane % 3
+            dim = max(1, 8 >> mip)
+            lanes.append(((lane * 3) % dim, (lane * 5) % dim, lane % 6, mip))
+        for imm in (0x20 | 23, 0):
+            res, _ = self._run(prog, desc, lanes, imm18=imm, image=image)
+            self.assertTrue(res.ok, str(res.fault) if res.fault else "")
+            for lane, (x, y, layer, lod) in enumerate(lanes):
+                use_lod = lod if imm is not None else 0
+                # imm18=0 uses mip 0 and ignores the Lod input register.
+                if imm == 0:
+                    use_lod = 0
+                    dim = 8
+                    x, y, layer, _ = lanes[lane]
+                    x %= dim
+                    y %= dim
+                got = struct.unpack_from("<IIII", res.memory,
+                                         CUBE_OUT_ADDR + lane * 16)
+                w = max(1, 8 >> use_lod)
+                pitch = w * 4
+                off = 0
+                for m in range(use_lod):
+                    mw = max(1, 8 >> m)
+                    off += mw * 4 * mw
+                layer_off = 0
+                for l in range(layer):
+                    for m in range(3):
+                        mw = max(1, 8 >> m)
+                        layer_off += mw * 4 * mw
+                p = CUBE_TEX_ADDR + layer_off + off + y * pitch + x * 4
+                want = tuple(f32_bits(v / 255.0) for v in image[p])
+                self.assertEqual(got, want,
+                                 f"imm={imm} lane={lane} mip={use_lod} "
+                                 f"layer={layer} ({x},{y})")
+
+    def test_cube_array_float_fetch_flat_layers(self):
+        prog = assembler.assemble_file(CUBE_FETCH_SRC)
+        desc = build_cube_descriptor(layer_count=12,
+                                     flags=(1 << 27) | (1 << 7))
+        image = self._make_image(12)
+        lanes = []
+        for lane in range(32):
+            mip = lane % 3
+            dim = max(1, 8 >> mip)
+            lanes.append(((lane * 7) % dim, (lane * 11) % dim, lane % 12,
+                          mip))
+        res, _ = self._run(prog, desc, lanes, image=image)
+        self.assertTrue(res.ok, str(res.fault) if res.fault else "")
+        for lane, (x, y, layer, lod) in enumerate(lanes):
+            got = struct.unpack_from("<IIII", res.memory,
+                                     CUBE_OUT_ADDR + lane * 16)
+            w = max(1, 8 >> lod)
+            pitch = w * 4
+            off = sum(max(1, 8 >> m) * 4 * max(1, 8 >> m)
+                      for m in range(lod))
+            layer_off = sum(max(1, 8 >> m) * 4 * max(1, 8 >> m)
+                            for l in range(layer) for m in range(3))
+            p = CUBE_TEX_ADDR + layer_off + off + y * pitch + x * 4
+            want = tuple(f32_bits(v / 255.0) for v in image[p])
+            self.assertEqual(got, want, f"lane={lane}")
+
+    def test_integer_cube_fetch_raw_words(self):
+        prog = assembler.assemble_file(CUBE_FETCH_SRC)
+        image = self._make_image(6)
+        lanes = []
+        for lane in range(32):
+            mip = lane % 3
+            dim = max(1, 8 >> mip)
+            lanes.append((lane % dim, (lane // dim) % dim, lane % 6, mip))
+        for fmt in (2, 3):
+            desc = build_cube_descriptor(fmt=fmt)
+            res, _ = self._run(prog, desc, lanes, image=image)
+            self.assertTrue(res.ok, str(res.fault) if res.fault else "")
+            for lane, (x, y, layer, lod) in enumerate(lanes):
+                got = struct.unpack_from("<IIII", res.memory,
+                                         CUBE_OUT_ADDR + lane * 16)
+                w = max(1, 8 >> lod)
+                off = sum(max(1, 8 >> m) * 4 * max(1, 8 >> m)
+                          for m in range(lod))
+                layer_off = sum(max(1, 8 >> m) * 4 * max(1, 8 >> m)
+                                for l in range(layer) for m in range(3))
+                p = CUBE_TEX_ADDR + layer_off + off + y * w * 4 + x * 4
+                raw = [image[p][c] for c in range(4)]
+                want = tuple(
+                    ((v - 256) & self.M32) if fmt == 3 and v >= 128 else v
+                    for v in raw)
+                self.assertEqual(got, want, f"fmt={fmt} lane={lane}")
+
+    def test_cube_fetch_bounds_and_selector_faults(self):
+        prog = assembler.assemble_file(CUBE_FETCH_SRC)
+        desc = build_cube_descriptor()
+        base = [(0, 0, 0, 0)] * 32
+
+        def fault_code(lanes, *, imm=0x20 | 23, markers=None, d=desc):
+            res, _ = self._run(prog, d, lanes, imm18=imm,
+                               markers=markers)
+            self.assertFalse(res.ok, "expected cube fetch fault")
+            return res.fault.code
+
+        # Layer 6 of 6 and negative layer.
+        bad = list(base); bad[0] = (0, 0, 6, 0)
+        self.assertEqual(fault_code(bad), 3)
+        bad[0] = (0, 0, -1, 0)
+        self.assertEqual(fault_code(bad), 3)
+        # u/v out of range at the selected mip (mip 2 is 2x2).
+        bad = list(base); bad[0] = (2, 0, 0, 2)
+        self.assertEqual(fault_code(bad), 3)
+        bad[0] = (0, 2, 0, 2)
+        self.assertEqual(fault_code(bad), 3)
+        bad[0] = (-1, 0, 0, 0)
+        self.assertEqual(fault_code(bad), 3)
+        bad[0] = (8, 0, 0, 0)
+        self.assertEqual(fault_code(bad), 3)
+        # Out-of-range and negative Lod.
+        for lod in (3, -1):
+            bad = list(base); bad[0] = (0, 0, 0, lod)
+            self.assertEqual(fault_code(bad), 3, f"lod {lod}")
+        # Invalid selectors (5 and negative) fault code 1.
+        for sel in (5, -1, 0x100):
+            markers = [4] * 32; markers[0] = sel
+            self.assertEqual(fault_code(base, markers=markers), 1,
+                             f"selector {sel}")
+        # Cube array flattened layer 12 of 12 faults code 3.
+        da = build_cube_descriptor(layer_count=12,
+                                   flags=(1 << 27) | (1 << 7))
+        bad = list(base); bad[0] = (0, 0, 12, 0)
+        self.assertEqual(fault_code(bad, d=da), 3)

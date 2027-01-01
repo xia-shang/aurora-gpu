@@ -507,26 +507,31 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   const uint32_t volDepth = volume ? d.layerCount : 1u;
   uint32_t layer = 0;
   uint32_t cubeQu = 0, cubeQv = 0, cubeFaceMapped = 0;
+  const bool cubeFetch =
+      cube && op == 3 && static_cast<int32_t>(lodBits) == 4;
   if (cube) {
-    uint32_t face = 0, sq = 0, tq = 0;
-    if (!cubeMap(uBits, vBits, zBits, &face, &sq, &tq)) return {0, 0, 0, 0};
-    cubeFaceMapped = face;
-    cubeQu = sq;
-    cubeQv = tq;
-    if ((d.flags & 0x80u) != 0) {
-      if (op == 3) {
-        // Cube TLD carries a signed integer cube index in ra+7.
-        const int32_t idx = static_cast<int32_t>(layerBits);
-        if (idx < 0 || idx >= static_cast<int32_t>(d.layerCount / 6u))
-          return {0, 0, 0, 0};
-        layer = face + static_cast<uint32_t>(idx) * 6u;
+    if (!cubeFetch) {
+      uint32_t face = 0, sq = 0, tq = 0;
+      if (!cubeMap(uBits, vBits, zBits, &face, &sq, &tq))
+        return {0, 0, 0, 0};
+      cubeFaceMapped = face;
+      cubeQu = sq;
+      cubeQv = tq;
+      if ((d.flags & 0x80u) != 0) {
+        if (op == 3) {
+          // Cube TLD gather carries a signed integer cube index in ra+7.
+          const int32_t idx = static_cast<int32_t>(layerBits);
+          if (idx < 0 || idx >= static_cast<int32_t>(d.layerCount / 6u))
+            return {0, 0, 0, 0};
+          layer = face + static_cast<uint32_t>(idx) * 6u;
+        } else {
+          uint32_t idx = 0;
+          if (!layerFromBits(layerBits, d.layerCount / 6u, &idx)) idx = 0;
+          layer = face + idx * 6u;
+        }
       } else {
-        uint32_t idx = 0;
-        if (!layerFromBits(layerBits, d.layerCount / 6u, &idx)) idx = 0;
-        layer = face + idx * 6u;
+        layer = face;
       }
-    } else {
-      layer = face;
     }
   } else if ((d.flags & 0x80u) != 0) {
     if (op == 3) {
@@ -647,32 +652,52 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     }
     uint32_t x = 0, y = 0;
     if (cube) {
-      // Cube TLD gather tap: tap selector in ra+2 (lodBits), signed integer
-      // cube index in ra+7.  Face-local footprint origin from Q16.16 S/T.
       const int32_t tap = static_cast<int32_t>(lodBits);
-      if (tap < 0 || tap > 3) return {0, 0, 0, 0};
-      auto floor_div = [](int64_t a, int64_t b) -> int64_t {
-        int64_t q = a / b;
-        const int64_t r = a % b;
-        if (r != 0 && ((r < 0) != (b < 0))) --q;
-        return q;
-      };
-      const uint32_t cubeLw = std::max(1u, d.width >> tldMip);
-      const int64_t sx = static_cast<int64_t>(cubeQu) * cubeLw;
-      const int64_t sy = static_cast<int64_t>(cubeQv) * cubeLw;
-      const int64_t x0 = floor_div(sx - 32768, 65536);
-      const int64_t y0 = floor_div(sy - 32768, 65536);
-      const int32_t dxs[4] = {0, 1, 1, 0};
-      const int32_t dys[4] = {1, 1, 0, 0};
-      const uint32_t cubeBase =
-          (d.flags & 0x80u) != 0
-              ? static_cast<uint32_t>(static_cast<int32_t>(layerBits)) * 6u
-              : 0u;
-      const CubeTap ct = cubeSeamlessTap(cubeFaceMapped, x0 + dxs[tap],
-                                         y0 + dys[tap], cubeLw);
-      x = ct.x;
-      y = ct.y;
-      layer = cubeBase + ct.face;
+      if (tap == 4) {
+        // Bounded cube/cube-array integer texel fetch: signed u/v in
+        // ra+0/1, flattened face/layer selector in ra+6.
+        const uint32_t cubeLw = std::max(1u, d.width >> tldMip);
+        const uint32_t cubeLh = std::max(1u, d.height >> tldMip);
+        const int32_t li = static_cast<int32_t>(zBits);
+        const int32_t xi = static_cast<int32_t>(uBits);
+        const int32_t yi = static_cast<int32_t>(vBits);
+        if (li < 0 || li >= static_cast<int32_t>(d.layerCount))
+          return {0, 0, 0, 0};
+        if (xi < 0 || yi < 0 || xi >= static_cast<int32_t>(cubeLw) ||
+            yi >= static_cast<int32_t>(cubeLh))
+          return {0, 0, 0, 0};
+        x = static_cast<uint32_t>(xi);
+        y = static_cast<uint32_t>(yi);
+        layer = static_cast<uint32_t>(li);
+      } else {
+        // Cube TLD gather tap: tap selector 0..3 in ra+2 (lodBits), signed
+        // integer cube index in ra+7.  Face-local footprint origin from
+        // Q16.16 S/T.
+        if (tap < 0 || tap > 3) return {0, 0, 0, 0};
+        auto floor_div = [](int64_t a, int64_t b) -> int64_t {
+          int64_t q = a / b;
+          const int64_t r = a % b;
+          if (r != 0 && ((r < 0) != (b < 0))) --q;
+          return q;
+        };
+        const uint32_t cubeLw = std::max(1u, d.width >> tldMip);
+        const int64_t sx = static_cast<int64_t>(cubeQu) * cubeLw;
+        const int64_t sy = static_cast<int64_t>(cubeQv) * cubeLw;
+        const int64_t x0 = floor_div(sx - 32768, 65536);
+        const int64_t y0 = floor_div(sy - 32768, 65536);
+        const int32_t dxs[4] = {0, 1, 1, 0};
+        const int32_t dys[4] = {1, 1, 0, 0};
+        const uint32_t cubeBase =
+            (d.flags & 0x80u) != 0
+                ? static_cast<uint32_t>(static_cast<int32_t>(layerBits)) *
+                      6u
+                : 0u;
+        const CubeTap ct = cubeSeamlessTap(cubeFaceMapped, x0 + dxs[tap],
+                                           y0 + dys[tap], cubeLw);
+        x = ct.x;
+        y = ct.y;
+        layer = cubeBase + ct.face;
+      }
     } else {
       x = static_cast<uint32_t>(static_cast<int32_t>(uBits));
       y = static_cast<uint32_t>(static_cast<int32_t>(vBits));
@@ -4521,13 +4546,200 @@ int main(int argc, char **argv) {
       runModelCase("cube D32 raw-depth TLD gather taps", dd32, true, false,
                    kMask, u, v, false, tapBits, nullptr, false, nullptr,
                    nullptr, nullptr, nullptr, layerC, zF);
-      // Invalid tap selector faults code 1.
-      for (int l = 0; l < 32; ++l) tapBits[l] = 4u;
+      // Invalid tap selector (5; 4 is the bounded integer fetch) faults
+      // code 1.
+      for (int l = 0; l < 32; ++l) tapBits[l] = 5u;
       Sample rbad = runTmu(true, 0x900, 0x1, u, v, 200000, false, tapBits,
                            nullptr, false, nullptr, nullptr, nullptr, nullptr,
                            layerC, zF);
       check(rbad.fault && rbad.code == 1,
-            "cube TLD tap selector 4 faults code 1");
+            "cube TLD tap selector 5 faults code 1");
+    }
+    // Bounded cube/cube-array integer texel fetch (TLD selector 4):
+    // ra+0/1 = signed (u,v), ra+2 = 4, ra+6 = flattened face/layer selector,
+    // optional imm18 Lod via tldLod.  Covers float formats with mips and
+    // cube-array layers, integer UINT/SINT, BC1 blocks and D32 raw depth.
+    {
+      uint32_t cfU[32]{}, cfV[32]{}, cfL[32]{}, cfMarker[32]{},
+          cfLod[32]{}, cfZ[32]{};
+      for (int l = 0; l < 32; ++l) {
+        const uint32_t mip = static_cast<uint32_t>(l % 3);
+        const int32_t w = static_cast<int32_t>(std::max(1u, 8u >> mip));
+        cfU[l] = static_cast<uint32_t>((l * 3) % w);
+        cfV[l] = static_cast<uint32_t>((l * 5) % w);
+        cfL[l] = static_cast<uint32_t>(l % 6);
+        cfMarker[l] = 4u;
+        cfLod[l] = mip;
+      }
+      writeDesc(0x900, dc);
+      pulseInvalidate();
+      runModelCase("cube integer texel fetch faces/mips/Lod", dc, true,
+                   false, kMask, cfU, cfV, false, cfMarker, nullptr, false,
+                   nullptr, nullptr, nullptr, nullptr, nullptr, cfL, false,
+                   nullptr, nullptr, cfLod);
+
+      uint32_t cfL12[32]{};
+      for (int l = 0; l < 32; ++l) {
+        const uint32_t mip = static_cast<uint32_t>(l % 3);
+        const int32_t w = static_cast<int32_t>(std::max(1u, 8u >> mip));
+        cfU[l] = static_cast<uint32_t>((l * 7) % w);
+        cfV[l] = static_cast<uint32_t>((l * 11) % w);
+        cfL12[l] = static_cast<uint32_t>(l % 12);
+        cfLod[l] = mip;
+      }
+      writeDesc(0x900, da2);
+      pulseInvalidate();
+      runModelCase("cube array integer texel fetch layers/mips/Lod", da2,
+                   true, false, kMask, cfU, cfV, false, cfMarker, nullptr,
+                   false, nullptr, nullptr, nullptr, nullptr, nullptr, cfL12,
+                   false, nullptr, nullptr, cfLod);
+      // Address selected layer/u/v at each mip exactly matches the model.
+      {
+        Sample fc = runTmu(true, 0x900, 0x1, cfU, cfV, 200000, false,
+                           cfMarker, nullptr, false, nullptr, nullptr,
+                           nullptr, nullptr, nullptr, cfL12, false, nullptr,
+                           nullptr, cfLod);
+        auto want = modelSample(da2, 3, false, cfU[0], cfV[0], cfMarker[0],
+                                0, 0, 0, 0, 0, 0, cfL12[0], 0, 0, cfLod[0]);
+        check(!fc.fault && fc.r[0] == want[0] && fc.g[0] == want[1] &&
+                  fc.b[0] == want[2] && fc.a[0] == want[3],
+              "cube array integer texel fetch exact lane");
+      }
+
+      // Integer UINT/SINT cube fetch returns raw words.
+      uint32_t ciU[32]{}, ciV[32]{}, ciL[32]{}, ciMarker[32]{},
+          ciZeros[32]{};
+      for (int l = 0; l < 32; ++l) {
+        ciU[l] = static_cast<uint32_t>(l & 3);
+        ciV[l] = static_cast<uint32_t>((l >> 2) & 3);
+        ciL[l] = static_cast<uint32_t>(l % 6);
+        ciMarker[l] = 4u;
+      }
+      for (uint32_t fmt : {2u, 3u}) {
+        Desc di = dint;
+        di.format = fmt;
+        writeDesc(0x900, di);
+        pulseInvalidate();
+        runModelCase(fmt == 2u ? "cube integer UINT texel fetch"
+                               : "cube integer SINT texel fetch",
+                     di, true, false, kMask, ciU, ciV, false, ciMarker,
+                     nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                     nullptr, ciL, false, nullptr, nullptr, ciZeros);
+      }
+
+      // BC1 block cube fetch (nearest fetch ignores filtering).
+      Desc dbf = dbc;
+      dbf.filter = 0;
+      writeDesc(0x900, dbf);
+      pulseInvalidate();
+      uint32_t cbfU[32]{}, cbfV[32]{}, cbfL[32]{}, cbfM[32]{};
+      for (int l = 0; l < 32; ++l) {
+        cbfU[l] = static_cast<uint32_t>(l & 7);
+        cbfV[l] = static_cast<uint32_t>((l >> 3) & 7);
+        cbfL[l] = static_cast<uint32_t>(l % 6);
+        cbfM[l] = 4u;
+      }
+      runModelCase("cube BC1 integer texel fetch", dbf, true, false, kMask,
+                   cbfU, cbfV, false, cbfM, nullptr, false, nullptr,
+                   nullptr, nullptr, nullptr, nullptr, cbfL, false, nullptr,
+                   nullptr, ciZeros);
+
+      // D32 raw-depth cube fetch (compare-enabled descriptor).
+      Desc dcf;
+      dcf.base = 0x7e000; dcf.width = 4; dcf.height = 4; dcf.pitch = 16;
+      dcf.mipCount = 1; dcf.layerCount = 6; dcf.format = 15;
+      dcf.flags = (1u << 27) | (1u << 6) | (3u << 16);
+      for (uint32_t layerI = 0; layerI < 6; layerI++)
+        for (uint32_t yy = 0; yy < 4; yy++)
+          for (uint32_t xx = 0; xx < 4; xx++)
+            put32(dcf.base + layerI * 64 + yy * dcf.pitch + 4 * xx,
+                  f2b((layerI + 1) * 0.05f + xx * 0.1f + yy * 0.07f));
+      writeDesc(0x900, dcf);
+      pulseInvalidate();
+      uint32_t cdfU[32]{}, cdfV[32]{}, cdfL[32]{}, cdfM[32]{};
+      for (int l = 0; l < 32; ++l) {
+        cdfU[l] = static_cast<uint32_t>(l & 3);
+        cdfV[l] = static_cast<uint32_t>((l >> 2) & 3);
+        cdfL[l] = static_cast<uint32_t>(l % 6);
+        cdfM[l] = 4u;
+      }
+      runModelCase("cube D32 raw-depth integer texel fetch", dcf, true,
+                   false, kMask, cdfU, cdfV, false, cdfM, nullptr, false,
+                   nullptr, nullptr, nullptr, nullptr, nullptr, cdfL, false,
+                   nullptr, nullptr, ciZeros);
+
+      // Loud coordinate faults: code 3 for layer/u/v/Lod bounds, code 1 for
+      // selector values outside 0..4.
+      writeDesc(0x900, dc);
+      pulseInvalidate();
+      uint32_t badU[32]{}, badV[32]{}, badL[32]{}, badM[32]{}, badLod[32]{};
+      badM[0] = 4u;
+      badU[0] = 0; badV[0] = 0; badL[0] = 6;  // layer 6 of 6
+      Sample cb = runTmu(true, 0x900, 0x1, badU, badV, 200000, false, badM,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         nullptr, badL, false, nullptr, nullptr, badLod);
+      check(cb.fault && cb.code == 3,
+            "cube fetch layer 6 of 6 faults code 3");
+      badL[0] = 0xFFFFFFFFu;  // -1
+      cb = runTmu(true, 0x900, 0x1, badU, badV, 200000, false, badM, nullptr,
+                  false, nullptr, nullptr, nullptr, nullptr, nullptr, badL,
+                  false, nullptr, nullptr, badLod);
+      check(cb.fault && cb.code == 3,
+            "cube fetch negative layer faults code 3");
+      badL[0] = 0; badU[0] = 8; badV[0] = 0;
+      cb = runTmu(true, 0x900, 0x1, badU, badV, 200000, false, badM, nullptr,
+                  false, nullptr, nullptr, nullptr, nullptr, nullptr, badL,
+                  false, nullptr, nullptr, badLod);
+      check(cb.fault && cb.code == 3,
+            "cube fetch u 8 of 8 faults code 3");
+      badU[0] = 0; badV[0] = 8;
+      cb = runTmu(true, 0x900, 0x1, badU, badV, 200000, false, badM, nullptr,
+                  false, nullptr, nullptr, nullptr, nullptr, nullptr, badL,
+                  false, nullptr, nullptr, badLod);
+      check(cb.fault && cb.code == 3,
+            "cube fetch v 8 of 8 faults code 3");
+      badU[0] = 0xFFFFFFFFu; badV[0] = 0;
+      cb = runTmu(true, 0x900, 0x1, badU, badV, 200000, false, badM, nullptr,
+                  false, nullptr, nullptr, nullptr, nullptr, nullptr, badL,
+                  false, nullptr, nullptr, badLod);
+      check(cb.fault && cb.code == 3,
+            "cube fetch negative u faults code 3");
+      // Selected mip bounds: (2,0) is valid at mip1 (4x4) but not at mip2
+      // (2x2).
+      badU[0] = 2; badV[0] = 0; badL[0] = 0;
+      badLod[0] = 3;  // outside 0..2
+      cb = runTmu(true, 0x900, 0x1, badU, badV, 200000, false, badM, nullptr,
+                  false, nullptr, nullptr, nullptr, nullptr, nullptr, badL,
+                  false, nullptr, nullptr, badLod);
+      check(cb.fault && cb.code == 3,
+            "cube fetch Lod 3 of 3 faults code 3");
+      badLod[0] = 2;
+      cb = runTmu(true, 0x900, 0x1, badU, badV, 200000, false, badM, nullptr,
+                  false, nullptr, nullptr, nullptr, nullptr, nullptr, badL,
+                  false, nullptr, nullptr, badLod);
+      check(cb.fault && cb.code == 3,
+            "cube fetch u 2 out of mip2 width 2 faults code 3");
+      badU[0] = 0; badLod[0] = 0; badM[0] = 5u;
+      cb = runTmu(true, 0x900, 0x1, badU, badV, 200000, false, badM, nullptr,
+                  false, nullptr, nullptr, nullptr, nullptr, nullptr, badL,
+                  false, nullptr, nullptr, badLod);
+      check(cb.fault && cb.code == 1,
+            "cube fetch selector 5 faults code 1");
+      badM[0] = 0xFFFFFFFFu;
+      cb = runTmu(true, 0x900, 0x1, badU, badV, 200000, false, badM, nullptr,
+                  false, nullptr, nullptr, nullptr, nullptr, nullptr, badL,
+                  false, nullptr, nullptr, badLod);
+      check(cb.fault && cb.code == 1,
+            "cube fetch negative selector faults code 1");
+      // Cube-array flattened layer 12 of 12 faults code 3.
+      writeDesc(0x900, da2);
+      pulseInvalidate();
+      badM[0] = 4u; badL[0] = 12;
+      cb = runTmu(true, 0x900, 0x1, badU, badV, 200000, false, badM, nullptr,
+                  false, nullptr, nullptr, nullptr, nullptr, nullptr, badL,
+                  false, nullptr, nullptr, badLod);
+      check(cb.fault && cb.code == 3,
+            "cube array fetch layer 12 of 12 faults code 3");
     }
     Desc dcg = dd;
     writeDesc(0x900, dcg);

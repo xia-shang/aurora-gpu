@@ -18,6 +18,7 @@
 #include "../../../tests/astc_test_blocks.h"
 #include "../src/backend/srgb_lut.h"
 #include "spirv_patch.hpp"
+#include "spirv13_modules.hpp"
 #include "../include/aurora/backend.hpp"
 
 #include <algorithm>
@@ -65,6 +66,130 @@ std::vector<uint8_t> read_file(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)),
                                 std::istreambuf_iterator<char>());
+}
+
+// Hand-built SPIR-V compute fixture for bounded cube/cube-array OpImageFetch
+// (glslang has no cube texelFetch spelling).  One invocation fetches the
+// constant coordinate ivec3 (layer, u, v) [ivec4 with ignored trailing
+// component for CubeArray] at the optional integer Lod and stores the four
+// result components to the binding-1 storage buffer.  integer_image selects
+// uvec4/ivec4 raw-word results.
+std::vector<uint8_t> make_cube_fetch_module(bool arrayed, bool integer_image,
+                                            bool signed_image, int32_t layer,
+                                            int32_t u, int32_t v, int32_t lod,
+                                            bool include_lod,
+                                            bool const_offset = false) {
+    using aurora_spirv13_test::Module;
+    Module m(aurora_spirv13_test::kVersion13);
+    uint32_t id = 1;
+    auto nid = [&]() { return id++; };
+    const uint32_t void_t = nid();
+    const uint32_t fn_t = nid();
+    const uint32_t float_t = nid();
+    const uint32_t int_t = nid();
+    const uint32_t uint_t = nid();
+    const uint32_t scalar_t =
+        integer_image ? (signed_image ? int_t : uint_t) : float_t;
+    const uint32_t coord_scalar_t = int_t;
+    const uint32_t coord_comps = arrayed ? 4u : 3u;
+    const uint32_t coord_t = nid();
+    const uint32_t v4_t = nid();
+    const uint32_t arr_t = nid();
+    const uint32_t block_t = nid();
+    const uint32_t ptr_block_t = nid();
+    const uint32_t ptr_scalar_t = nid();
+    const uint32_t img_t = nid();
+    const uint32_t samp_t = nid();
+    const uint32_t ptr_samp_t = nid();
+    const uint32_t out_var = nid();
+    const uint32_t tex_var = nid();
+    const uint32_t ci0 = nid();
+    const uint32_t ci1 = nid();
+    const uint32_t ci2 = nid();
+    const uint32_t ci3 = nid();
+    const uint32_t ci4 = nid();
+    const uint32_t c_layer = nid();
+    const uint32_t c_u = nid();
+    const uint32_t c_v = nid();
+    const uint32_t c_extra = nid();
+    const uint32_t coord_val = nid();
+    const uint32_t lod_const = nid();
+    const uint32_t mainf = nid();
+    const uint32_t label = nid();
+    const uint32_t sampv = nid();
+    const uint32_t imgv = nid();
+    const uint32_t res = nid();
+
+    m.ins(17, {1});                    // OpCapability Shader
+    if (arrayed) m.ins(17, {45});      // OpCapability SampledCubeArray
+    m.ins(14, {0, 1});                 // Logical GLSL450
+    m.entry_point_vec(5, mainf, "main", {out_var, tex_var});
+    m.ins(16, {mainf, 17, 1, 1, 1});   // LocalSize 1 1 1
+    m.ins(71, {arr_t, 6, 4});          // ArrayStride 4
+    m.ins(71, {block_t, 2});           // Block
+    m.ins(72, {block_t, 0, 35, 0});    // member 0 offset 0
+    m.ins(71, {out_var, 34, 0});       // DescriptorSet 0
+    m.ins(71, {out_var, 33, 1});       // Binding 1
+    m.ins(71, {tex_var, 34, 0});
+    m.ins(71, {tex_var, 33, 0});       // Binding 0
+    m.ins(19, {void_t});
+    m.ins(33, {fn_t, void_t});
+    m.ins(22, {float_t, 32});
+    m.ins(21, {int_t, 32, 1});
+    m.ins(21, {uint_t, 32, 0});
+    m.ins(23, {coord_t, coord_scalar_t, coord_comps});
+    m.ins(23, {v4_t, scalar_t, 4});
+    m.ins(25, {img_t, scalar_t, 3u, 0u, arrayed ? 1u : 0u, 0u, 1u, 0u});
+    m.ins(27, {samp_t, img_t});
+    m.ins(32, {ptr_samp_t, 0, samp_t});
+    m.ins(43, {int_t, ci0, 0});
+    m.ins(43, {int_t, ci1, 1});
+    m.ins(43, {int_t, ci2, 2});
+    m.ins(43, {int_t, ci3, 3});
+    m.ins(43, {int_t, ci4, 4});
+    m.ins(43, {int_t, c_layer, static_cast<uint32_t>(layer)});
+    m.ins(43, {int_t, c_u, static_cast<uint32_t>(u)});
+    m.ins(43, {int_t, c_v, static_cast<uint32_t>(v)});
+    m.ins(43, {int_t, c_extra, 9u});
+    {
+        std::vector<uint32_t> ca = {coord_t, coord_val, c_layer, c_u, c_v};
+        if (coord_comps == 4) ca.push_back(c_extra);
+        m.ins(44, ca);
+    }
+    m.ins(28, {arr_t, scalar_t, ci4});
+    m.ins(30, {block_t, arr_t});
+    m.ins(32, {ptr_block_t, 12, block_t});
+    m.ins(32, {ptr_scalar_t, 12, scalar_t});
+    m.ins(59, {ptr_samp_t, tex_var, 0});
+    m.ins(59, {ptr_block_t, out_var, 12});
+    if (include_lod)
+        m.ins(43, {int_t, lod_const, static_cast<uint32_t>(lod)});
+    m.ins(54, {void_t, mainf, 0, fn_t});
+    m.ins(248, {label});
+    m.ins(61, {samp_t, sampv, tex_var});
+    m.ins(100, {img_t, imgv, sampv});
+    std::vector<uint32_t> a = {v4_t, res, imgv, coord_val};
+    if (include_lod || const_offset) {
+        uint32_t mask = 0;
+        if (include_lod) mask |= 0x2u;
+        if (const_offset) mask |= 0x8u;
+        a.push_back(mask);
+        if (include_lod) a.push_back(lod_const);
+        if (const_offset) a.push_back(coord_val);
+    }
+    m.ins(95, a);
+    const uint32_t idxs[4] = {ci0, ci1, ci2, ci3};
+    for (uint32_t c = 0; c < 4; ++c) {
+        const uint32_t x = nid();
+        m.ins(81, {scalar_t, x, res, c});
+        const uint32_t ptr = nid();
+        m.ins(65, {ptr_scalar_t, ptr, out_var, ci0, idxs[c]});
+        m.ins(62, {ptr, x});
+    }
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(id);
+    return m.bytes();
 }
 
 struct Ctx {
@@ -1932,7 +2057,8 @@ struct IntPipeline {
     VkPipeline pipeline = VK_NULL_HANDLE;
 };
 
-bool create_int_pipeline(Ctx& ctx, const std::string& spv, IntPipeline* p) {
+bool create_int_pipeline_blob(Ctx& ctx, const std::vector<uint8_t>& blob,
+                              IntPipeline* p) {
     VkDescriptorSetLayoutBinding binds[2]{};
     binds[0].binding = 0;
     binds[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -1970,8 +2096,6 @@ bool create_int_pipeline(Ctx& ctx, const std::string& spv, IntPipeline* p) {
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &p->set_layout;
     VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &p->set));
-    const std::vector<uint8_t> blob =
-        read_file(std::string(AURORA_SPV_DIR) + "/" + spv);
     if (blob.empty()) return false;
     VkShaderModuleCreateInfo smi{};
     smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -1992,6 +2116,13 @@ bool create_int_pipeline(Ctx& ctx, const std::string& spv, IntPipeline* p) {
         ctx.device, VK_NULL_HANDLE, 1, &cpi, nullptr, &p->pipeline);
     vkDestroyShaderModule(ctx.device, module, nullptr);
     return r == VK_SUCCESS;
+}
+
+bool create_int_pipeline(Ctx& ctx, const std::string& spv, IntPipeline* p) {
+    const std::vector<uint8_t> blob =
+        read_file(std::string(AURORA_SPV_DIR) + "/" + spv);
+    if (blob.empty()) return false;
+    return create_int_pipeline_blob(ctx, blob, p);
 }
 
 void destroy_int_pipeline(Ctx& ctx, IntPipeline* p) {
@@ -10515,6 +10646,121 @@ bool test_cube(Ctx& ctx, const char* out_path) {
         if (sub_cube_array)
             vkDestroyImageView(ctx.device, sub_cube_array, nullptr);
         if (sub_cube) vkDestroyImageView(ctx.device, sub_cube, nullptr);
+    }
+
+    // ---- bounded cube/cube-array OpImageFetch (TLD selector 4) ------------
+    // Hand-built SPIR-V OpImageFetch fixtures exercise the ICD descriptor path
+    // plus the compiler/RefBackend/RTL lowering for float, CubeArray and
+    // integer raw-word fetch with explicit Lod.  The bounded coordinate
+    // contract is ivec3 (layer, u, v) with the flattened face-layer selector
+    // in layer (CubeArray modules append an ignored trailing component).
+    {
+        VkSampler fetch_s = VK_NULL_HANDLE;
+        bool fok = create_int_sampler(
+            ctx, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, &fetch_s);
+        auto run_case = [&](const char* name, const std::vector<uint8_t>& blob,
+                            Image& img, bool is_int, bool is_signed,
+                            uint32_t layer, uint32_t mip, uint32_t x,
+                            uint32_t y) -> bool {
+            IntPipeline ip{};
+            bool good = fok && create_int_pipeline_blob(ctx, blob, &ip);
+            VkDeviceMemory out_mem = VK_NULL_HANDLE;
+            VkBuffer out = VK_NULL_HANDLE;
+            if (good)
+                out = make_buffer(ctx, 16,
+                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                  &out_mem);
+            good = good && out != VK_NULL_HANDLE;
+            if (good) {
+                update_int_desc(ctx, ip, img.view, fetch_s, out, 16);
+                VkResult sr = VK_SUCCESS;
+                good = dispatch_int(ctx, ip, &sr) && sr == VK_SUCCESS;
+            }
+            if (good) {
+                void* map = nullptr;
+                VkResult mr = vkMapMemory(ctx.device, out_mem, 0,
+                                          VK_WHOLE_SIZE, 0, &map);
+                good = mr == VK_SUCCESS;
+                if (good) {
+                    const uint8_t* got = static_cast<const uint8_t*>(map);
+                    for (uint32_t c = 0; c < 4 && good; ++c) {
+                        const uint8_t b = cube_pixel(layer, mip, x, y, c);
+                        if (is_int) {
+                            uint32_t want =
+                                is_signed
+                                    ? static_cast<uint32_t>(
+                                          static_cast<int32_t>(
+                                              static_cast<int8_t>(b)))
+                                    : static_cast<uint32_t>(b);
+                            uint32_t w = 0;
+                            std::memcpy(&w, got + c * 4, 4);
+                            if (w != want) good = false;
+                        } else {
+                            float f = 0.0f;
+                            std::memcpy(&f, got + c * 4, 4);
+                            if (!(std::fabs(
+                                      f - static_cast<float>(b) / 255.0f) <=
+                                  1e-6f))
+                                good = false;
+                        }
+                    }
+                    vkUnmapMemory(ctx.device, out_mem);
+                }
+            }
+            destroy_buffer(ctx, out, out_mem);
+            destroy_int_pipeline(ctx, &ip);
+            EXPECT(good, name);
+            return good;
+        };
+        ok = ok && run_case(
+            "cube float fetch mip0 layer2 (5,6)",
+            make_cube_fetch_module(false, false, false, 2, 5, 6, 0, false),
+            cube, false, false, 2, 0, 5, 6);
+        ok = ok && run_case(
+            "cube array float fetch mip2 layer7 (1,1)",
+            make_cube_fetch_module(true, false, false, 7, 1, 1, 2, true),
+            carray, false, false, 7, 2, 1, 1);
+        // Integer cube images: raw zero-/sign-extended uvec4/ivec4 words.
+        for (bool is_signed : {false, true}) {
+            const VkFormat ifmt = is_signed ? VK_FORMAT_R8G8B8A8_SINT
+                                            : VK_FORMAT_R8G8B8A8_UINT;
+            Image icube{};
+            const bool iok = create_image_array(
+                ctx, &icube, kTexDim, kTexDim, kMips, kCubeLayers, ifmt,
+                cube_usage, VK_IMAGE_VIEW_TYPE_CUBE, 0, kCubeLayers,
+                VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
+                upload_layers(icube, kCubeLayers);
+            ok = ok && iok;
+            if (iok) {
+                const uint32_t ilayer = is_signed ? 1u : 3u;
+                const uint32_t imip = is_signed ? 0u : 1u;
+                const uint32_t ix = is_signed ? 4u : 1u;
+                const uint32_t iy = is_signed ? 2u : 2u;
+                ok = ok && run_case(
+                    is_signed ? "cube integer SINT fetch raw words"
+                              : "cube integer UINT fetch raw words",
+                    make_cube_fetch_module(false, true, is_signed,
+                                           static_cast<int32_t>(ilayer),
+                                           static_cast<int32_t>(ix),
+                                           static_cast<int32_t>(iy),
+                                           static_cast<int32_t>(imip), true),
+                    icube, true, is_signed, ilayer, imip, ix, iy);
+            }
+            destroy_image(ctx, &icube);
+        }
+        // Cube fetch ConstOffset remains a loud compiler/pipeline reject.
+        {
+            IntPipeline bad{};
+            const bool made = create_int_pipeline_blob(
+                ctx,
+                make_cube_fetch_module(false, false, false, 0, 0, 0, 0,
+                                       false, true),
+                &bad);
+            EXPECT(!made, "cube OpImageFetch ConstOffset rejected at pipeline");
+            destroy_int_pipeline(ctx, &bad);
+        }
+        if (fetch_s) vkDestroySampler(ctx.device, fetch_s, nullptr);
     }
 
     // ---- graphics sampling: six-face direction field and cube array ------

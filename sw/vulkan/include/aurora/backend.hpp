@@ -635,8 +635,17 @@ constexpr uint32_t TEXTURE_MAX_LAYERS = 256;
 // in ra+0/1/6, tap selector 0..3 in ra+2, signed cube-array index in ra+7,
 // descriptor offset in rb (compiler uses ra+3); the TMU maps the requested
 // linear-gather tap across cube faces and returns RGBA (or raw D32 depth for
-// compare-enabled D32_SFLOAT).  Cube/cube-array shadow compare supports both
-// explicit Lod 0 TEX and the implicit-LOD
+// compare-enabled D32_SFLOAT).  Bounded cube/cube-array integer texel fetch
+// (OpImageFetch) uses the same class-5 TLD opcode with a distinct additive
+// selector value 4 in ra+2: ra+0/1 are signed i32 (u,v) texel coordinates,
+// ra+6 is the signed i32 flattened face/layer selector (0..5 for a single
+// cube, 0..6*N-1 for a cube array, matching the layer-major face layout),
+// ra+3 holds the descriptor offset (rb = ra+3), ra+7 is unused, and the
+// optional imm18 bit-5 GPR operand carries the signed i32 explicit Lod
+// (legacy imm18=0 selects mip 0).  Selector values other than 0..4, out-of-
+// range layer/u/v/Lod coordinates and non-D32 compare descriptors fault
+// loudly (selector code 1; coordinate/bounds code 3).  Cube/cube-array
+// shadow compare supports both explicit Lod 0 TEX and the implicit-LOD
 // TEX.CUBE (class-5 opcode 9) gradient encoding, with bounded compare
 // anisotropy on both (G6.6p).
 constexpr uint32_t TEXTURE_FLAG_CUBE = 1u << 27;

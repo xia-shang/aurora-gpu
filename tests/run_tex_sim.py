@@ -3050,11 +3050,12 @@ def main() -> int:
         put_desc(img, bank, **desc)
         cube_cycles += diff_array_case(label, ctprog, img, bank)
         positive += 1
-    # Invalid cube TLD tap selector (4) faults code 1.
-    image = tld_cube_image(taps=[4] * 32)
+    # Invalid cube TLD tap selector (5; selector 4 is the bounded cube
+    # integer texel-fetch encoding) faults code 1.
+    image = tld_cube_image(taps=[5] * 32)
     bank = bytearray(cbank)
     put_desc(image, bank, **single_nearest)
-    cube_cycles += expect_cube_fault("cube TLD tap selector 4 faults code 1",
+    cube_cycles += expect_cube_fault("cube TLD tap selector 5 faults code 1",
                                      ctprog, image, bank, 1,
                                      "tex_cube_tld_tap.dump")
     faults += 1

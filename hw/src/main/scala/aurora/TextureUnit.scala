@@ -967,6 +967,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
     * seamless tap stays on laneCubeBase + mappedFace (same cube array layer). */
   val laneCubeFace = RegInit(0.U(3.W))
   val laneCubeBase = RegInit(0.U(16.W))
+  /** Bounded cube/cube-array integer texel fetch (TLD selector 4): the lane's
+    * ra+6 operand is a flattened face/layer index and seamless face mapping
+    * must not run. */
+  val laneCubeTexel = RegInit(false.B)
   /** Active mip level of the current pass (for per-face tap base selection). */
   val curLevel = RegInit(0.U(4.W))
   /** Derived per-lane face-local Q16.16 S/T coordinates (0..65536). */
@@ -2467,6 +2471,14 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val cubeTapBits = reqReg.lod(nextLane(4, 0))
   val cubeTapValid = cubeTapBits <= 3.U
   val cubeTapSel = cubeTapBits(1, 0)
+  // Bounded cube/cube-array integer texel fetch uses selector 4 in ra+2:
+  // ra+0/1 = signed i32 (u,v), ra+6 = signed i32 flattened face/layer
+  // (0..5 single cube, 0..6*N-1 cube array).  The legacy gather selector
+  // range 0..3 and all existing cube sampling encodings are unchanged.
+  val cubeTexelMode = reqReg.tld && texCube && cubeTapBits === 4.U
+  val cubeTexelLayerS = zBitsLane.asSInt
+  val cubeTexelLayerValid = cubeTexelLayerS >= 0.S &&
+    cubeTexelLayerS < texLayerCount.pad(33).asSInt
   // TLD explicit integer mip level (OpImageFetch Lod): imm18 bit 5 + GPR
   // index is already carried per lane in reqReg.bias (the TEX implicit-LOD
   // shader bias slot).  TLD interprets those 32 bits as a signed i32 Lod;
@@ -2504,14 +2516,16 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val rawLayerValid = Mux(texVolume, true.B,
     Mux(texCube,
       Mux(reqReg.tld,
-        Mux(texArrayed, tldCubeIndexValid, true.B),
+        Mux(cubeTexelMode, cubeTexelLayerValid,
+          Mux(texArrayed, tldCubeIndexValid, true.B)),
         Mux(texArrayed, fLayerValid, true.B)),
       Mux(texArrayed, Mux(reqReg.tld, tldLayerValid, fLayerValid), true.B)))
   val rawLayerSel = Mux(texVolume, 0.U(16.W),
     Mux(texCube,
       Mux(reqReg.tld,
-        cubeFace.pad(16) +
-          Mux(texArrayed, (tldCubeIndexS(15, 0) * 6.U)(15, 0), 0.U(16.W)),
+        Mux(cubeTexelMode, zBitsLane(15, 0),
+          cubeFace.pad(16) +
+            Mux(texArrayed, (tldCubeIndexS(15, 0) * 6.U)(15, 0), 0.U(16.W))),
         Mux(texArrayed,
           cubeFace.pad(16) + (fLayerVal * 6.U)(15, 0), cubeFace.pad(16))),
       Mux(texArrayed,
@@ -2547,8 +2561,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
 
   val rawTapX = tapX(tapIdx)
   val rawTapY = tapY(tapIdx)
-  val (tapMapFace, tapMapX, tapMapY) =
+  val (mappedFace, mappedX, mappedY) =
     mapCubeTap(rawTapX.asSInt, rawTapY.asSInt, laneCubeFace, curW)
+  val cubeGatherTap = texCube && !laneCubeTexel
+  val tapMapFace = Mux(cubeGatherTap, mappedFace, laneCubeFace)
+  val tapMapX = Mux(cubeGatherTap, mappedX, rawTapX)
+  val tapMapY = Mux(cubeGatherTap, mappedY, rawTapY)
   val curTapX = Mux(texCube, tapMapX, rawTapX)
   val curTapY = Mux(texCube, tapMapY, rawTapY)
   val curTapZ = tapZ(tapIdx)
@@ -3418,7 +3436,13 @@ class TextureUnit(c: AuroraConfig) extends Module {
     is(sLane) {
       when(!haveLane) {
         state := sResp
-      }.elsewhen(!rawLayerValid || (texCube && !cubeValid)) {
+      }.elsewhen(reqReg.tld && texCube && !cubeTexelMode && !cubeTapValid) {
+        respFault := true.B
+        respFaultCode := 1.U
+        respFaultLane := nextLane
+        state := sResp
+      }.elsewhen(!rawLayerValid ||
+          (texCube && !cubeTexelMode && !cubeValid)) {
         respFault := true.B
         respFaultCode := 3.U
         respFaultLane := nextLane
@@ -3428,12 +3452,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
         respFaultCode := 3.U
         respFaultLane := nextLane
         state := sResp
-      }.elsewhen(reqReg.tld && texCube && !cubeTapValid) {
-        respFault := true.B
-        respFaultCode := 1.U
-        respFaultLane := nextLane
-        state := sResp
-      }.elsewhen(reqReg.tld && !texCube && tldOob) {
+      }.elsewhen(reqReg.tld && (!texCube || cubeTexelMode) && tldOob) {
         respFault := true.B
         respFaultCode := 3.U
         respFaultLane := nextLane
@@ -3485,9 +3504,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
         laneSin := effSinFinal
         laneLayer := rawLayerSel
         laneMsSample := Mux(texMs, layerBits(3, 0), 0.U(4.W))
-        laneCubeFace := cubeFace
+        laneCubeTexel := cubeTexelMode
+        laneCubeFace := Mux(cubeTexelMode, 0.U(3.W), cubeFace)
         laneCubeBase := Mux(texCube,
-          rawLayerSel - cubeFace.pad(16), rawLayerSel)
+          Mux(cubeTexelMode, rawLayerSel,
+            rawLayerSel - cubeFace.pad(16)), rawLayerSel)
         tapIdx := 0.U
         passIdx := 0.U
         when(reqReg.tld) {
@@ -3503,8 +3524,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
           mipLo := 0.U
           mipHi := 0.U
           mipFrac := 0.U
-          tapX(0) := Mux(texCube, cubeTapX, tldX.asUInt)
-          tapY(0) := Mux(texCube, cubeTapY, tldY.asUInt)
+          tapX(0) := Mux(texCube && !cubeTexelMode, cubeTapX, tldX.asUInt)
+          tapY(0) := Mux(texCube && !cubeTexelMode, cubeTapY, tldY.asUInt)
           tapZ(0) := Mux(texVolume, tldZ.asUInt, 0.U)
           tapBorder(0) := false.B
         }.elsewhen(texYcbcr) {

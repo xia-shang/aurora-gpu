@@ -6,6 +6,7 @@
 // Category execution is also covered by test_compiler, test_coopmat and
 // test_graphics.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -10041,6 +10042,11 @@ struct FetchLodFixtureOpts {
     bool dynamic_lod = false;
     bool include_lod = true;
     bool float_lod = false;
+    bool include_offset = false;
+    uint32_t offset_mask = 0x8u;  // ConstOffset (0x8) or Offset (0x10)
+    bool sample_operand = false;
+    uint32_t coord_comps_override = 0;
+    std::array<int32_t, 4> coord = {{0, 0, 0, 0}};
     int32_t const_lod = 2;
 };
 
@@ -10069,6 +10075,7 @@ std::vector<uint8_t> make_image_fetch_lod_fixture(
         coord_comps = 3u;
     else if (o.dim == 3)
         coord_comps = o.arrayed ? 4u : 3u;
+    if (o.coord_comps_override != 0) coord_comps = o.coord_comps_override;
     const uint32_t coord_t = nid();
     const uint32_t v4_t = nid();
     const uint32_t rtarr_t = nid();
@@ -10137,12 +10144,19 @@ std::vector<uint8_t> make_image_fetch_lod_fixture(
     m.ins(43, {int_t, ci2, 2});
     m.ins(43, {int_t, ci3, 3});
     m.ins(43, {int_t, ci4, 4});
+    std::vector<uint32_t> coord_consts(coord_comps);
+    for (uint32_t k = 0; k < coord_comps; ++k) {
+        coord_consts[k] = nid();
+        const int32_t cv = k < 4 ? o.coord[k] : 0;
+        m.ins(43, {int_t, coord_consts[k], static_cast<uint32_t>(cv)});
+    }
     if (coord_comps == 1) {
-        coord_val = ci0;
+        coord_val = coord_consts[0];
     } else {
         coord_val = nid();
         std::vector<uint32_t> ca = {coord_t, coord_val};
-        for (uint32_t k = 0; k < coord_comps; ++k) ca.push_back(ci0);
+        for (uint32_t k = 0; k < coord_comps; ++k)
+            ca.push_back(coord_consts[k]);
         m.ins(44, ca);
     }
     m.ins(28, {rtarr_t, scalar_t, ci4});
@@ -10179,11 +10193,13 @@ std::vector<uint8_t> make_image_fetch_lod_fixture(
     std::vector<uint32_t> a = {v4_t, res, imgv, coord_val};
     uint32_t mask = 0;
     if (o.include_lod) mask |= 0x2u;
-    if (o.ms) mask |= 0x40u;
+    if (o.include_offset) mask |= o.offset_mask;
+    if (o.sample_operand) mask |= 0x40u;
     if (mask != 0) {
         a.push_back(mask);
         if (o.include_lod) a.push_back(lod_id);
-        if (o.ms) a.push_back(ci0);
+        if (o.include_offset) a.push_back(ci0);
+        if (o.sample_operand) a.push_back(ci0);
     }
     m.ins(95, a);
     const uint32_t idxs[4] = {ci0, ci1, ci2, ci3};
@@ -13642,6 +13658,19 @@ void test_image_fetch_lod() {
     p1da.arrayed = true;
     FetchLodFixtureOpts pdyn;
     pdyn.dynamic_lod = true;
+    FetchLodFixtureOpts pcube;
+    pcube.dim = 3;
+    pcube.const_lod = 2;
+    pcube.coord = {{7, 1, 2, 9}};
+    FetchLodFixtureOpts pcubedyn;
+    pcubedyn.dim = 3;
+    pcubedyn.dynamic_lod = true;
+    pcubedyn.coord = {{0, 1, 2, 0}};
+    FetchLodFixtureOpts pcubear;
+    pcubear.dim = 3;
+    pcubear.arrayed = true;
+    pcubear.const_lod = 2;
+    pcubear.coord = {{11, 1, 2, 9}};
     ShapeCase positives[] = {
         {"2D const Lod 2", p2d, "@aurora.texture_fetch_lod"},
         {"2D dynamic Lod", pdyn, "@aurora.texture_fetch_lod"},
@@ -13649,6 +13678,11 @@ void test_image_fetch_lod() {
         {"3D const Lod 2", p3d, "@aurora.texture_fetch_lod_3d"},
         {"1D const Lod 2", p1d, "@aurora.texture_fetch_lod"},
         {"1D array const Lod 2", p1da, "@aurora.texture_fetch_lod_array"},
+        {"Cube const Lod 2", pcube, "@aurora.texture_fetch_cube_texel_lod"},
+        {"Cube dynamic Lod", pcubedyn,
+         "@aurora.texture_fetch_cube_texel_lod"},
+        {"CubeArray const Lod 2", pcubear,
+         "@aurora.texture_fetch_cube_texel_lod"},
     };
     for (const ShapeCase& c : positives) {
         auto lr = llvm_compile_blob(make_image_fetch_lod_fixture(c.opts));
@@ -13696,6 +13730,74 @@ void test_image_fetch_lod() {
                   "fetch omitted Lod keeps the legacy encoding");
         }
     }
+    // Bounded cube/cube-array fetch with Lod 0 or omitted Lod keeps imm18
+    // zero and uses the non-_lod cube texel intrinsic (trailing coordinate
+    // components are ignored; the bounded contract uses ivec3 (layer,u,v)).
+    for (bool omit : {false, true}) {
+        FetchLodFixtureOpts cz;
+        cz.dim = 3;
+        cz.arrayed = true;
+        cz.include_lod = !omit;
+        cz.const_lod = 0;
+        cz.coord = {{7, 1, 2, 9}};
+        auto lr = llvm_compile_blob(make_image_fetch_lod_fixture(cz));
+        CHECK(lr.result.ok, (std::string("cube fetch ") +
+                             (omit ? "omitted" : "Lod 0") +
+                             ": " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.spirv_ir.find(
+                      "call float @aurora.texture_fetch_cube_texel(i32 ") !=
+                      std::string::npos,
+                  (std::string("cube fetch ") +
+                   (omit ? "omitted" : "Lod 0") +
+                   " uses base cube texel intrinsic").c_str());
+            CHECK(lr.spirv_ir.find(
+                      "call float @aurora.texture_fetch_cube_texel_lod(") ==
+                      std::string::npos &&
+                      !has_tld_lod_imm(lr.result),
+                  (std::string("cube fetch ") +
+                   (omit ? "omitted" : "Lod 0") +
+                   " keeps TLD imm18 zero").c_str());
+        }
+    }
+    // Cube/cube-array integer fetch uses raw i32 return words and supports
+    // constant/dynamic Lod (legacy multi-mip integer descriptor contract).
+    for (const auto& ic : {std::make_pair("cube integer const Lod",
+                                          pcube),
+                           std::make_pair("cube integer dynamic Lod",
+                                          pcubedyn),
+                           std::make_pair("cube array integer const Lod",
+                                          pcubear)}) {
+        FetchLodFixtureOpts o = ic.second;
+        o.integer = true;
+        auto lr = llvm_compile_blob(make_image_fetch_lod_fixture(o));
+        CHECK(lr.result.ok, (std::string(ic.first) + ": " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.spirv_ir.find(
+                      "call i32 @aurora.texture_fetch_cube_texel_lod_i32(") !=
+                      std::string::npos,
+                  (std::string(ic.first) + " uses cube texel lod i32").c_str());
+            CHECK(has_tld_lod_imm(lr.result),
+                  (std::string(ic.first) + " sets imm18 Lod").c_str());
+        }
+    }
+    {
+        FetchLodFixtureOpts cz;
+        cz.dim = 3;
+        cz.integer = true;
+        cz.signed_image = true;
+        cz.const_lod = 0;
+        cz.coord = {{3, 1, 2, 0}};
+        auto lr = llvm_compile_blob(make_image_fetch_lod_fixture(cz));
+        CHECK(lr.result.ok, ("cube integer Lod 0: " + lr.result.error).c_str());
+        if (lr.result.ok)
+            CHECK(lr.spirv_ir.find(
+                      "call i32 @aurora.texture_fetch_cube_texel_i32(i32 ") !=
+                      std::string::npos &&
+                      !has_tld_lod_imm(lr.result),
+                  "cube integer Lod 0 uses base i32 cube texel intrinsic");
+    }
     // Loud diagnostic rejects for shapes that cannot truthfully select a
     // nonzero mip level under the bounded descriptor contract.
     struct NegativeCase {
@@ -13709,9 +13811,20 @@ void test_image_fetch_lod() {
     FetchLodFixtureOpts int_d;
     int_d.integer = true;
     int_d.dynamic_lod = true;
-    FetchLodFixtureOpts cube;
-    cube.dim = 3;
-    cube.const_lod = 1;
+    FetchLodFixtureOpts cube_offset;
+    cube_offset.dim = 3;
+    cube_offset.const_lod = 1;
+    cube_offset.include_offset = true;
+    FetchLodFixtureOpts cube_offset2 = cube_offset;
+    cube_offset2.offset_mask = 0x10u;
+    FetchLodFixtureOpts cube_shape;
+    cube_shape.dim = 3;
+    cube_shape.const_lod = 1;
+    cube_shape.coord_comps_override = 2;
+    FetchLodFixtureOpts cube_sample;
+    cube_sample.dim = 3;
+    cube_sample.const_lod = 1;
+    cube_sample.sample_operand = true;
     FetchLodFixtureOpts tbuf;
     tbuf.dim = 5;
     tbuf.const_lod = 1;
@@ -13739,7 +13852,14 @@ void test_image_fetch_lod() {
         }
     }
     NegativeCase negatives[] = {
-        {"cube fetch Lod rejected", cube, "cube images"},
+        {"cube fetch ConstOffset rejected", cube_offset,
+         "ConstOffset/Offset is not supported for cube"},
+        {"cube fetch Offset rejected", cube_offset2,
+         "ConstOffset/Offset is not supported for cube"},
+        {"cube fetch ivec2 coordinate rejected", cube_shape,
+         "coordinate must be an ivec3 (layer, u, v)"},
+        {"cube fetch Sample operand rejected", cube_sample,
+         "Sample operand requires a multisampled"},
         {"texel buffer fetch Lod rejected", tbuf,
          "uniform texel buffers"},
         {"multisampled fetch Lod rejected", ms, "multisampled images"},
@@ -13895,9 +14015,246 @@ void test_image_fetch_lod() {
             }
         }
     }
-    std::printf("  image fetch Lod/LLVM: const/dynamic 2D/array/3D/1D TLD, "
-                "RefBackend legacy+magic execution, integer/cube/texel-buffer/"
-                "MS negatives ok\n");
+    // Bounded cube/cube-array OpImageFetch RefBackend execution: coordinate
+    // contract is ivec3 (layer, u, v) where layer is the flattened face-layer
+    // index in the layer-major cube layout.  Covers legacy and magic
+    // RGBA8 descriptors, constant/dynamic Lod selection, integer UINT/SINT
+    // raw words and loud coordinate/Lod faults.
+    auto cube_pixel = [](uint32_t layer, uint32_t mip, uint32_t x, uint32_t y,
+                         uint32_t c) {
+        return static_cast<uint8_t>(
+            (17u + layer * 29u + mip * 11u + x * 7u + y * 5u + c * 47u) &
+            0xFFu);
+    };
+    auto run_cube_fetch = [&](const aurora::CompileResult& cr, bool dynamic,
+                              int32_t lod, uint32_t fmt_word, bool arrayed,
+                              bool expect_fault, uint32_t want[4],
+                              std::string* fault_msg) -> bool {
+        constexpr uint32_t kMips = 3;
+        const uint32_t layers = arrayed ? 12u : 6u;
+        const uint32_t mw[kMips] = {8, 4, 2};
+        const uint32_t mp[kMips] = {32, 16, 8};
+        uint32_t layer_bytes = 0;
+        for (uint32_t m = 0; m < kMips; ++m)
+            layer_bytes += mp[m] * mw[m];
+        std::vector<uint8_t> imgbytes(static_cast<size_t>(layers) *
+                                      layer_bytes, 0);
+        for (uint32_t l = 0; l < layers; ++l) {
+            uint32_t off = l * layer_bytes;
+            for (uint32_t m = 0; m < kMips; ++m) {
+                for (uint32_t y = 0; y < mw[m]; ++y)
+                    for (uint32_t x = 0; x < mw[m]; ++x)
+                        for (uint32_t c = 0; c < 4; ++c)
+                            imgbytes[off + y * mp[m] + x * 4 + c] =
+                                cube_pixel(l, m, x, y, c);
+                off += mp[m] * mw[m];
+            }
+        }
+        aurora::Memory mem;
+        std::string err;
+        const uint64_t img = mem.allocate(imgbytes.size(), 16, &err);
+        const uint64_t out = mem.allocate(64, 16, &err);
+        const uint64_t in = dynamic ? mem.allocate(16, 16, &err) : 0;
+        if (!img || !out || (dynamic && !in)) return false;
+        if (!mem.write(img, imgbytes.data(), imgbytes.size(), &err))
+            return false;
+        std::vector<uint8_t> zero(64, 0);
+        if (!mem.write(out, zero.data(), zero.size(), &err)) return false;
+        if (dynamic) {
+            const int32_t lodv = lod;
+            if (!mem.write(in, &lodv, 4, &err)) return false;
+        }
+        std::map<std::pair<uint32_t, uint32_t>, uint64_t> addrs;
+        uint32_t tex_bank = 0;
+        for (const auto& b : cr.bindings) {
+            addrs[{b.set, b.binding}] =
+                b.binding == 1 ? img : (b.binding == 2 ? in : out);
+            if (b.kind == aurora::BindingSlot::Kind::SampledImage)
+                tex_bank = b.const_bank_offset;
+        }
+        aurora::Kernel k = make_kernel(cr, 1, addrs, {});
+        const uint32_t td = aurora::abi::texture_descriptor_offset(tex_bank);
+        put_u64(k.constants, td + aurora::abi::TEXTURE_TEXEL_BASE, img);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_WIDTH, 8);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_HEIGHT, 8);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_ROW_PITCH, 32);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_FILTER, 0);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_ADDRESS_U, 0);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_ADDRESS_V, 0);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_FORMAT, fmt_word);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_MIP_COUNT,
+                kMips | (layers << 16));
+        put_u32(k.constants, td + aurora::abi::TEXTURE_MIP_STRIDE, 0);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_FLAGS,
+                aurora::abi::TEXTURE_FLAG_CUBE |
+                    (arrayed ? aurora::abi::TEXTURE_FLAG_ARRAYED : 0u));
+        auto backend = aurora::make_ref_backend();
+        const aurora::DispatchResult r = backend->dispatch(k, mem);
+        if (expect_fault) {
+            if (r.ok) return false;
+            if (fault_msg) *fault_msg = r.fault.message;
+            return true;
+        }
+        if (!r.ok) {
+            if (fault_msg) *fault_msg = r.fault.message;
+            return false;
+        }
+        std::vector<uint8_t> got(64, 0);
+        if (!mem.read(out, got.data(), got.size(), &err)) return false;
+        const bool int_fmt = fmt_word == 2u || fmt_word == 3u;
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (int_fmt) {
+                uint32_t w32 = 0;
+                std::memcpy(&w32, got.data() + c * 4, 4);
+                if (w32 != want[c]) return false;
+            } else {
+                float f = 0.0f;
+                std::memcpy(&f, got.data() + c * 4, 4);
+                const float wantf = static_cast<float>(want[c]) / 255.0f;
+                if (!(std::fabs(f - wantf) <= 1e-6f)) return false;
+            }
+        }
+        return true;
+    };
+    auto cube_want = [&](uint32_t layer, uint32_t mip, uint32_t x, uint32_t y,
+                         uint32_t w[4]) {
+        for (uint32_t c = 0; c < 4; ++c)
+            w[c] = cube_pixel(layer, mip, x, y, c);
+    };
+    {
+        FetchLodFixtureOpts c;
+        c.dim = 3;
+        c.include_lod = false;
+        c.coord = {{2, 5, 6, 0}};
+        auto lr = llvm_compile_blob(make_image_fetch_lod_fixture(c));
+        CHECK(lr.result.ok, ("cube fetch exec compile: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            uint32_t want[4];
+            cube_want(2, 0, 5, 6, want);
+            std::string msg;
+            for (uint32_t fmt : {0u, 0x40000000u | 37u}) {
+                const bool ok = run_cube_fetch(lr.result, false, 0, fmt,
+                                               false, false, want, &msg);
+                CHECK(ok, ("cube fetch RefBackend fmt " +
+                           std::to_string(fmt) + ": " + msg).c_str());
+            }
+        }
+    }
+    {
+        FetchLodFixtureOpts ca;
+        ca.dim = 3;
+        ca.arrayed = true;
+        ca.const_lod = 2;
+        ca.coord = {{7, 1, 1, 0}};
+        auto lr = llvm_compile_blob(make_image_fetch_lod_fixture(ca));
+        CHECK(lr.result.ok, ("cube array fetch exec compile: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            uint32_t want[4];
+            cube_want(7, 2, 1, 1, want);
+            std::string msg;
+            for (uint32_t fmt : {0u, 0x40000000u | 37u}) {
+                const bool ok = run_cube_fetch(lr.result, false, 0, fmt,
+                                               true, false, want, &msg);
+                CHECK(ok, ("cube array fetch RefBackend fmt " +
+                           std::to_string(fmt) + ": " + msg).c_str());
+            }
+        }
+    }
+    {
+        FetchLodFixtureOpts cd;
+        cd.dim = 3;
+        cd.dynamic_lod = true;
+        cd.coord = {{0, 1, 1, 0}};
+        auto lr = llvm_compile_blob(make_image_fetch_lod_fixture(cd));
+        CHECK(lr.result.ok, ("cube dynamic Lod exec compile: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            std::string msg;
+            for (int32_t lod : {1, 2}) {
+                uint32_t want[4];
+                cube_want(0, static_cast<uint32_t>(lod), 1, 1, want);
+                for (uint32_t fmt : {0u, 0x40000000u | 37u}) {
+                    const bool ok = run_cube_fetch(lr.result, true, lod, fmt,
+                                                   false, false, want, &msg);
+                    CHECK(ok, ("cube dynamic Lod " + std::to_string(lod) +
+                               " fmt " + std::to_string(fmt) + ": " + msg)
+                                  .c_str());
+                }
+            }
+            for (int32_t lod : {3, -1}) {
+                const bool ok = run_cube_fetch(lr.result, true, lod, 0, false,
+                                               true, nullptr, &msg);
+                CHECK(ok && msg.find("TLD lod") != std::string::npos,
+                      ("cube dynamic Lod " + std::to_string(lod) +
+                       " faults loudly: " + msg).c_str());
+            }
+        }
+    }
+    // Cube integer runtime raw-word fetch and coordinate/layer faults.
+    for (uint32_t ifmt : {2u, 3u}) {
+        FetchLodFixtureOpts ci;
+        ci.dim = 3;
+        ci.integer = true;
+        ci.signed_image = ifmt == 3u;
+        ci.const_lod = 1;
+        ci.coord = {{3, 1, 2, 0}};
+        auto lr = llvm_compile_blob(make_image_fetch_lod_fixture(ci));
+        CHECK(lr.result.ok, ("cube integer fetch exec compile: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            uint32_t want[4];
+            cube_want(3, 1, 1, 2, want);
+            if (ifmt == 3u)
+                for (uint32_t c = 0; c < 4; ++c)
+                    if (want[c] >= 128) want[c] = (want[c] - 256) & 0xffffffffu;
+            std::string msg;
+            const bool ok = run_cube_fetch(lr.result, false, 0, ifmt, false,
+                                           false, want, &msg);
+            CHECK(ok, ("cube integer fetch RefBackend: " + msg).c_str());
+        }
+    }
+    {
+        FetchLodFixtureOpts bad;
+        bad.dim = 3;
+        bad.const_lod = 0;
+        bad.coord = {{6, 0, 0, 0}};  // layer 6 of 6
+        auto lr = llvm_compile_blob(make_image_fetch_lod_fixture(bad));
+        CHECK(lr.result.ok, ("cube bad layer compile: " +
+                             lr.result.error).c_str());
+        std::string msg;
+        CHECK(lr.result.ok &&
+                  run_cube_fetch(lr.result, false, 0, 0, false, true, nullptr,
+                                 &msg) &&
+                  msg.find("cube layer") != std::string::npos,
+              ("cube fetch layer 6 faults loudly: " + msg).c_str());
+        FetchLodFixtureOpts badu = bad;
+        badu.coord = {{0, 8, 0, 0}};
+        lr = llvm_compile_blob(make_image_fetch_lod_fixture(badu));
+        CHECK(lr.result.ok, ("cube bad u compile: " +
+                             lr.result.error).c_str());
+        msg.clear();
+        CHECK(lr.result.ok &&
+                  run_cube_fetch(lr.result, false, 0, 0, false, true, nullptr,
+                                 &msg) &&
+                  msg.find("TLD texel") != std::string::npos,
+              ("cube fetch u 8 faults loudly: " + msg).c_str());
+        FetchLodFixtureOpts badv = bad;
+        badv.coord = {{0, 0, 8, 0}};
+        lr = llvm_compile_blob(make_image_fetch_lod_fixture(badv));
+        CHECK(lr.result.ok, ("cube bad v compile: " +
+                             lr.result.error).c_str());
+        msg.clear();
+        CHECK(lr.result.ok &&
+                  run_cube_fetch(lr.result, false, 0, 0, false, true, nullptr,
+                                 &msg) &&
+                  msg.find("TLD texel") != std::string::npos,
+              ("cube fetch v 8 faults loudly: " + msg).c_str());
+    }
+    std::printf("  image fetch Lod/LLVM: const/dynamic 2D/array/3D/1D/cube TLD, "
+                "RefBackend legacy+magic cube/cube-array execution, "
+                "integer/cube-offset/texel-buffer/MS negatives ok\n");
 }
 
 void test_image_offsets_and_projection() {

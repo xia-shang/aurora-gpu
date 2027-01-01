@@ -3066,10 +3066,6 @@ namespace spirv_detail {
             return fail(error,
                         "OpImageFetch requires a loaded image "
                         "(`texture2D`/`texture3D`/`utexture2D`/...)");
-        if (image.sampled_cube)
-            return fail(error,
-                        "OpImageFetch is not supported for cube images "
-                        "(cube maps have no texelFetch; use textureLod)");
         if (image.sampled_volume && image.sampled_arrayed)
             return fail(error,
                         "3D array images are not supported (sampler3D is "
@@ -3108,6 +3104,67 @@ namespace spirv_detail {
             return fail(error,
                         "OpImageFetch Sample operand requires a multisampled "
                         "sampled image");
+        }
+        if (image.sampled_cube) {
+            // Bounded cube/cube-array integer texel fetch.  SPIR-V's
+            // OpImageFetch prohibits Dim=Cube, so this project defines a
+            // clean bounded extension: an integer ivec3 coordinate
+            // (layer, u, v) where layer is the flattened face-layer index in
+            // the cube image's layer-major layout (0..5 for Cube, 0..6*N-1
+            // for CubeArray; trailing vector components, if any, are
+            // ignored).  It lowers through the existing class-5 TLD opcode
+            // with selector 4 in ra+2, u/v in ra+0/1, the flattened layer in
+            // ra+6, descriptor in ra+3 and optional explicit integer Lod via
+            // imm18 bit 5 + GPR.  Cube fetch offsets remain loudly rejected.
+            if (has_offset)
+                return fail(error,
+                            "OpImageFetch ConstOffset/Offset is not supported "
+                            "for cube/cube-array images (cube fetch has no "
+                            "offsets)");
+            if (!coord.is_vector() || coord.count() < 3u)
+                return fail(error,
+                            "OpImageFetch cube/cube-array coordinate must be "
+                            "an ivec3 (layer, u, v)");
+            for (uint32_t c = 0; c < 3u; ++c)
+                if (coord.comp(c).ty != "i32")
+                    return fail(error,
+                                "OpImageFetch cube coordinate must be 32-bit "
+                                "integer");
+            const std::string layer = coord.comp(0).text;
+            const std::string cu = coord.comp(1).text;
+            const std::string cv = coord.comp(2).text;
+            Emitted out;
+            const bool int_result = image.sampled_int;
+            out.ty = int_result ? "i32" : "float";
+            out.uniform = false;
+            for (uint32_t c = 0; c < 4; ++c) {
+                Emitted ce;
+                ce.ty = out.ty;
+                ce.uniform = false;
+                const std::string ci = std::to_string(c);
+                if (fetch_lod_nonzero) {
+                    const std::string fn =
+                        int_result
+                            ? "@aurora.texture_fetch_cube_texel_lod_i32"
+                            : "@aurora.texture_fetch_cube_texel_lod";
+                    ce.text = tmp_expr(
+                        "call " + out.ty + " " + fn + "(i32 " +
+                        image.tex_desc + ", i32 " + cu + ", i32 " + cv +
+                        ", i32 " + layer + ", i32 " + fetch_lod_text +
+                        ", i32 " + ci + ")");
+                } else {
+                    const std::string fn =
+                        int_result ? "@aurora.texture_fetch_cube_texel_i32"
+                                   : "@aurora.texture_fetch_cube_texel";
+                    ce.text = tmp_expr(
+                        "call " + out.ty + " " + fn + "(i32 " +
+                        image.tex_desc + ", i32 " + cu + ", i32 " + cv +
+                        ", i32 " + layer + ", i32 " + ci + ")");
+                }
+                out.comps.push_back(ce);
+            }
+            values_[result_id] = out;
+            return true;
         }
         const bool arrayed = image.sampled_arrayed;
         const bool volume = image.sampled_volume;

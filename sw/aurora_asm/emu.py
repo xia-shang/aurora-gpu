@@ -2071,7 +2071,9 @@ class _Sim:
         bounded 2D array images (TEXTURE_FLAG_ARRAYED, layer count in the high
         16 bits of MIP_COUNT, layer coordinate in ra+7); G6.6k adds bounded
         cube/cube-array descriptors (flag bit 27; face mapping from direction
-        x/y/z in ra+0/1/6 and cube index in ra+7).  G6.6l adds bounded volume
+        x/y/z in ra+0/1/6 and cube index in ra+7; cube TLD selector 4 is the
+        bounded integer texel-fetch form with signed u/v in ra+0/1 and a
+        flattened face/layer selector in ra+6).  G6.6l adds bounded volume
         (3D) descriptors (flag bit 28, depth in the high 16 bits of MIP_COUNT,
         W address mode in flags bits 29..30, normalized W / signed TLD z in
         ra+7): nearest, trilinear U/V+W, mip depth halving, integer/compare,
@@ -3373,40 +3375,63 @@ class _Sim:
                 lw, lh = level_dims(lod)
                 ld = level_depth(lod) if volume else 1
                 if cube:
-                    u_bits = (self._read_reg(warp, lane, inst.ra,
-                                             inst.ra_uni) & MASK32)
-                    v_bits = (self._read_reg(warp, lane, inst.ra + 1,
-                                             inst.ra_uni) & MASK32)
-                    z_bits = (self._read_reg(warp, lane, inst.ra + 6,
-                                             inst.ra_uni) & MASK32)
-                    face, cube_sq, cube_tq = cube_map_dir(
-                        u_bits, v_bits, z_bits)
                     tap = isa.sign_extend(
                         self._read_reg(warp, lane, inst.ra + 2,
                                        inst.ra_uni), 32)
-                    if tap < 0 or tap > 3:
-                        raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                                     f"cube TLD tap selector {tap} is "
-                                     "outside 0..3", lane)
-                    cube_base = 0
-                    if arrayed:
-                        cube_index = isa.sign_extend(
-                            self._read_reg(warp, lane, inst.ra + 7,
+                    if tap == 4:
+                        # Bounded cube/cube-array integer texel fetch:
+                        # ra+0/1 signed (u,v), ra+6 signed flattened face/
+                        # layer selector (0..5 cube, 0..6N-1 cube array).
+                        x = isa.sign_extend(
+                            self._read_reg(warp, lane, inst.ra,
                                            inst.ra_uni), 32)
-                        cube_count = layer_count // 6
-                        if cube_index < 0 or cube_index >= cube_count:
+                        y = isa.sign_extend(
+                            self._read_reg(warp, lane, inst.ra + 1,
+                                           inst.ra_uni), 32)
+                        layer = isa.sign_extend(
+                            self._read_reg(warp, lane, inst.ra + 6,
+                                           inst.ra_uni), 32)
+                        if layer < 0 or layer >= layer_count:
                             raise _Fault(FaultCode.PAGE_FAULT,
-                                         f"TLD cube array index "
-                                         f"{cube_index} outside 0.."
-                                         f"{cube_count - 1}", lane)
-                        cube_base = cube_index * 6
-                    x0 = (cube_sq * lw - 32768) // 65536
-                    y0 = (cube_tq * lw - 32768) // 65536
-                    ddx, ddy = ((0, 1), (1, 1), (1, 0), (0, 0))[tap]
-                    nf, mx, my = cube_seamless_tap(
-                        face, x0 + ddx, y0 + ddy, lw)
-                    x, y = mx, my
-                    layer = cube_base + nf
+                                         f"cube TLD layer {layer} outside "
+                                         f"0..{layer_count - 1}", lane)
+                        if x < 0 or y < 0 or x >= lw or y >= lh:
+                            raise _Fault(FaultCode.PAGE_FAULT,
+                                         f"TLD texel ({x},{y}) outside "
+                                         f"{lw}x{lh}", lane)
+                    else:
+                        if tap < 0 or tap > 3:
+                            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                         f"cube TLD selector {tap} is "
+                                         "outside 0..3 or 4 (texel fetch)",
+                                         lane)
+                        u_bits = (self._read_reg(warp, lane, inst.ra,
+                                                 inst.ra_uni) & MASK32)
+                        v_bits = (self._read_reg(warp, lane, inst.ra + 1,
+                                                 inst.ra_uni) & MASK32)
+                        z_bits = (self._read_reg(warp, lane, inst.ra + 6,
+                                                 inst.ra_uni) & MASK32)
+                        face, cube_sq, cube_tq = cube_map_dir(
+                            u_bits, v_bits, z_bits)
+                        cube_base = 0
+                        if arrayed:
+                            cube_index = isa.sign_extend(
+                                self._read_reg(warp, lane, inst.ra + 7,
+                                               inst.ra_uni), 32)
+                            cube_count = layer_count // 6
+                            if cube_index < 0 or cube_index >= cube_count:
+                                raise _Fault(FaultCode.PAGE_FAULT,
+                                             f"TLD cube array index "
+                                             f"{cube_index} outside 0.."
+                                             f"{cube_count - 1}", lane)
+                            cube_base = cube_index * 6
+                        x0 = (cube_sq * lw - 32768) // 65536
+                        y0 = (cube_tq * lw - 32768) // 65536
+                        ddx, ddy = ((0, 1), (1, 1), (1, 0), (0, 0))[tap]
+                        nf, mx, my = cube_seamless_tap(
+                            face, x0 + ddx, y0 + ddy, lw)
+                        x, y = mx, my
+                        layer = cube_base + nf
                 else:
                     x = isa.sign_extend(
                         self._read_reg(warp, lane, inst.ra, inst.ra_uni), 32)
