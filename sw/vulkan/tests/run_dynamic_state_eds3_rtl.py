@@ -26,6 +26,10 @@ CASES = (
     "equiv_rp_dynamic.bin",
     "depth_clamp_off.bin",
     "depth_clamp_on.bin",
+    "depth_clip_enabled.bin",
+    "depth_clip_disabled.bin",
+    "neg_one_to_one_off.bin",
+    "neg_one_to_one_on.bin",
     "polygon_point.bin",
     "cw_disabled.bin",
     "cw_enabled.bin",
@@ -41,6 +45,8 @@ EQUAL_PAIRS = (
 )
 DIFFER_PAIRS = (
     ("depth_clamp", "depth_clamp_off.bin", "depth_clamp_on.bin"),
+    ("depth_clip", "depth_clip_enabled.bin", "depth_clip_disabled.bin"),
+    ("neg_one_to_one", "neg_one_to_one_off.bin", "neg_one_to_one_on.bin"),
     ("cw", "cw_disabled.bin", "cw_enabled.bin"),
 )
 

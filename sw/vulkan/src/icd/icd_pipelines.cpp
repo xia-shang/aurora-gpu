@@ -1186,11 +1186,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         bool dyn_color_blend_equation = false;
         bool dyn_color_write_mask = false;
         bool dyn_color_write_enable = false;
+        bool dyn_depth_clip_enable = false;
+        bool dyn_negative_one_to_one = false;
         // Static VkPipelineRasterizationProvokingVertexStateCreateInfoEXT.
         // Vulkan's core default is FIRST_VERTEX; the extension can select
         // LAST_VERTEX when the provokingVertexLast feature is enabled.
         bool pipeline_provoking_last = false;
         bool pipeline_negative_one_to_one = false;
+        bool pipeline_depth_clip_present = false;
+        bool pipeline_depth_clip_enable = true;
         if (ci.pDynamicState) {
             if (ci.pDynamicState->sType !=
                     VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO ||
@@ -1371,6 +1375,54 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                         }
                         dyn_depth_clamp = true;
                         flag = &dyn_depth_clamp; break;
+                    case VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT:
+                        if (dyn_depth_clip_enable) {
+                            dyn_ok = false; break;
+                        }
+                        if (!require_eds3(
+                                d->eds3_depth_clip_enable,
+                                "extendedDynamicState3DepthClipEnable",
+                                "VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
+                        if (!d ||
+                            !d->enabled_extensions.count(
+                                "VK_EXT_depth_clip_enable")) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT"
+                                      " requires the "
+                                      "VK_EXT_depth_clip_enable extension to "
+                                      "be enabled");
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_depth_clip_enable = true;
+                        flag = &dyn_depth_clip_enable; break;
+                    case VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT:
+                        if (dyn_negative_one_to_one) {
+                            dyn_ok = false; break;
+                        }
+                        if (!require_eds3(
+                                d->eds3_depth_clip_negative_one_to_one,
+                                "extendedDynamicState3DepthClipNegativeOneToOne",
+                                "VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
+                        if (!d ||
+                            !d->enabled_extensions.count(
+                                "VK_EXT_depth_clip_control")) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_"
+                                      "ONE_TO_ONE_EXT requires the "
+                                      "VK_EXT_depth_clip_control extension "
+                                      "to be enabled");
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_negative_one_to_one = true;
+                        flag = &dyn_negative_one_to_one; break;
                     case VK_DYNAMIC_STATE_POLYGON_MODE_EXT:
                         if (dyn_polygon_mode) { dyn_ok = false; break; }
                         if (!require_eds3(
@@ -1586,11 +1638,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         // FIRST/LAST with extension and feature validation per VUID
         // 04883).  Transform feedback stream state stays rejected loudly.
         bool raster_pnext_ok = true;
+        VkResult raster_pnext_result = VK_ERROR_FEATURE_NOT_PRESENT;
         if (ci.pRasterizationState &&
             ci.pRasterizationState->sType ==
                 VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO) {
             bool line_state_seen = false;
             bool provoking_state_seen = false;
+            bool depth_clip_seen = false;
             for (const VkBaseInStructure* s =
                      reinterpret_cast<const VkBaseInStructure*>(
                          ci.pRasterizationState->pNext);
@@ -1669,6 +1723,68 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     provoking_state_seen = true;
                     continue;
                 }
+                if (s->sType ==
+                    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT) {
+                    const auto* dc = reinterpret_cast<
+                        const VkPipelineRasterizationDepthClipStateCreateInfoEXT*>(
+                        s);
+                    if (depth_clip_seen) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
+                                  "VkPipelineRasterizationDepthClipStateCreate"
+                                  "InfoEXT in pNext");
+                        raster_pnext_ok = false;
+                        raster_pnext_result =
+                            VK_ERROR_INITIALIZATION_FAILED;
+                        break;
+                    }
+                    if (dc->flags != 0) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "VkPipelineRasterizationDepthClipStateCreate"
+                                  "InfoEXT flags 0x%x are reserved and must be "
+                                  "0", static_cast<unsigned>(dc->flags));
+                        raster_pnext_ok = false;
+                        raster_pnext_result =
+                            VK_ERROR_INITIALIZATION_FAILED;
+                        break;
+                    }
+                    if (dc->depthClipEnable != VK_FALSE &&
+                        dc->depthClipEnable != VK_TRUE) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "depthClipEnable must be a boolean value");
+                        raster_pnext_ok = false;
+                        raster_pnext_result =
+                            VK_ERROR_INITIALIZATION_FAILED;
+                        break;
+                    }
+                    if (!d ||
+                        !d->enabled_extensions.count(
+                            "VK_EXT_depth_clip_enable")) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "VkPipelineRasterizationDepthClipStateCreate"
+                                  "InfoEXT requires the "
+                                  "VK_EXT_depth_clip_enable extension to be "
+                                  "enabled");
+                        raster_pnext_ok = false;
+                        raster_pnext_result =
+                            VK_ERROR_FEATURE_NOT_PRESENT;
+                        break;
+                    }
+                    if (dc->depthClipEnable == VK_FALSE &&
+                        !d->depth_clip_enable) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: explicit "
+                                  "depthClipEnable FALSE requires the "
+                                  "depthClipEnable feature to be enabled");
+                        raster_pnext_ok = false;
+                        raster_pnext_result =
+                            VK_ERROR_FEATURE_NOT_PRESENT;
+                        break;
+                    }
+                    pipeline_depth_clip_present = true;
+                    pipeline_depth_clip_enable =
+                        dc->depthClipEnable != VK_FALSE;
+                    depth_clip_seen = true;
+                    continue;
+                }
                 ICD_ERROR("vkCreateGraphicsPipelines: unsupported "
                           "rasterization pNext structure sType %u",
                           static_cast<unsigned>(s->sType));
@@ -1677,7 +1793,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             }
         }
         if (!raster_pnext_ok) {
-            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            overall = raster_pnext_result;
             continue;
         }
         auto state_type_ok = [&](const void* pnext, VkStructureType stype,
@@ -3290,7 +3406,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             static_rasterizer_discard && !dyn_rasterizer_discard;
         p->graphics.depth_clamp_enable =
             !dyn_depth_clamp && rs.depthClampEnable != VK_FALSE;
-        p->graphics.negative_one_to_one = pipeline_negative_one_to_one;
+        p->graphics.depth_clip_state_present = pipeline_depth_clip_present;
+        p->graphics.depth_clip_enable = pipeline_depth_clip_enable;
+        p->graphics.negative_one_to_one =
+            dyn_negative_one_to_one ? false : pipeline_negative_one_to_one;
         p->graphics.depth_bias_clamp = rs.depthBiasClamp;
         p->graphics.depth_bias_slope = rs.depthBiasSlopeFactor;
         p->graphics.logic_op_enable =
@@ -3350,6 +3469,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->graphics.dyn_color_blend_equation = dyn_color_blend_equation;
         p->graphics.dyn_color_write_mask = dyn_color_write_mask;
         p->graphics.dyn_color_write_enable = dyn_color_write_enable;
+        p->graphics.dyn_depth_clip_enable = dyn_depth_clip_enable;
+        p->graphics.dyn_negative_one_to_one = dyn_negative_one_to_one;
         p->graphics.rasterization_samples = pipeline_samples;
         p->graphics.line_width =
             static_cast<float>(line_width_fixed) / 65536.0f;

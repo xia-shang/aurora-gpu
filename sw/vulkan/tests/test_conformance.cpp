@@ -603,6 +603,102 @@ bool test_depth_clip_control(Ctx& ctx) {
     return true;
 }
 
+bool test_depth_clip_enable(Ctx& ctx) {
+    // VK_EXT_depth_clip_enable metadata, feature query, EDS3 dynamic
+    // depth-clip feature bits and device-create gating shared by the
+    // RefBackend and RTL SimBackend.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    bool found = false, spec1 = false;
+    for (const VkExtensionProperties& e : exts)
+        if (std::strcmp(e.extensionName, "VK_EXT_depth_clip_enable") == 0) {
+            found = true;
+            spec1 = e.specVersion == 1;
+        }
+    EXPECT(found && spec1,
+           "VK_EXT_depth_clip_enable advertised at spec version 1");
+    VkPhysicalDeviceDepthClipEnableFeaturesEXT q{};
+    q.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT e3{};
+    e3.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    q.pNext = &e3;
+    f2.pNext = &q;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+    EXPECT(q.depthClipEnable == VK_TRUE,
+           "depthClipEnable feature advertised true on both backends");
+    EXPECT(e3.extendedDynamicState3DepthClipEnable == VK_TRUE &&
+               e3.extendedDynamicState3DepthClipNegativeOneToOne == VK_TRUE,
+           "EDS3 dynamic depth-clip feature bits advertised true");
+    auto make_dev = [&](const char* ext,
+                        VkPhysicalDeviceDepthClipEnableFeaturesEXT* feat,
+                        bool nested, VkDevice* out) -> VkResult {
+        *out = VK_NULL_HANDLE;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = ext ? 1u : 0u;
+        dci.ppEnabledExtensionNames = ext ? &ext : nullptr;
+        VkPhysicalDeviceFeatures2 wrap{};
+        if (feat && nested) {
+            wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            wrap.pNext = feat;
+            dci.pNext = &wrap;
+        } else if (feat) {
+            dci.pNext = feat;
+        }
+        return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+    };
+    {
+        VkPhysicalDeviceDepthClipEnableFeaturesEXT feat{};
+        feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
+        feat.depthClipEnable = VK_TRUE;
+        for (bool nested : {false, true}) {
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(make_dev(nullptr, &feat, nested, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   "depthClipEnable feature without extension rejected");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            VkDevice okay = VK_NULL_HANDLE;
+            VK_CHECK(make_dev("VK_EXT_depth_clip_enable", &feat, nested,
+                              &okay));
+            if (okay) vkDestroyDevice(okay, nullptr);
+        }
+        feat.depthClipEnable = static_cast<VkBool32>(2);
+        VkDevice badval = VK_NULL_HANDLE;
+        EXPECT(make_dev("VK_EXT_depth_clip_enable", &feat, true, &badval) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   badval == VK_NULL_HANDLE,
+               "non-boolean depthClipEnable feature value rejected");
+        if (badval) vkDestroyDevice(badval, nullptr);
+        VkDevice nofeat = VK_NULL_HANDLE;
+        EXPECT(make_dev("VK_EXT_depth_clip_enable", nullptr, false,
+                        &nofeat) == VK_SUCCESS &&
+                   nofeat != VK_NULL_HANDLE,
+               "VK_EXT_depth_clip_enable extension without feature accepted");
+        if (nofeat) vkDestroyDevice(nofeat, nullptr);
+    }
+    std::printf("conformance: VK_EXT_depth_clip_enable feature/gating "
+                "verified\n");
+    return true;
+}
+
 bool test_4444_formats(Ctx& ctx) {
     // VK_EXT_4444_formats advertisement/feature/format properties and
     // per-device feature gating shared by the RefBackend and RTL backend.
@@ -2877,7 +2973,8 @@ int main() {
     bool ok = test_limits_and_features(ctx) && test_format_matrix(ctx) &&
               test_image_query_matrix(ctx) && test_create_negative_matrix(ctx) &&
               test_sampler_limits(ctx) && test_query_consistency_breadth(ctx) &&
-              test_depth_clip_control(ctx) && test_4444_formats(ctx);
+              test_depth_clip_control(ctx) &&
+              test_depth_clip_enable(ctx) && test_4444_formats(ctx);
     if (!ok) ++g_failures;
     test_device_validation(ctx);
     if (!test_update_after_bind_and_lifetime(ctx, &dump)) {

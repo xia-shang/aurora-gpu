@@ -146,8 +146,13 @@ struct GfxContext {
         dcc.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT;
         dcc.depthClipControl = VK_TRUE;
+        VkPhysicalDeviceDepthClipEnableFeaturesEXT dce{};
+        dce.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
+        dce.depthClipEnable = VK_TRUE;
         mdf.pNext = &vdf;
         vdf.pNext = &dcc;
+        dcc.pNext = &dce;
         hqr.pNext = &mdf;
         VkPhysicalDeviceFeatures feat{};
         feat.depthClamp = VK_TRUE;
@@ -167,12 +172,13 @@ struct GfxContext {
         features2.pNext = &hqr;
         const char* gfx_exts[] = {"VK_EXT_multi_draw",
                                   "VK_EXT_vertex_attribute_divisor",
-                                  "VK_EXT_depth_clip_control"};
+                                  "VK_EXT_depth_clip_control",
+                                  "VK_EXT_depth_clip_enable"};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 3;
+        dci.enabledExtensionCount = 4;
         dci.ppEnabledExtensionNames = gfx_exts;
         dci.pNext = &features2;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
@@ -604,7 +610,8 @@ bool create_depth_pipeline(GfxContext& ctx, VkRenderPass rp,
                                VK_FORMAT_R8G8B8A8_UNORM,
                            VkFormat dynamic_depth_format =
                                VK_FORMAT_UNDEFINED,
-                           VkResult* create_result = nullptr) {
+                           VkResult* create_result = nullptr,
+                           const void* raster_pnext = nullptr) {
     VkShaderModule vs =
         make_module(ctx, std::string(AURORA_SPV_DIR) + "/depth_tri.vert.spv");
     VkShaderModule fs =
@@ -660,6 +667,7 @@ bool create_depth_pipeline(GfxContext& ctx, VkRenderPass rp,
     rs.depthBiasEnable = bias_enable ? VK_TRUE : VK_FALSE;
     rs.depthBiasConstantFactor = bias_constant;
     rs.depthBiasSlopeFactor = 0.0f;
+    rs.pNext = raster_pnext;
     VkPipelineMultisampleStateCreateInfo ms{};
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
     ms.rasterizationSamples = samples;
@@ -10692,22 +10700,36 @@ bool test_depth_clip_control(GfxContext& ctx, VkRenderPass rp,
     dc_false.negativeOneToOne = VK_FALSE;
     VkPipelineViewportDepthClipControlCreateInfoEXT dc_true = dc_false;
     dc_true.negativeOneToOne = VK_TRUE;
+    VkPipelineRasterizationDepthClipStateCreateInfoEXT dclip_enabled{};
+    dclip_enabled.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT;
+    dclip_enabled.depthClipEnable = VK_TRUE;
+    VkPipelineRasterizationDepthClipStateCreateInfoEXT dclip_disabled =
+        dclip_enabled;
+    dclip_disabled.depthClipEnable = VK_FALSE;
 
     auto make_pipe = [&](VkPipeline* out, const void* pnext, bool depth_test,
                          bool depth_write, VkCompareOp compare,
                          VkSampleCountFlagBits samples, bool dyn,
                          VkFormat color_fmt, VkFormat depth_fmt,
-                         VkResult* result = nullptr) -> bool {
+                         VkResult* result = nullptr,
+                         const void* raster_pnext = nullptr) -> bool {
         return create_depth_pipeline(
             ctx, rp, out, depth_test, depth_write, compare, false, false,
             {{0, 0}, {kW, kH}}, 0.0f, 1.0f, false, false, 0.0f, nullptr,
-            samples, pnext, dyn, color_fmt, depth_fmt, result);
+            samples, pnext, dyn, color_fmt, depth_fmt, result, raster_pnext);
     };
 
     bool ok = true;
     VkPipeline p_false_write = VK_NULL_HANDLE;
     VkPipeline p_true_write = VK_NULL_HANDLE;
     VkPipeline p_true_less = VK_NULL_HANDLE;
+    VkPipeline p_dclip_true = VK_NULL_HANDLE;
+    VkPipeline p_dclip_false = VK_NULL_HANDLE;
+    VkPipeline p_dclip_false_neg = VK_NULL_HANDLE;
+    VkPipeline p_dclip_true_neg = VK_NULL_HANDLE;
+    VkPipeline p_clamp_dclip_true = VK_NULL_HANDLE;
+    VkPipeline p_clamp_dclip_false = VK_NULL_HANDLE;
     ok = ok && make_pipe(&p_false_write, &dc_false, true, true,
                          VK_COMPARE_OP_ALWAYS, VK_SAMPLE_COUNT_1_BIT, false,
                          VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED);
@@ -10717,6 +10739,39 @@ bool test_depth_clip_control(GfxContext& ctx, VkRenderPass rp,
     ok = ok && make_pipe(&p_true_less, &dc_true, true, true,
                          VK_COMPARE_OP_LESS, VK_SAMPLE_COUNT_1_BIT, false,
                          VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED);
+    ok = ok && make_pipe(&p_dclip_true, nullptr, true, true,
+                         VK_COMPARE_OP_ALWAYS, VK_SAMPLE_COUNT_1_BIT, false,
+                         VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED,
+                         nullptr, &dclip_enabled);
+    ok = ok && make_pipe(&p_dclip_false, nullptr, true, true,
+                         VK_COMPARE_OP_ALWAYS, VK_SAMPLE_COUNT_1_BIT, false,
+                         VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED,
+                         nullptr, &dclip_disabled);
+    ok = ok && make_pipe(&p_dclip_false_neg, &dc_true, true, true,
+                         VK_COMPARE_OP_ALWAYS, VK_SAMPLE_COUNT_1_BIT, false,
+                         VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED,
+                         nullptr, &dclip_disabled);
+    ok = ok && make_pipe(&p_dclip_true_neg, &dc_true, true, true,
+                         VK_COMPARE_OP_ALWAYS, VK_SAMPLE_COUNT_1_BIT, false,
+                         VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED,
+                         nullptr, &dclip_enabled);
+    {
+        VkResult r = VK_SUCCESS;
+        ok = ok && create_depth_pipeline(
+                       ctx, rp, &p_clamp_dclip_true, true, true,
+                       VK_COMPARE_OP_ALWAYS, false, false,
+                       {{0, 0}, {kW, kH}}, 0.0f, 1.0f, true, false, 0.0f,
+                       nullptr, VK_SAMPLE_COUNT_1_BIT, nullptr, false,
+                       VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, &r,
+                       &dclip_enabled);
+        ok = ok && create_depth_pipeline(
+                       ctx, rp, &p_clamp_dclip_false, true, true,
+                       VK_COMPARE_OP_ALWAYS, false, false,
+                       {{0, 0}, {kW, kH}}, 0.0f, 1.0f, true, false, 0.0f,
+                       nullptr, VK_SAMPLE_COUNT_1_BIT, nullptr, false,
+                       VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, &r,
+                       &dclip_disabled);
+    }
     if (!ok) {
         vkUnmapMemory(ctx.device, vb_mem);
         vkDestroyBuffer(ctx.device, vb, nullptr);
@@ -10851,6 +10906,55 @@ bool test_depth_clip_control(GfxContext& ctx, VkRenderPass rp,
             dump_attachments(mode ? "true_far_cross"
                                   : "false_far_cross");
         }
+    }
+
+    // ---- VK_EXT_depth_clip_enable and negativeOneToOne composition ------
+    {
+        const float clear_depth = 0.125f;
+        auto run_clip = [&](VkPipeline pipe, float z, bool expect_drawn,
+                            float expect_depth, const char* tag) -> bool {
+            if (!draw_scene(pipe, stage_quad(z, 0.0f, 1.0f, 0.0f),
+                            clear_depth))
+                return false;
+            std::vector<uint8_t> px, dp;
+            if (!read_color(&px) || !read_depth(&dp)) return false;
+            if (expect_drawn) {
+                EXPECT(drawn_pixels(px) > 0 &&
+                           pixel_is(px, center, 0, 255, 0),
+                       (std::string(tag) + " draws the green quad").c_str());
+                EXPECT(std::fabs(depth_at(dp, center) - expect_depth) < 1e-4f,
+                       (std::string(tag) + " writes clamped/mapped depth")
+                           .c_str());
+            } else {
+                EXPECT(drawn_pixels(px) == 0,
+                       (std::string(tag) + " clips the quad").c_str());
+                EXPECT(std::fabs(depth_at(dp, center) - clear_depth) < 1e-6f,
+                       (std::string(tag) + " preserves clear depth").c_str());
+            }
+            dump_attachments(tag);
+            return true;
+        };
+        if (!run_clip(p_dclip_true, 1.5f, false, 0.0f,
+                      "dclip_true_far_clip") ||
+            !run_clip(p_dclip_true, -0.5f, false, 0.0f,
+                      "dclip_true_near_clip") ||
+            !run_clip(p_dclip_false, 1.5f, true, 1.0f,
+                      "dclip_false_far_clamp") ||
+            !run_clip(p_dclip_false, -0.5f, true, 0.0f,
+                      "dclip_false_near_clamp") ||
+            !run_clip(p_dclip_false_neg, -1.5f, true, 0.0f,
+                      "dclip_false_neg_far_clamp") ||
+            !run_clip(p_dclip_false_neg, -0.5f, true, 0.25f,
+                      "dclip_false_neg_depth_map") ||
+            !run_clip(p_dclip_true_neg, -1.5f, false, 0.0f,
+                      "dclip_true_neg_near_clip") ||
+            !run_clip(p_dclip_true_neg, -0.5f, true, 0.25f,
+                      "dclip_true_neg_inside") ||
+            !run_clip(p_clamp_dclip_true, 1.5f, false, 0.0f,
+                      "depthclamp_dclip_true_clip") ||
+            !run_clip(p_clamp_dclip_false, 1.5f, true, 1.0f,
+                      "depthclamp_dclip_false_clamp"))
+            return false;
     }
 
     // ---- depth test / write / clear interaction ---------------------------
@@ -11041,6 +11145,43 @@ bool test_depth_clip_control(GfxContext& ctx, VkRenderPass rp,
                    bad == VK_NULL_HANDLE,
                "unsupported viewport-state pNext rejected loudly");
 
+        // Rasterization-state pNext validation for VK_EXT_depth_clip_enable.
+        VkPipelineRasterizationDepthClipStateCreateInfoEXT bad_raster_bool =
+            dclip_enabled;
+        bad_raster_bool.depthClipEnable = static_cast<VkBool32>(2);
+        bad = VK_NULL_HANDLE;
+        EXPECT(!make_pipe(&bad, nullptr, false, true,
+                          VK_COMPARE_OP_ALWAYS, VK_SAMPLE_COUNT_1_BIT,
+                          false, VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_FORMAT_UNDEFINED, &r, &bad_raster_bool) &&
+                   r == VK_ERROR_INITIALIZATION_FAILED &&
+                   bad == VK_NULL_HANDLE,
+               "non-boolean raster depthClipEnable rejected");
+        VkPipelineRasterizationDepthClipStateCreateInfoEXT dup_raster_a =
+            dclip_enabled;
+        VkPipelineRasterizationDepthClipStateCreateInfoEXT dup_raster_b =
+            dclip_disabled;
+        dup_raster_a.pNext = &dup_raster_b;
+        bad = VK_NULL_HANDLE;
+        EXPECT(!make_pipe(&bad, nullptr, false, true,
+                          VK_COMPARE_OP_ALWAYS, VK_SAMPLE_COUNT_1_BIT,
+                          false, VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_FORMAT_UNDEFINED, &r, &dup_raster_a) &&
+                   r == VK_ERROR_INITIALIZATION_FAILED &&
+                   bad == VK_NULL_HANDLE,
+               "duplicate raster depth clip pNext rejected");
+        VkPipelineMultisampleStateCreateInfo unknown_raster{};
+        unknown_raster.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        bad = VK_NULL_HANDLE;
+        EXPECT(!make_pipe(&bad, nullptr, false, true,
+                          VK_COMPARE_OP_ALWAYS, VK_SAMPLE_COUNT_1_BIT,
+                          false, VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_FORMAT_UNDEFINED, &r, &unknown_raster) &&
+                   r == VK_ERROR_FEATURE_NOT_PRESENT &&
+                   bad == VK_NULL_HANDLE,
+               "unsupported rasterization-state pNext rejected loudly");
+
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -11134,6 +11275,106 @@ bool test_depth_clip_control(GfxContext& ctx, VkRenderPass rp,
         vkDestroyDevice(no_feat, nullptr);
         vkDestroyDevice(with_feat, nullptr);
     }
+    // VK_EXT_depth_clip_enable static pNext gating: extension is required for
+    // the structure, non-default FALSE requires the depthClipEnable feature.
+    {
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        auto probe_dce_device = [&](bool enable_ext, bool enable_feature,
+                                    VkDevice* out) -> VkResult {
+            *out = VK_NULL_HANDLE;
+            const char* exts[] = {"VK_EXT_depth_clip_enable"};
+            VkPhysicalDeviceDepthClipEnableFeaturesEXT dce{};
+            dce.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
+            dce.depthClipEnable = enable_feature ? VK_TRUE : VK_FALSE;
+            VkPhysicalDeviceFeatures2 pf2{};
+            pf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            if (enable_feature) pf2.pNext = &dce;
+            VkDeviceCreateInfo dci{};
+            dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            dci.queueCreateInfoCount = 1;
+            dci.pQueueCreateInfos = &qci;
+            dci.enabledExtensionCount = enable_ext ? 1u : 0u;
+            dci.ppEnabledExtensionNames = enable_ext ? exts : nullptr;
+            dci.pNext = enable_feature ? static_cast<void*>(&pf2) : nullptr;
+            return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+        };
+        VkDevice no_ext = VK_NULL_HANDLE;
+        VK_CHECK(probe_dce_device(false, false, &no_ext));
+        VkDevice no_feat = VK_NULL_HANDLE;
+        VK_CHECK(probe_dce_device(true, false, &no_feat));
+        VkDevice with_feat = VK_NULL_HANDLE;
+        VK_CHECK(probe_dce_device(true, true, &with_feat));
+        {
+            GfxContext tc;
+            tc.phys = ctx.phys;
+            tc.device = no_ext;
+            VkPipeline p = VK_NULL_HANDLE;
+            VkResult rr = VK_SUCCESS;
+            const bool made = create_depth_pipeline(
+                tc, rp, &p, false, true, VK_COMPARE_OP_ALWAYS, false, false,
+                {{0, 0}, {kW, kH}}, 0.0f, 1.0f, false, false, 0.0f, nullptr,
+                VK_SAMPLE_COUNT_1_BIT, nullptr, false,
+                VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, &rr,
+                &dclip_disabled);
+            EXPECT(!made && rr == VK_ERROR_FEATURE_NOT_PRESENT && p == nullptr,
+                   "depth clip enable pNext requires the extension");
+            if (p) vkDestroyPipeline(no_ext, p, nullptr);
+        }
+        {
+            GfxContext tc;
+            tc.phys = ctx.phys;
+            tc.device = no_feat;
+            VkPipeline p_true = VK_NULL_HANDLE;
+            VkResult r_true = VK_SUCCESS;
+            const bool made_true = create_depth_pipeline(
+                tc, rp, &p_true, false, true, VK_COMPARE_OP_ALWAYS, false,
+                false, {{0, 0}, {kW, kH}}, 0.0f, 1.0f, false, false, 0.0f,
+                nullptr, VK_SAMPLE_COUNT_1_BIT, nullptr, false,
+                VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, &r_true,
+                &dclip_enabled);
+            EXPECT(made_true && p_true != VK_NULL_HANDLE,
+                   "depthClipEnable=TRUE accepted with extension alone");
+            if (p_true) vkDestroyPipeline(no_feat, p_true, nullptr);
+            VkPipeline p_false = VK_NULL_HANDLE;
+            VkResult r_false = VK_SUCCESS;
+            const bool made_false = create_depth_pipeline(
+                tc, rp, &p_false, false, true, VK_COMPARE_OP_ALWAYS, false,
+                false, {{0, 0}, {kW, kH}}, 0.0f, 1.0f, false, false, 0.0f,
+                nullptr, VK_SAMPLE_COUNT_1_BIT, nullptr, false,
+                VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, &r_false,
+                &dclip_disabled);
+            EXPECT(!made_false && r_false == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p_false == nullptr,
+                   "depthClipEnable=FALSE requires the depthClipEnable "
+                   "feature");
+            if (p_false) vkDestroyPipeline(no_feat, p_false, nullptr);
+        }
+        {
+            GfxContext tc;
+            tc.phys = ctx.phys;
+            tc.device = with_feat;
+            VkPipeline p_false = VK_NULL_HANDLE;
+            VkResult r_false = VK_SUCCESS;
+            const bool made_false = create_depth_pipeline(
+                tc, rp, &p_false, false, true, VK_COMPARE_OP_ALWAYS, false,
+                false, {{0, 0}, {kW, kH}}, 0.0f, 1.0f, false, false, 0.0f,
+                nullptr, VK_SAMPLE_COUNT_1_BIT, nullptr, false,
+                VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, &r_false,
+                &dclip_disabled);
+            EXPECT(made_false && p_false != VK_NULL_HANDLE,
+                   "depthClipEnable=FALSE accepted with extension+feature");
+            if (p_false) vkDestroyPipeline(with_feat, p_false, nullptr);
+        }
+        vkDestroyDevice(no_ext, nullptr);
+        vkDestroyDevice(no_feat, nullptr);
+        vkDestroyDevice(with_feat, nullptr);
+    }
 
     vkUnmapMemory(ctx.device, vb_mem);
     vkDestroyBuffer(ctx.device, vb, nullptr);
@@ -11141,6 +11382,12 @@ bool test_depth_clip_control(GfxContext& ctx, VkRenderPass rp,
     vkDestroyPipeline(ctx.device, p_false_write, nullptr);
     vkDestroyPipeline(ctx.device, p_true_write, nullptr);
     vkDestroyPipeline(ctx.device, p_true_less, nullptr);
+    vkDestroyPipeline(ctx.device, p_dclip_true, nullptr);
+    vkDestroyPipeline(ctx.device, p_dclip_false, nullptr);
+    vkDestroyPipeline(ctx.device, p_dclip_false_neg, nullptr);
+    vkDestroyPipeline(ctx.device, p_dclip_true_neg, nullptr);
+    vkDestroyPipeline(ctx.device, p_clamp_dclip_true, nullptr);
+    vkDestroyPipeline(ctx.device, p_clamp_dclip_false, nullptr);
     vkDestroyFramebuffer(ctx.device, fb, nullptr);
     vkDestroyImageView(ctx.device, color.view, nullptr);
     vkDestroyImage(ctx.device, color.image, nullptr);

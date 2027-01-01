@@ -1955,6 +1955,67 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthClampEnableEXT(
     cb->dyn_has_depth_clamp = true;
 }
 
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthClipEnableEXT(
+    VkCommandBuffer commandBuffer, VkBool32 depthClipEnable) {
+    if (!check_recording(commandBuffer, "vkCmdSetDepthClipEnableEXT")) return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!require_eds3_device(cb,
+                             cb->device && cb->device->eds3_depth_clip_enable,
+                             "extendedDynamicState3DepthClipEnable",
+                             "vkCmdSetDepthClipEnableEXT"))
+        return;
+    if (!cb->device ||
+        !cb->device->enabled_extensions.count("VK_EXT_depth_clip_enable")) {
+        ICD_ERROR("vkCmdSetDepthClipEnableEXT: requires the "
+                  "VK_EXT_depth_clip_enable extension to be enabled");
+        return;
+    }
+    if (!cb->device->depth_clip_enable) {
+        ICD_ERROR("vkCmdSetDepthClipEnableEXT: requires the depthClipEnable "
+                  "feature to be enabled");
+        return;
+    }
+    if (depthClipEnable != VK_FALSE && depthClipEnable != VK_TRUE) {
+        ICD_ERROR("vkCmdSetDepthClipEnableEXT: depthClipEnable must be a "
+                  "boolean value");
+        return;
+    }
+    cb->dyn_depth_clip_enable = depthClipEnable != VK_FALSE;
+    cb->dyn_has_depth_clip_enable = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthClipNegativeOneToOneEXT(
+    VkCommandBuffer commandBuffer, VkBool32 negativeOneToOne) {
+    if (!check_recording(commandBuffer,
+                         "vkCmdSetDepthClipNegativeOneToOneEXT"))
+        return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!require_eds3_device(
+            cb,
+            cb->device && cb->device->eds3_depth_clip_negative_one_to_one,
+            "extendedDynamicState3DepthClipNegativeOneToOne",
+            "vkCmdSetDepthClipNegativeOneToOneEXT"))
+        return;
+    if (!cb->device ||
+        !cb->device->enabled_extensions.count("VK_EXT_depth_clip_control")) {
+        ICD_ERROR("vkCmdSetDepthClipNegativeOneToOneEXT: requires the "
+                  "VK_EXT_depth_clip_control extension to be enabled");
+        return;
+    }
+    if (!cb->device->depth_clip_control) {
+        ICD_ERROR("vkCmdSetDepthClipNegativeOneToOneEXT: requires the "
+                  "depthClipControl feature to be enabled");
+        return;
+    }
+    if (negativeOneToOne != VK_FALSE && negativeOneToOne != VK_TRUE) {
+        ICD_ERROR("vkCmdSetDepthClipNegativeOneToOneEXT: negativeOneToOne "
+                  "must be a boolean value");
+        return;
+    }
+    cb->dyn_depth_clip_negative_one_to_one = negativeOneToOne != VK_FALSE;
+    cb->dyn_has_depth_clip_negative_one_to_one = true;
+}
+
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetPolygonModeEXT(
     VkCommandBuffer commandBuffer, VkPolygonMode polygonMode) {
     if (!check_recording(commandBuffer, "vkCmdSetPolygonModeEXT")) return;
@@ -2264,9 +2325,6 @@ AURORA_EDS3_UNSUPPORTED(vkCmdSetExtraPrimitiveOverestimationSizeEXT,
                         (VkCommandBuffer commandBuffer, float size),
                         (size),
                         "dynamic extra primitive overestimation size")
-AURORA_EDS3_UNSUPPORTED(vkCmdSetDepthClipEnableEXT,
-                        (VkCommandBuffer commandBuffer, VkBool32 enable),
-                        (enable), "dynamic depth clip enable")
 AURORA_EDS3_UNSUPPORTED(vkCmdSetSampleLocationsEnableEXT,
                         (VkCommandBuffer commandBuffer, VkBool32 enable),
                         (enable), "dynamic sample locations enable")
@@ -2284,10 +2342,6 @@ AURORA_EDS3_UNSUPPORTED(vkCmdSetLineRasterizationModeEXT,
 AURORA_EDS3_UNSUPPORTED(vkCmdSetLineStippleEnableEXT,
                         (VkCommandBuffer commandBuffer, VkBool32 enable),
                         (enable), "dynamic line stipple enable")
-AURORA_EDS3_UNSUPPORTED(vkCmdSetDepthClipNegativeOneToOneEXT,
-                        (VkCommandBuffer commandBuffer, VkBool32 enable),
-                        (enable),
-                        "dynamic depth clip negative-one-to-one")
 #undef AURORA_EDS3_UNSUPPORTED
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetVertexInputEXT(

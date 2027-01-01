@@ -912,6 +912,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->extendedDynamicState3ColorBlendEquation = VK_TRUE;
                 f->extendedDynamicState3ColorWriteMask = VK_TRUE;
                 f->extendedDynamicState3ProvokingVertexMode = VK_TRUE;
+                f->extendedDynamicState3DepthClipEnable = VK_TRUE;
+                f->extendedDynamicState3DepthClipNegativeOneToOne = VK_TRUE;
                 // Unsupported feature bits stay honestly false.
                 f->extendedDynamicState3TessellationDomainOrigin = VK_FALSE;
                 f->extendedDynamicState3RasterizationSamples = VK_FALSE;
@@ -920,13 +922,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                     VK_FALSE;
                 f->extendedDynamicState3ExtraPrimitiveOverestimationSize =
                     VK_FALSE;
-                f->extendedDynamicState3DepthClipEnable = VK_FALSE;
                 f->extendedDynamicState3SampleLocationsEnable = VK_FALSE;
                 f->extendedDynamicState3ColorBlendAdvanced = VK_FALSE;
                 f->extendedDynamicState3LineRasterizationMode = VK_FALSE;
                 f->extendedDynamicState3LineStippleEnable = VK_FALSE;
-                f->extendedDynamicState3DepthClipNegativeOneToOne =
-                    VK_FALSE;
                 f->extendedDynamicState3ViewportWScalingEnable = VK_FALSE;
                 f->extendedDynamicState3ViewportSwizzle = VK_FALSE;
                 f->extendedDynamicState3CoverageToColorEnable = VK_FALSE;
@@ -982,6 +981,20 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 // PrimitiveAssembler.
                 f->depthClipControl =
                     find_device_extension("VK_EXT_depth_clip_control") != nullptr
+                        ? VK_TRUE
+                        : VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceDepthClipEnableFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
+                // Explicit depthClipEnable state is executed by the shared
+                // depth-clamp plumbing on both RefBackend and RTL.
+                f->depthClipEnable =
+                    find_device_extension("VK_EXT_depth_clip_enable") != nullptr
                         ? VK_TRUE
                         : VK_FALSE;
                 break;

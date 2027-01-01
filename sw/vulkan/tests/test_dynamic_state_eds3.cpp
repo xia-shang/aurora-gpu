@@ -56,6 +56,8 @@ constexpr const char* kExtEd1 = "VK_EXT_extended_dynamic_state";
 constexpr const char* kExtEd2 = "VK_EXT_extended_dynamic_state2";
 constexpr const char* kExtEd3 = "VK_EXT_extended_dynamic_state3";
 constexpr const char* kExtCw = "VK_EXT_color_write_enable";
+constexpr const char* kExtDce = "VK_EXT_depth_clip_enable";
+constexpr const char* kExtDcc = "VK_EXT_depth_clip_control";
 
 std::vector<uint8_t> read_file(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
@@ -223,29 +225,35 @@ struct Ctx {
         ed3.extendedDynamicState3ColorBlendEquation = VK_TRUE;
         ed3.extendedDynamicState3ColorWriteMask = VK_TRUE;
         ed3.extendedDynamicState3ProvokingVertexMode = VK_TRUE;
+        ed3.extendedDynamicState3DepthClipEnable = VK_TRUE;
+        ed3.extendedDynamicState3DepthClipNegativeOneToOne = VK_TRUE;
         VkPhysicalDeviceColorWriteEnableFeaturesEXT cw{};
         cw.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT;
         cw.colorWriteEnable = VK_TRUE;
-        // Static VK_EXT_depth_clip_control negativeOneToOne is supported, but
-        // the EDS3 dynamic depth-clip stubs remain unsupported/loud even when
-        // the static extension and feature are enabled on the same device.
+        // Both static depth-clip extensions and the EDS3 dynamic
+        // depth-clip states are supported on the main device.
         VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{};
         dcc.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT;
         dcc.depthClipControl = VK_TRUE;
+        VkPhysicalDeviceDepthClipEnableFeaturesEXT dce{};
+        dce.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
+        dce.depthClipEnable = VK_TRUE;
         f2.pNext = &ed1;
         ed1.pNext = &ed2;
         ed2.pNext = &ed3;
         ed3.pNext = &cw;
         cw.pNext = &dcc;
+        dcc.pNext = &dce;
         const char* exts[] = {kExtEd1, kExtEd2, kExtEd3, kExtCw,
-                              "VK_EXT_depth_clip_control"};
+                              kExtDcc, kExtDce};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 5;
+        dci.enabledExtensionCount = 6;
         dci.ppEnabledExtensionNames = exts;
         dci.pNext = &f2;
         VkDevice dev = VK_NULL_HANDLE;
@@ -545,6 +553,15 @@ struct PipeSpec {
     bool color_write_null_array = false;
     uint32_t color_write_count_override = 0;
     bool color_write_bad_pnext = false;
+    // VK_EXT_depth_clip_enable / VK_EXT_depth_clip_control static pNext.
+    bool use_raster_depth_clip = false;
+    bool raster_depth_clip_enable = true;
+    bool raster_depth_clip_bad_bool = false;
+    bool duplicate_raster_depth_clip = false;
+    bool raster_pnext_unknown = false;
+    bool use_viewport_depth_clip = false;
+    bool viewport_negative_one_to_one = false;
+    bool viewport_depth_clip_bad_bool = false;
 };
 
 VkResult create_pipe(Ctx& ctx, const PipeSpec& spec, VkRenderPass rp,
@@ -583,12 +600,32 @@ VkResult create_pipe(Ctx& ctx, const PipeSpec& spec, VkRenderPass rp,
     ias.topology = spec.topology;
     VkViewport vp{0, 0, float(kW), float(kH), 0, 1};
     VkRect2D sc{{0, 0}, {kW, kH}};
+    VkPipelineViewportDepthClipControlCreateInfoEXT vdc{};
+    vdc.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT;
+    vdc.negativeOneToOne =
+        spec.viewport_negative_one_to_one ? VK_TRUE : VK_FALSE;
+    if (spec.viewport_depth_clip_bad_bool)
+        vdc.negativeOneToOne = static_cast<VkBool32>(2);
     VkPipelineViewportStateCreateInfo vps{};
     vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
     vps.viewportCount = 1;
     vps.pViewports = &vp;
     vps.scissorCount = 1;
     vps.pScissors = &sc;
+    if (spec.use_viewport_depth_clip) vps.pNext = &vdc;
+    VkPipelineRasterizationDepthClipStateCreateInfoEXT rdc{};
+    rdc.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT;
+    rdc.depthClipEnable =
+        spec.raster_depth_clip_enable ? VK_TRUE : VK_FALSE;
+    if (spec.raster_depth_clip_bad_bool)
+        rdc.depthClipEnable = static_cast<VkBool32>(2);
+    VkPipelineRasterizationDepthClipStateCreateInfoEXT rdc_dup = rdc;
+    rdc_dup.pNext = nullptr;
+    VkPipelineMultisampleStateCreateInfo unknown_raster{};
+    unknown_raster.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
     VkPipelineRasterizationStateCreateInfo rs{};
     rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     rs.polygonMode = spec.polygon_mode;
@@ -598,6 +635,13 @@ VkResult create_pipe(Ctx& ctx, const PipeSpec& spec, VkRenderPass rp,
     rs.depthClampEnable = spec.depth_clamp_enable ? VK_TRUE : VK_FALSE;
     rs.rasterizerDiscardEnable =
         spec.rasterizer_discard ? VK_TRUE : VK_FALSE;
+    if (spec.use_raster_depth_clip) {
+        rs.pNext = &rdc;
+        if (spec.duplicate_raster_depth_clip) rdc.pNext = &rdc_dup;
+        if (spec.raster_pnext_unknown) rdc.pNext = &unknown_raster;
+    } else if (spec.raster_pnext_unknown) {
+        rs.pNext = &unknown_raster;
+    }
     VkPipelineMultisampleStateCreateInfo ms{};
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
     ms.rasterizationSamples = spec.samples;
@@ -778,10 +822,13 @@ bool test_contract(Ctx& ctx) {
     const auto* e2 = find_ext(kExtEd2);
     const auto* e3 = find_ext(kExtEd3);
     const auto* cw = find_ext(kExtCw);
+    const auto* dce = find_ext(kExtDce);
     EXPECT(e1 && e1->specVersion == 1, "EDS1 spec 1");
     EXPECT(e2 && e2->specVersion == 1, "EDS2 spec 1");
     EXPECT(e3 && e3->specVersion == 2, "EDS3 spec 2");
     EXPECT(cw && cw->specVersion == 1, "color_write_enable spec 1");
+    EXPECT(dce && dce->specVersion == 1,
+           "VK_EXT_depth_clip_enable spec 1");
 
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT f3{};
     f3.sType =
@@ -792,9 +839,13 @@ bool test_contract(Ctx& ctx) {
     VkPhysicalDeviceExtendedDynamicState3PropertiesEXT props{};
     props.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT;
+    VkPhysicalDeviceDepthClipEnableFeaturesEXT fdce{};
+    fdce.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
     VkPhysicalDeviceFeatures2 q{};
     q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f3.pNext = &fcw;
+    fcw.pNext = &fdce;
     q.pNext = &f3;
     vkGetPhysicalDeviceFeatures2(ctx.phys, &q);
     EXPECT(f3.extendedDynamicState3DepthClampEnable == VK_TRUE &&
@@ -806,8 +857,12 @@ bool test_contract(Ctx& ctx) {
                f3.extendedDynamicState3ColorBlendEnable == VK_TRUE &&
                f3.extendedDynamicState3ColorBlendEquation == VK_TRUE &&
                f3.extendedDynamicState3ColorWriteMask == VK_TRUE &&
-               f3.extendedDynamicState3ProvokingVertexMode == VK_TRUE,
+               f3.extendedDynamicState3ProvokingVertexMode == VK_TRUE &&
+               f3.extendedDynamicState3DepthClipEnable == VK_TRUE &&
+               f3.extendedDynamicState3DepthClipNegativeOneToOne == VK_TRUE,
            "bounded EDS3 feature bits advertised true");
+    EXPECT(fdce.depthClipEnable == VK_TRUE,
+           "VK_EXT_depth_clip_enable depthClipEnable advertised true");
     EXPECT(f3.extendedDynamicState3TessellationDomainOrigin == VK_FALSE &&
                f3.extendedDynamicState3RasterizationSamples == VK_FALSE &&
                f3.extendedDynamicState3RasterizationStream == VK_FALSE &&
@@ -815,13 +870,10 @@ bool test_contract(Ctx& ctx) {
                    VK_FALSE &&
                f3.extendedDynamicState3ExtraPrimitiveOverestimationSize ==
                    VK_FALSE &&
-               f3.extendedDynamicState3DepthClipEnable == VK_FALSE &&
                f3.extendedDynamicState3SampleLocationsEnable == VK_FALSE &&
                f3.extendedDynamicState3ColorBlendAdvanced == VK_FALSE &&
                f3.extendedDynamicState3LineRasterizationMode == VK_FALSE &&
                f3.extendedDynamicState3LineStippleEnable == VK_FALSE &&
-               f3.extendedDynamicState3DepthClipNegativeOneToOne ==
-                   VK_FALSE &&
                f3.extendedDynamicState3ViewportWScalingEnable == VK_FALSE &&
                f3.extendedDynamicState3ViewportSwizzle == VK_FALSE &&
                f3.extendedDynamicState3CoverageToColorEnable == VK_FALSE &&
@@ -900,7 +952,9 @@ bool test_contract(Ctx& ctx) {
 // Create a minimal device with EDS3 extension and a selected feature bit mask.
 VkResult create_feature_device(VkPhysicalDevice phys, bool eds3_ext,
                                uint32_t ed3_mask, bool cw_ext, bool cw_feat,
-                               VkDevice* out) {
+                               VkDevice* out, bool dce_ext = false,
+                               bool dce_feat = false, bool dcc_ext = false,
+                               bool dcc_feat = false) {
     *out = VK_NULL_HANDLE;
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{};
@@ -930,20 +984,40 @@ VkResult create_feature_device(VkPhysicalDevice phys, bool eds3_ext,
     ed3.extendedDynamicState3ColorBlendEquation = (ed3_mask & 128u) ? VK_TRUE : VK_FALSE;
     ed3.extendedDynamicState3ColorWriteMask = (ed3_mask & 256u) ? VK_TRUE : VK_FALSE;
     ed3.extendedDynamicState3ProvokingVertexMode = (ed3_mask & 512u) ? VK_TRUE : VK_FALSE;
+    ed3.extendedDynamicState3DepthClipEnable = (ed3_mask & 1024u) ? VK_TRUE : VK_FALSE;
+    ed3.extendedDynamicState3DepthClipNegativeOneToOne =
+        (ed3_mask & 2048u) ? VK_TRUE : VK_FALSE;
     VkPhysicalDeviceColorWriteEnableFeaturesEXT cw{};
     cw.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT;
     cw.colorWriteEnable = cw_feat ? VK_TRUE : VK_FALSE;
-    if (ed3_mask != 0) {
-        f2.pNext = &ed3;
-        if (cw_feat) ed3.pNext = &cw;
-    } else if (cw_feat) {
-        f2.pNext = &cw;
-    }
-    const char* exts[2] = {kExtEd3, kExtCw};
+    VkPhysicalDeviceDepthClipEnableFeaturesEXT dce{};
+    dce.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
+    dce.depthClipEnable = dce_feat ? VK_TRUE : VK_FALSE;
+    VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{};
+    dcc.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT;
+    dcc.depthClipControl = dcc_feat ? VK_TRUE : VK_FALSE;
+    VkBaseInStructure* tail = nullptr;
+    auto append = [&](void* p) {
+        VkBaseInStructure* node = reinterpret_cast<VkBaseInStructure*>(p);
+        if (tail)
+            tail->pNext = node;
+        else
+            f2.pNext = node;
+        tail = node;
+    };
+    if (ed3_mask != 0) append(&ed3);
+    if (cw_feat) append(&cw);
+    if (dce_feat) append(&dce);
+    if (dcc_feat) append(&dcc);
+    const char* exts[4] = {kExtEd3, kExtCw, kExtDce, kExtDcc};
     uint32_t n = 0;
     if (eds3_ext) exts[n++] = kExtEd3;
     if (cw_ext) exts[n++] = kExtCw;
+    if (dce_ext) exts[n++] = kExtDce;
+    if (dcc_ext) exts[n++] = kExtDcc;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
@@ -972,6 +1046,8 @@ bool test_pipeline_matrix(Ctx& ctx) {
         VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT,
         VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT,
         VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT,
+        VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT,
+        VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT,
     };
     for (VkDynamicState state : supported) {
         PipeSpec spec;
@@ -1002,12 +1078,10 @@ bool test_pipeline_matrix(Ctx& ctx) {
         VK_DYNAMIC_STATE_VERTEX_INPUT_EXT,
         VK_DYNAMIC_STATE_CONSERVATIVE_RASTERIZATION_MODE_EXT,
         VK_DYNAMIC_STATE_EXTRA_PRIMITIVE_OVERESTIMATION_SIZE_EXT,
-        VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT,
         VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE_EXT,
         VK_DYNAMIC_STATE_COLOR_BLEND_ADVANCED_EXT,
         VK_DYNAMIC_STATE_LINE_RASTERIZATION_MODE_EXT,
         VK_DYNAMIC_STATE_LINE_STIPPLE_ENABLE_EXT,
-        VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT,
     };
     for (VkDynamicState state : unsupported) {
         PipeSpec spec;
@@ -1027,8 +1101,13 @@ bool test_pipeline_matrix(Ctx& ctx) {
         PipeSpec spec;
         spec.dyn = {supported[0], supported[1], supported[2], supported[3],
                     supported[4], supported[5], supported[6], supported[7],
-                    supported[8], supported[9], VK_DYNAMIC_STATE_LOGIC_OP_EXT};
+                    supported[8], supported[9], supported[10], supported[11],
+                    VK_DYNAMIC_STATE_LOGIC_OP_EXT};
         spec.depth_clamp_enable = true;
+        spec.use_raster_depth_clip = true;
+        spec.raster_depth_clip_enable = false;
+        spec.use_viewport_depth_clip = true;
+        spec.viewport_negative_one_to_one = true;
         spec.polygon_mode = VK_POLYGON_MODE_POINT;
         spec.static_sample_mask = true;
         spec.sample_mask = 0;
@@ -1085,6 +1164,74 @@ bool test_pipeline_matrix(Ctx& ctx) {
                        VK_ERROR_FEATURE_NOT_PRESENT &&
                    p == VK_NULL_HANDLE,
                "color write pNext non-null pNext rejected");
+    }
+    // Static VK_EXT_depth_clip_enable rasterization pNext validation and
+    // static VK_EXT_depth_clip_control viewport pNext validation.
+    {
+        PipeSpec ok;
+        ok.use_raster_depth_clip = true;
+        ok.raster_depth_clip_enable = false;
+        VkPipeline p = VK_NULL_HANDLE;
+        EXPECT(create_pipe(ctx, ok, VK_NULL_HANDLE, &p) == VK_SUCCESS &&
+                   p != VK_NULL_HANDLE,
+               "static depth clip enable pNext accepted with extension+feature");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+
+        PipeSpec default_ok;
+        default_ok.use_raster_depth_clip = true;
+        default_ok.raster_depth_clip_enable = true;
+        p = VK_NULL_HANDLE;
+        EXPECT(create_pipe(ctx, default_ok, VK_NULL_HANDLE, &p) ==
+                       VK_SUCCESS &&
+                   p != VK_NULL_HANDLE,
+               "static depth clip enable TRUE accepted");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+
+        PipeSpec bad_bool = ok;
+        bad_bool.raster_depth_clip_bad_bool = true;
+        p = VK_NULL_HANDLE;
+        EXPECT(create_pipe(ctx, bad_bool, VK_NULL_HANDLE, &p) ==
+                       VK_ERROR_INITIALIZATION_FAILED &&
+                   p == VK_NULL_HANDLE,
+               "non-boolean static depthClipEnable rejected");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+
+        PipeSpec duplicate = ok;
+        duplicate.duplicate_raster_depth_clip = true;
+        p = VK_NULL_HANDLE;
+        EXPECT(create_pipe(ctx, duplicate, VK_NULL_HANDLE, &p) ==
+                       VK_ERROR_INITIALIZATION_FAILED &&
+                   p == VK_NULL_HANDLE,
+               "duplicate static rasterization depth clip pNext rejected");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+
+        PipeSpec unknown = ok;
+        unknown.use_raster_depth_clip = false;
+        unknown.raster_pnext_unknown = true;
+        p = VK_NULL_HANDLE;
+        EXPECT(create_pipe(ctx, unknown, VK_NULL_HANDLE, &p) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   p == VK_NULL_HANDLE,
+               "unknown rasterization pNext rejected loudly");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+
+        PipeSpec vp_ok;
+        vp_ok.use_viewport_depth_clip = true;
+        vp_ok.viewport_negative_one_to_one = true;
+        p = VK_NULL_HANDLE;
+        EXPECT(create_pipe(ctx, vp_ok, VK_NULL_HANDLE, &p) == VK_SUCCESS &&
+                   p != VK_NULL_HANDLE,
+               "static viewport negativeOneToOne accepted");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+
+        PipeSpec vp_bad = vp_ok;
+        vp_bad.viewport_depth_clip_bad_bool = true;
+        p = VK_NULL_HANDLE;
+        EXPECT(create_pipe(ctx, vp_bad, VK_NULL_HANDLE, &p) ==
+                       VK_ERROR_INITIALIZATION_FAILED &&
+                   p == VK_NULL_HANDLE,
+               "non-boolean static negativeOneToOne rejected");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
     }
     // Feature/extension gating on separate devices.
     {
@@ -1161,6 +1308,82 @@ bool test_pipeline_matrix(Ctx& ctx) {
         sub.destroy_device_only();
         vkDestroyDevice(d, nullptr);
     }
+    // EDS3 dynamic depth-clip states require both the EDS3 feature bit and
+    // their owning extension (depth_clip_enable / depth_clip_control).
+    {
+        VkDevice d = VK_NULL_HANDLE;
+        VK_CHECK(create_feature_device(ctx.phys, true, 1024u | 2048u, false,
+                                       false, &d));
+        Ctx sub;
+        sub.device = d;
+        EXPECT(sub.attach_device(d), "probe command pool");
+        for (VkDynamicState state :
+             {VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT,
+              VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT}) {
+            PipeSpec spec;
+            spec.dyn = {state};
+            VkPipeline p = VK_NULL_HANDLE;
+            EXPECT(create_pipe(sub, spec, VK_NULL_HANDLE, &p) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p == VK_NULL_HANDLE,
+                   ("dynamic depth clip state requires owning extension: " +
+                    std::to_string(static_cast<int>(state)))
+                       .c_str());
+        }
+        sub.destroy_device_only();
+        vkDestroyDevice(d, nullptr);
+    }
+    for (int mode = 0; mode < 2; ++mode) {
+        VkDevice d = VK_NULL_HANDLE;
+        const VkResult dr = create_feature_device(
+            ctx.phys, true, mode == 0 ? 1024u : 2048u, false, false, &d,
+            mode == 0, mode == 0, mode == 1, mode == 1);
+        VK_CHECK(dr);
+        Ctx sub;
+        sub.device = d;
+        EXPECT(sub.attach_device(d), "probe command pool");
+        PipeSpec spec;
+        spec.dyn = {mode == 0 ? VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT
+                              : VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT};
+        VkPipeline p = VK_NULL_HANDLE;
+        EXPECT(create_pipe(sub, spec, VK_NULL_HANDLE, &p) ==
+                       VK_SUCCESS &&
+                   p != VK_NULL_HANDLE,
+               "dynamic depth clip state accepted with extension+feature");
+        if (p) vkDestroyPipeline(d, p, nullptr);
+        sub.destroy_device_only();
+        vkDestroyDevice(d, nullptr);
+    }
+    // Pipeline creation still works with the dependency extension but the
+    // depth clip feature disabled; the setter is rejected loudly at record
+    // time so the state can never be consumed.
+    {
+        VkDevice d = VK_NULL_HANDLE;
+        VK_CHECK(create_feature_device(ctx.phys, true, 1024u | 2048u, false,
+                                       false, &d, true, false, true, false));
+        Ctx sub;
+        sub.device = d;
+        EXPECT(sub.attach_device(d), "probe command pool");
+        PipeSpec spec;
+        spec.dyn = {VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT,
+                    VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT};
+        VkPipeline p = VK_NULL_HANDLE;
+        EXPECT(create_pipe(sub, spec, VK_NULL_HANDLE, &p) ==
+                       VK_SUCCESS &&
+                   p != VK_NULL_HANDLE,
+               "dynamic depth clip pipeline created without owning features");
+        if (p) {
+            if (begin_cb(sub)) {
+                vkCmdSetDepthClipEnableEXT(sub.cb, VK_TRUE);
+                vkCmdSetDepthClipNegativeOneToOneEXT(sub.cb, VK_TRUE);
+                vkEndCommandBuffer(sub.cb);
+                vkResetCommandBuffer(sub.cb, 0);
+            }
+            vkDestroyPipeline(d, p, nullptr);
+        }
+        sub.destroy_device_only();
+        vkDestroyDevice(d, nullptr);
+    }
     return true;
 }
 
@@ -1179,6 +1402,8 @@ bool test_missing_reset_secondary(Ctx& ctx) {
         VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT,
         VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT,
         VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT,
+        VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT,
+        VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT,
     };
     Target t;
     if (!create_target(ctx, Mode::DynamicRendering,
@@ -1460,6 +1685,8 @@ void state_all_defaults(Ctx& c, Buffer&) {
     VkBool32 on = VK_TRUE;
     vkCmdSetColorWriteEnableEXT(cb, 1, &on);
     vkCmdSetLogicOpEnableEXT(cb, VK_FALSE);
+    vkCmdSetDepthClipEnableEXT(cb, VK_TRUE);
+    vkCmdSetDepthClipNegativeOneToOneEXT(cb, VK_FALSE);
 }
 
 bool test_equivalence(Ctx& ctx, Mode mode, const char* prefix) {
@@ -1486,8 +1713,14 @@ bool test_equivalence(Ctx& ctx, Mode mode, const char* prefix) {
         VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT,
         VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT,
         VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT,
+        VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT,
+        VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT,
     };
     dyn_spec.depth_clamp_enable = true;
+    dyn_spec.use_raster_depth_clip = true;
+    dyn_spec.raster_depth_clip_enable = false;
+    dyn_spec.use_viewport_depth_clip = true;
+    dyn_spec.viewport_negative_one_to_one = true;
     dyn_spec.polygon_mode = VK_POLYGON_MODE_POINT;
     dyn_spec.static_sample_mask = true;
     dyn_spec.sample_mask = 0;
@@ -1631,6 +1864,18 @@ void set_dc_off(Ctx& c, Buffer&) {
 void set_dc_on(Ctx& c, Buffer&) {
     vkCmdSetDepthClampEnableEXT(c.cb, VK_TRUE);
 }
+void set_clip_on(Ctx& c, Buffer&) {
+    vkCmdSetDepthClipEnableEXT(c.cb, VK_TRUE);
+}
+void set_clip_off(Ctx& c, Buffer&) {
+    vkCmdSetDepthClipEnableEXT(c.cb, VK_FALSE);
+}
+void set_neg_off(Ctx& c, Buffer&) {
+    vkCmdSetDepthClipNegativeOneToOneEXT(c.cb, VK_FALSE);
+}
+void set_neg_on(Ctx& c, Buffer&) {
+    vkCmdSetDepthClipNegativeOneToOneEXT(c.cb, VK_TRUE);
+}
 void set_poly_fill(Ctx& c, Buffer&) {
     vkCmdSetPolygonModeEXT(c.cb, VK_POLYGON_MODE_FILL);
 }
@@ -1666,6 +1911,58 @@ bool test_functional(Ctx& ctx) {
                "dynamic depthClamp false clips z=1.5 quad");
         EXPECT(all_pixels_are(on, 0, 255, 0, 255),
                "dynamic depthClamp true clamps z=1.5 quad and draws");
+        vkDestroyPipeline(ctx.device, p, nullptr);
+        destroy_buffer(ctx, &vb);
+        destroy_target(ctx, &t);
+    }
+    // ---- dynamic depthClipEnable: z=1.5 clipped vs clamped ---------------
+    {
+        Target t;
+        if (!create_target(ctx, Mode::DynamicRendering,
+                           VK_FORMAT_R8G8B8A8_UNORM, 1, false, &t))
+            return false;
+        Buffer vb;
+        if (!make_quad(ctx, 1.5f, 0.0f, 1.0f, 0.0f, &vb)) return false;
+        PipeSpec spec;
+        spec.dyn = {VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT};
+        VkPipeline p = VK_NULL_HANDLE;
+        if (create_pipe(ctx, spec, VK_NULL_HANDLE, &p) != VK_SUCCESS)
+            return false;
+        std::vector<uint8_t> clipped, clamped;
+        draw_and_read(ctx, t, Mode::DynamicRendering, p, vb, clear,
+                      set_clip_on, &clipped, "depth_clip_enabled.bin");
+        draw_and_read(ctx, t, Mode::DynamicRendering, p, vb, clear,
+                      set_clip_off, &clamped, "depth_clip_disabled.bin");
+        EXPECT(clipped == clear_bytes(),
+               "dynamic depthClipEnable true clips z=1.5 quad");
+        EXPECT(all_pixels_are(clamped, 0, 255, 0, 255),
+               "dynamic depthClipEnable false clamps z=1.5 quad and draws");
+        vkDestroyPipeline(ctx.device, p, nullptr);
+        destroy_buffer(ctx, &vb);
+        destroy_target(ctx, &t);
+    }
+    // ---- dynamic negativeOneToOne: z=-0.5 clipped vs mapped --------------
+    {
+        Target t;
+        if (!create_target(ctx, Mode::DynamicRendering,
+                           VK_FORMAT_R8G8B8A8_UNORM, 1, false, &t))
+            return false;
+        Buffer vb;
+        if (!make_quad(ctx, -0.5f, 0.0f, 1.0f, 0.0f, &vb)) return false;
+        PipeSpec spec;
+        spec.dyn = {VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT};
+        VkPipeline p = VK_NULL_HANDLE;
+        if (create_pipe(ctx, spec, VK_NULL_HANDLE, &p) != VK_SUCCESS)
+            return false;
+        std::vector<uint8_t> default_clip, neg_clip;
+        draw_and_read(ctx, t, Mode::DynamicRendering, p, vb, clear,
+                      set_neg_off, &default_clip, "neg_one_to_one_off.bin");
+        draw_and_read(ctx, t, Mode::DynamicRendering, p, vb, clear,
+                      set_neg_on, &neg_clip, "neg_one_to_one_on.bin");
+        EXPECT(default_clip == clear_bytes(),
+               "dynamic negativeOneToOne false clips z=-0.5 quad");
+        EXPECT(all_pixels_are(neg_clip, 0, 255, 0, 255),
+               "dynamic negativeOneToOne true maps z=-0.5 inside the volume");
         vkDestroyPipeline(ctx.device, p, nullptr);
         destroy_buffer(ctx, &vb);
         destroy_target(ctx, &t);
@@ -2272,6 +2569,58 @@ bool test_rtl_subset(Ctx& ctx) {
         destroy_buffer(ctx, &vb);
         destroy_target(ctx, &t);
     }
+    // dynamic depthClipEnable pair
+    {
+        Target t;
+        if (!create_target(ctx, Mode::DynamicRendering,
+                           VK_FORMAT_R8G8B8A8_UNORM, 1, false, &t))
+            return false;
+        Buffer vb;
+        if (!make_quad(ctx, 1.5f, 0.0f, 1.0f, 0.0f, &vb)) return false;
+        PipeSpec spec;
+        spec.dyn = {VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT};
+        VkPipeline p = VK_NULL_HANDLE;
+        if (create_pipe(ctx, spec, VK_NULL_HANDLE, &p) != VK_SUCCESS)
+            return false;
+        std::vector<uint8_t> clipped, clamped;
+        draw_and_read(ctx, t, Mode::DynamicRendering, p, vb, clear,
+                      set_clip_on, &clipped, "depth_clip_enabled.bin");
+        draw_and_read(ctx, t, Mode::DynamicRendering, p, vb, clear,
+                      set_clip_off, &clamped, "depth_clip_disabled.bin");
+        EXPECT(clipped == clear_bytes(),
+               "RTL subset dynamic depthClipEnable true clips z=1.5");
+        EXPECT(all_pixels_are(clamped, 0, 255, 0, 255),
+               "RTL subset dynamic depthClipEnable false renders green");
+        vkDestroyPipeline(ctx.device, p, nullptr);
+        destroy_buffer(ctx, &vb);
+        destroy_target(ctx, &t);
+    }
+    // dynamic negativeOneToOne pair
+    {
+        Target t;
+        if (!create_target(ctx, Mode::DynamicRendering,
+                           VK_FORMAT_R8G8B8A8_UNORM, 1, false, &t))
+            return false;
+        Buffer vb;
+        if (!make_quad(ctx, -0.5f, 0.0f, 1.0f, 0.0f, &vb)) return false;
+        PipeSpec spec;
+        spec.dyn = {VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT};
+        VkPipeline p = VK_NULL_HANDLE;
+        if (create_pipe(ctx, spec, VK_NULL_HANDLE, &p) != VK_SUCCESS)
+            return false;
+        std::vector<uint8_t> clipped, mapped;
+        draw_and_read(ctx, t, Mode::DynamicRendering, p, vb, clear,
+                      set_neg_off, &clipped, "neg_one_to_one_off.bin");
+        draw_and_read(ctx, t, Mode::DynamicRendering, p, vb, clear,
+                      set_neg_on, &mapped, "neg_one_to_one_on.bin");
+        EXPECT(clipped == clear_bytes(),
+               "RTL subset dynamic negativeOneToOne false clips z=-0.5");
+        EXPECT(all_pixels_are(mapped, 0, 255, 0, 255),
+               "RTL subset dynamic negativeOneToOne true renders green");
+        vkDestroyPipeline(ctx.device, p, nullptr);
+        destroy_buffer(ctx, &vb);
+        destroy_target(ctx, &t);
+    }
     // polygonMode point single draw
     {
         Target t;
@@ -2466,7 +2815,9 @@ bool test_invalid_setters(Ctx& ctx) {
                 VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT,
                 VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT,
                 VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT,
-                VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT};
+                VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT,
+                VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT,
+                VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT};
     VkPipeline p = VK_NULL_HANDLE;
     if (create_pipe(ctx, spec, VK_NULL_HANDLE, &p) != VK_SUCCESS) return false;
     auto valid_then_invalid = [](Ctx& c, Buffer&) {
@@ -2481,16 +2832,16 @@ bool test_invalid_setters(Ctx& ctx) {
         vkCmdSetConservativeRasterizationModeEXT(
             cb, VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT);
         vkCmdSetExtraPrimitiveOverestimationSizeEXT(cb, 0.25f);
-        vkCmdSetDepthClipEnableEXT(cb, VK_TRUE);
         vkCmdSetSampleLocationsEnableEXT(cb, VK_TRUE);
         VkColorBlendAdvancedEXT adv{};
         vkCmdSetColorBlendAdvancedEXT(cb, 0, 1, &adv);
         vkCmdSetLineRasterizationModeEXT(
             cb, VK_LINE_RASTERIZATION_MODE_RECTANGULAR_EXT);
         vkCmdSetLineStippleEnableEXT(cb, VK_TRUE);
-        // EDS3 dynamic depth-clip stubs stay rejected even with the static
-        // VK_EXT_depth_clip_control extension/feature enabled on this device.
-        vkCmdSetDepthClipNegativeOneToOneEXT(cb, VK_TRUE);
+        // Non-boolean depth-clip setter values are rejected preserving the
+        // valid defaults recorded above.
+        vkCmdSetDepthClipEnableEXT(cb, static_cast<VkBool32>(2));
+        vkCmdSetDepthClipNegativeOneToOneEXT(cb, static_cast<VkBool32>(2));
         // Invalid supported setter values must be ignored and keep defaults.
         VkColorComponentFlags bad_mask = 0x1F;
         vkCmdSetColorWriteMaskEXT(cb, 0, 1, &bad_mask);

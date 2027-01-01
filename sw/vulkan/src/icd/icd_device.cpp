@@ -237,6 +237,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool eds3_color_blend_equation_requested = false;
     bool eds3_color_write_mask_requested = false;
     bool eds3_provoking_vertex_mode_requested = false;
+    bool eds3_depth_clip_enable_requested = false;
+    bool eds3_depth_clip_negative_one_to_one_requested = false;
     bool color_write_enable_requested = false;
     bool provoking_vertex_last_requested = false;
     bool imageless_framebuffer_requested = false;
@@ -248,6 +250,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool shader_zero_initialize_enabled = false;
     bool depth_clamp_enabled = false;
     bool depth_clip_control_requested = false;
+    bool depth_clip_enable_requested = false;
     bool depth_bias_clamp_enabled = false;
     bool fill_mode_non_solid_enabled = false;
     bool large_points_enabled = false;
@@ -448,6 +451,25 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         return VK_SUCCESS;
     };
+    auto capture_depth_clip_enable =
+        [&](const VkPhysicalDeviceDepthClipEnableFeaturesEXT* f)
+        -> VkResult {
+        if (f->depthClipEnable != VK_FALSE &&
+            f->depthClipEnable != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: depthClipEnable must be a boolean "
+                      "value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->depthClipEnable) {
+            if (enabled_ext_names.count("VK_EXT_depth_clip_enable") == 0) {
+                ICD_ERROR("vkCreateDevice: depthClipEnable requires the "
+                          "VK_EXT_depth_clip_enable extension to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            depth_clip_enable_requested = true;
+        }
+        return VK_SUCCESS;
+    };
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
          s; s = s->pNext) {
@@ -523,6 +545,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT) {
                         VkResult rr = capture_depth_clip_control(
                             reinterpret_cast<const VkPhysicalDeviceDepthClipControlFeaturesEXT*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT) {
+                        VkResult rr = capture_depth_clip_enable(
+                            reinterpret_cast<const VkPhysicalDeviceDepthClipEnableFeaturesEXT*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     }
@@ -1626,12 +1654,10 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     f->extendedDynamicState3RasterizationStream ||
                     f->extendedDynamicState3ConservativeRasterizationMode ||
                     f->extendedDynamicState3ExtraPrimitiveOverestimationSize ||
-                    f->extendedDynamicState3DepthClipEnable ||
                     f->extendedDynamicState3SampleLocationsEnable ||
                     f->extendedDynamicState3ColorBlendAdvanced ||
                     f->extendedDynamicState3LineRasterizationMode ||
                     f->extendedDynamicState3LineStippleEnable ||
-                    f->extendedDynamicState3DepthClipNegativeOneToOne ||
                     f->extendedDynamicState3ViewportWScalingEnable ||
                     f->extendedDynamicState3ViewportSwizzle ||
                     f->extendedDynamicState3CoverageToColorEnable ||
@@ -1662,7 +1688,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     f->extendedDynamicState3ColorBlendEnable ||
                     f->extendedDynamicState3ColorBlendEquation ||
                     f->extendedDynamicState3ColorWriteMask ||
-                    f->extendedDynamicState3ProvokingVertexMode;
+                    f->extendedDynamicState3ProvokingVertexMode ||
+                    f->extendedDynamicState3DepthClipEnable ||
+                    f->extendedDynamicState3DepthClipNegativeOneToOne;
                 if (any_supported) {
                     bool ext_enabled = false;
                     for (uint32_t i = 0;
@@ -1698,6 +1726,10 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     eds3_color_write_mask_requested = true;
                 if (f->extendedDynamicState3ProvokingVertexMode)
                     eds3_provoking_vertex_mode_requested = true;
+                if (f->extendedDynamicState3DepthClipEnable)
+                    eds3_depth_clip_enable_requested = true;
+                if (f->extendedDynamicState3DepthClipNegativeOneToOne)
+                    eds3_depth_clip_negative_one_to_one_requested = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT: {
@@ -1773,6 +1805,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceDepthClipControlFeaturesEXT*>(s);
                 VkResult rr = capture_depth_clip_control(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceDepthClipEnableFeaturesEXT*>(s);
+                VkResult rr = capture_depth_clip_enable(f);
                 if (rr != VK_SUCCESS) return rr;
                 break;
             }
@@ -1957,6 +1996,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->conditional_rendering = conditional_enabled;
     dev->depth_clamp = depth_clamp_enabled;
     dev->depth_clip_control = depth_clip_control_requested;
+    dev->depth_clip_enable = depth_clip_enable_requested;
     dev->depth_bias_clamp = depth_bias_clamp_enabled;
     dev->fill_mode_non_solid = fill_mode_non_solid_enabled;
     dev->large_points = large_points_enabled;
@@ -2051,6 +2091,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->eds3_color_blend_equation = eds3_color_blend_equation_requested;
     dev->eds3_color_write_mask = eds3_color_write_mask_requested;
     dev->eds3_provoking_vertex_mode = eds3_provoking_vertex_mode_requested;
+    dev->eds3_depth_clip_enable = eds3_depth_clip_enable_requested;
+    dev->eds3_depth_clip_negative_one_to_one =
+        eds3_depth_clip_negative_one_to_one_requested;
     dev->color_write_enable = color_write_enable_requested;
     dev->provoking_vertex_last = provoking_vertex_last_requested;
     dev->imageless_framebuffer = imageless_framebuffer_requested;

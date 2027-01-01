@@ -774,6 +774,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->dyn_scissor_set.clear();
     cb->dyn_has_rasterizer_discard = false;
     cb->dyn_has_depth_clamp = false;
+    cb->dyn_has_depth_clip_enable = false;
+    cb->dyn_depth_clip_enable = false;
+    cb->dyn_has_depth_clip_negative_one_to_one = false;
+    cb->dyn_depth_clip_negative_one_to_one = false;
     cb->dyn_has_polygon_mode = false;
     cb->dyn_has_logic_op = false;
     cb->dyn_has_logic_op_enable = false;
@@ -965,6 +969,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->dyn_scissor_set.clear();
     cb->dyn_has_rasterizer_discard = false;
     cb->dyn_has_depth_clamp = false;
+    cb->dyn_has_depth_clip_enable = false;
+    cb->dyn_depth_clip_enable = false;
+    cb->dyn_has_depth_clip_negative_one_to_one = false;
+    cb->dyn_depth_clip_negative_one_to_one = false;
     cb->dyn_has_polygon_mode = false;
     cb->dyn_has_logic_op = false;
     cb->dyn_has_logic_op_enable = false;

@@ -1190,6 +1190,59 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
     if (gs->depth_clamp_enable && (!cb->device || !cb->device->depth_clamp))
         return reject("depthClampEnable requires the depthClamp feature to "
                       "be enabled");
+    if (gs->dyn_depth_clip_enable) {
+        if (!cb->device ||
+            !cb->device->enabled_extensions.count(
+                "VK_EXT_extended_dynamic_state3") ||
+            !cb->device->eds3_depth_clip_enable)
+            return reject("dynamic depth clip enable requires the "
+                          "VK_EXT_extended_dynamic_state3 extension and "
+                          "extendedDynamicState3DepthClipEnable feature");
+        if (!cb->device->enabled_extensions.count(
+                "VK_EXT_depth_clip_enable"))
+            return reject("dynamic depth clip enable requires the "
+                          "VK_EXT_depth_clip_enable extension");
+        if (!cb->device->depth_clip_enable)
+            return reject("dynamic depth clip enable requires the "
+                          "depthClipEnable feature");
+        if (!cb->dyn_has_depth_clip_enable)
+            return reject("dynamic depth clip enable was not set before "
+                          "draw");
+        gs->depth_clip_state_present = true;
+        gs->depth_clip_enable = cb->dyn_depth_clip_enable;
+    }
+    if (gs->dyn_negative_one_to_one) {
+        if (!cb->device ||
+            !cb->device->enabled_extensions.count(
+                "VK_EXT_extended_dynamic_state3") ||
+            !cb->device->eds3_depth_clip_negative_one_to_one)
+            return reject("dynamic depth clip negative-one-to-one requires "
+                          "the VK_EXT_extended_dynamic_state3 extension and "
+                          "extendedDynamicState3DepthClipNegativeOneToOne "
+                          "feature");
+        if (!cb->device->enabled_extensions.count(
+                "VK_EXT_depth_clip_control"))
+            return reject("dynamic depth clip negative-one-to-one requires "
+                          "the VK_EXT_depth_clip_control extension");
+        if (!cb->device->depth_clip_control)
+            return reject("dynamic depth clip negative-one-to-one requires "
+                          "the depthClipControl feature");
+        if (!cb->dyn_has_depth_clip_negative_one_to_one)
+            return reject("dynamic depth clip negative-one-to-one was not "
+                          "set before draw");
+        gs->negative_one_to_one =
+            cb->dyn_depth_clip_negative_one_to_one;
+    }
+    // VK_EXT_depth_clip_enable: an explicit static or dynamic depth clip
+    // state controls depth clipping; without one, depthClampEnable disables
+    // depth clipping as in core Vulkan.  Both backends consume the effective
+    // depth_clamp flag (clipping skipped and depth clamped to [0,1]).
+    {
+        const bool clip_enabled = gs->depth_clip_state_present
+                                      ? gs->depth_clip_enable
+                                      : !gs->depth_clamp_enable;
+        gs->depth_clamp_enable = !clip_enabled;
+    }
     if (gs->dyn_polygon_mode) {
         if (!cb->dyn_has_polygon_mode)
             return reject("dynamic polygon mode was not set before draw");

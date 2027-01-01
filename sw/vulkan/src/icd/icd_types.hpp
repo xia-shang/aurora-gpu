@@ -1117,6 +1117,13 @@ struct GraphicsPipelineState {
     // (VkPipelineViewportDepthClipControlCreateInfoEXT::negativeOneToOne):
     // clip-space z in [-w, w] and NDC z in [-1, 1] mapped to window [0, 1].
     bool negative_one_to_one = false;
+    // VK_EXT_depth_clip_enable static state
+    // (VkPipelineRasterizationDepthClipStateCreateInfoEXT::depthClipEnable).
+    // When the structure is present it explicitly controls depth clipping
+    // independently of depthClampEnable; otherwise clipping is disabled when
+    // depthClampEnable is enabled, matching the core behaviour.
+    bool depth_clip_state_present = false;
+    bool depth_clip_enable = true;
     float depth_bias_constant = 0.0f;
     // depthBiasClamp is in depth-value units (0 disables the clamp); the raw
     // storage-unit clamp is computed from the attachment format in the ROP.
@@ -1184,6 +1191,8 @@ struct GraphicsPipelineState {
     bool dyn_color_blend_equation = false;
     bool dyn_color_write_mask = false;
     bool dyn_color_write_enable = false;
+    bool dyn_depth_clip_enable = false;
+    bool dyn_negative_one_to_one = false;
     bool depth_bias_enable = false;
     VkSampleCountFlagBits rasterization_samples =
         VK_SAMPLE_COUNT_1_BIT;
@@ -1741,6 +1750,10 @@ struct VkCommandBuffer_T {
     bool dyn_rasterizer_discard = false;
     bool dyn_has_depth_clamp = false;
     bool dyn_depth_clamp = false;
+    bool dyn_has_depth_clip_enable = false;
+    bool dyn_depth_clip_enable = false;
+    bool dyn_has_depth_clip_negative_one_to_one = false;
+    bool dyn_depth_clip_negative_one_to_one = false;
     bool dyn_has_polygon_mode = false;
     VkPolygonMode dyn_polygon_mode = VK_POLYGON_MODE_FILL;
     bool dyn_has_logic_op = false;
@@ -2228,6 +2241,8 @@ struct VkDevice_T {
     bool eds3_color_blend_equation = false;
     bool eds3_color_write_mask = false;
     bool eds3_provoking_vertex_mode = false;
+    bool eds3_depth_clip_enable = false;
+    bool eds3_depth_clip_negative_one_to_one = false;
     // VK_EXT_color_write_enable feature (separate from EDS3).
     bool color_write_enable = false;
     // VK_EXT_provoking_vertex feature (provokingVertexLast).  Pipeline
@@ -2322,6 +2337,8 @@ struct VkDevice_T {
     bool depth_clamp = false;
     // VK_EXT_depth_clip_control enabled feature (depthClipControl).
     bool depth_clip_control = false;
+    // VK_EXT_depth_clip_enable enabled feature (depthClipEnable).
+    bool depth_clip_enable = false;
     bool depth_bias_clamp = false;
     bool fill_mode_non_solid = false;
     bool large_points = false;
