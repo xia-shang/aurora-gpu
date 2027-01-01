@@ -229,6 +229,7 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_primitive_topology_list_restart",
     "VK_EXT_shader_atomic_float",
     "VK_EXT_shader_atomic_float2",
+    "VK_EXT_texel_buffer_alignment",
 };
 
 }  // namespace
@@ -315,6 +316,7 @@ int main(int argc, char** argv) {
         bool dce_v1 = false;
         bool rgba10x6_v1 = false;
         bool memory_budget_v1 = false;
+        bool tba_v1 = false;
         for (const auto& e : exts) {
             if (std::strcmp(e.extensionName,
                             "VK_EXT_depth_bias_control") == 0)
@@ -331,6 +333,9 @@ int main(int argc, char** argv) {
             if (std::strcmp(e.extensionName,
                             "VK_EXT_memory_budget") == 0)
                 memory_budget_v1 = e.specVersion == 1;
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_texel_buffer_alignment") == 0)
+                tba_v1 = e.specVersion == 1;
         }
         EXPECT(dbc_v1,
                "VK_EXT_depth_bias_control advertised at spec version 1");
@@ -342,6 +347,8 @@ int main(int argc, char** argv) {
                "VK_EXT_rgba10x6_formats advertised at spec version 1");
         EXPECT(memory_budget_v1,
                "VK_EXT_memory_budget advertised at spec version 1");
+        EXPECT(tba_v1,
+               "VK_EXT_texel_buffer_alignment advertised at spec version 1");
         EXPECT(!has_extension(exts, "VK_EXT_transform_feedback"),
                "unsupported transform-feedback extension stays unadvertised");
         std::printf("  device extensions: %u advertised\n", n);
@@ -380,6 +387,9 @@ int main(int argc, char** argv) {
         VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT plr{};
         plr.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT;
+        VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT tba{};
+        tba.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT;
         f16i8.pNext = &s16;
         s16.pNext = &s8;
         s8.pNext = &dot;
@@ -390,6 +400,7 @@ int main(int argc, char** argv) {
         di.pNext = &rob2;
         rob2.pNext = &bda;
         bda.pNext = &plr;
+        plr.pNext = &tba;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &f16i8;
@@ -458,6 +469,8 @@ int main(int argc, char** argv) {
         EXPECT(plr.primitiveTopologyListRestart == VK_TRUE &&
                    plr.primitiveTopologyPatchListRestart == VK_FALSE,
                "list restart feature advertised true with patch-list false");
+        EXPECT(tba.texelBufferAlignment == VK_TRUE,
+               "VK_EXT_texel_buffer_alignment feature advertised true");
     }
     {
         VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{};
@@ -749,11 +762,15 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceRobustness2PropertiesEXT r2props{};
         r2props.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_EXT;
+        VkPhysicalDeviceTexelBufferAlignmentProperties tba_props{};
+        tba_props.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES;
         fc.pNext = &dp;
         dp.pNext = &tp;
         tp.pNext = &v13;
         v13.pNext = &cmprops;
         cmprops.pNext = &r2props;
+        r2props.pNext = &tba_props;
         VkPhysicalDeviceProperties2 p2{};
         p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         p2.pNext = &fc;
@@ -778,6 +795,22 @@ int main(int argc, char** argv) {
         EXPECT(r2props.robustStorageBufferAccessSizeAlignment == 1 &&
                    r2props.robustUniformBufferAccessSizeAlignment == 1,
                "robustness2 properties report byte-granular alignment");
+        EXPECT(tba_props.uniformTexelBufferOffsetAlignmentBytes == 16 &&
+                   tba_props.uniformTexelBufferOffsetSingleTexelAlignment ==
+                       VK_TRUE &&
+                   tba_props.storageTexelBufferOffsetAlignmentBytes == 16 &&
+                   tba_props.storageTexelBufferOffsetSingleTexelAlignment ==
+                       VK_TRUE &&
+                   v13.storageTexelBufferOffsetAlignmentBytes ==
+                       tba_props.storageTexelBufferOffsetAlignmentBytes &&
+                   v13.storageTexelBufferOffsetSingleTexelAlignment ==
+                       tba_props.storageTexelBufferOffsetSingleTexelAlignment &&
+                   v13.uniformTexelBufferOffsetAlignmentBytes ==
+                       tba_props.uniformTexelBufferOffsetAlignmentBytes &&
+                   v13.uniformTexelBufferOffsetSingleTexelAlignment ==
+                       tba_props.uniformTexelBufferOffsetSingleTexelAlignment,
+               "true texel-buffer alignment properties match Vulkan13 "
+               "aggregate and single-texel contract");
         VkPhysicalDeviceProperties base_props{};
         vkGetPhysicalDeviceProperties(phys, &base_props);
         EXPECT(base_props.limits.maxDescriptorSetStorageBuffersDynamic == 64 &&
@@ -1140,6 +1173,72 @@ int main(int argc, char** argv) {
         EXPECT(vkCreateDevice(phys, &probe, nullptr, &nofeat) == VK_SUCCESS &&
                    nofeat != VK_NULL_HANDLE,
                "VK_EXT_rgba10x6_formats extension-only device created");
+        if (nofeat) vkDestroyDevice(nofeat, nullptr);
+    }
+    // VK_EXT_texel_buffer_alignment feature/extension gating: direct and
+    // VkPhysicalDeviceFeatures2-nested chains both require the extension,
+    // validate the boolean, and allow extension-only devices.
+    {
+        VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT;
+        f.texelBufferAlignment = VK_TRUE;
+        const char* tba_ext[] = {"VK_EXT_texel_buffer_alignment"};
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested texelBufferAlignment feature requires the "
+                            "extension"
+                          : "direct texelBufferAlignment feature requires "
+                            "the extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = tba_ext;
+            bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) == VK_SUCCESS &&
+                       bad != VK_NULL_HANDLE,
+                   nested ? "nested extension+texelBufferAlignment device "
+                            "created"
+                          : "direct extension+texelBufferAlignment device "
+                            "created");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        f.texelBufferAlignment = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = tba_ext;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean texelBufferAlignment refused"
+                          : "direct non-boolean texelBufferAlignment refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        VkDeviceCreateInfo probe = dci;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = tba_ext;
+        probe.pNext = nullptr;
+        VkDevice nofeat = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &nofeat) == VK_SUCCESS &&
+                   nofeat != VK_NULL_HANDLE,
+               "VK_EXT_texel_buffer_alignment extension-only device created");
         if (nofeat) vkDestroyDevice(nofeat, nullptr);
     }
     // VK_EXT_depth_bias_control feature/extension gating and dependency

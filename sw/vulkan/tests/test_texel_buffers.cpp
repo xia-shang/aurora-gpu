@@ -155,8 +155,9 @@ struct Ctx {
     VkCommandBuffer cb = VK_NULL_HANDLE;
     bool sim = false;
     bool null_descriptor = false;
+    bool texel_alignment = false;
 
-    bool init(bool enable_null = true) {
+    bool init(bool enable_null = true, bool enable_texel_alignment = false) {
         EXPECT(aurora_icd_live_objects() == 0, "ICD starts with live objects");
         const char* backend = std::getenv("AURORA_VK_BACKEND");
         sim = backend && std::strcmp(backend, "sim") == 0;
@@ -184,19 +185,35 @@ struct Ctx {
         r2.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
         r2.nullDescriptor = enable_null ? VK_TRUE : VK_FALSE;
-        const char* extensions[] = {"VK_EXT_robustness2"};
+        VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT tba{};
+        tba.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT;
+        tba.texelBufferAlignment = enable_texel_alignment ? VK_TRUE : VK_FALSE;
+        std::vector<const char*> extensions;
+        if (enable_null) {
+            extensions.push_back("VK_EXT_robustness2");
+            r2.pNext = enable_texel_alignment ? &tba : nullptr;
+        }
+        if (enable_texel_alignment)
+            extensions.push_back("VK_EXT_texel_buffer_alignment");
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         if (enable_null) {
             dci.pNext = &r2;
-            dci.enabledExtensionCount = 1;
-            dci.ppEnabledExtensionNames = extensions;
+        } else if (enable_texel_alignment) {
+            dci.pNext = &tba;
+        }
+        if (!extensions.empty()) {
+            dci.enabledExtensionCount =
+                static_cast<uint32_t>(extensions.size());
+            dci.ppEnabledExtensionNames = extensions.data();
         }
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.pEnabledFeatures = &enabled;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         null_descriptor = enable_null;
+        texel_alignment = enable_texel_alignment;
         vkGetDeviceQueue(device, 0, 0, &queue);
         VkCommandPoolCreateInfo pci{};
         pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -715,7 +732,7 @@ bool test_format_queries_and_views(Ctx& ctx) {
 // ---------------------------------------------------------------------------
 // Uniform texel buffers: R32 float/uint/sint fetch + descriptor copies + null
 // ---------------------------------------------------------------------------
-bool test_uniform_texel(Ctx& ctx) {
+bool test_uniform_texel(Ctx& ctx, bool record_dump = true) {
     const uint32_t kWordsPerLane = 24;
     const size_t kOutWords = 32 * kWordsPerLane;
     const size_t kOutBytes = kOutWords * 4;
@@ -837,7 +854,7 @@ bool test_uniform_texel(Ctx& ctx) {
         if (bad == 0)
             std::printf("  uniform texel buffers: R32 float/uint/sint fetch + "
                         "bounds + copy/update x 32 lanes exact\n");
-        append_dump(out.mapped, kOutBytes);
+        if (record_dump) append_dump(out.mapped, kOutBytes);
     }
 
     // Null descriptors (nullDescriptor enabled): every fetch expands to
@@ -879,7 +896,7 @@ bool test_uniform_texel(Ctx& ctx) {
             if (bad == 0)
                 std::printf("  uniform texel buffers: nullDescriptor fetch "
                             "zero expansion x 32 lanes exact\n");
-            append_dump(out.mapped, kOutBytes);
+            if (record_dump) append_dump(out.mapped, kOutBytes);
         }
     }
 
@@ -1575,6 +1592,288 @@ void test_storage_usage_and_format_mismatch() {
            "storage mismatch context leaves no live objects");
 }
 
+bool test_texel_buffer_alignment_contract(Ctx& ctx) {
+    // VK_EXT_texel_buffer_alignment / Vulkan 1.3 promoted properties:
+    // advertisement, feature query, truthful properties, device gating and
+    // feature on/off offset validation for uniform/storage texel buffers.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    bool found = false, spec1 = false;
+    for (const VkExtensionProperties& e : exts)
+        if (std::strcmp(e.extensionName, "VK_EXT_texel_buffer_alignment") ==
+            0) {
+            found = true;
+            spec1 = e.specVersion == 1;
+        }
+    EXPECT(found && spec1,
+           "VK_EXT_texel_buffer_alignment advertised at spec version 1");
+
+    VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT q{};
+    q.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 qf2{};
+    qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    qf2.pNext = &q;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &qf2);
+    EXPECT(q.texelBufferAlignment == VK_TRUE,
+           "VK_EXT_texel_buffer_alignment feature advertised true");
+
+    {
+        VkPhysicalDeviceTexelBufferAlignmentProperties tbp{};
+        tbp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES;
+        VkPhysicalDeviceVulkan13Properties v13p{};
+        v13p.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
+        tbp.pNext = &v13p;
+        VkPhysicalDeviceProperties2 props2{};
+        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props2.pNext = &tbp;
+        vkGetPhysicalDeviceProperties2(ctx.phys, &props2);
+        EXPECT(tbp.uniformTexelBufferOffsetAlignmentBytes == 16 &&
+                   tbp.uniformTexelBufferOffsetSingleTexelAlignment ==
+                       VK_TRUE &&
+                   tbp.storageTexelBufferOffsetAlignmentBytes == 16 &&
+                   tbp.storageTexelBufferOffsetSingleTexelAlignment ==
+                       VK_TRUE &&
+                   v13p.uniformTexelBufferOffsetAlignmentBytes ==
+                       tbp.uniformTexelBufferOffsetAlignmentBytes &&
+                   v13p.uniformTexelBufferOffsetSingleTexelAlignment ==
+                       tbp.uniformTexelBufferOffsetSingleTexelAlignment &&
+                   v13p.storageTexelBufferOffsetAlignmentBytes ==
+                       tbp.storageTexelBufferOffsetAlignmentBytes &&
+                   v13p.storageTexelBufferOffsetSingleTexelAlignment ==
+                       tbp.storageTexelBufferOffsetSingleTexelAlignment,
+               "texel-buffer alignment properties truthful and Vulkan13 "
+               "aggregate mirrors standalone query");
+    }
+
+    auto make_dev =
+        [&](const char* ext,
+            const VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT* feat,
+            bool nested, VkDevice* out) -> VkResult {
+        *out = VK_NULL_HANDLE;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = ext ? 1u : 0u;
+        dci.ppEnabledExtensionNames = ext ? &ext : nullptr;
+        VkPhysicalDeviceFeatures2 wrap{};
+        if (feat && nested) {
+            wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            wrap.pNext = const_cast<VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT*>(
+                feat);
+            dci.pNext = &wrap;
+        } else if (feat) {
+            dci.pNext = const_cast<VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT*>(
+                feat);
+        }
+        return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+    };
+
+    const char* tba_ext = "VK_EXT_texel_buffer_alignment";
+    VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT feat{};
+    feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT;
+    feat.texelBufferAlignment = VK_TRUE;
+    for (bool nested : {false, true}) {
+        VkDevice bad = VK_NULL_HANDLE;
+        EXPECT(make_dev(nullptr, &feat, nested, &bad) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   bad == VK_NULL_HANDLE,
+               "texelBufferAlignment feature without extension rejected");
+        if (bad) vkDestroyDevice(bad, nullptr);
+        VkDevice okay = VK_NULL_HANDLE;
+        EXPECT(make_dev(tba_ext, &feat, nested, &okay) == VK_SUCCESS &&
+                   okay != VK_NULL_HANDLE,
+               "texelBufferAlignment extension+feature device created");
+        if (okay) vkDestroyDevice(okay, nullptr);
+    }
+    feat.texelBufferAlignment = static_cast<VkBool32>(2);
+    for (bool nested : {false, true}) {
+        VkDevice badval = VK_NULL_HANDLE;
+        EXPECT(make_dev(tba_ext, &feat, nested, &badval) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   badval == VK_NULL_HANDLE,
+               "non-boolean texelBufferAlignment feature rejected");
+        if (badval) vkDestroyDevice(badval, nullptr);
+    }
+
+    VkDevice on_dev = VK_NULL_HANDLE, off_dev = VK_NULL_HANDLE,
+             ext_only_dev = VK_NULL_HANDLE;
+    VK_CHECK(make_dev(tba_ext, &q, true, &on_dev));
+    VK_CHECK(make_dev(nullptr, nullptr, false, &off_dev));
+    VK_CHECK(make_dev(tba_ext, nullptr, false, &ext_only_dev));
+
+    auto check_view = [](VkDevice dev, VkBufferUsageFlags usage,
+                         VkFormat format, VkDeviceSize offset,
+                         VkDeviceSize range, VkResult want,
+                         const char* msg) -> bool {
+        VkBufferCreateInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = 64;
+        bi.usage = usage;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkResult br = vkCreateBuffer(dev, &bi, nullptr, &buf);
+        if (br != VK_SUCCESS || !buf) {
+            EXPECT(false, msg);
+            return false;
+        }
+        VkBufferViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO;
+        vi.buffer = buf;
+        vi.format = format;
+        vi.offset = offset;
+        vi.range = range;
+        VkBufferView view = VK_NULL_HANDLE;
+        const VkResult vr = vkCreateBufferView(dev, &vi, nullptr, &view);
+        EXPECT(vr == want, msg);
+        if (view) vkDestroyBufferView(dev, view, nullptr);
+        vkDestroyBuffer(dev, buf, nullptr);
+        return vr == want;
+    };
+
+    const VkBufferUsageFlags kUniform = VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
+    const VkBufferUsageFlags kStorage = VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+    const VkBufferUsageFlags kBoth = kUniform | kStorage;
+    bool ok = true;
+    // Feature off: offset alignment is minTexelBufferOffsetAlignment (4).
+    ok = check_view(off_dev, kUniform, VK_FORMAT_R32_UINT, 4, 32,
+                    VK_SUCCESS,
+                    "feature-off uniform R32 4-byte aligned offset accepted") &&
+         ok;
+    ok = check_view(off_dev, kUniform, VK_FORMAT_R32_UINT, 2, 32,
+                    VK_ERROR_INITIALIZATION_FAILED,
+                    "feature-off uniform R32 misaligned offset rejected") &&
+         ok;
+    ok = check_view(off_dev, kUniform, VK_FORMAT_R16_UINT, 4, 32,
+                    VK_SUCCESS,
+                    "feature-off uniform R16 4-byte aligned offset accepted") &&
+         ok;
+    ok = check_view(off_dev, kUniform, VK_FORMAT_R16_UINT, 2, 32,
+                    VK_ERROR_INITIALIZATION_FAILED,
+                    "feature-off uniform R16 2-byte offset rejected by "
+                    "minTexelBufferOffsetAlignment") &&
+         ok;
+    ok = check_view(off_dev, kUniform, VK_FORMAT_R8_UNORM, 1, 32,
+                    VK_ERROR_INITIALIZATION_FAILED,
+                    "feature-off uniform R8 1-byte offset rejected by "
+                    "minTexelBufferOffsetAlignment") &&
+         ok;
+    ok = check_view(off_dev, kStorage, VK_FORMAT_R16G16B16A16_SFLOAT, 4, 32,
+                    VK_SUCCESS,
+                    "feature-off storage RGBA16F 4-byte offset accepted") &&
+         ok;
+    ok = check_view(off_dev, kStorage, VK_FORMAT_R16G16B16A16_SFLOAT, 2, 32,
+                    VK_ERROR_INITIALIZATION_FAILED,
+                    "feature-off storage RGBA16F 2-byte offset rejected") &&
+         ok;
+    ok = check_view(off_dev, kStorage, VK_FORMAT_R32_UINT, 4, 32, VK_SUCCESS,
+                    "feature-off storage R32 4-byte offset accepted") &&
+         ok;
+    ok = check_view(off_dev, kStorage, VK_FORMAT_R32_UINT, 2, 32,
+                    VK_ERROR_INITIALIZATION_FAILED,
+                    "feature-off storage R32 misaligned offset rejected") &&
+         ok;
+    ok = check_view(off_dev, kBoth, VK_FORMAT_R32_UINT, 4, 32, VK_SUCCESS,
+                    "feature-off uniform+storage R32 aligned offset accepted") &&
+         ok;
+    ok = check_view(off_dev, kBoth, VK_FORMAT_R32_UINT, 2, 32,
+                    VK_ERROR_INITIALIZATION_FAILED,
+                    "feature-off uniform+storage R32 misaligned offset "
+                    "rejected") &&
+         ok;
+    // Extension-only device keeps the feature disabled.
+    ok = check_view(ext_only_dev, kUniform, VK_FORMAT_R16_UINT, 2, 32,
+                    VK_ERROR_INITIALIZATION_FAILED,
+                    "extension-only device keeps R16 2-byte offset rejected") &&
+         ok;
+    // Feature on: single-texel alignment applies per format/usage role.
+    ok = check_view(on_dev, kUniform, VK_FORMAT_R32_UINT, 4, 32, VK_SUCCESS,
+                    "feature-on uniform R32 4-byte offset accepted") &&
+         ok;
+    ok = check_view(on_dev, kUniform, VK_FORMAT_R32_UINT, 2, 32,
+                    VK_ERROR_INITIALIZATION_FAILED,
+                    "feature-on uniform R32 misaligned offset rejected") &&
+         ok;
+    ok = check_view(on_dev, kUniform, VK_FORMAT_R16_UINT, 2, 32, VK_SUCCESS,
+                    "feature-on uniform R16 single-texel offset accepted") &&
+         ok;
+    ok = check_view(on_dev, kUniform, VK_FORMAT_R16_UINT, 1, 32,
+                    VK_ERROR_INITIALIZATION_FAILED,
+                    "feature-on uniform R16 misaligned offset rejected") &&
+         ok;
+    ok = check_view(on_dev, kUniform, VK_FORMAT_R8_UNORM, 1, 32, VK_SUCCESS,
+                    "feature-on uniform R8 single-texel offset accepted") &&
+         ok;
+    ok = check_view(on_dev, kStorage, VK_FORMAT_R16G16B16A16_SFLOAT, 8, 32,
+                    VK_SUCCESS,
+                    "feature-on storage RGBA16F 8-byte texel offset "
+                    "accepted") &&
+         ok;
+    ok = check_view(on_dev, kStorage, VK_FORMAT_R16G16B16A16_SFLOAT, 4, 32,
+                    VK_ERROR_INITIALIZATION_FAILED,
+                    "feature-on storage RGBA16F sub-texel offset rejected") &&
+         ok;
+    ok = check_view(on_dev, kStorage, VK_FORMAT_R16G16B16A16_SFLOAT, 2, 32,
+                    VK_ERROR_INITIALIZATION_FAILED,
+                    "feature-on storage RGBA16F misaligned offset rejected") &&
+         ok;
+    ok = check_view(on_dev, kStorage, VK_FORMAT_R32_UINT, 4, 32, VK_SUCCESS,
+                    "feature-on storage R32 4-byte offset accepted") &&
+         ok;
+    ok = check_view(on_dev, kStorage, VK_FORMAT_R32_UINT, 2, 32,
+                    VK_ERROR_INITIALIZATION_FAILED,
+                    "feature-on storage R32 misaligned offset rejected") &&
+         ok;
+    ok = check_view(on_dev, kStorage, VK_FORMAT_R32G32B32A32_SFLOAT, 16, 32,
+                    VK_SUCCESS,
+                    "feature-on storage RGBA32F 16-byte texel offset "
+                    "accepted") &&
+         ok;
+    ok = check_view(on_dev, kStorage, VK_FORMAT_R32G32B32A32_SFLOAT, 8, 32,
+                    VK_ERROR_INITIALIZATION_FAILED,
+                    "feature-on storage RGBA32F sub-texel offset rejected") &&
+         ok;
+    ok = check_view(on_dev, kBoth, VK_FORMAT_R32_UINT, 4, 32, VK_SUCCESS,
+                    "feature-on uniform+storage R32 aligned offset accepted") &&
+         ok;
+    ok = check_view(on_dev, kBoth, VK_FORMAT_R32_UINT, 2, 32,
+                    VK_ERROR_INITIALIZATION_FAILED,
+                    "feature-on uniform+storage R32 misaligned offset "
+                    "rejected") &&
+         ok;
+    ok = check_view(on_dev, kUniform, VK_FORMAT_R32_UINT, 0, 1,
+                    VK_ERROR_INITIALIZATION_FAILED,
+                    "feature-on range not multiple of texel size rejected") &&
+         ok;
+    ok = check_view(on_dev, kUniform, VK_FORMAT_R16_UNORM, 0, 32,
+                    VK_ERROR_FORMAT_NOT_SUPPORTED,
+                    "feature-on unsupported uniform texel format rejected") &&
+         ok;
+    ok = check_view(on_dev, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    VK_FORMAT_R32_UINT, 0, 32, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                    "feature-on non-texel buffer usage rejected") &&
+         ok;
+    if (off_dev) vkDestroyDevice(off_dev, nullptr);
+    if (on_dev) vkDestroyDevice(on_dev, nullptr);
+    if (ext_only_dev) vkDestroyDevice(ext_only_dev, nullptr);
+    EXPECT(ok, "texel-buffer alignment alignment/gating matrix");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1590,10 +1889,28 @@ int main() {
     test_pipeline_layout_mismatch(ctx);
     ok = test_storage_r32_texel(ctx, true, false) && ok;
     ok = test_storage_formats_texel(ctx) && ok;
+    ok = test_texel_buffer_alignment_contract(ctx) && ok;
 
     const bool sim_backend = ctx.sim;
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD leaves no live objects");
+
+    // Feature-enabled device: descriptor execution must use the same
+    // offsets/paths as the default feature-off device on host and RTL.
+    {
+        Ctx align_ctx;
+        if (!align_ctx.init(true, true)) {
+            std::fprintf(stderr,
+                         "FAIL: feature-on texel alignment context setup\n");
+            ++g_failures;
+            ok = false;
+        } else {
+            if (!test_uniform_texel(align_ctx, false)) ok = false;
+            align_ctx.destroy();
+            EXPECT(aurora_icd_live_objects() == 0,
+                   "feature-on alignment context leaves no live objects");
+        }
+    }
 
     test_null_rejected_without_feature();
     test_uniform_format_mismatch();

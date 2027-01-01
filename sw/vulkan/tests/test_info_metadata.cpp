@@ -534,6 +534,54 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
                    unknown.sentinel == 0x1122334455667788ull,
                "unknown property struct in budget chain is untouched");
     }
+    // VK_EXT_texel_buffer_alignment / Vulkan 1.3 promoted properties must
+    // match the offset alignment actually enforced by vkCreateBufferView.
+    {
+        VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT tba{};
+        tba.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &tba;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(tba.texelBufferAlignment == VK_TRUE,
+               "VK_EXT_texel_buffer_alignment texelBufferAlignment feature "
+               "advertised true");
+        VkPhysicalDeviceTexelBufferAlignmentProperties tbp{};
+        tbp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES;
+        VkPhysicalDeviceProperties2 props{};
+        props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props.pNext = &tbp;
+        vkGetPhysicalDeviceProperties2(phys, &props);
+        EXPECT(tbp.uniformTexelBufferOffsetAlignmentBytes == 16 &&
+                   tbp.uniformTexelBufferOffsetSingleTexelAlignment ==
+                       VK_TRUE &&
+                   tbp.storageTexelBufferOffsetAlignmentBytes == 16 &&
+                   tbp.storageTexelBufferOffsetSingleTexelAlignment ==
+                       VK_TRUE,
+               "texel-buffer alignment properties report 16-byte base with "
+               "single-texel alignment for uniform and storage roles");
+        if (check_12_13) {
+            VkPhysicalDeviceVulkan13Properties v13p{};
+            v13p.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
+            VkPhysicalDeviceProperties2 p2{};
+            p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            p2.pNext = &v13p;
+            vkGetPhysicalDeviceProperties2(phys, &p2);
+            EXPECT(v13p.uniformTexelBufferOffsetAlignmentBytes ==
+                       tbp.uniformTexelBufferOffsetAlignmentBytes &&
+                   v13p.uniformTexelBufferOffsetSingleTexelAlignment ==
+                       tbp.uniformTexelBufferOffsetSingleTexelAlignment &&
+                   v13p.storageTexelBufferOffsetAlignmentBytes ==
+                       tbp.storageTexelBufferOffsetAlignmentBytes &&
+                   v13p.storageTexelBufferOffsetSingleTexelAlignment ==
+                       tbp.storageTexelBufferOffsetSingleTexelAlignment,
+                   "Vulkan13 texel-buffer alignment properties mirror "
+                   "standalone query");
+        }
+    }
 
     // Sparse image properties core and 2 queries agree (count 0: no sparse).
     VkPhysicalDeviceSparseImageFormatInfo2 sfi{};
@@ -633,6 +681,7 @@ void test_default_api13() {
              "VK_EXT_memory_budget",
              "VK_EXT_depth_clip_control",
              "VK_EXT_primitive_topology_list_restart",
+             "VK_EXT_texel_buffer_alignment",
              "VK_EXT_rgba10x6_formats"})
         EXPECT(has_ext(dexts, name), name);
     uint32_t rotate_ver = 0;
@@ -647,6 +696,10 @@ void test_default_api13() {
     EXPECT(has_ext(dexts, "VK_EXT_memory_budget", &mem_budget_ver) &&
                mem_budget_ver == 1,
            "VK_EXT_memory_budget advertised at spec version 1");
+    uint32_t tba_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_texel_buffer_alignment", &tba_ver) &&
+               tba_ver == 1,
+           "VK_EXT_texel_buffer_alignment advertised at spec version 1");
     EXPECT(!has_ext(dexts, "VK_KHR_cooperative_matrix"),
            "cooperative matrix is not advertised");
     {
@@ -1025,6 +1078,9 @@ void test_default_api13() {
     // VK_EXT_memory_budget dependency: properties2 or Vulkan 1.1.  The
     // extension adds no feature struct or command; Properties2 and the KHR
     // alias both expose the budget struct on a 1.0+properties2 instance.
+    // VK_EXT_texel_buffer_alignment dependency: properties2 or Vulkan 1.1
+    // is required, its feature requires the extension, and non-boolean
+    // feature values are rejected loudly.
     {
         VkInstance i10 = VK_NULL_HANDLE;
         VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
@@ -1036,6 +1092,13 @@ void test_default_api13() {
                           VK_ERROR_FEATURE_NOT_PRESENT,
                           "1.0 memory-budget extension requires properties2 or "
                           "Vulkan 1.1");
+            dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10, {"VK_EXT_texel_buffer_alignment"}, nullptr,
+                              &dmiss),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 texel-buffer-alignment extension requires "
+                          "properties2 or Vulkan 1.1");
             if (dmiss) vkDestroyDevice(dmiss, nullptr);
             vkDestroyInstance(i10, nullptr);
         }
@@ -1076,6 +1139,28 @@ void test_default_api13() {
             VK_CHECK(create_device(p10, {"VK_EXT_memory_budget"}, nullptr,
                                    &d));
             if (d) vkDestroyDevice(d, nullptr);
+            VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT tba{};
+            tba.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT;
+            tba.texelBufferAlignment = VK_TRUE;
+            VkDevice dtexel = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_EXT_texel_buffer_alignment"}, &tba, &dtexel));
+            if (dtexel) vkDestroyDevice(dtexel, nullptr);
+            VkDevice dnoext = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(p10, {}, &tba, &dnoext),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "texelBufferAlignment feature requires the "
+                          "extension");
+            if (dnoext) vkDestroyDevice(dnoext, nullptr);
+            tba.texelBufferAlignment = static_cast<VkBool32>(2);
+            VkDevice dbad = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10, {"VK_EXT_texel_buffer_alignment"}, &tba,
+                              &dbad),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "non-boolean texelBufferAlignment rejected");
+            if (dbad) vkDestroyDevice(dbad, nullptr);
             vkDestroyInstance(i10p, nullptr);
         }
     }
@@ -1353,7 +1438,8 @@ void test_profile11() {
                has_ext(dexts, "VK_KHR_driver_properties") &&
                has_ext(dexts, "VK_KHR_shader_atomic_int64") &&
                has_ext(dexts, "VK_KHR_spirv_1_4") &&
-               has_ext(dexts, "VK_KHR_shader_subgroup_rotate"),
+               has_ext(dexts, "VK_KHR_shader_subgroup_rotate") &&
+               has_ext(dexts, "VK_EXT_texel_buffer_alignment"),
            "1.1 profile advertises pre-1.2 EXT extensions and promoted KHR "
            "extensions plus subgroup rotate");
     {

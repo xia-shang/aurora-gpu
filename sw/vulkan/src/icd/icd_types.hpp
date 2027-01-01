@@ -102,6 +102,15 @@ constexpr uint32_t kMaxInlineUniformTotalSize =
 // are snapshotted into the command buffer at record time and use the same
 // constant-bank descriptor table as ordinary descriptor sets.
 constexpr uint32_t kMaxPushDescriptors = 32;
+// VK_EXT_texel_buffer_alignment / Vulkan 1.3 promoted properties.  The
+// supported texel-buffer formats have 1..16 byte texels.  Reporting a 16-byte
+// base alignment with single-texel alignment means the effective offset
+// alignment is min(16, texel bytes) for each format; vkCreateBufferView
+// enforces exactly that when the feature is enabled.
+constexpr VkDeviceSize kUniformTexelBufferOffsetAlignmentBytes = 16;
+constexpr VkBool32 kUniformTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
+constexpr VkDeviceSize kStorageTexelBufferOffsetAlignmentBytes = 16;
+constexpr VkBool32 kStorageTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
 constexpr uint32_t kApiVersion = VK_API_VERSION_1_3;
 // AURORA_VK_FORCE_API_VERSION optionally caps the advertised Vulkan API
 // version for CTS milestone runs (for example AURORA_VK_FORCE_API_VERSION=1.1
@@ -2355,6 +2364,8 @@ struct VkDevice_T {
     bool depth_clip_control = false;
     // VK_EXT_depth_clip_enable enabled feature (depthClipEnable).
     bool depth_clip_enable = false;
+    // VK_EXT_texel_buffer_alignment enabled feature (texelBufferAlignment).
+    bool texel_buffer_alignment = false;
     // VK_EXT_depth_bias_control enabled features.
     bool depth_bias_control = false;
     bool least_representable_value_force_unorm_representation = false;

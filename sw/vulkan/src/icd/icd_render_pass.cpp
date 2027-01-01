@@ -2500,9 +2500,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBufferView(
                   static_cast<unsigned>(pCreateInfo->flags));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
     VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(pCreateInfo->buffer);
-    if (!is_obj(&b->h, ObjType::Buffer) ||
-        b->device != reinterpret_cast<VkDevice_T*>(device)) {
+    if (!is_obj(&b->h, ObjType::Buffer) || b->device != dev) {
         ICD_ERROR("vkCreateBufferView: invalid buffer handle");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -2529,12 +2529,61 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBufferView(
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     const uint32_t block_bytes = format_bytes_per_pixel(fmt);
-    if (block_bytes == 0 || (pCreateInfo->offset % block_bytes) != 0) {
-        ICD_ERROR("vkCreateBufferView: offset %llu is not aligned to the "
-                  "%u-byte texel block size",
-                  static_cast<unsigned long long>(pCreateInfo->offset),
-                  block_bytes);
+    if (block_bytes == 0) {
+        ICD_ERROR("vkCreateBufferView: format %d has no texel block size",
+                  static_cast<int>(fmt));
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // VK_EXT_texel_buffer_alignment / Vulkan 1.3: with the feature disabled
+    // the offset must be a multiple of minTexelBufferOffsetAlignment; with
+    // it enabled each texel-buffer role uses the advertised alignment
+    // relaxed by single-texel alignment to min(alignmentBytes, texel bytes).
+    // The supported texel-buffer formats have 1..16 byte texels, so the
+    // advertised 16-byte/single-texel properties match this check exactly.
+    const VkDeviceSize element_size =
+        (block_bytes % 3 == 0) ? (block_bytes / 3) : block_bytes;
+    auto offset_aligned_for_role = [&](VkDeviceSize alignment_bytes,
+                                       VkBool32 single_texel_alignment,
+                                       const char* role) -> bool {
+        if (alignment_bytes == 0) {
+            ICD_ERROR("vkCreateBufferView: %s texel buffer offset alignment "
+                      "is zero", role);
+            return false;
+        }
+        VkDeviceSize required = alignment_bytes;
+        if (single_texel_alignment == VK_TRUE &&
+            element_size < required)
+            required = element_size;
+        if ((pCreateInfo->offset % required) == 0) return true;
+        ICD_ERROR("vkCreateBufferView: %s texel buffer offset %llu is not "
+                  "aligned to the required %llu-byte alignment",
+                  role,
+                  static_cast<unsigned long long>(pCreateInfo->offset),
+                  static_cast<unsigned long long>(required));
+        return false;
+    };
+    if (dev->texel_buffer_alignment) {
+        if (has_storage_usage &&
+            !offset_aligned_for_role(
+                kStorageTexelBufferOffsetAlignmentBytes,
+                kStorageTexelBufferOffsetSingleTexelAlignment, "storage"))
+            return VK_ERROR_INITIALIZATION_FAILED;
+        if (has_uniform_usage &&
+            !offset_aligned_for_role(
+                kUniformTexelBufferOffsetAlignmentBytes,
+                kUniformTexelBufferOffsetSingleTexelAlignment, "uniform"))
+            return VK_ERROR_INITIALIZATION_FAILED;
+    } else {
+        const VkDeviceSize required =
+            g_physical.props.limits.minTexelBufferOffsetAlignment;
+        if (required == 0 ||
+            (pCreateInfo->offset % required) != 0) {
+            ICD_ERROR("vkCreateBufferView: offset %llu is not a multiple of "
+                      "minTexelBufferOffsetAlignment %llu",
+                      static_cast<unsigned long long>(pCreateInfo->offset),
+                      static_cast<unsigned long long>(required));
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
     }
     if (pCreateInfo->offset > b->size) {
         ICD_ERROR("vkCreateBufferView: offset exceeds buffer size");

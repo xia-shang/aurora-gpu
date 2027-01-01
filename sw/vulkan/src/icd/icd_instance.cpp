@@ -1374,6 +1374,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT;
+                f->texelBufferAlignment =
+                    find_device_extension("VK_EXT_texel_buffer_alignment")
+                        ? VK_TRUE
+                        : VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES: {
@@ -1601,10 +1605,14 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 p->sType =
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
                 // Mirror VkPhysicalDeviceTexelBufferAlignmentProperties.
-                p->storageTexelBufferOffsetAlignmentBytes = 16;
-                p->storageTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
-                p->uniformTexelBufferOffsetAlignmentBytes = 16;
-                p->uniformTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
+                p->storageTexelBufferOffsetAlignmentBytes =
+                    kStorageTexelBufferOffsetAlignmentBytes;
+                p->storageTexelBufferOffsetSingleTexelAlignment =
+                    kStorageTexelBufferOffsetSingleTexelAlignment;
+                p->uniformTexelBufferOffsetAlignmentBytes =
+                    kUniformTexelBufferOffsetAlignmentBytes;
+                p->uniformTexelBufferOffsetSingleTexelAlignment =
+                    kUniformTexelBufferOffsetSingleTexelAlignment;
                 // Mirror VkPhysicalDeviceMaintenance4Properties.
                 p->maxBufferSize = kMaxBufferSize;
                 // Mirror VkPhysicalDeviceInlineUniformBlockProperties exactly
@@ -1805,10 +1813,14 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                     VkPhysicalDeviceTexelBufferAlignmentProperties*>(s);
                 std::memset(p, 0, sizeof *p);
                 p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES;
-                p->storageTexelBufferOffsetAlignmentBytes = 16;
-                p->storageTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
-                p->uniformTexelBufferOffsetAlignmentBytes = 16;
-                p->uniformTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
+                p->storageTexelBufferOffsetAlignmentBytes =
+                    kStorageTexelBufferOffsetAlignmentBytes;
+                p->storageTexelBufferOffsetSingleTexelAlignment =
+                    kStorageTexelBufferOffsetSingleTexelAlignment;
+                p->uniformTexelBufferOffsetAlignmentBytes =
+                    kUniformTexelBufferOffsetAlignmentBytes;
+                p->uniformTexelBufferOffsetSingleTexelAlignment =
+                    kUniformTexelBufferOffsetSingleTexelAlignment;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES: {

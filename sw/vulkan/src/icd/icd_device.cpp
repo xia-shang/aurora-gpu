@@ -252,6 +252,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool depth_clamp_enabled = false;
     bool depth_clip_control_requested = false;
     bool depth_clip_enable_requested = false;
+    bool texel_buffer_alignment_requested = false;
     bool depth_bias_control_requested = false;
     bool least_representable_value_force_unorm_requested = false;
     bool float_representation_requested = false;
@@ -495,6 +496,27 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         return VK_SUCCESS;
     };
+    auto capture_texel_buffer_alignment =
+        [&](const VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT* f)
+        -> VkResult {
+        if (f->texelBufferAlignment != VK_FALSE &&
+            f->texelBufferAlignment != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: texelBufferAlignment must be a "
+                      "boolean value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->texelBufferAlignment) {
+            if (enabled_ext_names.count("VK_EXT_texel_buffer_alignment") ==
+                0) {
+                ICD_ERROR("vkCreateDevice: texelBufferAlignment requires the "
+                          "VK_EXT_texel_buffer_alignment extension to be "
+                          "enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            texel_buffer_alignment_requested = true;
+        }
+        return VK_SUCCESS;
+    };
     auto capture_depth_bias_control =
         [&](const VkPhysicalDeviceDepthBiasControlFeaturesEXT* f)
         -> VkResult {
@@ -619,6 +641,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT) {
                         VkResult rr = capture_depth_bias_control(
                             reinterpret_cast<const VkPhysicalDeviceDepthBiasControlFeaturesEXT*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT) {
+                        VkResult rr = capture_texel_buffer_alignment(
+                            reinterpret_cast<const VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     }
@@ -1618,11 +1646,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT*>(s);
-                if (nonzero(&f->texelBufferAlignment,
-                            sizeof(*f) - offsetof(VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT, texelBufferAlignment))) {
-                    ICD_ERROR("vkCreateDevice: texel buffer alignment is not supported");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
+                VkResult rr = capture_texel_buffer_alignment(f);
+                if (rr != VK_SUCCESS) return rr;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES: {
@@ -2079,6 +2104,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->depth_clamp = depth_clamp_enabled;
     dev->depth_clip_control = depth_clip_control_requested;
     dev->depth_clip_enable = depth_clip_enable_requested;
+    dev->texel_buffer_alignment = texel_buffer_alignment_requested;
     dev->depth_bias_control = depth_bias_control_requested;
     dev->least_representable_value_force_unorm_representation =
         least_representable_value_force_unorm_requested;
