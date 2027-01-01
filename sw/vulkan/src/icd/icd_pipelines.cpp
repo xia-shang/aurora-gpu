@@ -1190,6 +1190,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         // Vulkan's core default is FIRST_VERTEX; the extension can select
         // LAST_VERTEX when the provokingVertexLast feature is enabled.
         bool pipeline_provoking_last = false;
+        bool pipeline_negative_one_to_one = false;
         if (ci.pDynamicState) {
             if (ci.pDynamicState->sType !=
                     VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO ||
@@ -2034,13 +2035,84 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         const VkPipelineViewportStateCreateInfo vps_default{};
         const VkPipelineViewportStateCreateInfo& vps =
             viewport_state_ci ? *viewport_state_ci : vps_default;
+        // Viewport-state pNext chain: the only supported extension structure
+        // is VkPipelineViewportDepthClipControlCreateInfoEXT
+        // (VK_EXT_depth_clip_control).  Duplicate/unknown structures and the
+        // feature-less negativeOneToOne form reject loudly.
+        bool viewport_pnext_ok = true;
+        VkResult viewport_pnext_result = VK_ERROR_INITIALIZATION_FAILED;
         if (viewport_state_ci &&
-            (vps.sType !=
-                 VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO ||
-             vps.pNext)) {
-            ICD_ERROR("vkCreateGraphicsPipelines: invalid viewport state "
-                      "sType or pNext");
-            overall = VK_ERROR_INITIALIZATION_FAILED;
+            viewport_state_ci->sType ==
+                VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO) {
+            bool depth_clip_seen = false;
+            for (const VkBaseInStructure* s =
+                     reinterpret_cast<const VkBaseInStructure*>(
+                         viewport_state_ci->pNext);
+                 s; s = s->pNext) {
+                if (s->sType !=
+                    VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: unsupported "
+                              "viewport state pNext structure sType %u",
+                              static_cast<unsigned>(s->sType));
+                    viewport_pnext_ok = false;
+                    viewport_pnext_result = VK_ERROR_FEATURE_NOT_PRESENT;
+                    break;
+                }
+                const auto* dc = reinterpret_cast<
+                    const VkPipelineViewportDepthClipControlCreateInfoEXT*>(s);
+                if (depth_clip_seen) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
+                              "VkPipelineViewportDepthClipControlCreateInfo"
+                              "EXT in pNext");
+                    viewport_pnext_ok = false;
+                    viewport_pnext_result = VK_ERROR_INITIALIZATION_FAILED;
+                    break;
+                }
+                if (dc->negativeOneToOne != VK_FALSE &&
+                    dc->negativeOneToOne != VK_TRUE) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: negativeOneToOne "
+                              "must be a boolean value");
+                    viewport_pnext_ok = false;
+                    viewport_pnext_result = VK_ERROR_INITIALIZATION_FAILED;
+                    break;
+                }
+                if (!d || d->enabled_extensions.count(
+                              "VK_EXT_depth_clip_control") == 0) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: "
+                              "VkPipelineViewportDepthClipControlCreateInfo"
+                              "EXT requires the VK_EXT_depth_clip_control "
+                              "extension to be enabled");
+                    viewport_pnext_ok = false;
+                    viewport_pnext_result = VK_ERROR_FEATURE_NOT_PRESENT;
+                    break;
+                }
+                if (dc->negativeOneToOne) {
+                    if (!d->depth_clip_control) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "negativeOneToOne requires the "
+                                  "depthClipControl feature to be enabled");
+                        viewport_pnext_ok = false;
+                        viewport_pnext_result = VK_ERROR_FEATURE_NOT_PRESENT;
+                        break;
+                    }
+                    pipeline_negative_one_to_one = true;
+                }
+                depth_clip_seen = true;
+            }
+        }
+        if (!viewport_pnext_ok ||
+            (viewport_state_ci &&
+             vps.sType !=
+                 VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO)) {
+            if (viewport_state_ci &&
+                vps.sType !=
+                    VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO) {
+                ICD_ERROR("vkCreateGraphicsPipelines: invalid viewport state "
+                          "sType");
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+            } else {
+                overall = viewport_pnext_result;
+            }
             continue;
         }
         const uint32_t pipeline_viewport_count =
@@ -3218,6 +3290,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             static_rasterizer_discard && !dyn_rasterizer_discard;
         p->graphics.depth_clamp_enable =
             !dyn_depth_clamp && rs.depthClampEnable != VK_FALSE;
+        p->graphics.negative_one_to_one = pipeline_negative_one_to_one;
         p->graphics.depth_bias_clamp = rs.depthBiasClamp;
         p->graphics.depth_bias_slope = rs.depthBiasSlopeFactor;
         p->graphics.logic_op_enable =

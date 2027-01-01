@@ -412,7 +412,9 @@ object HostRegs {
   val ASM_VERTEX_OFFSET = 0x2074 // signed
   val ASM_VERTEX_BASE_INDEX = 0x2078
   val ASM_RESTART = 0x207c       // bit0: primitive restart for strips/fans
-  val ASM_DEPTH_CLAMP = 0x2080   // bit0: clamp depth instead of near/far clip
+  // bit0: clamp depth instead of near/far clip; bit1: VK_EXT_depth_clip_control
+  // negativeOneToOne (clip z in [-w,w], NDC z [-1,1] -> [0,1]).
+  val ASM_DEPTH_CLAMP = 0x2080
   // G6.10 instancing. The assembler loops [0, ASM_INSTANCE_COUNT) itself and
   // reads instance `i`'s vertex-shader records at IN_BASE + i * INSTANCE_STRIDE
   // (bytes). The host runs the vertex stage once per instance and stages the

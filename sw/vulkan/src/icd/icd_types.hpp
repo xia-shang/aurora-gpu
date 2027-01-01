@@ -1113,6 +1113,10 @@ struct GraphicsPipelineState {
     float depth_bounds_min = 0.0f;
     float depth_bounds_max = 1.0f;
     bool depth_clamp_enable = false;
+    // VK_EXT_depth_clip_control static pipeline state
+    // (VkPipelineViewportDepthClipControlCreateInfoEXT::negativeOneToOne):
+    // clip-space z in [-w, w] and NDC z in [-1, 1] mapped to window [0, 1].
+    bool negative_one_to_one = false;
     float depth_bias_constant = 0.0f;
     // depthBiasClamp is in depth-value units (0 disables the clamp); the raw
     // storage-unit clamp is computed from the attachment format in the ROP.
@@ -2316,6 +2320,8 @@ struct VkDevice_T {
     bool vertex_attribute_zero_divisor = false;
     // Enabled core features used by pipeline/rasterizer valid usage.
     bool depth_clamp = false;
+    // VK_EXT_depth_clip_control enabled feature (depthClipControl).
+    bool depth_clip_control = false;
     bool depth_bias_clamp = false;
     bool fill_mode_non_solid = false;
     bool large_points = false;

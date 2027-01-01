@@ -771,6 +771,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val asmVertexBaseIndex = RegInit(0.U(32.W))
   val asmRestart = RegInit(false.B)
   val asmDepthClamp = RegInit(false.B)
+  val asmNegativeOneToOne = RegInit(false.B)
   val asmInstanceCount = RegInit(1.U(32.W))
   val asmInstanceStride = RegInit(0.U(32.W))
   val asmStart = RegInit(false.B)
@@ -3079,7 +3080,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ASM_VERTEX_OFFSET.U(16.W)) { asmVertexOffset := io.host.wdata.asSInt }
       is(HostRegs.ASM_VERTEX_BASE_INDEX.U(16.W)) { asmVertexBaseIndex := io.host.wdata }
       is(HostRegs.ASM_RESTART.U(16.W)) { asmRestart := io.host.wdata(0) }
-      is(HostRegs.ASM_DEPTH_CLAMP.U(16.W)) { asmDepthClamp := io.host.wdata(0) }
+      is(HostRegs.ASM_DEPTH_CLAMP.U(16.W)) {
+        asmDepthClamp := io.host.wdata(0)
+        asmNegativeOneToOne := io.host.wdata(1)
+      }
       is(HostRegs.ASM_INSTANCE_COUNT.U(16.W)) { asmInstanceCount := io.host.wdata }
       is(HostRegs.ASM_INSTANCE_STRIDE.U(16.W)) { asmInstanceStride := io.host.wdata }
       is(HostRegs.ASM_INPUT_COUNT.U(16.W)) { asmInputCount := io.host.wdata }
@@ -3910,6 +3914,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   asm.io.depthMin := asmDepthMin
   asm.io.depthMax := asmDepthMax
   asm.io.depthClamp := asmDepthClamp
+  asm.io.negativeOneToOne := asmNegativeOneToOne
   asm.io.cullFront := asmCull(0)
   asm.io.cullBack := asmCull(1)
   asm.io.frontCcw := asmFrontCcw

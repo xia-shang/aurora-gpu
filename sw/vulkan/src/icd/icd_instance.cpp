@@ -971,6 +971,21 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->transformFeedbackPreservesProvokingVertex = VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceDepthClipControlFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT;
+                // negativeOneToOne clip-space/NDC depth control is executed
+                // on both the host RefBackend rasterizer and the RTL
+                // PrimitiveAssembler.
+                f->depthClipControl =
+                    find_device_extension("VK_EXT_depth_clip_control") != nullptr
+                        ? VK_TRUE
+                        : VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT: {
                 auto* f = reinterpret_cast<
                     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT*>(s);

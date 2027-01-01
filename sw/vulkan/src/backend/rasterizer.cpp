@@ -158,11 +158,13 @@ bool clip_near(const ClipVertex* in, uint32_t n, double eps,
     return out->size() >= 3;
 }
 
-// Clip a line segment against the Vulkan depth range 0 <= z <= w (and the
-// positive-w near plane). Unlike the polygon clipper this returns at most two
+// Clip a line segment against the Vulkan depth range 0 <= z <= w (or
+// -w <= z <= w for VK_EXT_depth_clip_control negativeOneToOne) and the
+// positive-w near plane. Unlike the polygon clipper this returns at most two
 // endpoints and never duplicates the wrap edge.
 bool clip_line_depth(const ClipVertex& a, const ClipVertex& b, double eps,
-                     bool clip_depth, ClipVertex out[2]) {
+                     bool clip_depth, bool negative_one_to_one,
+                     ClipVertex out[2]) {
     double t0 = 0.0, t1 = 1.0;
     auto clip_plane = [&](double fa, double fb) -> bool {
         // fa + t*(fb-fa) >= 0
@@ -175,7 +177,11 @@ bool clip_line_depth(const ClipVertex& a, const ClipVertex& b, double eps,
     };
     if (!clip_plane(a.clip[3] - eps, b.clip[3] - eps)) return false;
     if (clip_depth) {
-        if (!clip_plane(a.clip[2], b.clip[2])) return false;
+        const double near_a =
+            a.clip[2] + (negative_one_to_one ? a.clip[3] : 0.0);
+        const double near_b =
+            b.clip[2] + (negative_one_to_one ? b.clip[3] : 0.0);
+        if (!clip_plane(near_a, near_b)) return false;
         if (!clip_plane(a.clip[3] - a.clip[2], b.clip[3] - b.clip[2]))
             return false;
     }
@@ -183,6 +189,30 @@ bool clip_line_depth(const ClipVertex& a, const ClipVertex& b, double eps,
     out[0] = t0 > 0.0 ? lerp_clip_vertex(a, b, t0) : a;
     out[1] = t1 < 1.0 ? lerp_clip_vertex(a, b, t1) : b;
     return true;
+}
+
+// Clip a convex polygon against one linear clip-space plane (value >= 0
+// kept), interpolating positions, varyings and user distances.
+template <typename PlaneValue>
+void clip_polygon_plane(const std::vector<ClipVertex>& in,
+                        PlaneValue plane_value,
+                        std::vector<ClipVertex>* out) {
+    out->clear();
+    if (in.empty()) return;
+    const size_t n = in.size();
+    for (size_t i = 0; i < n; ++i) {
+        const ClipVertex& a = in[i];
+        const ClipVertex& b = in[(i + 1) % n];
+        const double da = plane_value(a);
+        const double db = plane_value(b);
+        const bool a_in = da >= 0.0;
+        const bool b_in = db >= 0.0;
+        if (a_in) out->push_back(a);
+        if (a_in != b_in) {
+            const double t = (0.0 - da) / (db - da);
+            out->push_back(lerp_clip_vertex(a, b, t));
+        }
+    }
 }
 
 // Clip a convex polygon against one user ClipDistance plane (distance >= 0
@@ -802,6 +832,8 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                 : config.provoking_slot[t];
         if (config.prim_kind != 0) {
             auto viewport_depth = [&vp, &config](double ndc_z) {
+                if (config.negative_one_to_one)
+                    ndc_z = ndc_z * 0.5 + 0.5;
                 double d = static_cast<double>(vp.min_depth) +
                            (static_cast<double>(vp.max_depth) -
                             static_cast<double>(vp.min_depth)) *
@@ -866,7 +898,10 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                     p.clip[0] < -p.clip[3] || p.clip[0] > p.clip[3] ||
                     p.clip[1] < -p.clip[3] || p.clip[1] > p.clip[3] ||
                     (!config.depth_clamp &&
-                     (p.clip[2] < 0.0 || p.clip[2] > p.clip[3]))) {
+                     ((p.clip[2] +
+                           (config.negative_one_to_one ? p.clip[3] : 0.0) <
+                       0.0) ||
+                      p.clip[2] > p.clip[3]))) {
                     local.clipped++;
                     continue;
                 }
@@ -920,7 +955,8 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             // half-open diamond-exit rule at width 1.
             ClipVertex seg[2];
             if (!clip_line_depth(poly_in[0], poly_in[1], eps,
-                                 !config.depth_clamp, seg)) {
+                                 !config.depth_clamp,
+                                 config.negative_one_to_one, seg)) {
                 local.clipped++;
                 continue;
             }
@@ -1061,6 +1097,30 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             local.clipped++;
             continue;
         }
+        if (!config.depth_clamp) {
+            std::vector<ClipVertex> depth_clipped;
+            const bool neg = config.negative_one_to_one;
+            clip_polygon_plane(
+                poly,
+                [neg](const ClipVertex& v) {
+                    return v.clip[2] + (neg ? v.clip[3] : 0.0);
+                },
+                &depth_clipped);
+            poly.swap(depth_clipped);
+            if (poly.size() >= 3) {
+                clip_polygon_plane(
+                    poly,
+                    [](const ClipVertex& v) {
+                        return v.clip[3] - v.clip[2];
+                    },
+                    &depth_clipped);
+                poly.swap(depth_clipped);
+            }
+            if (poly.size() < 3) {
+                local.clipped++;
+                continue;
+            }
+        }
         for (uint32_t pl = 0; pl < config.clip_distance_count; ++pl) {
             std::vector<ClipVertex> next;
             clip_user_polygon(poly, pl, &next);
@@ -1146,6 +1206,10 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                 // viewport depth range:
                 //   z_f = minDepth + (maxDepth - minDepth) * z_ndc
                 // This is the documented Vulkan [0, 1] depth convention.
+                // With VK_EXT_depth_clip_control negativeOneToOne, NDC z
+                // spans [-1,1] and maps to [0,1] first.
+                if (config.negative_one_to_one)
+                    ndc_z = ndc_z * 0.5 + 0.5;
                 double d = static_cast<double>(vp.min_depth) +
                            (static_cast<double>(vp.max_depth) -
                             static_cast<double>(vp.min_depth)) *

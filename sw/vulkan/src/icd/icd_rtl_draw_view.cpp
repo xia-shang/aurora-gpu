@@ -1339,6 +1339,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                                   ? 2u
                                   : 0u);
     cfg.depth_clamp = p->graphics.depth_clamp_enable;
+    cfg.negative_one_to_one = p->graphics.negative_one_to_one;
     if (vi.has_clip_distance || vi.has_cull_distance) {
         const uint32_t nc = vi.has_clip_distance ? vi.clip_distance_count : 0;
         const uint32_t nu = vi.has_cull_distance ? vi.cull_distance_count : 0;

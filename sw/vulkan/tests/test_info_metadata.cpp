@@ -574,6 +574,7 @@ void test_default_api13() {
              "VK_KHR_shader_atomic_int64", "VK_KHR_spirv_1_4",
              "VK_EXT_pipeline_protected_access",
              "VK_KHR_shader_subgroup_rotate",
+             "VK_EXT_depth_clip_control",
              "VK_EXT_primitive_topology_list_restart"})
         EXPECT(has_ext(dexts, name), name);
     uint32_t rotate_ver = 0;
@@ -833,6 +834,46 @@ void test_default_api13() {
                           VK_ERROR_FEATURE_NOT_PRESENT,
                           "primitiveTopologyPatchListRestart rejected");
             if (dpatch) vkDestroyDevice(dpatch, nullptr);
+            vkDestroyInstance(i10p, nullptr);
+        }
+    }
+
+    // VK_EXT_depth_clip_control dependency: properties2 or Vulkan 1.1 is
+    // required, and the depthClipControl feature requires its extension.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10, {"VK_EXT_depth_clip_control"}, nullptr,
+                              &dmiss),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 depth-clip-control extension requires "
+                          "properties2 or Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10p));
+        if (i10p) {
+            VkPhysicalDevice p10 = get_single_phys(i10p);
+            VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{};
+            dcc.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT;
+            dcc.depthClipControl = VK_TRUE;
+            VkDevice d = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_EXT_depth_clip_control"}, &dcc, &d));
+            if (d) vkDestroyDevice(d, nullptr);
+            VkDevice dnoext = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(p10, {}, &dcc, &dnoext),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "depthClipControl feature requires its extension");
+            if (dnoext) vkDestroyDevice(dnoext, nullptr);
             vkDestroyInstance(i10p, nullptr);
         }
     }

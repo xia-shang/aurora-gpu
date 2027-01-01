@@ -227,16 +227,25 @@ struct Ctx {
         cw.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT;
         cw.colorWriteEnable = VK_TRUE;
+        // Static VK_EXT_depth_clip_control negativeOneToOne is supported, but
+        // the EDS3 dynamic depth-clip stubs remain unsupported/loud even when
+        // the static extension and feature are enabled on the same device.
+        VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{};
+        dcc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT;
+        dcc.depthClipControl = VK_TRUE;
         f2.pNext = &ed1;
         ed1.pNext = &ed2;
         ed2.pNext = &ed3;
         ed3.pNext = &cw;
-        const char* exts[] = {kExtEd1, kExtEd2, kExtEd3, kExtCw};
+        cw.pNext = &dcc;
+        const char* exts[] = {kExtEd1, kExtEd2, kExtEd3, kExtCw,
+                              "VK_EXT_depth_clip_control"};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 4;
+        dci.enabledExtensionCount = 5;
         dci.ppEnabledExtensionNames = exts;
         dci.pNext = &f2;
         VkDevice dev = VK_NULL_HANDLE;
@@ -2479,6 +2488,8 @@ bool test_invalid_setters(Ctx& ctx) {
         vkCmdSetLineRasterizationModeEXT(
             cb, VK_LINE_RASTERIZATION_MODE_RECTANGULAR_EXT);
         vkCmdSetLineStippleEnableEXT(cb, VK_TRUE);
+        // EDS3 dynamic depth-clip stubs stay rejected even with the static
+        // VK_EXT_depth_clip_control extension/feature enabled on this device.
         vkCmdSetDepthClipNegativeOneToOneEXT(cb, VK_TRUE);
         // Invalid supported setter values must be ignored and keep defaults.
         VkColorComponentFlags bad_mask = 0x1F;

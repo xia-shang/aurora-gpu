@@ -207,6 +207,24 @@ def main() -> int:
             (0.5, -0.5, 1.5, 1.0),
             (0.0, 0.5, 0.5, 1.0),
         ]),
+        # VK_EXT_depth_clip_control negativeOneToOne: z=-0.5 is clipped by
+        # the default near plane z>=0 but kept with depth 0.25 when the near
+        # plane is z>=-w and NDC z [-1,1] maps to [0,1].
+        dict(name="depth_clip_neg_inside", topology="list",
+             negative_one_to_one=True, payloads=[0x11, 0x22, 0x33],
+             verts=[(-0.5, -0.5, -0.5, 1.0),
+                    (0.5, -0.5, -0.5, 1.0),
+                    (0.0, 0.5, -0.5, 1.0)]),
+        dict(name="depth_clip_default_near_drop", topology="list",
+             payloads=[0x11, 0x22, 0x33],
+             verts=[(-0.5, -0.5, -0.5, 1.0),
+                    (0.5, -0.5, -0.5, 1.0),
+                    (0.0, 0.5, -0.5, 1.0)]),
+        dict(name="depth_clip_neg_far_cross", topology="list",
+             negative_one_to_one=True, payloads=[0x11, 0x22, 0x33],
+             verts=[(-0.5, -0.5, 1.5, 1.0),
+                    (0.5, -0.5, 0.5, 1.0),
+                    (0.0, 0.5, 0.5, 1.0)]),
         dict(name="behind_camera", verts=[
             (-0.5, -0.5, 0.5, 1.0),
             (0.5, -0.5, 0.5, 1.0),
@@ -794,6 +812,9 @@ def main() -> int:
             vertex_base_index=vertex_base_index,
             restart=restart,
             index_format=index_format,
+            depth_clamp=bool(case.get("depth_clamp", False)),
+            negative_one_to_one=bool(
+                case.get("negative_one_to_one", False)),
         )
         scissor = case.get("scissor")
         frags, frag_records = model_fragments(
@@ -844,6 +865,10 @@ def main() -> int:
                      f"0x{index_base:x}" if indexed else 0,
                      index_format, first_index, vertex_offset,
                      vertex_base_index, 1 if restart else 0]
+            depth_word = ((1 if case.get("depth_clamp") else 0) |
+                          (2 if case.get("negative_one_to_one") else 0))
+            if depth_word:
+                tail += [depth_word]
         else:
             if scissor is not None:
                 tail += list(scissor)
@@ -930,6 +955,21 @@ def main() -> int:
           "far-crossing triangle produced records")
     check("guard-band rejection", read_u32(f"{args.out}/guard_out_tris.bin") == 0,
           "triangle outside the guard band produced no records")
+    check("negativeOneToOne keeps z=-w/2 and maps it to depth 0.25",
+          read_u32(f"{args.out}/depth_clip_neg_inside_tris.bin") == 1
+          and struct.unpack_from(
+              "<I",
+              open(f"{args.out}/depth_clip_neg_inside_records.bin", "rb").read(),
+              8)[0] == 0x3FFFFF,
+          "z=-0.5 kept with 24-bit depth 0x3fffff")
+    check("default depth range drops z=-w/2 at the near plane",
+          read_u32(
+              f"{args.out}/depth_clip_default_near_drop_tris.bin") == 0,
+          "z=-0.5 clipped without negativeOneToOne")
+    check("negativeOneToOne far crossing still clips partially",
+          read_u32(
+              f"{args.out}/depth_clip_neg_far_cross_tris.bin") > 0,
+          "z=1.5 vertex clipped against the far plane z<=w")
     last = open(f"{args.out}/prov_last_records.bin", "rb").read()
     first = open(f"{args.out}/prov_first_records.bin", "rb").read()
     check("provoking vertex last", struct.unpack_from("<I", last, 16)[0] == 0x33,

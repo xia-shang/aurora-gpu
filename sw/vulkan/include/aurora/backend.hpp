@@ -1624,6 +1624,11 @@ struct RasterJob {
     // depth planes. The assembler skips clip planes 0/1 and the viewport
     // transform saturates z.
     bool depth_clamp = false;
+    // VK_EXT_depth_clip_control negativeOneToOne: clip-space near plane is
+    // z >= -w, far plane remains z <= w, and NDC z [-1,1] maps to viewport
+    // depth [0,1] before minDepth/maxDepth.  Encoded in bit1 of the script
+    // depth-clamp word and the existing ASM_DEPTH_CLAMP host register.
+    bool negative_one_to_one = false;
     // Depth-bias slope: request the rasterizer to emit the triangle's
     // maximum viewport-depth slope m in fragment word 3 (instead of the
     // triangle index) so the ICD staging pass can apply the Vulkan slope

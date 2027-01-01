@@ -70,6 +70,9 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   // G6.3b: depthClampEnable skips the near/far depth clip planes; the
   // viewport transform then saturates z into the attachment's [0,1] range.
   val depthClamp = Input(Bool())
+  // VK_EXT_depth_clip_control negativeOneToOne: near clip plane z >= -w,
+  // far plane remains w - z >= 0, and NDC z [-1,1] maps to viewport [0,1].
+  val negativeOneToOne = Input(Bool())
   val cullFront = Input(Bool())
   val cullBack = Input(Bool())
   val frontCcw = Input(Bool())
@@ -350,6 +353,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val depthMin = RegInit(0.S(32.W))
   val depthMax = RegInit(0.S(32.W))
   val depthClamp = RegInit(false.B)
+  val negativeOneToOne = RegInit(false.B)
   val cullFront = RegInit(false.B)
   val cullBack = RegInit(false.B)
   val frontCcw = RegInit(false.B)
@@ -693,7 +697,13 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     val sy = mapX(ndc16(ny), primVpH, primVpY)
 
     val range = (primDepthMax.pad(64) - primDepthMin.pad(64))
-    val dz = (((range * ndc16(nz))(63, 0).asSInt >> 16) + primDepthMin.pad(64))
+    val ndcZRaw = ndc16(nz)
+    // negativeOneToOne maps NDC z from [-1,1] to window [0,1] before the
+    // viewport minDepth/maxDepth transform: z01 = 0.5*z_ndc + 0.5.
+    val ndcZ01 = ((ndcZRaw >> 1) + 32768.S(64.W))(63, 0).asSInt
+    val ndcZUsed = Mux(negativeOneToOne, ndcZ01, ndcZRaw)
+    val dz = (((range * ndcZUsed)(63, 0).asSInt >> 16) +
+      primDepthMin.pad(64))
     val depthScaled = ((dz * 16777215.S(64.W))(63, 0).asSInt >> 16)
     val depth = Mux(depthScaled < 0.S, 0.U(24.W),
       Mux(depthScaled > 16777215.S, 16777215.U(24.W),
@@ -732,10 +742,16 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   def gm(w: SInt): SInt =
     (w * guard.zext.asSInt.pad(64))(63, 0).asSInt
 
+  // Near depth clip plane value: z >= 0 by default, z + w >= 0 when
+  // negativeOneToOne is active.  The 64-bit sum wraps exactly like the other
+  // clip-plane arithmetic.
+  def nearClipValue(v: ClipVertex): SInt =
+    Mux(negativeOneToOne, (v.z + v.w)(63, 0).asSInt, v.z)
+
   def planeValue(p: UInt, v: ClipVertex): SInt = {
     val gw = gm(v.w)
     val geom = MuxLookup(p, 0.S(64.W))(Seq(
-      0.U -> v.z,                   // near: z >= 0
+      0.U -> nearClipValue(v),      // near: z >= 0 or z + w >= 0
       1.U -> (v.w - v.z),           // far:  w - z >= 0
       2.U -> (v.x + gw),            // left:  x + G*w >= 0
       3.U -> (gw - v.x),            // right: G*w - x >= 0
@@ -990,6 +1006,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         depthMin := io.depthMin
         depthMax := io.depthMax
         depthClamp := io.depthClamp
+        negativeOneToOne := io.negativeOneToOne
         cullFront := io.cullFront
         cullBack := io.cullBack
         frontCcw := io.frontCcw
@@ -1527,7 +1544,8 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         (pickV(0).x >= -pickV(0).w) && (pickV(0).x <= pickV(0).w) &&
         (pickV(0).y >= -pickV(0).w) && (pickV(0).y <= pickV(0).w) &&
         Mux(depthClamp, true.B,
-          (pickV(0).z >= 0.S) && ((pickV(0).w - pickV(0).z) >= 0.S))
+          (nearClipValue(pickV(0)) >= 0.S) &&
+            ((pickV(0).w - pickV(0).z) >= 0.S))
       val vpRangeBad = hasVpLine &&
         (pickVpIndex >= viewportCount.pad(32))
       when(cullBad) {

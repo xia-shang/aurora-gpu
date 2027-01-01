@@ -247,6 +247,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool shader_terminate_enabled = false;
     bool shader_zero_initialize_enabled = false;
     bool depth_clamp_enabled = false;
+    bool depth_clip_control_requested = false;
     bool depth_bias_clamp_enabled = false;
     bool fill_mode_non_solid_enabled = false;
     bool large_points_enabled = false;
@@ -428,6 +429,25 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         return VK_SUCCESS;
     };
+    auto capture_depth_clip_control =
+        [&](const VkPhysicalDeviceDepthClipControlFeaturesEXT* f)
+        -> VkResult {
+        if (f->depthClipControl != VK_FALSE &&
+            f->depthClipControl != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: depthClipControl must be a boolean "
+                      "value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->depthClipControl) {
+            if (enabled_ext_names.count("VK_EXT_depth_clip_control") == 0) {
+                ICD_ERROR("vkCreateDevice: depthClipControl requires the "
+                          "VK_EXT_depth_clip_control extension to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            depth_clip_control_requested = true;
+        }
+        return VK_SUCCESS;
+    };
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
          s; s = s->pNext) {
@@ -497,6 +517,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT) {
                         VkResult rr = capture_primitive_topology_list_restart(
                             reinterpret_cast<const VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT) {
+                        VkResult rr = capture_depth_clip_control(
+                            reinterpret_cast<const VkPhysicalDeviceDepthClipControlFeaturesEXT*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     }
@@ -1743,6 +1769,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 }
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceDepthClipControlFeaturesEXT*>(s);
+                VkResult rr = capture_depth_clip_control(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceMultiDrawFeaturesEXT*>(s);
@@ -1923,6 +1956,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->synchronization2 = sync2_requested;
     dev->conditional_rendering = conditional_enabled;
     dev->depth_clamp = depth_clamp_enabled;
+    dev->depth_clip_control = depth_clip_control_requested;
     dev->depth_bias_clamp = depth_bias_clamp_enabled;
     dev->fill_mode_non_solid = fill_mode_non_solid_enabled;
     dev->large_points = large_points_enabled;

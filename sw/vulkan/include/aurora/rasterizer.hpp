@@ -119,6 +119,10 @@ struct RasterConfig {
     // Vulkan depthClampEnable: clamp viewport depth into [0,1] instead of
     // clipping primitives against the near/far depth planes.
     bool depth_clamp = false;
+    // VK_EXT_depth_clip_control negativeOneToOne: clip-space z spans
+    // [-w, w] and NDC z [-1, 1] maps to viewport [0, 1] (z_f = 0.5*z_ndc +
+    // 0.5) before the minDepth/maxDepth viewport transform.
+    bool negative_one_to_one = false;
     // Point square side in pixels (1.0..64.0, quantised by the ICD to 1/16).
     float point_size = 1.0f;
     // G6.11 wide line width in pixels (1.0..8.0, quantised to 1/16). Width

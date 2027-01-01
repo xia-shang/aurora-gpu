@@ -137,11 +137,19 @@ def clip_vertex(f: tuple[float, float, float, float], payload: int = 0,
                       attrs3, attrs4, tuple(clip), tuple(cull))
 
 
-def _plane_value(p: int, v: ClipVertex, guard: int) -> int:
+def _near_clip_value(v: ClipVertex, negative_one_to_one: bool) -> int:
+    if negative_one_to_one:
+        return s64(v.z + v.w)
+    return v.z
+
+
+def _plane_value(p: int, v: ClipVertex, guard: int,
+                 negative_one_to_one: bool = False) -> int:
     if p >= 6:
         return v.clip[p - 6]
     gw = s64(v.w * guard)
-    return [v.z, v.w - v.z, v.x + gw, gw - v.x, v.y + gw, gw - v.y][p]
+    return [_near_clip_value(v, negative_one_to_one), v.w - v.z,
+            v.x + gw, gw - v.x, v.y + gw, gw - v.y][p]
 
 
 def _interp(a: int, b: int, t: int) -> int:
@@ -157,8 +165,11 @@ def _interp_attr(a: int, b: int, t: int) -> int:
 
 
 def clip_polygon(poly: list[ClipVertex], guard: int,
-                 clip_count: int = 0) -> list[ClipVertex]:
-    for plane in list(range(6)) + [6 + i for i in range(clip_count)]:
+                 clip_count: int = 0, depth_clamp: bool = False,
+                 negative_one_to_one: bool = False) -> list[ClipVertex]:
+    first_plane = 2 if depth_clamp else 0
+    for plane in (list(range(first_plane, 6)) +
+                  [6 + i for i in range(clip_count)]):
         out: list[ClipVertex] = []
         n = len(poly)
         if n == 0:
@@ -166,8 +177,8 @@ def clip_polygon(poly: list[ClipVertex], guard: int,
         for i in range(n):
             a = poly[i]
             b = poly[(i + 1) % n]
-            da = _plane_value(plane, a, guard)
-            db = _plane_value(plane, b, guard)
+            da = _plane_value(plane, a, guard, negative_one_to_one)
+            db = _plane_value(plane, b, guard, negative_one_to_one)
             ina = da >= 0
             inb = db >= 0
             if ina:
@@ -200,13 +211,15 @@ def clip_polygon(poly: list[ClipVertex], guard: int,
 
 
 def clip_point(v: ClipVertex, guard: int, depth_clamp: bool = False,
-               clip_count: int = 0) -> bool:
+               clip_count: int = 0,
+               negative_one_to_one: bool = False) -> bool:
     """Vulkan point clipping with pointClippingBehavior ALL_CLIP_PLANES.
 
     The core 1.1 / VK_KHR_maintenance2 advertised behavior clips the point
     centre against the clip volume (``-w <= x,y <= w`` and ``0 <= z <= w``;
-    depthClamp skips the depth planes).  Points exactly on a clip plane are
-    kept; w must be positive for the perspective divide.
+    with VK_EXT_depth_clip_control negativeOneToOne the near plane is
+    ``z >= -w``; depthClamp skips the depth planes).  Points exactly on a clip
+    plane are kept; w must be positive for the perspective divide.
     """
     if any(v.clip[i] < 0 for i in range(clip_count)):
         return False
@@ -216,12 +229,14 @@ def clip_point(v: ClipVertex, guard: int, depth_clamp: bool = False,
         return False
     if depth_clamp:
         return True
-    return v.z >= 0 and v.w - v.z >= 0
+    return (_near_clip_value(v, negative_one_to_one) >= 0 and
+            v.w - v.z >= 0)
 
 
 def clip_line(a: ClipVertex, b: ClipVertex, guard: int,
               depth_clamp: bool = False,
-              clip_count: int = 0) -> list[ClipVertex]:
+              clip_count: int = 0,
+              negative_one_to_one: bool = False) -> list[ClipVertex]:
     """Clip a 2-vertex line segment against the geometry and user planes.
 
     The polygon clipper would treat [a,b] as a closed two-edge polygon and
@@ -231,8 +246,8 @@ def clip_line(a: ClipVertex, b: ClipVertex, guard: int,
     planes = list(range(2 if depth_clamp else 0, 6)) + [
         6 + i for i in range(clip_count)]
     for plane in planes:
-        da = _plane_value(plane, a, guard)
-        db = _plane_value(plane, b, guard)
+        da = _plane_value(plane, a, guard, negative_one_to_one)
+        db = _plane_value(plane, b, guard, negative_one_to_one)
         ina = da >= 0
         inb = db >= 0
         if ina and inb:
@@ -263,7 +278,8 @@ def clip_line(a: ClipVertex, b: ClipVertex, guard: int,
     return [a, b]
 
 
-def to_screen(v: ClipVertex, vp: Viewport) -> ScreenVertex:
+def to_screen(v: ClipVertex, vp: Viewport,
+              negative_one_to_one: bool = False) -> ScreenVertex:
     w = v.w if v.w > 0 else (1 << 32)
 
     def ndc_q32(x: int) -> int:
@@ -282,8 +298,11 @@ def to_screen(v: ClipVertex, vp: Viewport) -> ScreenVertex:
 
     sx = map_axis(ndc16(v.x), vp.width, vp.x)
     sy = map_axis(ndc16(v.y), vp.height, vp.y)
+    ndc_z = ndc16(v.z)
+    if negative_one_to_one:
+        ndc_z = (ndc_z >> 1) + 32768
     drange = vp.depth_max - vp.depth_min
-    dz = (s64(drange * ndc16(v.z)) >> 16) + vp.depth_min
+    dz = (s64(drange * ndc_z) >> 16) + vp.depth_min
     scaled = s64(dz * 16777215) >> 16
     depth = max(0, min(0xFFFFFF, scaled))
     invw = min(0xFFFFFFFF, (1 << 48) // w)
@@ -543,6 +562,7 @@ def assemble(
     restart: bool = False,
     index_format: int = 0,
     depth_clamp: bool = False,
+    negative_one_to_one: bool = False,
     vp_indexes: list[int] | None = None,
     viewports: list[Viewport] | None = None,
     scissors: list[tuple[int, int, int, int]] | None = None,
@@ -587,7 +607,7 @@ def assemble(
         if v is None:
             transformed.append(ScreenVertex(0, 0, 0, 0, 0))
         else:
-            transformed.append(to_screen(v, vp))
+            transformed.append(to_screen(v, vp, negative_one_to_one))
 
     indexed = indices is not None
     if restart:
@@ -655,9 +675,10 @@ def assemble(
         if point:
             prov = verts[0].payload
             provoking.append(prov)
-            if not clip_point(verts[0], guard, depth_clamp, clip_count):
+            if not clip_point(verts[0], guard, depth_clamp, clip_count,
+                              negative_one_to_one):
                 continue
-            s = to_screen(verts[0], vsel)
+            s = to_screen(verts[0], vsel, negative_one_to_one)
             s = ScreenVertex(s.sx, s.sy, s.depth, s.invw, prov,
                              s.attrs, s.attrs2, s.attrs3, s.attrs4)
             # One screen vertex duplicated into the three-slot record ABI.
@@ -671,10 +692,11 @@ def assemble(
             prov = verts[prov_pos].payload
             provoking.append(prov)
             poly = clip_line(verts[0], verts[1], guard, depth_clamp,
-                             clip_count)
+                             clip_count, negative_one_to_one)
             if len(poly) < 2:
                 continue
-            s0, s1 = to_screen(poly[0], vsel), to_screen(poly[1], vsel)
+            s0 = to_screen(poly[0], vsel, negative_one_to_one)
+            s1 = to_screen(poly[1], vsel, negative_one_to_one)
             s0 = ScreenVertex(s0.sx, s0.sy, s0.depth, s0.invw, prov,
                               s0.attrs, s0.attrs2, s0.attrs3, s0.attrs4)
             s1 = ScreenVertex(s1.sx, s1.sy, s1.depth, s1.invw, prov,
@@ -687,16 +709,15 @@ def assemble(
             continue
         tri = verts
         prov = tri[prov_pos].payload
-        # Triangle clipping is unchanged: the G6.1 path does not expose depth
-        # clamp in this Python model.
         poly = clip_polygon(
             [ClipVertex(v.x, v.y, v.z, v.w, 0, v.attrs, v.attrs2,
                         v.attrs3, v.attrs4, v.clip, v.cull)
-             for v in tri], guard, clip_count)
+             for v in tri], guard, clip_count, depth_clamp,
+            negative_one_to_one)
         provoking.append(prov)
         if len(poly) < 3:
             continue
-        screen = [to_screen(p, vsel) for p in poly]
+        screen = [to_screen(p, vsel, negative_one_to_one) for p in poly]
         for k in range(1, len(screen) - 1):
             v0, v1, v2 = screen[0], screen[k], screen[k + 1]
             v0 = ScreenVertex(v0.sx, v0.sy, v0.depth, v0.invw, prov,
@@ -762,6 +783,7 @@ class TestClip(unittest.TestCase):
         poly = clip_polygon([ClipVertex(v.x, v.y, v.z, v.w) for v in tri], 2)
         self.assertEqual(len(poly), 4)
         self.assertTrue(all(p.z >= 0 for p in poly))
+        _DepthClipControlChecks().run_all()
 
     def test_guard_band_rejects(self) -> None:
         tri = [
@@ -882,6 +904,124 @@ class TestClip(unittest.TestCase):
                         got = getattr(v, key)
                         self.assertGreaterEqual(got[k], lo - 1)
                         self.assertLessEqual(got[k], hi + 1)
+
+
+class _DepthClipControlChecks(unittest.TestCase):
+    """VK_EXT_depth_clip_control negativeOneToOne model contract."""
+
+    def run_all(self) -> None:
+        self.check_depth_mapping_and_viewport_range()
+        self.check_near_far_clip_planes()
+        self.check_point_and_line_clip_with_negative_one_to_one()
+        self.check_assembled_triangle_and_depth_clamp()
+
+    def check_depth_mapping_and_viewport_range(self) -> None:
+        vp = Viewport()
+        cases = [
+            (-1.0, None, 0x000000),
+            (-0.5, None, 0x3FFFFF),
+            (0.0, 0x000000, 0x7FFFFF),
+            (0.5, 0x7FFFFF, 0xBFFFFF),
+            (1.0, 0xFFFFFF, 0xFFFFFF),
+        ]
+        for z, want_default, want_neg in cases:
+            v = clip_vertex((0.0, 0.0, z, 1.0))
+            neg = to_screen(v, vp, negative_one_to_one=True)
+            self.assertEqual(neg.depth, want_neg)
+            if want_default is not None:
+                plain = to_screen(v, vp)
+                self.assertEqual(plain.depth, want_default)
+        # Non-zero viewport minDepth/maxDepth is applied after [-1,1]->[0,1].
+        range_vp = Viewport(depth_min=1 << 14, depth_max=3 << 14)
+        plain = to_screen(clip_vertex((0.0, 0.0, 0.0, 1.0)), range_vp)
+        neg = to_screen(clip_vertex((0.0, 0.0, 0.0, 1.0)), range_vp,
+                        negative_one_to_one=True)
+        self.assertEqual(plain.depth, (16384 * 16777215) >> 16)
+        self.assertEqual(neg.depth, (32768 * 16777215) >> 16)
+        # Homogeneous w scaling: z/w = -0.5 still maps to 0.25 with w=2.
+        wide = to_screen(clip_vertex((0.0, 0.0, -1.0, 2.0)), vp,
+                         negative_one_to_one=True)
+        self.assertEqual(wide.depth, 0x3FFFFF)
+
+    def check_near_far_clip_planes(self) -> None:
+        guard = 2
+        # Entirely behind the default near plane z=0 but inside [-w,w].
+        neg_tri = [clip_vertex((-0.5, -0.5, -0.5, 1.0)),
+                   clip_vertex((0.5, -0.5, -0.5, 1.0)),
+                   clip_vertex((0.0, 0.5, -0.5, 1.0))]
+        self.assertEqual(clip_polygon(neg_tri, guard), [])
+        self.assertEqual(len(clip_polygon(neg_tri, guard,
+                                         negative_one_to_one=True)), 3)
+        # Far plane z <= w is unchanged; both modes clip z=1.5.
+        far_tri = [clip_vertex((-0.5, -0.5, 1.5, 1.0)),
+                   clip_vertex((0.5, -0.5, 1.5, 1.0)),
+                   clip_vertex((0.0, 0.5, 1.5, 1.0))]
+        self.assertEqual(clip_polygon(far_tri, guard), [])
+        self.assertEqual(clip_polygon(far_tri, guard,
+                                      negative_one_to_one=True), [])
+        # Crossings are clipped to the plane and all vertices stay inside.
+        cross = [clip_vertex((-0.5, -0.5, -0.5, 1.0)),
+                 clip_vertex((0.5, -0.5, 0.5, 1.0)),
+                 clip_vertex((0.0, 0.5, 0.5, 1.0))]
+        clipped = clip_polygon(cross, guard)
+        self.assertGreaterEqual(len(clipped), 3)
+        self.assertTrue(all(v.z >= 0 for v in clipped))
+        self.assertEqual(len(clip_polygon(
+            cross, guard, negative_one_to_one=True)), 3)
+        far_cross = [clip_vertex((-0.5, -0.5, 1.5, 1.0)),
+                     clip_vertex((0.5, -0.5, 0.5, 1.0)),
+                     clip_vertex((0.0, 0.5, 0.5, 1.0))]
+        for flag in (False, True):
+            clipped = clip_polygon(far_cross, guard,
+                                   negative_one_to_one=flag)
+            self.assertGreaterEqual(len(clipped), 3)
+            self.assertTrue(all(v.z <= v.w for v in clipped))
+        # Boundary planes are inclusive in both modes (z=-w and z=w).
+        for z in (-1.0, 1.0):
+            edge = [clip_vertex((-0.5, -0.5, z, 1.0)),
+                    clip_vertex((0.5, -0.5, z, 1.0)),
+                    clip_vertex((0.0, 0.5, z, 1.0))]
+            self.assertEqual(len(clip_polygon(
+                edge, guard, negative_one_to_one=True)), 3)
+
+    def check_point_and_line_clip_with_negative_one_to_one(self) -> None:
+        p = clip_vertex((0.0, 0.0, -0.5, 1.0))
+        self.assertFalse(clip_point(p, 2))
+        self.assertTrue(clip_point(p, 2, negative_one_to_one=True))
+        self.assertFalse(clip_point(clip_vertex((0.0, 0.0, 1.5, 1.0)), 2))
+        self.assertFalse(clip_point(clip_vertex((0.0, 0.0, 1.5, 1.0)), 2,
+                                    negative_one_to_one=True))
+        self.assertTrue(clip_point(clip_vertex((0.0, 0.0, 1.5, 1.0)), 2,
+                                   depth_clamp=True,
+                                   negative_one_to_one=True))
+        a = clip_vertex((-0.5, 0.0, -0.5, 1.0))
+        b = clip_vertex((0.5, 0.0, 0.5, 1.0))
+        line = clip_line(a, b, 2)
+        self.assertEqual(len(line), 2)
+        self.assertEqual(line[0].z, 0)
+        full = clip_line(a, b, 2, negative_one_to_one=True)
+        self.assertEqual(len(full), 2)
+        self.assertEqual(full[0].z, a.z)
+        self.assertEqual(full[1].z, b.z)
+
+    def check_assembled_triangle_and_depth_clamp(self) -> None:
+        vp = Viewport()
+        tri = [(-0.5, -0.5, -0.5, 1.0), (0.5, -0.5, -0.5, 1.0),
+               (0.0, 0.5, -0.5, 1.0)]
+        self.assertEqual(len(assemble(tri).triangles), 0)
+        neg = assemble(tri, negative_one_to_one=True)
+        self.assertEqual(len(neg.triangles), 1)
+        for v in neg.triangles[0]:
+            self.assertEqual(v.depth, 0x3FFFFF)
+        # depthClamp + negativeOneToOne keeps far-out geometry and clamps the
+        # final window depth to 1.0 on both the transformed and assembled
+        # outputs.
+        out = assemble([(x, y, 2.0, 1.0) for x, y in
+                        ((-0.5, -0.5), (0.5, -0.5), (0.0, 0.5))],
+                       depth_clamp=True, negative_one_to_one=True)
+        self.assertEqual(len(out.triangles), 1)
+        self.assertTrue(all(v.depth == 0xFFFFFF for v in out.triangles[0]))
+        self.assertTrue(all(v.depth == 0xFFFFFF for v in out.transformed))
 
 
 class TestTopology(unittest.TestCase):

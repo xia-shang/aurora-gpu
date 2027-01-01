@@ -5374,9 +5374,12 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         std::string restart;
         if (ss >> restart)
           asm_restart = (uint32_t)std::strtoul(restart.c_str(), nullptr, 0) & 1u;
+        // Depth-plane control word: bit0 depthClampEnable, bit1
+        // VK_EXT_depth_clip_control negativeOneToOne.  Existing scripts pass
+        // 0/1 and keep the legacy depth-clamp behavior bit-for-bit.
         std::string dclamp;
         if (ss >> dclamp)
-          asm_depth_clamp = (uint32_t)std::strtoul(dclamp.c_str(), nullptr, 0) & 1u;
+          asm_depth_clamp = (uint32_t)std::strtoul(dclamp.c_str(), nullptr, 0) & 3u;
         std::string icount, istride;
         if (ss >> icount) {
           asm_instance_count =
@@ -5421,6 +5424,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       host_write(REG_ASM_VERTEX_OFFSET, (uint32_t)asm_vertex_offset);
       host_write(REG_ASM_VERTEX_BASE_INDEX, asm_vertex_base);
       host_write(REG_ASM_RESTART, asm_restart);
+      // REG_ASM_DEPTH_CLAMP bit0 = depthClampEnable, bit1 =
+      // depth-clip-control negativeOneToOne.
       host_write(REG_ASM_DEPTH_CLAMP, asm_depth_clamp);
       host_write(REG_ASM_INSTANCE_COUNT, asm_instance_count);
       host_write(REG_ASM_INSTANCE_STRIDE, asm_instance_stride);

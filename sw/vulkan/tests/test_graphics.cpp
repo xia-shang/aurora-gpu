@@ -142,7 +142,12 @@ struct GfxContext {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
         vdf.vertexAttributeInstanceRateDivisor = VK_TRUE;
         vdf.vertexAttributeInstanceRateZeroDivisor = VK_TRUE;
+        VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{};
+        dcc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT;
+        dcc.depthClipControl = VK_TRUE;
         mdf.pNext = &vdf;
+        vdf.pNext = &dcc;
         hqr.pNext = &mdf;
         VkPhysicalDeviceFeatures feat{};
         feat.depthClamp = VK_TRUE;
@@ -161,12 +166,13 @@ struct GfxContext {
         features2.features = feat;
         features2.pNext = &hqr;
         const char* gfx_exts[] = {"VK_EXT_multi_draw",
-                                  "VK_EXT_vertex_attribute_divisor"};
+                                  "VK_EXT_vertex_attribute_divisor",
+                                  "VK_EXT_depth_clip_control"};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 2;
+        dci.enabledExtensionCount = 3;
         dci.ppEnabledExtensionNames = gfx_exts;
         dci.pNext = &features2;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
@@ -591,7 +597,14 @@ bool create_depth_pipeline(GfxContext& ctx, VkRenderPass rp,
                            float bias_constant = 0.0f,
                            const VkStencilOpState* stencil_state = nullptr,
                            VkSampleCountFlagBits samples =
-                               VK_SAMPLE_COUNT_1_BIT) {
+                               VK_SAMPLE_COUNT_1_BIT,
+                           const void* viewport_pnext = nullptr,
+                           bool dynamic_rendering = false,
+                           VkFormat dynamic_color_format =
+                               VK_FORMAT_R8G8B8A8_UNORM,
+                           VkFormat dynamic_depth_format =
+                               VK_FORMAT_UNDEFINED,
+                           VkResult* create_result = nullptr) {
     VkShaderModule vs =
         make_module(ctx, std::string(AURORA_SPV_DIR) + "/depth_tri.vert.spv");
     VkShaderModule fs =
@@ -636,6 +649,7 @@ bool create_depth_pipeline(GfxContext& ctx, VkRenderPass rp,
     vps.pViewports = &vp;
     vps.scissorCount = 1;
     vps.pScissors = &sc;
+    vps.pNext = viewport_pnext;
     VkPipelineRasterizationStateCreateInfo rs{};
     rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     rs.polygonMode = VK_POLYGON_MODE_FILL;
@@ -689,15 +703,27 @@ bool create_depth_pipeline(GfxContext& ctx, VkRenderPass rp,
     ci.pDepthStencilState = &ds;
     ci.pColorBlendState = &cbs;
     ci.layout = layout;
-    ci.renderPass = rp;
+    VkPipelineRenderingCreateInfo rendering{};
+    if (dynamic_rendering) {
+        rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        rendering.colorAttachmentCount = 1;
+        rendering.pColorAttachmentFormats = &dynamic_color_format;
+        rendering.depthAttachmentFormat = dynamic_depth_format;
+        ci.pNext = &rendering;
+        ci.renderPass = VK_NULL_HANDLE;
+    } else {
+        ci.renderPass = rp;
+    }
     VkResult r = vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &ci,
                                            nullptr, out);
     vkDestroyShaderModule(ctx.device, vs, nullptr);
     vkDestroyShaderModule(ctx.device, fs, nullptr);
     vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    if (create_result) *create_result = r;
     if (r != VK_SUCCESS) {
-        std::fprintf(stderr, "vkCreateGraphicsPipelines(depth) -> %d\n",
-                     static_cast<int>(r));
+        if (!create_result)
+            std::fprintf(stderr, "vkCreateGraphicsPipelines(depth) -> %d\n",
+                         static_cast<int>(r));
         return false;
     }
     return true;
@@ -10509,6 +10535,622 @@ bool test_state_breadth(GfxContext& ctx) {
     return ok;
 }
 
+// VK_EXT_depth_clip_control bounded negativeOneToOne test (host + RTL).
+//
+// Covers extension/feature pipeline gating, viewport-state pNext validation,
+// clip-space z near/far planes and NDC->window depth mapping, depth
+// test/write/clear and 4x MSAA D32 depth resolve.  When outdir is non-null
+// (AURORA_VK_DEPTH_CLIP_CONTROL_OUT) every scenario dumps its colour/depth
+// attachment(s) for the RefBackend-vs-RTL differential.
+bool test_depth_clip_control(GfxContext& ctx, VkRenderPass rp,
+                             const char* outdir) {
+    Image color, depth;
+    if (!create_image(ctx, &color, kW, kH)) return false;
+    if (!create_depth_image(ctx, &depth, kW, kH)) return false;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (!create_depth_framebuffer(ctx, rp, color, depth, &fb)) return false;
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, 12 * sizeof(DepthVertex),
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+    void* vb_map = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vb_map));
+
+    auto map_bytes = [&](VkDeviceMemory mem, size_t bytes,
+                         std::vector<uint8_t>* out) -> bool {
+        void* p = nullptr;
+        if (vkMapMemory(ctx.device, mem, 0, VK_WHOLE_SIZE, 0, &p) !=
+            VK_SUCCESS)
+            return false;
+        out->assign(static_cast<const uint8_t*>(p),
+                    static_cast<const uint8_t*>(p) + bytes);
+        vkUnmapMemory(ctx.device, mem);
+        return true;
+    };
+    auto write_dump = [&](const std::string& name,
+                          const std::vector<uint8_t>& bytes) {
+        if (!outdir || !*outdir) return;
+        std::ofstream f(std::string(outdir) + "/" + name,
+                        std::ios::binary);
+        if (f) {
+            f.write(reinterpret_cast<const char*>(bytes.data()),
+                    static_cast<std::streamsize>(bytes.size()));
+        }
+    };
+    auto read_color = [&](std::vector<uint8_t>* out) {
+        return map_bytes(color.memory,
+                         static_cast<size_t>(kW) * kH * 4, out);
+    };
+    auto read_depth = [&](std::vector<uint8_t>* out) {
+        return map_bytes(depth.memory,
+                         static_cast<size_t>(kW) * kH * 4, out);
+    };
+    auto dump_attachments = [&](const std::string& tag) {
+        std::vector<uint8_t> px, dp;
+        if (read_color(&px)) write_dump(tag + "_color.bin", px);
+        if (read_depth(&dp)) write_dump(tag + "_depth.bin", dp);
+    };
+
+    auto fill_quad = [](DepthVertex* v, float z, float r, float g, float b,
+                        float extent) {
+        const float xs[6] = {-extent, extent, extent,
+                             -extent, extent, -extent};
+        const float ys[6] = {-extent, -extent, extent,
+                             -extent, extent, extent};
+        for (int i = 0; i < 6; ++i) {
+            v[i].pos[0] = xs[i];
+            v[i].pos[1] = ys[i];
+            v[i].pos[2] = z;
+            v[i].color[0] = r;
+            v[i].color[1] = g;
+            v[i].color[2] = b;
+        }
+    };
+    auto stage_quad = [&](float z, float r, float g, float b,
+                          float extent = 0.5f) {
+        DepthVertex v[6];
+        fill_quad(v, z, r, g, b, extent);
+        std::memcpy(vb_map, v, sizeof v);
+        return 6u;
+    };
+    auto draw_scene = [&](VkPipeline pipeline, uint32_t count,
+                          float clear_depth, float clear_r = 0.0f,
+                          float clear_g = 0.0f,
+                          float clear_b = 0.0f) -> bool {
+        if (!run_commands(ctx)) return false;
+        VkClearValue clears[2]{};
+        clears[0].color.float32[0] = clear_r;
+        clears[0].color.float32[1] = clear_g;
+        clears[0].color.float32[2] = clear_b;
+        clears[0].color.float32[3] = 1.0f;
+        clears[1].depthStencil.depth = clear_depth;
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rp;
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, {kW, kH}};
+        rbi.clearValueCount = 2;
+        rbi.pClearValues = clears;
+        vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        VkDeviceSize offset = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+        vkCmdDraw(ctx.cb, count, 1, 0, 0);
+        vkCmdEndRenderPass(ctx.cb);
+        return submit(ctx);
+    };
+    auto draw_pair = [&](VkPipeline pipeline, float clear_depth,
+                         float z0, float r0, float g0, float b0,
+                         float z1, float r1, float g1, float b1) -> bool {
+        DepthVertex v[12];
+        fill_quad(&v[0], z0, r0, g0, b0, 0.5f);
+        fill_quad(&v[6], z1, r1, g1, b1, 0.5f);
+        std::memcpy(vb_map, v, sizeof v);
+        if (!run_commands(ctx)) return false;
+        VkClearValue clears[2]{};
+        clears[0].color.float32[3] = 1.0f;
+        clears[1].depthStencil.depth = clear_depth;
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rp;
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, {kW, kH}};
+        rbi.clearValueCount = 2;
+        rbi.pClearValues = clears;
+        vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        VkDeviceSize offset = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        vkCmdDraw(ctx.cb, 6, 1, 6, 0);
+        vkCmdEndRenderPass(ctx.cb);
+        return submit(ctx);
+    };
+
+    const size_t center =
+        (static_cast<size_t>(kH / 2) * kW + kW / 2) * 4;
+    auto pixel_is = [&](const std::vector<uint8_t>& px, size_t off, int r,
+                        int g, int b) {
+        return px.size() > off + 3 && px[off + 0] == r &&
+               px[off + 1] == g && px[off + 2] == b &&
+               px[off + 3] == 255;
+    };
+    auto drawn_pixels = [&](const std::vector<uint8_t>& px) {
+        size_t n = 0;
+        for (size_t i = 0; i + 3 < px.size(); i += 4)
+            if (px[i] || px[i + 1] || px[i + 2]) ++n;
+        return n;
+    };
+    auto depth_at = [&](const std::vector<uint8_t>& dp, size_t off) {
+        float d = 0.0f;
+        if (dp.size() > off + 3) std::memcpy(&d, dp.data() + off, 4);
+        return d;
+    };
+
+    VkPipelineViewportDepthClipControlCreateInfoEXT dc_false{};
+    dc_false.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT;
+    dc_false.negativeOneToOne = VK_FALSE;
+    VkPipelineViewportDepthClipControlCreateInfoEXT dc_true = dc_false;
+    dc_true.negativeOneToOne = VK_TRUE;
+
+    auto make_pipe = [&](VkPipeline* out, const void* pnext, bool depth_test,
+                         bool depth_write, VkCompareOp compare,
+                         VkSampleCountFlagBits samples, bool dyn,
+                         VkFormat color_fmt, VkFormat depth_fmt,
+                         VkResult* result = nullptr) -> bool {
+        return create_depth_pipeline(
+            ctx, rp, out, depth_test, depth_write, compare, false, false,
+            {{0, 0}, {kW, kH}}, 0.0f, 1.0f, false, false, 0.0f, nullptr,
+            samples, pnext, dyn, color_fmt, depth_fmt, result);
+    };
+
+    bool ok = true;
+    VkPipeline p_false_write = VK_NULL_HANDLE;
+    VkPipeline p_true_write = VK_NULL_HANDLE;
+    VkPipeline p_true_less = VK_NULL_HANDLE;
+    ok = ok && make_pipe(&p_false_write, &dc_false, true, true,
+                         VK_COMPARE_OP_ALWAYS, VK_SAMPLE_COUNT_1_BIT, false,
+                         VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED);
+    ok = ok && make_pipe(&p_true_write, &dc_true, true, true,
+                         VK_COMPARE_OP_ALWAYS, VK_SAMPLE_COUNT_1_BIT, false,
+                         VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED);
+    ok = ok && make_pipe(&p_true_less, &dc_true, true, true,
+                         VK_COMPARE_OP_LESS, VK_SAMPLE_COUNT_1_BIT, false,
+                         VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED);
+    if (!ok) {
+        vkUnmapMemory(ctx.device, vb_mem);
+        vkDestroyBuffer(ctx.device, vb, nullptr);
+        vkFreeMemory(ctx.device, vb_mem, nullptr);
+        vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        return false;
+    }
+
+    // ---- depth mapping (clip-space z -> window depth) ---------------------
+    struct DepthCase {
+        const char* name;
+        VkPipeline pipe;
+        bool neg;
+        float z;
+        float expect;
+        int r, g, b;
+    };
+    const DepthCase depth_cases[] = {
+        {"default_z0", p_false_write, false, 0.0f, 0.0f, 0, 255, 0},
+        {"default_z05", p_false_write, false, 0.5f, 0.5f, 0, 0, 255},
+        {"default_z1", p_false_write, false, 1.0f, 1.0f, 255, 0, 0},
+        {"true_znear", p_true_write, true, -1.0f, 0.0f, 255, 0, 255},
+        {"true_zneg05", p_true_write, true, -0.5f, 0.25f, 0, 255, 0},
+        {"true_z0", p_true_write, true, 0.0f, 0.5f, 0, 0, 255},
+        {"true_z05", p_true_write, true, 0.5f, 0.75f, 255, 255, 0},
+        {"true_zfar", p_true_write, true, 1.0f, 1.0f, 0, 255, 255},
+    };
+    for (const DepthCase& c : depth_cases) {
+        const float clear_depth = 0.125f;
+        if (!draw_scene(c.pipe, stage_quad(c.z, c.r / 255.0f,
+                                           c.g / 255.0f, c.b / 255.0f),
+                        clear_depth))
+            return false;
+        std::vector<uint8_t> px, dp;
+        if (!read_color(&px) || !read_depth(&dp)) return false;
+        EXPECT(pixel_is(px, center, c.r, c.g, c.b),
+               (std::string("depth mapping colour ") + c.name).c_str());
+        const float got = depth_at(dp, center);
+        EXPECT(std::fabs(got - c.expect) < 1e-4f,
+               (std::string("depth mapping value ") + c.name + " got " +
+                std::to_string(got) + " want " + std::to_string(c.expect))
+                   .c_str());
+        const float corner = depth_at(dp, 0);
+        EXPECT(std::fabs(corner - clear_depth) < 1e-6f,
+               (std::string("depth clear outside draw ") + c.name).c_str());
+        dump_attachments(c.name);
+    }
+
+    // ---- near/far clip planes and crossing-triangle clipping --------------
+    {
+        const float clear_depth = 0.125f;
+        // Default near clip: z=-0.5 is discarded entirely.
+        if (!draw_scene(p_false_write,
+                        stage_quad(-0.5f, 0.0f, 1.0f, 0.0f), clear_depth))
+            return false;
+        std::vector<uint8_t> px, dp;
+        if (!read_color(&px) || !read_depth(&dp)) return false;
+        EXPECT(drawn_pixels(px) == 0,
+               "negativeOneToOne=false clips z=-0.5 at the near plane");
+        EXPECT(std::fabs(depth_at(dp, center) - clear_depth) < 1e-6f,
+               "clipped default near geometry leaves clear depth");
+        dump_attachments("false_near_clip");
+
+        // Far clip applies to both modes.
+        for (int mode = 0; mode < 2; ++mode) {
+            VkPipeline pipe = mode ? p_true_write : p_false_write;
+            if (!draw_scene(pipe, stage_quad(1.5f, 1.0f, 0.0f, 0.0f),
+                            clear_depth))
+                return false;
+            std::vector<uint8_t> cpx, cdp;
+            if (!read_color(&cpx) || !read_depth(&cdp)) return false;
+            EXPECT(drawn_pixels(cpx) == 0,
+                   (std::string("far-plane z=1.5 clipped (neg=") +
+                    (mode ? "true" : "false") + ")")
+                       .c_str());
+            dump_attachments(mode ? "true_far_clip"
+                                  : "false_far_clip");
+        }
+        // negativeOneToOne=true clips z=-1.5 at its near plane z=-w.
+        if (!draw_scene(p_true_write,
+                        stage_quad(-1.5f, 0.0f, 1.0f, 1.0f), clear_depth))
+            return false;
+        std::vector<uint8_t> px_clip, dp_clip;
+        if (!read_color(&px_clip) || !read_depth(&dp_clip)) return false;
+        EXPECT(drawn_pixels(px_clip) == 0,
+               "negativeOneToOne=true clips z=-1.5 at the near plane");
+        dump_attachments("true_near_clip");
+
+        // Crossing the near plane: one vertex at z=-0.5, two at z=0.5.
+        auto stage_cross = [&](float z_out, float z_in) {
+            DepthVertex v[3] = {
+                {{0.0f, 0.8f, z_out}, {0.0f, 1.0f, 0.0f}},
+                {{-0.8f, -0.8f, z_in}, {0.0f, 1.0f, 0.0f}},
+                {{0.8f, -0.8f, z_in}, {0.0f, 1.0f, 0.0f}},
+            };
+            std::memcpy(vb_map, v, sizeof v);
+            return 3u;
+        };
+        if (!draw_scene(p_false_write, stage_cross(-0.5f, 0.5f),
+                        clear_depth))
+            return false;
+        std::vector<uint8_t> default_cross;
+        if (!read_color(&default_cross)) return false;
+        const size_t default_count = drawn_pixels(default_cross);
+        EXPECT(default_count > 0 && default_count < kW * kH,
+               "default mode clips near-crossing triangle to a partial "
+               "polygon");
+        dump_attachments("false_near_cross");
+        if (!draw_scene(p_true_write, stage_cross(-0.5f, 0.5f),
+                        clear_depth))
+            return false;
+        std::vector<uint8_t> true_cross;
+        if (!read_color(&true_cross)) return false;
+        const size_t true_count = drawn_pixels(true_cross);
+        EXPECT(true_count > default_count,
+               "negativeOneToOne=true keeps the z=-0.5 vertex inside the "
+               "clip volume");
+        dump_attachments("true_near_cross");
+        // Crossing the far plane clips partially in both modes.
+        for (int mode = 0; mode < 2; ++mode) {
+            VkPipeline pipe = mode ? p_true_write : p_false_write;
+            if (!draw_scene(pipe, stage_cross(1.5f, 0.5f), clear_depth))
+                return false;
+            std::vector<uint8_t> cpx;
+            if (!read_color(&cpx)) return false;
+            const size_t count = drawn_pixels(cpx);
+            EXPECT(count > 0 && count < kW * kH,
+                   (std::string("far-crossing triangle clips partially "
+                                "(neg=") +
+                    (mode ? "true" : "false") + ")")
+                       .c_str());
+            dump_attachments(mode ? "true_far_cross"
+                                  : "false_far_cross");
+        }
+    }
+
+    // ---- depth test / write / clear interaction ---------------------------
+    {
+        const int green_c[3] = {0, 255, 0};
+        const int red_c[3] = {255, 0, 0};
+        // Far then near with LESS: near (z=-0.5 -> depth .25) wins over far
+        // (z=0.5 -> depth .75) in one render pass.
+        if (!draw_pair(p_true_less, 1.0f,
+                       0.5f, 1.0f, 0.0f, 0.0f,
+                       -0.5f, 0.0f, 1.0f, 0.0f))
+            return false;
+        std::vector<uint8_t> px, dp;
+        if (!read_color(&px) || !read_depth(&dp)) return false;
+        EXPECT(pixel_is(px, center, green_c[0], green_c[1], green_c[2]),
+               "true mode depth LESS keeps the nearer transformed depth");
+        EXPECT(std::fabs(depth_at(dp, center) - 0.25f) < 1e-4f,
+               "depth buffer writes the winning 0.25 depth");
+        EXPECT(std::fabs(depth_at(dp, 0) - 1.0f) < 1e-6f,
+               "depth clear outside the draw is preserved");
+        dump_attachments("true_depth_less_far_near");
+
+        // Near then far: the far draw must be rejected by LESS.
+        if (!draw_pair(p_true_less, 1.0f,
+                       -0.5f, 0.0f, 1.0f, 0.0f,
+                       0.5f, 1.0f, 0.0f, 0.0f))
+            return false;
+        if (!read_color(&px) || !read_depth(&dp)) return false;
+        EXPECT(pixel_is(px, center, green_c[0], green_c[1], green_c[2]),
+               "true mode far draw fails LESS against the near depth");
+        EXPECT(std::fabs(depth_at(dp, center) - 0.25f) < 1e-4f,
+               "rejected far draw does not overwrite depth");
+        dump_attachments("true_depth_less_near_far");
+
+        // Clear to 0.5: z=0 maps to 0.5 under negativeOneToOne and must fail
+        // LESS against the clear value; z=-0.5 maps to 0.25 and passes.
+        if (!draw_scene(p_true_less,
+                        stage_quad(0.0f, 1.0f, 0.0f, 0.0f), 0.5f, 0.0f,
+                        0.0f, 1.0f))
+            return false;
+        if (!read_color(&px) || !read_depth(&dp)) return false;
+        EXPECT(pixel_is(px, center, 0, 0, 255),
+               "depth clear 0.5 rejects equal z=0 (depth 0.5) under LESS");
+        EXPECT(std::fabs(depth_at(dp, center) - 0.5f) < 1e-6f,
+               "rejected equal-depth fragment preserves cleared depth");
+        dump_attachments("true_clear_reject");
+        if (!draw_scene(p_true_less,
+                        stage_quad(-0.5f, 0.0f, 1.0f, 0.0f), 0.5f, 0.0f,
+                        0.0f, 1.0f))
+            return false;
+        if (!read_color(&px) || !read_depth(&dp)) return false;
+        EXPECT(pixel_is(px, center, 0, 255, 0),
+               "depth 0.25 passes LESS against the 0.5 clear");
+        EXPECT(std::fabs(depth_at(dp, center) - 0.25f) < 1e-4f,
+               "passing fragment overwrites cleared depth with 0.25");
+        (void)red_c;
+    }
+
+    // ---- 4x MSAA D32 depth resolve semantics ------------------------------
+    {
+        Image c4, d4, dr;
+        if (!create_image_format(ctx, &c4, kW, kH,
+                                 VK_FORMAT_R8G8B8A8_UNORM,
+                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                 VK_IMAGE_ASPECT_COLOR_BIT,
+                                 VK_SAMPLE_COUNT_4_BIT) ||
+            !create_image_format(ctx, &d4, kW, kH, VK_FORMAT_D32_SFLOAT,
+                                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                 VK_IMAGE_ASPECT_DEPTH_BIT,
+                                 VK_SAMPLE_COUNT_4_BIT) ||
+            !create_image_format(ctx, &dr, kW, kH, VK_FORMAT_D32_SFLOAT,
+                                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                 VK_IMAGE_ASPECT_DEPTH_BIT)) {
+            return false;
+        }
+        VkPipeline p_dyn_true = VK_NULL_HANDLE;
+        VkPipeline p_dyn_false = VK_NULL_HANDLE;
+        if (!make_pipe(&p_dyn_true, &dc_true, true, true,
+                       VK_COMPARE_OP_LESS, VK_SAMPLE_COUNT_4_BIT, true,
+                       VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_D32_SFLOAT) ||
+            !make_pipe(&p_dyn_false, &dc_false, true, true,
+                       VK_COMPARE_OP_LESS, VK_SAMPLE_COUNT_4_BIT, true,
+                       VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_D32_SFLOAT)) {
+            return false;
+        }
+        auto resolve_case = [&](VkPipeline pipe, const std::string& tag,
+                                float expect) {
+            stage_quad(0.0f, 0.0f, 1.0f, 0.0f, 1.0f);
+            if (!run_commands(ctx)) return false;
+            VkRenderingAttachmentInfo ca{};
+            ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            ca.imageView = c4.view;
+            ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            ca.clearValue.color.float32[3] = 1.0f;
+            VkRenderingAttachmentInfo da{};
+            da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            da.imageView = d4.view;
+            da.imageLayout =
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            da.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+            da.resolveImageView = dr.view;
+            da.resolveImageLayout =
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            da.clearValue.depthStencil.depth = 0.875f;
+            VkRenderingInfo ri{};
+            ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+            ri.renderArea = {{0, 0}, {kW, kH}};
+            ri.layerCount = 1;
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &ca;
+            ri.pDepthAttachment = &da;
+            vkCmdBeginRendering(ctx.cb, &ri);
+            VkDeviceSize offset = 0;
+            vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+            vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+            vkCmdEndRendering(ctx.cb);
+            if (!submit(ctx)) return false;
+            std::vector<uint8_t> bytes;
+            if (!map_bytes(dr.memory,
+                           static_cast<size_t>(kW) * kH * 4, &bytes))
+                return false;
+            write_dump(tag + ".bin", bytes);
+            bool all = true;
+            for (size_t i = 0; i + 3 < bytes.size(); i += 4) {
+                float d = 0.0f;
+                std::memcpy(&d, bytes.data() + i, 4);
+                if (std::fabs(d - expect) > 1e-4f) all = false;
+            }
+            EXPECT(all, ("4x D32 depth resolve AVERAGE = " +
+                         std::to_string(expect) + " (" + tag + ")")
+                            .c_str());
+            return true;
+        };
+        if (!resolve_case(p_dyn_true, "resolve_depth_true", 0.5f) ||
+            !resolve_case(p_dyn_false, "resolve_depth_false", 0.0f))
+            return false;
+        vkDestroyPipeline(ctx.device, p_dyn_true, nullptr);
+        vkDestroyPipeline(ctx.device, p_dyn_false, nullptr);
+        vkDestroyImageView(ctx.device, c4.view, nullptr);
+        vkDestroyImage(ctx.device, c4.image, nullptr);
+        vkFreeMemory(ctx.device, c4.memory, nullptr);
+        vkDestroyImageView(ctx.device, d4.view, nullptr);
+        vkDestroyImage(ctx.device, d4.image, nullptr);
+        vkFreeMemory(ctx.device, d4.memory, nullptr);
+        vkDestroyImageView(ctx.device, dr.view, nullptr);
+        vkDestroyImage(ctx.device, dr.image, nullptr);
+        vkFreeMemory(ctx.device, dr.memory, nullptr);
+    }
+
+    // ---- pipeline pNext validation and feature/extension gating -----------
+    {
+        VkResult r = VK_SUCCESS;
+        VkPipeline bad = VK_NULL_HANDLE;
+        VkPipelineViewportDepthClipControlCreateInfoEXT bad_bool = dc_true;
+        bad_bool.negativeOneToOne = static_cast<VkBool32>(2);
+        EXPECT(!make_pipe(&bad, &bad_bool, false, true,
+                          VK_COMPARE_OP_ALWAYS, VK_SAMPLE_COUNT_1_BIT,
+                          false, VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_FORMAT_UNDEFINED, &r) &&
+                   r == VK_ERROR_INITIALIZATION_FAILED &&
+                   bad == VK_NULL_HANDLE,
+               "non-boolean negativeOneToOne rejected");
+        VkPipelineViewportDepthClipControlCreateInfoEXT dup_a = dc_false;
+        VkPipelineViewportDepthClipControlCreateInfoEXT dup_b = dc_true;
+        dup_a.pNext = &dup_b;
+        bad = VK_NULL_HANDLE;
+        EXPECT(!make_pipe(&bad, &dup_a, false, true,
+                          VK_COMPARE_OP_ALWAYS, VK_SAMPLE_COUNT_1_BIT,
+                          false, VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_FORMAT_UNDEFINED, &r) &&
+                   r == VK_ERROR_INITIALIZATION_FAILED &&
+                   bad == VK_NULL_HANDLE,
+               "duplicate depth clip control pNext rejected");
+        VkPipelineColorBlendStateCreateInfo unknown{};
+        unknown.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        bad = VK_NULL_HANDLE;
+        EXPECT(!make_pipe(&bad, &unknown, false, true,
+                          VK_COMPARE_OP_ALWAYS, VK_SAMPLE_COUNT_1_BIT,
+                          false, VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_FORMAT_UNDEFINED, &r) &&
+                   r == VK_ERROR_FEATURE_NOT_PRESENT &&
+                   bad == VK_NULL_HANDLE,
+               "unsupported viewport-state pNext rejected loudly");
+
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        auto probe_device = [&](bool enable_ext, bool enable_feature,
+                                VkDevice* out) -> VkResult {
+            *out = VK_NULL_HANDLE;
+            const char* exts[] = {"VK_EXT_depth_clip_control"};
+            VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{};
+            dcc.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT;
+            dcc.depthClipControl = enable_feature ? VK_TRUE : VK_FALSE;
+            VkPhysicalDeviceFeatures2 pf2{};
+            pf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            if (enable_feature) pf2.pNext = &dcc;
+            VkDeviceCreateInfo dci{};
+            dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            dci.queueCreateInfoCount = 1;
+            dci.pQueueCreateInfos = &qci;
+            dci.enabledExtensionCount = enable_ext ? 1u : 0u;
+            dci.ppEnabledExtensionNames = enable_ext ? exts : nullptr;
+            dci.pNext = enable_feature ? static_cast<void*>(&pf2) : nullptr;
+            return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+        };
+        VkDevice no_ext = VK_NULL_HANDLE;
+        VK_CHECK(probe_device(false, false, &no_ext));
+        VkDevice no_feat = VK_NULL_HANDLE;
+        VK_CHECK(probe_device(true, false, &no_feat));
+        VkDevice with_feat = VK_NULL_HANDLE;
+        VK_CHECK(probe_device(true, true, &with_feat));
+        VkResult r_noext = VK_SUCCESS;
+        {
+            GfxContext tc;
+            tc.phys = ctx.phys;
+            tc.device = no_ext;
+            VkPipeline p = VK_NULL_HANDLE;
+            const bool made = create_depth_pipeline(
+                tc, rp, &p, false, true, VK_COMPARE_OP_ALWAYS, false, false,
+                {{0, 0}, {kW, kH}}, 0.0f, 1.0f, false, false, 0.0f, nullptr,
+                VK_SAMPLE_COUNT_1_BIT, &dc_false, false,
+                VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, &r_noext);
+            EXPECT(!made && r_noext == VK_ERROR_FEATURE_NOT_PRESENT && p == nullptr,
+                   "depth clip control pNext requires the extension");
+            if (p) vkDestroyPipeline(no_ext, p, nullptr);
+        }
+        {
+            GfxContext tc;
+            tc.phys = ctx.phys;
+            tc.device = no_feat;
+            VkPipeline p_false = VK_NULL_HANDLE;
+            VkResult r_false = VK_SUCCESS;
+            const bool made_false = create_depth_pipeline(
+                tc, rp, &p_false, false, true, VK_COMPARE_OP_ALWAYS, false,
+                false, {{0, 0}, {kW, kH}}, 0.0f, 1.0f, false, false, 0.0f,
+                nullptr, VK_SAMPLE_COUNT_1_BIT, &dc_false, false,
+                VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, &r_false);
+            EXPECT(made_false && p_false != VK_NULL_HANDLE,
+                   "negativeOneToOne=false accepted with extension alone");
+            if (p_false) vkDestroyPipeline(no_feat, p_false, nullptr);
+            VkPipeline p_true = VK_NULL_HANDLE;
+            VkResult r_true = VK_SUCCESS;
+            const bool made_true = create_depth_pipeline(
+                tc, rp, &p_true, false, true, VK_COMPARE_OP_ALWAYS, false,
+                false, {{0, 0}, {kW, kH}}, 0.0f, 1.0f, false, false, 0.0f,
+                nullptr, VK_SAMPLE_COUNT_1_BIT, &dc_true, false,
+                VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, &r_true);
+            EXPECT(!made_true && r_true == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p_true == nullptr,
+                   "negativeOneToOne=true requires the depthClipControl "
+                   "feature");
+            if (p_true) vkDestroyPipeline(no_feat, p_true, nullptr);
+        }
+        {
+            GfxContext tc;
+            tc.phys = ctx.phys;
+            tc.device = with_feat;
+            VkPipeline p_true = VK_NULL_HANDLE;
+            VkResult r_true = VK_SUCCESS;
+            const bool made_true = create_depth_pipeline(
+                tc, rp, &p_true, false, true, VK_COMPARE_OP_ALWAYS, false,
+                false, {{0, 0}, {kW, kH}}, 0.0f, 1.0f, false, false, 0.0f,
+                nullptr, VK_SAMPLE_COUNT_1_BIT, &dc_true, false,
+                VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, &r_true);
+            EXPECT(made_true && p_true != VK_NULL_HANDLE,
+                   "negativeOneToOne=true accepted with extension+feature");
+            if (p_true) vkDestroyPipeline(with_feat, p_true, nullptr);
+        }
+        vkDestroyDevice(no_ext, nullptr);
+        vkDestroyDevice(no_feat, nullptr);
+        vkDestroyDevice(with_feat, nullptr);
+    }
+
+    vkUnmapMemory(ctx.device, vb_mem);
+    vkDestroyBuffer(ctx.device, vb, nullptr);
+    vkFreeMemory(ctx.device, vb_mem, nullptr);
+    vkDestroyPipeline(ctx.device, p_false_write, nullptr);
+    vkDestroyPipeline(ctx.device, p_true_write, nullptr);
+    vkDestroyPipeline(ctx.device, p_true_less, nullptr);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyImageView(ctx.device, color.view, nullptr);
+    vkDestroyImage(ctx.device, color.image, nullptr);
+    vkFreeMemory(ctx.device, color.memory, nullptr);
+    vkDestroyImageView(ctx.device, depth.view, nullptr);
+    vkDestroyImage(ctx.device, depth.image, nullptr);
+    vkFreeMemory(ctx.device, depth.memory, nullptr);
+    return ok;
+}
+
 int main() {
     // Optional square target size for the directed early-Z mode.  The RTL
     // full-GPU model is slow (~400-800 cycles/s on the -O0 build), so the
@@ -10537,6 +11179,23 @@ int main() {
     VkRenderPass depth_rp = VK_NULL_HANDLE;
     const char* breadth_only = std::getenv("AURORA_GRAPHICS_BREADTH_ONLY");
     ok = ok && create_depth_render_pass(ctx, &depth_rp);
+    if (std::getenv("AURORA_VK_DEPTH_CLIP_CONTROL")) {
+        // VK_EXT_depth_clip_control negativeOneToOne matrix (host RefBackend
+        // and RTL SimBackend differential); dumps to
+        // AURORA_VK_DEPTH_CLIP_CONTROL_OUT when set.
+        const char* out = std::getenv("AURORA_VK_DEPTH_CLIP_CONTROL_OUT");
+        ok = ok && test_depth_clip_control(ctx, depth_rp, out);
+        if (depth_rp) vkDestroyRenderPass(ctx.device, depth_rp, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
+        vkDestroyDevice(ctx.device, nullptr);
+        vkDestroyInstance(ctx.instance, nullptr);
+        EXPECT(aurora_icd_live_objects() == 0,
+               "all ICD objects released (no leaks)");
+        if (!ok || g_failures) return 1;
+        std::printf("test_graphics depth_clip_control: PASS\n");
+        return 0;
+    }
     if (std::getenv("AURORA_VK_INSTANCING")) {
         const char* out = std::getenv("AURORA_VK_INSTANCING_OUT");
         ok = ok && test_instancing(
@@ -10929,6 +11588,7 @@ int main() {
         ok = ok && test_draw_and_readback(ctx, rp);
         ok = ok && test_shader_breadth(ctx, rp);
         ok = ok && test_depth_draw(ctx, depth_rp);
+        ok = ok && test_depth_clip_control(ctx, depth_rp, nullptr);
         ok = ok && test_d16_depth(ctx);
         ok = ok && test_dynamic_rendering(ctx, rp);
         ok = ok && test_queries(ctx);

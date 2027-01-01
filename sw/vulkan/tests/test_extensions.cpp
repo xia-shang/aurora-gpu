@@ -211,6 +211,7 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_shader_subgroup_rotate",
     "VK_KHR_descriptor_update_template",
     "VK_EXT_descriptor_indexing",
+    "VK_EXT_depth_clip_control",
     "VK_EXT_robustness2",
     "VK_KHR_buffer_device_address",
     "VK_EXT_scalar_block_layout",
@@ -306,6 +307,13 @@ int main(int argc, char** argv) {
         EXPECT(has_extension(exts, "VK_EXT_shader_atomic_float") &&
                    has_extension(exts, "VK_EXT_shader_atomic_float2"),
                "bounded scalar float32 atomic extensions are advertised");
+        bool dcc_v1 = false;
+        for (const auto& e : exts)
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_depth_clip_control") == 0)
+                dcc_v1 = e.specVersion == 1;
+        EXPECT(dcc_v1,
+               "VK_EXT_depth_clip_control advertised at spec version 1");
         EXPECT(!has_extension(exts, "VK_EXT_transform_feedback"),
                "unsupported transform-feedback extension stays unadvertised");
         std::printf("  device extensions: %u advertised\n", n);
@@ -422,6 +430,17 @@ int main(int argc, char** argv) {
         EXPECT(plr.primitiveTopologyListRestart == VK_TRUE &&
                    plr.primitiveTopologyPatchListRestart == VK_FALSE,
                "list restart feature advertised true with patch-list false");
+    }
+    {
+        VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{};
+        dcc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &dcc;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(dcc.depthClipControl == VK_TRUE,
+               "VK_EXT_depth_clip_control depthClipControl advertised true");
     }
 
     // Vulkan 1.2/1.3 core shader-layout and invocation-control features.
@@ -824,6 +843,10 @@ int main(int argc, char** argv) {
     plr.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT;
     plr.primitiveTopologyListRestart = VK_TRUE;
+    VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{};
+    dcc.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT;
+    dcc.depthClipControl = VK_TRUE;
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT fa{};
     fa.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
     fa.shaderBufferFloat32Atomics = VK_TRUE;
@@ -858,6 +881,7 @@ int main(int argc, char** argv) {
     rotate.pNext = &fa;
     fa.pNext = &fa2;
     fa2.pNext = &plr;
+    plr.pNext = &dcc;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
@@ -872,6 +896,46 @@ int main(int argc, char** argv) {
 
     VkQueue queue = VK_NULL_HANDLE;
     vkGetDeviceQueue(dev, 0, 0, &queue);
+
+    // VK_EXT_depth_clip_control extension/feature gating and dependency
+    // metadata: feature true without the extension is refused, a non-boolean
+    // feature value is refused, and extension-only/feature-enabled devices
+    // are created cleanly.
+    {
+        VkPhysicalDeviceDepthClipControlFeaturesEXT f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT;
+        f.depthClipControl = VK_TRUE;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &f;
+        VkDeviceCreateInfo probe = dci;
+        probe.pNext = &f2;
+        probe.enabledExtensionCount = 0;
+        probe.ppEnabledExtensionNames = nullptr;
+        VkDevice bad = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   bad == VK_NULL_HANDLE,
+               "depthClipControl feature requires the extension");
+        if (bad) vkDestroyDevice(bad, nullptr);
+        f.depthClipControl = static_cast<VkBool32>(2);
+        const char* dcc_ext[] = {"VK_EXT_depth_clip_control"};
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = dcc_ext;
+        bad = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   bad == VK_NULL_HANDLE,
+               "non-boolean depthClipControl feature value refused");
+        if (bad) vkDestroyDevice(bad, nullptr);
+        f.depthClipControl = VK_FALSE;
+        bad = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) == VK_SUCCESS &&
+                   bad != VK_NULL_HANDLE,
+               "VK_EXT_depth_clip_control extension without feature created");
+        if (bad) vkDestroyDevice(bad, nullptr);
+    }
 
     // VK_KHR_shader_atomic_int64 / core 1.2 64-bit atomic feature gating:
     // the enabled device accepts the real atomic64 shader pipeline, while a

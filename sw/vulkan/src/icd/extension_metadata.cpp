@@ -45,6 +45,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_descriptor_indexing", 2},
     {"VK_KHR_descriptor_update_template", 1},
     {"VK_EXT_conditional_rendering", 2},
+    {"VK_EXT_depth_clip_control", 1},
     {"VK_EXT_robustness2", 1},
     {"VK_KHR_buffer_device_address", 1},
     {"VK_KHR_variable_pointers", 1},
@@ -386,6 +387,7 @@ const DepTerm kDepTerms[] = {
 const DepExtension kDepExtensions[] = {
     {"VK_EXT_color_write_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_conditional_rendering", 2, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_EXT_depth_clip_control", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_descriptor_indexing", 4, 2},  // (VK_KHR_get_physical_device_properties2 & VK_KHR_maintenance3) OR (VK_VERSION_1_1)
     {"VK_EXT_extended_dynamic_state", 6, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_extended_dynamic_state2", 8, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)

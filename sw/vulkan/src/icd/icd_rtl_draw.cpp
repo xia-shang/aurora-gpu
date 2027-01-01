@@ -890,6 +890,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.depth_min = fixed16_16(vp.minDepth);
     rj.depth_max = fixed16_16(vp.maxDepth);
     rj.depth_clamp = p->graphics.depth_clamp_enable;
+    rj.negative_one_to_one = p->graphics.negative_one_to_one;
     rj.depth_bias_slope =
         p->graphics.depth_bias_enable && p->graphics.depth_bias_slope != 0.0f;
     rj.cull_front = cull_front;

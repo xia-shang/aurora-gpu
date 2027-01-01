@@ -1781,7 +1781,9 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   std::to_string(job.vertex_offset) + " " +
                   std::to_string(job.vertex_base_index) + " " +
                   std::to_string(job.primitive_restart ? 1 : 0) + " " +
-                  std::to_string(job.depth_clamp ? 1 : 0) + " " +
+                  std::to_string((job.depth_clamp ? 1u : 0u) |
+                                 (job.negative_one_to_one ? 2u : 0u)) +
+                  " " +
                   std::to_string(job.instance_count) + " " +
                   std::to_string(job.instance_stride) + " I " +
                   std::to_string(job.input_count != 0
