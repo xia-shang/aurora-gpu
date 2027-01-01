@@ -593,6 +593,22 @@ creation gates on the enabled feature (`VK_ERROR_FEATURE_NOT_PRESENT`
 otherwise).  The mode is a declaration/feature requirement and leaves AISA
 words byte-identical to the same shader without it; vertex/fragment use is
 rejected per VUID 06379 (compute-only `subgroupSupportedStages`).
+
+`VK_KHR_shader_maximal_reconvergence` (spec 1, Vulkan 1.1 dependency) is
+advertised with `shaderMaximalReconvergence`; the front end accepts
+`SPV_KHR_maximal_reconvergence` and execution mode `MaximallyReconvergesKHR`
+(6023) on compute entry points (`Shader` capability, extension declaration,
+no extra operands, duplicate mode/non-entry/`OpExecutionModeId` rejected) and
+enforces the structured-CFG restrictions on multiple unique predecessors and
+`OpBranchConditional` labels. It records
+`CompileResult::uses_maximal_reconvergence`, compute pipeline creation gates
+on the enabled feature, and AISA words remain byte-identical to the same
+shader without the mode; the existing structured divergence lowering
+(`BSSY`/`BSYNC`/`PBREAK`) provides the bounded reconvergent execution on both
+backends. Vertex/fragment use, divergent `OpSwitch`, unsupported divergent
+loop/continue shapes, unstructured/irreducible CFG and >8 nested regions are
+rejected loudly.
+
 Clustered/partitioned subgroup operations (`OpCapability
 GroupNonUniformClustered`, `ClusteredReduce`, partitioned forms), non-Subgroup
 scopes, subgroup use in vertex/fragment shaders, and 64-bit subgroup

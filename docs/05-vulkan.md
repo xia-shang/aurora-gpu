@@ -1983,6 +1983,30 @@ Compute-only execution follows the advertised `subgroupSupportedStages =
 VK_SHADER_STAGE_COMPUTE_BIT`; vertex/fragment use rejects loudly per VUID
 06379, and SPIR-V below 1.3 with the mode is rejected.
 
+**Maximal reconvergence.** `VK_KHR_shader_maximal_reconvergence` (spec version
+1; dependency metadata `VK_VERSION_1_1`, hidden below the Vulkan 1.1 profile;
+not promoted into core Vulkan 1.3, so only the standalone feature struct is
+reported) is advertised (`docs/06` §134) with
+`shaderMaximalReconvergence = TRUE` through
+`vkGetPhysicalDeviceFeatures2` and direct/nested device gating with
+extension/boolean validation. The SPIR-V front end accepts
+`OpExtension "SPV_KHR_maximal_reconvergence"` and execution mode
+`MaximallyReconvergesKHR` (6023) on compute entry points with the `Shader`
+capability and extension declaration, validating operands, duplicates,
+non-entry targets, `OpExecutionModeId`, duplicate branch labels and the
+maximal-reconvergence structured-CFG rule that only loop headers, declared
+merge blocks, continue targets and switch targets/defaults may have multiple
+unique predecessors. It records `CompileResult::uses_maximal_reconvergence`
+and compute pipeline creation gates on the enabled feature
+(`VK_ERROR_FEATURE_NOT_PRESENT` otherwise). The mode is a declaration and
+validation requirement: AISA words remain byte-identical to the same shader
+without it, and the existing structured divergence lowering
+(`BSSY`/`BSYNC`/`PBREAK` active-mask stack) provides the bounded
+reconvergence behavior on both RefBackend and RTL SimBackend (a divergent
+compute dispatch with the mode produces the full-wave subgroup result). No
+ISA, RTL, MMIO or ABI change is added; vertex/fragment use and unsupported
+divergent control-flow shapes reject loudly.
+
 **8-bit stage interface gating.** Vulkan `VUID-RuntimeSpirv-None-10980`
 unconditionally forbids 8-bit integer (and floating-point) elements in SPIR-V
 `Input`/`Output` storage classes; declaring the `Int8` capability or enabling
@@ -2083,7 +2107,7 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
 `VK_EXT_mesh_shader`,
