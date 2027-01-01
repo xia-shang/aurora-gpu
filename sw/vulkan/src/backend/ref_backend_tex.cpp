@@ -354,6 +354,14 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                          "TEX multisampled descriptors support TLD fetches "
                          "only");
         }
+        if (generic_id && op == aisa::tex::TEX_CUBE) {
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "TEX generic descriptors do not support TEX.CUBE");
+        }
+        if (generic_id && g_volume) {
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "TEX generic volume descriptors are not supported");
+        }
         if (g_volume) {
             if (g_arrayed || g_cube || g_layer_raw < 1 ||
                 g_layer_raw > abi::TEXTURE_MAX_DEPTH)
@@ -382,10 +390,36 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         } else if (g_arrayed && !g_volume) {
             if (g_layer_raw < 1 || g_layer_raw > abi::TEXTURE_MAX_LAYERS)
                 return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                             "TEX array layer count outside 1..64");
+                             "TEX array layer count outside 1..256");
         } else if (!g_volume && !g_ms && g_layer_raw != 0) {
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "TEX layer count must be 0 for non-arrayed");
+        }
+        // Bounded additive generic-format array/cube descriptors (IDs
+        // 128..166): nearest filtering, single mip, nearest mipmapMode and
+        // no anisotropy/trilinear/compare/min-max reduction.  The wider host
+        // generic 2D path (including linear filtering and the packed mip
+        // ladder) stays unchanged.
+        if (generic_id && (g_arrayed || g_cube)) {
+            const uint32_t aniso_code =
+                (flags >> abi::TEXTURE_ANISO_SHIFT) &
+                abi::TEXTURE_ANISO_MASK;
+            if (mip_count_raw > 1 || any_linear ||
+                (flags & (abi::TEXTURE_FLAG_TRILINEAR | abi::TEXTURE_FLAG_COMPARE |
+                          (0x7u << abi::TEXTURE_REDUCTION_SHIFT))) != 0 ||
+                aniso_code != 0) {
+                return fault(
+                    ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                    "TEX generic array/cube descriptors require nearest "
+                    "single-mip filtering without anisotropy/trilinear/"
+                    "compare/min-max reduction");
+            }
+            if ((base % g_bpp) != 0 || (row_pitch % g_bpp) != 0 ||
+                (layer_stride_mode && (mip_stride % g_bpp) != 0)) {
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "TEX generic array/cube base/rowPitch/layer "
+                             "stride must be aligned to the texel size");
+            }
         }
         if (g_integer &&
             (any_linear ||

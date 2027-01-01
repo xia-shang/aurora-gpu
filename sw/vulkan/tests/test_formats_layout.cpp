@@ -1128,10 +1128,19 @@ int main() {
                   sampled, 0, &ifp) == VK_SUCCESS &&
                   ifp.maxExtent.width == 4096 &&
                   ifp.maxExtent.height == 4096 &&
-                  ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 1 &&
+                  ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 256 &&
                   (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0 &&
                   (ifp.sampleCounts & VK_SAMPLE_COUNT_8_BIT) != 0,
-              "rgba10x6 2D single-mip/layer 4x/8x query");
+              "rgba10x6 2D single-mip/256-layer 4x/8x query");
+        VkImageFormatProperties cube_ifp{};
+        CHECK(vkGetPhysicalDeviceImageFormatProperties(
+                  c.phys, kFmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+                  sampled, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+                  &cube_ifp) == VK_SUCCESS &&
+                  cube_ifp.maxMipLevels == 1 &&
+                  cube_ifp.maxArrayLayers == 60 &&
+                  cube_ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
+              "rgba10x6 cube query bounded 1 mip/60 faces 1x");
         CHECK(vkGetPhysicalDeviceImageFormatProperties(
                   c.phys, kFmt, VK_IMAGE_TYPE_1D, VK_IMAGE_TILING_LINEAR,
                   sampled, 0, &ifp) == VK_ERROR_FORMAT_NOT_SUPPORTED &&
@@ -1257,8 +1266,30 @@ int main() {
               "rgba10x6 mipLevels=2 rejected");
         CHECK(try_create_image(c, kFmt, 4, 2, sampled, 0, {},
                                VK_IMAGE_LAYOUT_UNDEFINED, &tmp, 1, 1, 2) ==
-                  VK_ERROR_FEATURE_NOT_PRESENT,
-              "rgba10x6 arrayLayers=2 rejected");
+                  VK_SUCCESS,
+              "rgba10x6 arrayLayers=2 accepted");
+        if (tmp.image) destroy_image(c, tmp);
+        CHECK(try_create_image(c, kFmt, 4, 4, sampled,
+                               VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, {},
+                               VK_IMAGE_LAYOUT_UNDEFINED, &tmp, 1, 1, 6) ==
+                  VK_SUCCESS,
+              "rgba10x6 6-face cube-compatible image accepted");
+        if (tmp.image) destroy_image(c, tmp);
+        CHECK(try_create_image(c, kFmt, 4, 4, sampled,
+                               VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, {},
+                               VK_IMAGE_LAYOUT_UNDEFINED, &tmp, 1, 1, 12) ==
+                  VK_SUCCESS,
+              "rgba10x6 12-layer cube-array image accepted");
+        if (tmp.image) destroy_image(c, tmp);
+        CHECK(try_create_image(c, kFmt, 4, 4, sampled, 0, {},
+                               VK_IMAGE_LAYOUT_UNDEFINED, &tmp, 1, 1, 257) !=
+                  VK_SUCCESS,
+              "rgba10x6 arrayLayers=257 rejected");
+        CHECK(try_create_image(c, kFmt, 4, 4, sampled,
+                               VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, {},
+                               VK_IMAGE_LAYOUT_UNDEFINED, &tmp, 1, 1, 5) !=
+                  VK_SUCCESS,
+              "rgba10x6 cube-compatible 5 layers rejected");
         CHECK(try_create_image(c, kFmt, 4, 2, sampled, 0, {},
                                VK_IMAGE_LAYOUT_UNDEFINED, &tmp, 1, 1, 1,
                                VK_IMAGE_TYPE_3D, 1) != VK_SUCCESS,

@@ -1044,13 +1044,13 @@ bool test_rgba10x6_formats(Ctx& ctx) {
                    ifp.maxExtent.width == 4096 &&
                    ifp.maxExtent.height == 4096 &&
                    ifp.maxExtent.depth == 1 && ifp.maxMipLevels == 1 &&
-                   ifp.maxArrayLayers == 1 &&
+                   ifp.maxArrayLayers == 256 &&
                    ifp.sampleCounts ==
                        (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT |
                         VK_SAMPLE_COUNT_8_BIT) &&
                    ifp.maxResourceSize >= (1ull << 31),
-               "packed RGBA10X6 sampled 2D image query is bounded 1 mip/1 "
-               "layer with 1x/4x/8x MSAA");
+               "packed RGBA10X6 sampled 2D image query is bounded 1 mip/256 "
+               "layers with 1x/4x/8x MSAA");
         ifp = {};
         EXPECT(query(kFmt, VK_IMAGE_TYPE_2D, tiling, transfer_usage, 0,
                      &ifp) == VK_SUCCESS &&
@@ -1064,10 +1064,13 @@ bool test_rgba10x6_formats(Ctx& ctx) {
     EXPECT(query(kFmt, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_LINEAR,
                  sampled_usage, 0, &ifp) == VK_ERROR_FORMAT_NOT_SUPPORTED,
            "packed RGBA10X6 3D query rejected");
+    ifp = {};
     EXPECT(query(kFmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR, sampled_usage,
                  VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
-                 &ifp) == VK_ERROR_FORMAT_NOT_SUPPORTED,
-           "packed RGBA10X6 cube query rejected");
+                 &ifp) == VK_SUCCESS &&
+               ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 60 &&
+               ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
+           "packed RGBA10X6 cube query bounded 1 mip/60 layers 1x");
     EXPECT(query(kFmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
                  VK_IMAGE_USAGE_STORAGE_BIT, 0,
                  &ifp) == VK_ERROR_FORMAT_NOT_SUPPORTED,
@@ -1136,11 +1139,17 @@ bool test_rgba10x6_formats(Ctx& ctx) {
             {"packed RGBA10X6 mipLevels=2 rejected", VK_IMAGE_TYPE_2D,
              sampled_usage, VK_IMAGE_TILING_LINEAR, 2, 1,
              VK_SAMPLE_COUNT_1_BIT, 0},
-            {"packed RGBA10X6 arrayLayers=2 rejected", VK_IMAGE_TYPE_2D,
-             sampled_usage, VK_IMAGE_TILING_LINEAR, 1, 2,
+            {"packed RGBA10X6 arrayLayers=257 rejected", VK_IMAGE_TYPE_2D,
+             sampled_usage, VK_IMAGE_TILING_LINEAR, 1, 257,
              VK_SAMPLE_COUNT_1_BIT, 0},
-            {"packed RGBA10X6 cube-compatible rejected", VK_IMAGE_TYPE_2D,
-             sampled_usage, VK_IMAGE_TILING_LINEAR, 1, 6,
+            {"packed RGBA10X6 cube-compatible 5 layers rejected",
+             VK_IMAGE_TYPE_2D, sampled_usage, VK_IMAGE_TILING_LINEAR, 1, 5,
+             VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT},
+            {"packed RGBA10X6 cube-compatible 4 layers rejected",
+             VK_IMAGE_TYPE_2D, sampled_usage, VK_IMAGE_TILING_LINEAR, 1, 4,
+             VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT},
+            {"packed RGBA10X6 cube-compatible 61 layers rejected",
+             VK_IMAGE_TYPE_2D, sampled_usage, VK_IMAGE_TILING_LINEAR, 1, 61,
              VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT},
             {"packed RGBA10X6 storage usage rejected", VK_IMAGE_TYPE_2D,
              VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_TILING_LINEAR, 1, 1,
@@ -1177,6 +1186,31 @@ bool test_rgba10x6_formats(Ctx& ctx) {
             EXPECT(r != VK_SUCCESS && img == VK_NULL_HANDLE, b.what);
             if (img) vkDestroyImage(ctx.device, img, nullptr);
         }
+        VkImage arr = VK_NULL_HANDLE;
+        EXPECT(make_image_raw(ctx.device, sampled_usage,
+                              VK_IMAGE_TILING_LINEAR, 8, 8, 1, 2,
+                              VK_SAMPLE_COUNT_1_BIT, 0, &arr) == VK_SUCCESS &&
+                   arr != VK_NULL_HANDLE,
+               "packed RGBA10X6 2D-array image accepted");
+        if (arr) vkDestroyImage(ctx.device, arr, nullptr);
+        VkImage cube = VK_NULL_HANDLE;
+        EXPECT(make_image_raw(ctx.device, sampled_usage,
+                              VK_IMAGE_TILING_LINEAR, 8, 8, 1, 6,
+                              VK_SAMPLE_COUNT_1_BIT,
+                              VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+                              &cube) == VK_SUCCESS &&
+                   cube != VK_NULL_HANDLE,
+               "packed RGBA10X6 cube-compatible image accepted");
+        if (cube) vkDestroyImage(ctx.device, cube, nullptr);
+        VkImage carr = VK_NULL_HANDLE;
+        EXPECT(make_image_raw(ctx.device, sampled_usage,
+                              VK_IMAGE_TILING_LINEAR, 8, 8, 1, 12,
+                              VK_SAMPLE_COUNT_1_BIT,
+                              VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+                              &carr) == VK_SUCCESS &&
+                   carr != VK_NULL_HANDLE,
+               "packed RGBA10X6 cube-array image accepted");
+        if (carr) vkDestroyImage(ctx.device, carr, nullptr);
     }
 
     // 4x/8x MSAA sampled images (linear and optimal) and views.
@@ -1487,16 +1521,32 @@ bool test_rgba10x6_formats(Ctx& ctx) {
         }
         VkImageViewCreateInfo badv = vi;
         badv.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-        EXPECT(vkCreateImageView(ctx.device, &badv, nullptr, &view) !=
+        EXPECT(vkCreateImageView(ctx.device, &badv, nullptr, &view) ==
                        VK_SUCCESS &&
-                   view == VK_NULL_HANDLE,
-               "packed RGBA10X6 2D_ARRAY view rejected");
+                   view != VK_NULL_HANDLE,
+               "packed RGBA10X6 2D_ARRAY view accepted on 1-layer image");
+        if (view) {
+            vkDestroyImageView(ctx.device, view, nullptr);
+            view = VK_NULL_HANDLE;
+        }
         badv = vi;
         badv.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
         EXPECT(vkCreateImageView(ctx.device, &badv, nullptr, &view) !=
                        VK_SUCCESS &&
                    view == VK_NULL_HANDLE,
-               "packed RGBA10X6 cube view rejected");
+               "packed RGBA10X6 cube view on non-cube image rejected");
+        badv = vi;
+        badv.viewType = VK_IMAGE_VIEW_TYPE_3D;
+        EXPECT(vkCreateImageView(ctx.device, &badv, nullptr, &view) !=
+                       VK_SUCCESS &&
+                   view == VK_NULL_HANDLE,
+               "packed RGBA10X6 3D view rejected");
+        badv = vi;
+        badv.viewType = VK_IMAGE_VIEW_TYPE_1D;
+        EXPECT(vkCreateImageView(ctx.device, &badv, nullptr, &view) !=
+                       VK_SUCCESS &&
+                   view == VK_NULL_HANDLE,
+               "packed RGBA10X6 1D view rejected");
         badv = vi;
         badv.subresourceRange.aspectMask = VK_IMAGE_ASPECT_PLANE_0_BIT;
         EXPECT(vkCreateImageView(ctx.device, &badv, nullptr, &view) !=

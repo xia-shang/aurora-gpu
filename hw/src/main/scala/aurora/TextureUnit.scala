@@ -2026,7 +2026,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
         val fy0 = fys >> 16
         val fty = fys(15, 0)
         val ny = fysA >> 16
-        val cubeRaw = texCube && (!nearest || uvTaps =/= 1.U)
+        // Generic nearest cube sampling keeps the raw out-of-face tap
+        // coordinates so the shared seamless cube map can resolve the exact
+        // edge tap (matching RefBackend/emulator for q16 == 65536).
+        val cubeRaw = texCube && (!nearest || uvTaps =/= 1.U || texGeneric)
         when(nearest) {
           when(cubeRaw) {
             tapX(s) := nx.asUInt(31, 0)
@@ -3339,11 +3342,22 @@ class TextureUnit(c: AuroraConfig) extends Module {
         (mipStride =/= 0.U && (mipStride(7, 0) & (blockBytes - 1.U)) =/= 0.U)
       val astcHdr = flags(31) && !wrapWMirrorClamp
       val genMask = bpp.pad(32) - 1.U
+      // Bounded generic-format descriptors (IDs 128..166): nearest
+      // single-mip 2D / 2D-array / cube / cube-array sampling and fetching
+      // plus 2D 4x/8x MSAA TLD fetches.  Linear/aniso/trilinear/compare/
+      // min-max reduction, multi-mip ladders and volumes stay loud code-1
+      // rejects; layer indexing follows the legacy RGBA8 array/cube contract
+      // (including additive layer-stride mode for single-level views).
+      val genLayerCountOk = !arrayed || cube ||
+        (layerCountRaw >= 1.U && layerCountRaw <= 256.U)
       val genBad = genFmt && (
-        arrayed || cube || volume || mipCountRaw > 1.U || layerStrideMode ||
-          mipStride =/= 0.U || anyLinear || flags(0) || flags(1) ||
+        volume || !genLayerCountOk || !layerCountOk ||
+          mipCountRaw > 1.U || anyLinear || flags(0) || flags(1) ||
           anisoCode =/= 0.U || flags(6) || reduction =/= 0.U ||
           reductionReserved ||
+          (!layerStrideMode && mipStride =/= 0.U) ||
+          (layerStrideMode && (!(arrayed || cube) || mipStride === 0.U)) ||
+          (layerStrideMode && ((mipStride & genMask) =/= 0.U)) ||
           ((base(4, 0).pad(32) & genMask) =/= 0.U) ||
           ((rowPitch & genMask) =/= 0.U) ||
           (if (c.textureMmu) extMode === 1.U else false.B))

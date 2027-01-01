@@ -1679,6 +1679,88 @@ bool test_generic_msaa_fetch(GfxContext& ctx) {
                        "1x generic image bound to sampler2DMS", true);
         destroy_image(ctx, &one);
     }
+    // Generic 2D-array and cube single-sample images/views are accepted for
+    // the bounded generic nearest single-mip path, while sampler2DMS rejects
+    // those array/cube views loudly (MSAA stays 2D-only).
+    {
+        auto make_alt = [&](VkFormat fmt, uint32_t layers,
+                            VkImageViewType vtype, VkImageCreateFlags flags,
+                            Image* out) -> bool {
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.flags = flags;
+            ii.imageType = VK_IMAGE_TYPE_2D;
+            ii.format = fmt;
+            ii.extent = {kW, kH, 1};
+            ii.mipLevels = 1;
+            ii.arrayLayers = layers;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = usage;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (vkCreateImage(ctx.device, &ii, nullptr, &out->image) !=
+                VK_SUCCESS)
+                return false;
+            VkMemoryRequirements req{};
+            vkGetImageMemoryRequirements(ctx.device, out->image, &req);
+            VkMemoryAllocateInfo mai{};
+            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = 0;
+            if (vkAllocateMemory(ctx.device, &mai, nullptr, &out->memory) !=
+                    VK_SUCCESS ||
+                vkBindImageMemory(ctx.device, out->image, out->memory, 0) !=
+                    VK_SUCCESS)
+                return false;
+            std::vector<uint8_t> zeros(static_cast<size_t>(req.size), 0);
+            upload(ctx, out->memory, zeros.data(), zeros.size());
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = out->image;
+            vi.viewType = vtype;
+            vi.format = fmt;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                   layers};
+            if (vkCreateImageView(ctx.device, &vi, nullptr, &out->view) !=
+                VK_SUCCESS)
+                return false;
+            out->format = fmt;
+            out->width = kW;
+            out->height = kH;
+            out->samples = 1;
+            out->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+            return true;
+        };
+        Image arr{};
+        const bool arr_made =
+            make_alt(VK_FORMAT_R16G16B16A16_SFLOAT, 3,
+                     VK_IMAGE_VIEW_TYPE_2D_ARRAY, 0, &arr);
+        EXPECT(arr_made, "generic 2D-array image/view accepted");
+        ok = ok && arr_made;
+        if (arr_made) {
+            ok = ok && run_msaa_fetch_probe(
+                           ctx, arr, "msaa_fetch.spv",
+                           VK_IMAGE_LAYOUT_UNDEFINED, false, false,
+                           "generic 2D_ARRAY view bound to sampler2DMS",
+                           true);
+        }
+        destroy_image(ctx, &arr);
+        Image cube{};
+        const bool cube_made =
+            make_alt(VK_FORMAT_R16G16B16A16_SFLOAT, 6,
+                     VK_IMAGE_VIEW_TYPE_CUBE,
+                     VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, &cube);
+        EXPECT(cube_made, "generic cube image/view accepted");
+        ok = ok && cube_made;
+        if (cube_made) {
+            ok = ok && run_msaa_fetch_probe(
+                           ctx, cube, "msaa_fetch.spv",
+                           VK_IMAGE_LAYOUT_UNDEFINED, false, false,
+                           "generic CUBE view bound to sampler2DMS", true);
+        }
+        destroy_image(ctx, &cube);
+    }
     return ok;
 }
 

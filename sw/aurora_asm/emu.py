@@ -2283,38 +2283,54 @@ class _Sim:
                          "1..4096, wrap 0..4)")
         if 128 <= fmt <= 166:
             # Bounded additive generic-format path (IDs 128..166): unfiltered
-            # single-mip non-arrayed 2D sampling/fetch and sampler2DMS TLD
-            # sample fetches.  Mirrors the RTL TMU texture-wide path exactly;
-            # all other generic forms fault code 1 loudly.
+            # single-mip 2D / 2D-array / cube / cube-array nearest TEX/TLD
+            # sampling plus sampler2DMS TLD sample fetches.  Mirrors the RTL
+            # TMU texture-wide path and RefBackend decode exactly; linear,
+            # anisotropic, trilinear, compare, min/max reduction, multi-mip
+            # and volume descriptors fault code 1 loudly.
             _bpp, _layout, kind = _GENERIC_FORMAT_SPECS[fmt]
             is_float = kind in (0, 3, 4, 5, 6)
             is_int = not is_float
             border_mode = (flags >> 2) & 3
-            allowed_flags = 0x07F8FF0C
+            allowed_flags = 0x0FF8FF8C
             if (flags & ~allowed_flags) != 0 or border_mode > 2:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "TEX generic descriptor flags use unsupported "
-                             "bits (nearest single-mip 2D only: no sRGB/"
-                             "linear/trilinear/aniso/compare/array/cube/"
-                             "volume/min-max/reduction)")
-            if (any_linear or arrayed or cube or volume or
-                    mip_count > 1 or layer_stride_mode or mip_stride != 0):
+                             "bits (nearest single-mip 2D/array/cube only: no "
+                             "sRGB/linear/trilinear/aniso/compare/volume/"
+                             "min-max/reduction)")
+            if any_linear or volume or mip_count > 1:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "TEX generic descriptor supports nearest "
-                             "single-mip non-arrayed 2D/MSAA only")
+                             "single-mip 2D/array/cube/MSAA only")
+            if op not in (0, 1, 3, 6):
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX generic descriptor supports TEX/TXL/TLD/"
+                             "TEX.GRAD only")
             if pitch < width * _bpp:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              f"TEX generic row pitch {pitch} is below the "
                              f"{width * _bpp}-byte row")
-            if base % _bpp != 0 or pitch % _bpp != 0:
+            if cube and width != height:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                             "TEX generic base/rowPitch must be aligned to "
-                             "the texel size")
-            min_lod_q8 = (((flags >> 19) & 0xF) << 8) | min_lod_frac
-            max_lod_q8 = (((flags >> 23) & 0xF) << 8) | max_lod_frac
-            if min_lod_q8 > max_lod_q8:
-                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                             "TEX generic minLod exceeds maxLod")
+                             "TEX generic cube faces must be square")
+            if cube:
+                if arrayed:
+                    if (layer_count_raw < 6 or layer_count_raw > 60 or
+                            layer_count_raw % 6 != 0):
+                        raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                     "TEX generic cube array layer count "
+                                     f"{layer_count_raw} must be 6..60 and "
+                                     "a multiple of 6")
+                elif layer_count_raw != 6:
+                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                 "TEX generic single-cube descriptor layer "
+                                 f"count must be 6 (got {layer_count_raw})")
+            elif arrayed:
+                if layer_count_raw < 1 or layer_count_raw > 256:
+                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                 "TEX generic array layer count "
+                                 f"{layer_count_raw} is outside 1..256")
             ms_candidate = (not arrayed and not cube and not volume and
                             layer_count_raw in (4, 8))
             ms = (ms_candidate and mip_count <= 1 and filter_word == 0 and
@@ -2324,7 +2340,8 @@ class _Sim:
                              "TEX generic multisampled descriptor requires "
                              "one mip, nearest filtering and rowPitch == "
                              "width * bpp * samples")
-            if not ms and layer_count_raw != 0:
+            if (not ms and not arrayed and not cube and
+                    layer_count_raw != 0):
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "TEX generic layer count must be 0 for a "
                              "non-arrayed descriptor")
@@ -2332,11 +2349,30 @@ class _Sim:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "TEX generic multisampled descriptors support "
                              "TLD fetches only")
-            if op not in (0, 1, 3, 6):
+            if layer_stride_mode:
+                if (not (arrayed or cube) or mip_stride == 0 or
+                        mip_stride % _bpp != 0):
+                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                 "TEX generic layer-stride mode requires an "
+                                 "array/cube descriptor and a non-zero "
+                                 "texel-aligned layer stride")
+            elif mip_stride != 0:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                             "TEX generic descriptor supports TEX/TXL/TLD/"
-                             "TEX.GRAD only")
+                             "TEX generic single-mip descriptors require "
+                             "zero mipStride outside layer-stride mode")
+            if base % _bpp != 0 or pitch % _bpp != 0:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX generic base/rowPitch must be aligned to "
+                             "the texel size")
+            min_lod_q8 = (((flags >> 19) & 0xF) << 8) | min_lod_frac
+            max_lod_q8 = (((flags >> 23) & 0xF) << 8) | max_lod_frac
+            if min_lod_q8 > max_lod_q8:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX generic minLod exceeds maxLod")
             ms_samples = layer_count_raw if ms else 1
+            layer_count = (layer_count_raw if (cube or arrayed) else 1)
+            layer_stride = (mip_stride if layer_stride_mode else
+                            pitch * height)
 
             def gen_q16(x: float, mode: int) -> int:
                 if math.isnan(x):
@@ -2395,8 +2431,123 @@ class _Sim:
                     vals.append(one_v if on else 0)
                 return vals[0], vals[1], vals[2], vals[3]
 
+            def gen_layer_from_f32(bits: int, count: int, lane: int) -> int:
+                sign = (bits >> 31) & 1
+                exp = (bits >> 23) & 0xFF
+                frac = bits & 0x7FFFFF
+                if exp == 0xFF or exp >= 134:
+                    raise _Fault(FaultCode.PAGE_FAULT,
+                                 f"TEX array layer coordinate 0x{bits:08x} "
+                                 "is outside the image", lane)
+                mant = frac if exp == 0 else (0x800000 | frac)
+                sh = 133 if exp == 0 else (134 - exp)
+                if sh >= 80:
+                    abs_floor = 0
+                    discarded = mant != 0
+                else:
+                    abs_floor = mant >> sh
+                    discarded = (mant & ((1 << sh) - 1)) != 0
+                q = (-(abs_floor + (1 if discarded else 0)) if sign
+                     else abs_floor)
+                layer = (q + 32768) >> 16
+                if layer < 0 or layer >= count:
+                    raise _Fault(FaultCode.PAGE_FAULT,
+                                 f"TEX array layer {layer} outside "
+                                 f"0..{count - 1}", lane)
+                return layer
+
+            def gen_dir_magnitude(bits: int) -> int:
+                exp = (bits >> 23) & 0xFF
+                frac = bits & 0x7FFFFF
+                if exp == 0xFF:
+                    return 0 if frac else 0x400000
+                mant = frac if exp == 0 else (0x800000 | frac)
+                shift = -133 if exp == 0 else exp - 134
+                if shift >= 0:
+                    if shift > 22:
+                        return 0x400000
+                    val = mant << shift
+                    return min(val, 0x400000)
+                rs = -shift
+                if rs > 63:
+                    rs = 63
+                val = mant >> rs
+                return min(val, 0x400000)
+
+            def gen_cube_map(xb: int, yb: int, zb: int,
+                             lane: int) -> tuple[int, int, int]:
+                mx = gen_dir_magnitude(xb)
+                my = gen_dir_magnitude(yb)
+                mz = gen_dir_magnitude(zb)
+                if (mx | my | mz) == 0:
+                    raise _Fault(FaultCode.PAGE_FAULT,
+                                 "cube direction is zero/NaN", lane)
+                nx, ny, nz = bool(xb >> 31), bool(yb >> 31), bool(zb >> 31)
+                if mx >= my and mx >= mz:
+                    face = 1 if nx else 0
+                    ma, sc_mag, sc_neg = mx, mz, (nz != (not nx))
+                    tc_mag, tc_neg = my, (ny != True)
+                elif my >= mz:
+                    face = 3 if ny else 2
+                    ma, sc_mag, sc_neg = my, mx, nx
+                    tc_mag, tc_neg = mz, (nz != ny)
+                else:
+                    face = 5 if nz else 4
+                    ma, sc_mag, sc_neg = mz, mx, (nx != nz)
+                    tc_mag, tc_neg = my, (not ny)
+
+                def axis_q16(mag: int, neg: bool) -> int:
+                    signed_sc = -mag if neg else mag
+                    return ((ma + signed_sc) << 15) // ma
+                return (face, axis_q16(sc_mag, sc_neg),
+                        axis_q16(tc_mag, tc_neg))
+
+            def gen_cube_seamless(face: int, x: int, y: int,
+                                  size: int) -> tuple[int, int, int]:
+                m = size - 1
+                f, cx, cy = face, x, y
+                for _ in range(6):
+                    if 0 <= cx < size and 0 <= cy < size:
+                        break
+                    side = 0 if cx < 0 else (1 if cx >= size else
+                                             (2 if cy < 0 else 3))
+                    if f == 0:
+                        if side == 0: nf, nx, ny = 4, m, cy
+                        elif side == 1: nf, nx, ny = 5, 0, cy
+                        elif side == 2: nf, nx, ny = 2, m, m - cx
+                        else: nf, nx, ny = 3, m, cx
+                    elif f == 1:
+                        if side == 0: nf, nx, ny = 5, m, cy
+                        elif side == 1: nf, nx, ny = 4, 0, cy
+                        elif side == 2: nf, nx, ny = 2, 0, cx
+                        else: nf, nx, ny = 3, 0, m - cx
+                    elif f == 2:
+                        if side == 0: nf, nx, ny = 1, cy, 0
+                        elif side == 1: nf, nx, ny = 0, m - cy, 0
+                        elif side == 2: nf, nx, ny = 5, m - cx, 0
+                        else: nf, nx, ny = 4, cx, 0
+                    elif f == 3:
+                        if side == 0: nf, nx, ny = 1, m - cy, m
+                        elif side == 1: nf, nx, ny = 0, cy, m
+                        elif side == 2: nf, nx, ny = 4, cx, m
+                        else: nf, nx, ny = 5, m - cx, m
+                    elif f == 4:
+                        if side == 0: nf, nx, ny = 1, m, cy
+                        elif side == 1: nf, nx, ny = 0, 0, cy
+                        elif side == 2: nf, nx, ny = 2, cx, m
+                        else: nf, nx, ny = 3, cx, 0
+                    else:
+                        if side == 0: nf, nx, ny = 0, m, cy
+                        elif side == 1: nf, nx, ny = 1, 0, cy
+                        elif side == 2: nf, nx, ny = 2, m - cx, 0
+                        else: nf, nx, ny = 3, m - cx, m
+                    f, cx, cy = nf, nx, ny
+                return f, cx, cy
+
             for lane in _lanes(mask):
                 sample = 0
+                layer = 0
+                border = False
                 if tld:
                     lod = 0
                     if inst.imm18 & 0x20:
@@ -2407,24 +2558,98 @@ class _Sim:
                         raise _Fault(FaultCode.PAGE_FAULT,
                                      f"TLD generic lod {lod} outside 0..0",
                                      lane)
-                    x = isa.sign_extend(
-                        self._read_reg(warp, lane, inst.ra, inst.ra_uni), 32)
-                    y = isa.sign_extend(
-                        self._read_reg(warp, lane, inst.ra + 1,
-                                       inst.ra_uni), 32)
-                    if x < 0 or y < 0 or x >= width or y >= height:
-                        raise _Fault(FaultCode.PAGE_FAULT,
-                                     f"TLD generic texel ({x},{y}) outside "
-                                     f"{width}x{height}", lane)
-                    if ms:
-                        sample = isa.sign_extend(
-                            self._read_reg(warp, lane, inst.ra + 7,
+                    if cube:
+                        tap = isa.sign_extend(
+                            self._read_reg(warp, lane, inst.ra + 2,
                                            inst.ra_uni), 32)
-                        if sample < 0 or sample >= ms_samples:
+                        if tap == 4:
+                            # Bounded cube/cube-array integer texel fetch:
+                            # ra+0/1 signed (u,v), ra+6 signed flattened
+                            # face/layer selector (0..5 single cube,
+                            # 0..6N-1 cube array).
+                            x = isa.sign_extend(
+                                self._read_reg(warp, lane, inst.ra,
+                                               inst.ra_uni), 32)
+                            y = isa.sign_extend(
+                                self._read_reg(warp, lane, inst.ra + 1,
+                                               inst.ra_uni), 32)
+                            layer = isa.sign_extend(
+                                self._read_reg(warp, lane, inst.ra + 6,
+                                               inst.ra_uni), 32)
+                            if layer < 0 or layer >= layer_count:
+                                raise _Fault(FaultCode.PAGE_FAULT,
+                                             f"cube TLD layer {layer} "
+                                             f"outside 0..{layer_count - 1}",
+                                             lane)
+                            if x < 0 or y < 0 or x >= width or y >= height:
+                                raise _Fault(FaultCode.PAGE_FAULT,
+                                             f"TLD texel ({x},{y}) outside "
+                                             f"{width}x{height}", lane)
+                        else:
+                            if tap < 0 or tap > 3:
+                                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                             f"cube TLD selector {tap} is "
+                                             "outside 0..3 or 4 (texel "
+                                             "fetch)", lane)
+                            u_bits = (
+                                self._read_reg(warp, lane, inst.ra,
+                                               inst.ra_uni) & MASK32)
+                            v_bits = (
+                                self._read_reg(warp, lane, inst.ra + 1,
+                                               inst.ra_uni) & MASK32)
+                            z_bits = (
+                                self._read_reg(warp, lane, inst.ra + 6,
+                                               inst.ra_uni) & MASK32)
+                            face, cube_sq, cube_tq = gen_cube_map(
+                                u_bits, v_bits, z_bits, lane)
+                            cube_base = 0
+                            if arrayed:
+                                cube_index = isa.sign_extend(
+                                    self._read_reg(warp, lane, inst.ra + 7,
+                                                   inst.ra_uni), 32)
+                                cube_count = layer_count // 6
+                                if (cube_index < 0 or
+                                        cube_index >= cube_count):
+                                    raise _Fault(
+                                        FaultCode.PAGE_FAULT,
+                                        f"TLD cube array index {cube_index} "
+                                        f"outside 0..{cube_count - 1}", lane)
+                                cube_base = cube_index * 6
+                            x0 = (cube_sq * width - 32768) // 65536
+                            y0 = (cube_tq * width - 32768) // 65536
+                            ddx, ddy = ((0, 1), (1, 1), (1, 0), (0, 0))[tap]
+                            nf, x, y = gen_cube_seamless(
+                                face, x0 + ddx, y0 + ddy, width)
+                            layer = cube_base + nf
+                    else:
+                        x = isa.sign_extend(
+                            self._read_reg(warp, lane, inst.ra,
+                                           inst.ra_uni), 32)
+                        y = isa.sign_extend(
+                            self._read_reg(warp, lane, inst.ra + 1,
+                                           inst.ra_uni), 32)
+                        if arrayed:
+                            layer = isa.sign_extend(
+                                self._read_reg(warp, lane, inst.ra + 7,
+                                               inst.ra_uni), 32)
+                            if layer < 0 or layer >= layer_count:
+                                raise _Fault(FaultCode.PAGE_FAULT,
+                                             f"TLD layer {layer} outside "
+                                             f"0..{layer_count - 1}", lane)
+                        elif ms:
+                            sample = isa.sign_extend(
+                                self._read_reg(warp, lane, inst.ra + 7,
+                                               inst.ra_uni), 32)
+                            if sample < 0 or sample >= ms_samples:
+                                raise _Fault(
+                                    FaultCode.PAGE_FAULT,
+                                    f"TLD sample index {sample} outside "
+                                    f"0..{ms_samples - 1}", lane)
+                        if x < 0 or y < 0 or x >= width or y >= height:
                             raise _Fault(FaultCode.PAGE_FAULT,
-                                         f"TLD sample index {sample} outside "
-                                         f"0..{ms_samples - 1}", lane)
-                    addr = (base + y * pitch +
+                                         f"TLD generic texel ({x},{y}) "
+                                         f"outside {width}x{height}", lane)
+                    addr = (base + layer * layer_stride + y * pitch +
                             (x * ms_samples + sample if ms else x) * _bpp)
                     border = False
                 else:
@@ -2432,18 +2657,45 @@ class _Sim:
                                             inst.ra_uni) & MASK32
                     v_bits = self._read_reg(warp, lane, inst.ra + 1,
                                             inst.ra_uni) & MASK32
-                    qu = gen_q16(_f32(u_bits), wrap_u)
-                    qv = gen_q16(_f32(v_bits), wrap_v)
-                    if qu & (1 << 19):
-                        qu -= 1 << 20
-                    if qv & (1 << 19):
-                        qv -= 1 << 20
-                    rx = (qu * width) >> 16
-                    ry = (qv * height) >> 16
-                    x, bx = gen_tap(rx, width, wrap_u)
-                    y, by = gen_tap(ry, height, wrap_v)
-                    border = bx or by
-                    addr = base + y * pitch + x * _bpp
+                    if cube:
+                        z_bits = self._read_reg(warp, lane, inst.ra + 6,
+                                                inst.ra_uni) & MASK32
+                        face, qu, qv = gen_cube_map(u_bits, v_bits, z_bits,
+                                                     lane)
+                        if arrayed:
+                            layer_bits = self._read_reg(
+                                warp, lane, inst.ra + 7, inst.ra_uni) & MASK32
+                            cube_index = gen_layer_from_f32(
+                                layer_bits, layer_count // 6, lane)
+                            layer = face + cube_index * 6
+                        else:
+                            layer = face
+                        rx = (qu * width) >> 16
+                        ry = (qv * height) >> 16
+                        nf, x, y = gen_cube_seamless(face, rx, ry, width)
+                        addr_layer = (layer - face) + nf
+                        border = False
+                    else:
+                        qu = gen_q16(_f32(u_bits), wrap_u)
+                        qv = gen_q16(_f32(v_bits), wrap_v)
+                        if qu & (1 << 19):
+                            qu -= 1 << 20
+                        if qv & (1 << 19):
+                            qv -= 1 << 20
+                        if arrayed:
+                            layer_bits = self._read_reg(
+                                warp, lane, inst.ra + 7,
+                                inst.ra_uni) & MASK32
+                            layer = gen_layer_from_f32(layer_bits,
+                                                       layer_count, lane)
+                        rx = (qu * width) >> 16
+                        ry = (qv * height) >> 16
+                        x, bx = gen_tap(rx, width, wrap_u)
+                        y, by = gen_tap(ry, height, wrap_v)
+                        border = bx or by
+                        addr_layer = layer
+                    addr = (base + addr_layer * layer_stride +
+                            y * pitch + x * _bpp)
                 if border:
                     out = list(gen_border_words())
                 else:

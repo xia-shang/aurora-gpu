@@ -565,6 +565,246 @@ class EmulatorMinMaxTests(unittest.TestCase):
             self.assertEqual(res.fault.code, 1,
                              f"packed UFLOAT fmt {fmt} linear rejected")
 
+        # Generic IDs 128..166 on 2D-array and cube/cube-array descriptors:
+        # full-emulator nearest single-mip TEX/TLD decode parity plus loud
+        # code-1 descriptor faults and code-3 index/layer faults.
+        def gen_raw(fmt: int, bpp: int, layer: int, x: int,
+                    y: int) -> bytes:
+            return bytes((fmt * 37 + layer * 71 + y * 19 + x * 7 + i * 23 +
+                          5) & 0xFF for i in range(bpp))
+
+        def gen_decode(fmt: int, raw: bytes) -> tuple[int, int, int, int]:
+            if fmt == 155:
+                return (f32_bits(raw[0] / 255.0),
+                        f32_bits(raw[1] / 255.0), 0, f32_bits(1.0))
+            if fmt == 156:
+                def s8(v: int) -> int:
+                    s = v - 256 if v & 0x80 else v
+                    return f32_bits(max(s / 127.0, -1.0))
+                return (s8(raw[0]), s8(raw[1]), 0, f32_bits(1.0))
+            if fmt == 132:
+                return (raw[0], raw[1], 0, 1)
+            if fmt == 133:
+                def sx(v: int) -> int:
+                    return (v - 256 if v & 0x80 else v) & 0xFFFFFFFF
+                return (sx(raw[0]), sx(raw[1]), 0, 1)
+            if fmt == 153:
+                return struct.unpack("<IIII", raw[:16])
+            if fmt in (164, 165):
+                w = int.from_bytes(raw[:4], "little")
+                return uf_decode(fmt, w)
+            if fmt == 166:
+                out = []
+                for c in range(4):
+                    h = int.from_bytes(raw[2 * c:2 * c + 2], "little")
+                    out.append(f32_bits(((h >> 6) & 0x3FF) / 1023.0))
+                return tuple(out)  # type: ignore[return-value]
+            raise AssertionError(f"unexpected generic fmt {fmt}")
+
+        def fill_gen_image(image: bytearray, base: int, fmt: int, bpp: int,
+                           w: int, h: int, pitch: int, layers: int) -> None:
+            stride = pitch * h
+            for l in range(layers):
+                for y in range(h):
+                    for x in range(w):
+                        raw = gen_raw(fmt, bpp, l, x, y)
+                        off = base + l * stride + y * pitch + x * bpp
+                        image[off:off + bpp] = raw
+
+        aprog = rts.assembler.assemble_file(rts.ARRAY_BASIC_SRC)
+        cprog = rts.assembler.assemble_file(rts.CUBE_SRC)
+        fprog = rts.assembler.assemble_file(
+            rts.CUBE_FETCH_SRC if hasattr(rts, "CUBE_FETCH_SRC") else
+            os.path.join(str(ROOT), "tests/programs/tex_cube_fetch.s"))
+        specs = [(155, 2), (156, 2), (132, 2), (133, 2), (153, 16),
+                 (164, 4), (165, 4), (166, 8)]
+        adir = [(1.0, 0.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 1.0, 0.0),
+                (0.0, -1.0, 0.0), (0.0, 0.0, 1.0), (0.0, 0.0, -1.0)]
+        for fmt, bpp in specs:
+            # 2D-array TEX/TLD (program tex_array_basic.s).
+            aimg = bytearray(aprog.image())
+            if len(aimg) < 0x8000:
+                aimg.extend(b"\0" * (0x8000 - len(aimg)))
+            abank = bytearray(base_bank)
+            abase, aw, ah, alayers = 0x4000, 3, 2, 3
+            apitch = aw * bpp
+            fill_gen_image(aimg, abase, fmt, bpp, aw, ah, apitch, alayers)
+            ax = [0, 2, 1]
+            ay = [0, 1, 0]
+            for l in range(32):
+                lx, ly, ll = ax[l % 3], ay[l % 3], l % 3
+                struct.pack_into("<II", aimg, 0x1100 + l * 8,
+                                 f32_bits((lx + 0.5) / aw),
+                                 f32_bits((ly + 0.5) / ah))
+                struct.pack_into("<ii", aimg, 0x1200 + l * 8, lx, ly)
+                struct.pack_into("<I", aimg, 0x1600 + l * 4,
+                                 f32_bits(float(ll)))
+                struct.pack_into("<i", aimg, 0x1680 + l * 4, ll)
+            rts.put_desc(aimg, abank, filt=0, wu=0, wv=0, width=aw,
+                         height=ah, pitch=apitch, fmt=fmt, base=abase,
+                         mip_count=1, layer_count=alayers, flags=1 << 7)
+            aref = self._run(aprog, bytes(aimg), abank)
+            for l in range(32):
+                lx, ly, ll = ax[l % 3], ay[l % 3], l % 3
+                want = gen_decode(fmt, gen_raw(fmt, bpp, ll, lx, ly))
+                got_t = struct.unpack_from("<IIII", aref.memory,
+                                           0x2000 + l * 16)
+                got_f = struct.unpack_from("<IIII", aref.memory,
+                                           0x2200 + l * 16)
+                self.assertEqual(got_t, want,
+                                 f"generic array TEX fmt {fmt} lane {l}")
+                self.assertEqual(got_f, want,
+                                 f"generic array TLD fmt {fmt} lane {l}")
+
+            # Cube/cube-array TEX (tex_cube.s) and TLD fetch (tex_cube_fetch).
+            base, w, h = 0x4000, 2, 2
+            pitch = w * bpp
+            for layers, flags_arr in ((6, 0), (12, 1 << 7)):
+                cimg = bytearray(cprog.image())
+                if len(cimg) < 0x8000:
+                    cimg.extend(b"\0" * (0x8000 - len(cimg)))
+                cbank = bytearray(base_bank)
+                fill_gen_image(cimg, base, fmt, bpp, w, h, pitch, layers)
+                for l in range(32):
+                    n = 12 if flags_arr else 6
+                    layer = l % n
+                    face = layer % 6
+                    cube = layer // 6
+                    dx, dy, dz = adir[face]
+                    struct.pack_into("<II", cimg, rts.CUBE_XY + l * 8,
+                                     f32_bits(dx), f32_bits(dy))
+                    struct.pack_into("<I", cimg, rts.CUBE_Z + l * 4,
+                                     f32_bits(dz))
+                    struct.pack_into("<I", cimg, rts.CUBE_LAYER + l * 4,
+                                     f32_bits(float(cube)))
+                    struct.pack_into("<I", cimg, 0x1400 + l * 4,
+                                     f32_bits(0.0))
+                    struct.pack_into("<II", cimg, 0x1500 + l * 8, 0, 0)
+                    struct.pack_into("<II", cimg, 0x1600 + l * 8, 0, 0)
+                cflags = (1 << 27) | flags_arr
+                rts.put_desc(cimg, cbank, filt=0, wu=0, wv=0, width=w,
+                             height=h, pitch=pitch, fmt=fmt, base=base,
+                             mip_count=1, layer_count=layers,
+                             flags=cflags)
+                cref = self._run(cprog, bytes(cimg), cbank)
+                for l in range(32):
+                    n = 12 if flags_arr else 6
+                    layer = l % n
+                    want = gen_decode(fmt, gen_raw(fmt, bpp, layer, 1, 1))
+                    got = struct.unpack_from("<IIII", cref.memory,
+                                             0x2000 + l * 16)
+                    self.assertEqual(
+                        got, want,
+                        f"generic cube/array TEX fmt {fmt} layers {layers} "
+                        f"lane {l}")
+                # Cube TLD selector 4 through tex_cube_fetch.s.
+                fimg = bytearray(fprog.image())
+                if len(fimg) < 0x8000:
+                    fimg.extend(b"\0" * (0x8000 - len(fimg)))
+                fbank = bytearray(base_bank)
+                fill_gen_image(fimg, base, fmt, bpp, w, h, pitch, layers)
+                for l in range(32):
+                    n = 12 if flags_arr else 6
+                    layer = l % n
+                    struct.pack_into("<ii", fimg, 0x1100 + l * 8, 1, 0)
+                    struct.pack_into("<i", fimg, 0x1200 + l * 4, layer)
+                    struct.pack_into("<i", fimg, 0x1300 + l * 4, 0)
+                    struct.pack_into("<i", fimg, 0x1400 + l * 4, 4)
+                rts.put_desc(fimg, fbank, filt=0, wu=0, wv=0, width=w,
+                             height=h, pitch=pitch, fmt=fmt, base=base,
+                             mip_count=1, layer_count=layers,
+                             flags=cflags)
+                fref = self._run(fprog, bytes(fimg), fbank)
+                for l in range(32):
+                    n = 12 if flags_arr else 6
+                    layer = l % n
+                    want = gen_decode(fmt, gen_raw(fmt, bpp, layer, 1, 0))
+                    got = struct.unpack_from("<IIII", fref.memory,
+                                             0x3000 + l * 16)
+                    self.assertEqual(
+                        got, want,
+                        f"generic cube/array TLD fmt {fmt} layers {layers} "
+                        f"lane {l}")
+
+        # Negative descriptor fault parity (code 1) and index/layer faults
+        # (code 3) for generic array/cube descriptors.
+        nimg = bytearray(aprog.image())
+        if len(nimg) < 0x8000:
+            nimg.extend(b"\0" * (0x8000 - len(nimg)))
+        nbank = bytearray(base_bank)
+        struct.pack_into("<ii", nimg, 0x1200, 0, 0)
+        for l in range(32):
+            struct.pack_into("<I", nimg, 0x1600 + l * 4, f32_bits(0.0))
+            struct.pack_into("<i", nimg, 0x1680 + l * 4, 0)
+        base_kw = dict(filt=0, wu=0, wv=0, width=2, height=2, pitch=32,
+                       fmt=153, base=0x4000, mip_count=1, layer_count=2,
+                       flags=1 << 7)
+        negs = [
+            dict(filt=1), dict(flags=(1 << 7) | (1 << 4)),
+            dict(flags=(1 << 7) | 1), dict(mip_count=2),
+            dict(flags=1 << 28), dict(flags=(1 << 7) | (1 << 6)),
+            dict(flags=(1 << 7) | (1 << 16)), dict(layer_count=0),
+            dict(layer_count=257), dict(flags=1 << 27, layer_count=5),
+            dict(flags=1 << 27, layer_count=12),
+            dict(flags=1 << 27, layer_count=6, height=1, pitch=32),
+            dict(flags=(1 << 27) | (1 << 7), layer_count=7),
+            dict(fmt=167), dict(layer_stride_mode=True, mip_stride=0),
+        ]
+        for over in negs:
+            img2 = bytearray(nimg)
+            bank2 = bytearray(nbank)
+            kw = dict(base_kw)
+            kw.update(over)
+            rts.put_desc(img2, bank2, **kw)
+            res = rts.run_emulator(aprog, bytes(img2), bank2,
+                                   expect_fault=True, tld_oob=False)
+            self.assertEqual(res.fault.code, 1,
+                             f"generic array/cube negative {over}")
+        # Out-of-range layer / cube-index faults code 3.
+        struct.pack_into("<i", nimg, 0x1680, 2)  # layer 2 of 2 (TLD)
+        img2 = bytearray(nimg)
+        bank2 = bytearray(nbank)
+        rts.put_desc(img2, bank2, **base_kw)
+        res = rts.run_emulator(aprog, bytes(img2), bank2, expect_fault=True,
+                               tld_oob=False)
+        self.assertEqual(res.fault.code, 3,
+                         "generic array TLD layer 2 of 2 faults code 3")
+        # Cube TEX cube-index out of range and cube-array TLD layer bounds.
+        cimg = bytearray(cprog.image())
+        if len(cimg) < 0x8000:
+            cimg.extend(b"\0" * (0x8000 - len(cimg)))
+        cbank = bytearray(base_bank)
+        for l in range(32):
+            struct.pack_into("<II", cimg, rts.CUBE_XY + l * 8,
+                             f32_bits(1.0), f32_bits(0.0))
+            struct.pack_into("<I", cimg, rts.CUBE_Z + l * 4,
+                             f32_bits(0.0))
+            struct.pack_into("<I", cimg, rts.CUBE_LAYER + l * 4,
+                             f32_bits(2.0))
+        rts.put_desc(cimg, cbank, filt=0, wu=0, wv=0, width=2, height=2,
+                     pitch=32, fmt=153, base=0x4000, mip_count=1,
+                     layer_count=12, flags=(1 << 27) | (1 << 7))
+        res = rts.run_emulator(cprog, bytes(cimg), cbank, expect_fault=True,
+                               tld_oob=False)
+        self.assertEqual(res.fault.code, 3,
+                         "generic cube-array cube index 2 of 2 faults code 3")
+        fimg = bytearray(fprog.image())
+        if len(fimg) < 0x8000:
+            fimg.extend(b"\0" * (0x8000 - len(fimg)))
+        fbank = bytearray(base_bank)
+        for l in range(32):
+            struct.pack_into("<ii", fimg, 0x1100 + l * 8, 0, 0)
+            struct.pack_into("<i", fimg, 0x1200 + l * 4, 12)
+            struct.pack_into("<i", fimg, 0x1300 + l * 4, 0)
+            struct.pack_into("<i", fimg, 0x1400 + l * 4, 4)
+        rts.put_desc(fimg, fbank, filt=0, wu=0, wv=0, width=2, height=2,
+                     pitch=32, fmt=153, base=0x4000, mip_count=1,
+                     layer_count=12, flags=(1 << 27) | (1 << 7))
+        res = rts.run_emulator(fprog, bytes(fimg), fbank, expect_fault=True,
+                               tld_oob=False)
+        self.assertEqual(res.fault.code, 3,
+                         "generic cube-array TLD layer 12 of 12 faults code 3")
+
     def test_mip_trilinear_min_max_matches_reference(self):
         prog, base_image, base_bank = rts.build_mip_data()
         tex = RefTex(base_image, rts.TEX_ADDR, 8, 8, 32, mips=4)

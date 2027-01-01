@@ -14920,6 +14920,385 @@ bool test_separate_sampler(Ctx& ctx) {
     return ok;
 }
 
+// RefBackend generic array/cube execution parity for packed generic formats
+// (IDs 164/165/166): 2D-array and cube nearest TEX sampling through the
+// existing mirror_clamp_array/cube compute probes against CPU-decoded raw
+// texels, plus loud descriptor-gate rejects for unsupported array forms.
+bool run_generic_array_cube_exec(Ctx& ctx, VkFormat fmt, uint32_t bpp) {
+    bool ok = true;
+    const VkImageUsageFlags usage =
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    auto f2b = [](float f) -> uint32_t {
+        uint32_t b = 0;
+        std::memcpy(&b, &f, 4);
+        return b;
+    };
+    auto fill_raw = [&](uint32_t layer, uint32_t x, uint32_t y,
+                        uint8_t* out) {
+        const uint32_t id = static_cast<uint32_t>(fmt);
+        for (uint32_t i = 0; i < bpp; ++i)
+            out[i] = static_cast<uint8_t>(
+                (id * 37u + layer * 71u + y * 19u + x * 7u + i * 23u + 5u) &
+                0xffu);
+    };
+    auto decode = [&](const uint8_t* raw, uint32_t out[4]) {
+        out[0] = out[1] = out[2] = out[3] = 0;
+        if (fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+            fmt == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) {
+            uint32_t w = 0;
+            std::memcpy(&w, raw, 4);
+            packed_ufloat_ref_decode(fmt, w, out);
+            return;
+        }
+        if (fmt == VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16) {
+            for (uint32_t c = 0; c < 4; ++c) {
+                uint16_t h = 0;
+                std::memcpy(&h, raw + c * 2, 2);
+                const uint32_t v = (h >> 6) & 0x3ffu;
+                out[c] = f2b(static_cast<float>(
+                    static_cast<double>(v) / 1023.0));
+            }
+        }
+    };
+    auto upload = [&](const Image& img, uint32_t w, uint32_t h,
+                      uint32_t layers, const std::vector<uint8_t>& raw) {
+        VkDeviceMemory smem = VK_NULL_HANDLE;
+        VkBuffer sbuf = make_buffer(ctx, raw.size(),
+                                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &smem);
+        if (!sbuf) return false;
+        void* map = nullptr;
+        if (vkMapMemory(ctx.device, smem, 0, VK_WHOLE_SIZE, 0, &map) !=
+            VK_SUCCESS)
+            return false;
+        std::memcpy(map, raw.data(), raw.size());
+        vkUnmapMemory(ctx.device, smem);
+        bool good = vkResetCommandBuffer(ctx.cb, 0) == VK_SUCCESS;
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        good = good && vkBeginCommandBuffer(ctx.cb, &bi) == VK_SUCCESS;
+        if (good) {
+            VkImageMemoryBarrier b0{};
+            b0.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b0.srcQueueFamilyIndex = b0.dstQueueFamilyIndex =
+                VK_QUEUE_FAMILY_IGNORED;
+            b0.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            b0.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b0.srcAccessMask = 0;
+            b0.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b0.image = img.image;
+            b0.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                   layers};
+            vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &b0);
+            for (uint32_t l = 0; l < layers; ++l) {
+                VkBufferImageCopy r{};
+                r.bufferOffset = static_cast<VkDeviceSize>(l) * w * h * bpp;
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, l, 1};
+                r.imageExtent = {w, h, 1};
+                vkCmdCopyBufferToImage(ctx.cb, sbuf, img.image,
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                       1, &r);
+            }
+            VkImageMemoryBarrier b1{};
+            b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b1.srcQueueFamilyIndex = b1.dstQueueFamilyIndex =
+                VK_QUEUE_FAMILY_IGNORED;
+            b1.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b1.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            b1.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b1.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            b1.image = img.image;
+            b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                   layers};
+            vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &b1);
+            good = good && vkEndCommandBuffer(ctx.cb) == VK_SUCCESS;
+        }
+        if (good) {
+            VkSubmitInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &ctx.cb;
+            good = vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE) ==
+                       VK_SUCCESS &&
+                   vkQueueWaitIdle(ctx.queue) == VK_SUCCESS;
+        }
+        destroy_buffer(ctx, sbuf, smem);
+        return good;
+    };
+    constexpr uint32_t kDim = 8;
+    // 2D-array view: 2 layers of 8x8.
+    {
+        Image arr{};
+        bool good = create_image_array(
+            ctx, &arr, kDim, kDim, 1, 2, fmt, usage,
+            VK_IMAGE_VIEW_TYPE_2D_ARRAY, 0, 2);
+        std::vector<uint8_t> raw(2 * kDim * kDim * bpp);
+        for (uint32_t l = 0; l < 2; ++l)
+            for (uint32_t y = 0; y < kDim; ++y)
+                for (uint32_t x = 0; x < kDim; ++x)
+                    fill_raw(l, x, y,
+                             raw.data() +
+                                 ((l * kDim + y) * kDim + x) * bpp);
+        good = good && upload(arr, kDim, kDim, 2, raw);
+        VkSampler smp = VK_NULL_HANDLE;
+        good = good && create_int_sampler(
+                           ctx, VK_FILTER_NEAREST,
+                           VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                           VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, &smp);
+        IntPipeline pipe{};
+        good = good && create_int_pipeline(ctx, "mirror_clamp_array.spv",
+                                           &pipe);
+        VkDeviceMemory omem = VK_NULL_HANDLE;
+        VkBuffer obuf = VK_NULL_HANDLE;
+        if (good) {
+            obuf = make_buffer(ctx, 64 * 16,
+                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &omem);
+            good = obuf != VK_NULL_HANDLE;
+        }
+        VkResult sr = VK_SUCCESS;
+        if (good) {
+            update_int_desc(ctx, pipe, arr.view, smp, obuf, 64 * 16);
+            good = dispatch_int(ctx, pipe, &sr) && sr == VK_SUCCESS;
+        }
+        uint32_t mismatches = 0;
+        if (good) {
+            void* map = nullptr;
+            if (vkMapMemory(ctx.device, omem, 0, VK_WHOLE_SIZE, 0, &map) ==
+                VK_SUCCESS) {
+                const uint8_t* got = static_cast<const uint8_t*>(map);
+                for (uint32_t lane = 0; lane < 64; ++lane) {
+                    const uint32_t x = lane & 7u;
+                    const uint32_t y = (lane >> 3) & 7u;
+                    const float u = (static_cast<float>(x) - 4.0f) * 0.375f;
+                    const float v =
+                        (static_cast<float>(y) - 3.5f) * 0.3125f;
+                    const uint32_t qx = q16c(u), qy = q16c(v);
+                    uint32_t rx = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(qx) * kDim) >> 16);
+                    uint32_t ry = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(qy) * kDim) >> 16);
+                    if (rx >= kDim) rx = kDim - 1;
+                    if (ry >= kDim) ry = kDim - 1;
+                    const uint32_t layer = (x + y) & 1u;
+                    uint32_t want[4] = {0, 0, 0, 0};
+                    decode(raw.data() +
+                               ((layer * kDim + ry) * kDim + rx) * bpp,
+                           want);
+                    for (int c = 0; c < 4; ++c) {
+                        uint32_t g = 0;
+                        std::memcpy(&g, got + lane * 16 + c * 4, 4);
+                        if (g != want[c]) ++mismatches;
+                    }
+                }
+                vkUnmapMemory(ctx.device, omem);
+            } else {
+                good = false;
+            }
+        }
+        EXPECT(good && mismatches == 0,
+               "generic array nearest TEX parity with CPU decode");
+        ok = ok && good && mismatches == 0;
+        destroy_buffer(ctx, obuf, omem);
+        destroy_int_pipeline(ctx, &pipe);
+        if (smp) vkDestroySampler(ctx.device, smp, nullptr);
+        destroy_image(ctx, &arr);
+    }
+    // Cube view: 6 faces of 8x8.
+    {
+        Image cube{};
+        bool good = create_image_array(
+            ctx, &cube, kDim, kDim, 1, 6, fmt, usage,
+            VK_IMAGE_VIEW_TYPE_CUBE, 0, 6,
+            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT);
+        std::vector<uint8_t> raw(6 * kDim * kDim * bpp);
+        for (uint32_t l = 0; l < 6; ++l)
+            for (uint32_t y = 0; y < kDim; ++y)
+                for (uint32_t x = 0; x < kDim; ++x)
+                    fill_raw(l, x, y,
+                             raw.data() +
+                                 ((l * kDim + y) * kDim + x) * bpp);
+        good = good && upload(cube, kDim, kDim, 6, raw);
+        VkSampler smp = VK_NULL_HANDLE;
+        good = good && create_int_sampler(
+                           ctx, VK_FILTER_NEAREST,
+                           VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                           VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, &smp);
+        IntPipeline pipe{};
+        good = good && create_int_pipeline(ctx, "mirror_clamp_cube.spv",
+                                           &pipe);
+        VkDeviceMemory omem = VK_NULL_HANDLE;
+        VkBuffer obuf = VK_NULL_HANDLE;
+        if (good) {
+            obuf = make_buffer(ctx, 64 * 16,
+                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &omem);
+            good = obuf != VK_NULL_HANDLE;
+        }
+        VkResult sr = VK_SUCCESS;
+        if (good) {
+            update_int_desc(ctx, pipe, cube.view, smp, obuf, 64 * 16);
+            good = dispatch_int(ctx, pipe, &sr) && sr == VK_SUCCESS;
+        }
+        uint32_t mismatches = 0;
+        if (good) {
+            void* map = nullptr;
+            if (vkMapMemory(ctx.device, omem, 0, VK_WHOLE_SIZE, 0, &map) ==
+                VK_SUCCESS) {
+                const uint8_t* got = static_cast<const uint8_t*>(map);
+                for (uint32_t lane = 0; lane < 64; ++lane) {
+                    const uint32_t x = lane & 7u;
+                    const uint32_t y = (lane >> 3) & 7u;
+                    const float dx = static_cast<float>(x) - 3.5f;
+                    const float dy = static_cast<float>(y) - 3.5f;
+                    const float dz = 2.0f;
+                    uint32_t xb = 0, yb = 0, zb = 0;
+                    std::memcpy(&xb, &dx, 4);
+                    std::memcpy(&yb, &dy, 4);
+                    std::memcpy(&zb, &dz, 4);
+                    aurora::abi::TextureCubeCoord cc{};
+                    if (!aurora::abi::texture_cube_map(xb, yb, zb, &cc))
+                        continue;
+                    const int64_t sx =
+                        static_cast<int64_t>(cc.s_q16) * kDim;
+                    const int64_t sy =
+                        static_cast<int64_t>(cc.t_q16) * kDim;
+                    const auto ct = aurora::abi::texture_cube_seamless_tap(
+                        cc.face, sx >> 16, sy >> 16, kDim);
+                    uint32_t want[4] = {0, 0, 0, 0};
+                    decode(raw.data() +
+                               ((ct.face * kDim + ct.y) * kDim + ct.x) *
+                                   bpp,
+                           want);
+                    for (int c = 0; c < 4; ++c) {
+                        uint32_t g = 0;
+                        std::memcpy(&g, got + lane * 16 + c * 4, 4);
+                        if (g != want[c]) ++mismatches;
+                    }
+                }
+                vkUnmapMemory(ctx.device, omem);
+            } else {
+                good = false;
+            }
+        }
+        EXPECT(good && mismatches == 0,
+               "generic cube nearest TEX parity with CPU decode");
+        ok = ok && good && mismatches == 0;
+        destroy_buffer(ctx, obuf, omem);
+        destroy_int_pipeline(ctx, &pipe);
+        if (smp) vkDestroySampler(ctx.device, smp, nullptr);
+        destroy_image(ctx, &cube);
+    }
+    return ok;
+}
+
+// Loud ICD descriptor-gate rejects for generic array/cube forms (fresh Ctx
+// per failing submit because a rejected submit marks the synchronous device
+// lost).  Covers linear array filtering, anisotropic cube filtering and
+// multi-mip array views.
+bool run_generic_array_cube_rejects(VkFormat fmt, uint32_t bpp) {
+    (void)bpp;
+    auto run_case = [&](int mode, const char* label) -> bool {
+        Ctx n;
+        if (!n.init(false)) return false;
+        const VkImageUsageFlags usage =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        Image img{};
+        const bool cube = mode == 1;
+        const uint32_t mips = mode == 2 ? 2 : 1;
+        const uint32_t layers = cube ? 6 : 2;
+        const VkImageViewType vt =
+            cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        const VkImageCreateFlags flags =
+            cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+        bool good = create_image_array(n, &img, 8, 8, mips, layers, fmt,
+                                       usage, vt, 0, layers, flags);
+        if (good) {
+            vkResetCommandBuffer(n.cb, 0);
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            VkImageMemoryBarrier bar{};
+            bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex =
+                VK_QUEUE_FAMILY_IGNORED;
+            bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            bar.srcAccessMask = 0;
+            bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            bar.image = img.image;
+            bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0,
+                                    layers};
+            good = vkBeginCommandBuffer(n.cb, &bi) == VK_SUCCESS;
+            if (good) {
+                vkCmdPipelineBarrier(
+                    n.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0,
+                    nullptr, 1, &bar);
+                good = vkEndCommandBuffer(n.cb) == VK_SUCCESS;
+            }
+            if (good) {
+                VkSubmitInfo si{};
+                si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &n.cb;
+                good = vkQueueSubmit(n.queue, 1, &si, VK_NULL_HANDLE) ==
+                           VK_SUCCESS &&
+                       vkQueueWaitIdle(n.queue) == VK_SUCCESS;
+            }
+        }
+        VkSampler smp = VK_NULL_HANDLE;
+        if (good) {
+            VkSamplerCreateInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+            si.magFilter = si.minFilter =
+                mode == 0 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+            si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            si.addressModeU = si.addressModeV = si.addressModeW =
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            si.maxLod = VK_LOD_CLAMP_NONE;
+            if (mode == 1) {
+                si.anisotropyEnable = VK_TRUE;
+                si.maxAnisotropy = 2.0f;
+            }
+            good = vkCreateSampler(n.device, &si, nullptr, &smp) ==
+                   VK_SUCCESS;
+        }
+        IntPipeline p{};
+        good = good &&
+               create_int_pipeline(n, cube ? "mirror_clamp_cube.spv"
+                                           : "mirror_clamp_array.spv",
+                                   &p);
+        VkDeviceMemory om = VK_NULL_HANDLE;
+        VkBuffer ob = VK_NULL_HANDLE;
+        if (good) {
+            ob = make_buffer(n, 64 * 16,
+                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &om);
+            good = ob != VK_NULL_HANDLE;
+        }
+        VkResult sr = VK_SUCCESS;
+        if (good) {
+            update_int_desc(n, p, img.view, smp, ob, 64 * 16);
+            const bool submitted = dispatch_int(n, p, &sr);
+            good = !submitted && sr == VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        EXPECT(good, label);
+        destroy_buffer(n, ob, om);
+        destroy_int_pipeline(n, &p);
+        if (smp) vkDestroySampler(n.device, smp, nullptr);
+        destroy_image(n, &img);
+        n.destroy();
+        return good;
+    };
+    bool ok = true;
+    ok = ok && run_case(0, "generic array linear sampler rejected loudly");
+    ok = ok && run_case(1, "generic cube anisotropic sampler rejected loudly");
+    ok = ok && run_case(2, "generic array multi-mip view rejected loudly");
+    return ok;
+}
+
 // ---------------------------------------------------------------------------
 // Packed unsigned-float generic descriptor coverage for
 // VK_FORMAT_B10G11R11_UFLOAT_PACK32 (ID 164) and
@@ -15409,7 +15788,20 @@ bool test_packed_ufloat(Ctx& ctx, const char* out_path) {
                 n.destroy();
             }
         }
+        if (!rtl_sim) {
+            const bool arr_ok = run_generic_array_cube_exec(ctx, fmt, 4);
+            std::snprintf(label, sizeof(label),
+                          "%s host generic array/cube parity", fn);
+            EXPECT(arr_ok, label);
+            ok = ok && arr_ok;
+        }
         destroy_image(ctx, &img);
+    }
+    if (!rtl_sim) {
+        const bool rej_ok = run_generic_array_cube_rejects(
+            VK_FORMAT_B10G11R11_UFLOAT_PACK32, 4);
+        EXPECT(rej_ok, "packed UFLOAT generic array/cube loud rejects");
+        ok = ok && rej_ok;
     }
     if (dump) std::fclose(dump);
     return ok;
@@ -15481,10 +15873,34 @@ bool test_rgba10x6(Ctx& ctx, const char* out_path) {
                0, &ifp) == VK_SUCCESS &&
                ifp.maxExtent.width == 4096 &&
                ifp.maxExtent.height == 4096 &&
-               ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 1 &&
+               ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 256 &&
                (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0 &&
                (ifp.sampleCounts & VK_SAMPLE_COUNT_8_BIT) != 0,
-           "packed RGBA10X6 bounded 2D query with 4x/8x MSAA");
+           "packed RGBA10X6 bounded 2D/array query with 4x/8x MSAA");
+    {
+        VkImageFormatProperties cube_ifp{};
+        EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+                   ctx.phys, kFmt, VK_IMAGE_TYPE_2D,
+                   VK_IMAGE_TILING_LINEAR,
+                   VK_IMAGE_USAGE_SAMPLED_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                   VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+                   &cube_ifp) == VK_SUCCESS &&
+                   cube_ifp.maxMipLevels == 1 &&
+                   cube_ifp.maxArrayLayers == 60 &&
+                   cube_ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
+               "packed RGBA10X6 cube query bounded 1 mip/60 faces 1x");
+        VkImageFormatProperties bad_ifp{};
+        EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+                   ctx.phys, kFmt, VK_IMAGE_TYPE_1D,
+                   VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+                   &bad_ifp) == VK_ERROR_FORMAT_NOT_SUPPORTED &&
+                   vkGetPhysicalDeviceImageFormatProperties(
+                       ctx.phys, kFmt, VK_IMAGE_TYPE_3D,
+                       VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+                       &bad_ifp) == VK_ERROR_FORMAT_NOT_SUPPORTED,
+               "packed RGBA10X6 1D/3D queries still rejected");
+    }
 
     const uint32_t raws[8] = {0, 1, 2, 255, 511, 512, 1022, 1023};
     uint64_t edges[16];
@@ -15924,6 +16340,85 @@ bool test_rgba10x6(Ctx& ctx, const char* out_path) {
         destroy_int_pipeline(ctx, &mp);
         if (ms_sampler) vkDestroySampler(ctx.device, ms_sampler, nullptr);
         destroy_image(ctx, &msimg);
+    }
+    if (!rtl_sim) {
+        const bool arr_ok = run_generic_array_cube_exec(ctx, kFmt, 8);
+        EXPECT(arr_ok, "packed RGBA10X6 generic array/cube parity");
+        ok = ok && arr_ok;
+    }
+    // 2D-array and cube/cube-array views are accepted for RGBA10X6 while
+    // 1D/3D view types and attachment/storage usage remain loud rejects.
+    {
+        const VkImageUsageFlags a_usage =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        Image arr{};
+        const bool arr_made = create_image_array(
+            ctx, &arr, 4, 4, 1, 3, kFmt, a_usage,
+            VK_IMAGE_VIEW_TYPE_2D_ARRAY, 0, 3);
+        EXPECT(arr_made, "packed RGBA10X6 2D-array image/view accepted");
+        ok = ok && arr_made;
+        if (arr.image) {
+            // 1D/3D view types on the 2D image reject loudly.
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = arr.image;
+            vi.format = kFmt;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 3};
+            vi.viewType = VK_IMAGE_VIEW_TYPE_3D;
+            VkImageView bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateImageView(ctx.device, &vi, nullptr, &bad) !=
+                       VK_SUCCESS &&
+                       bad == VK_NULL_HANDLE,
+                   "packed RGBA10X6 3D view rejected loudly");
+            vi.viewType = VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+            bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateImageView(ctx.device, &vi, nullptr, &bad) !=
+                       VK_SUCCESS &&
+                       bad == VK_NULL_HANDLE,
+                   "packed RGBA10X6 1D-array view rejected loudly");
+        }
+        destroy_image(ctx, &arr);
+        Image cube{};
+        const bool cube_made = create_image_array(
+            ctx, &cube, 4, 4, 1, 6, kFmt, a_usage,
+            VK_IMAGE_VIEW_TYPE_CUBE, 0, 6,
+            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT);
+        EXPECT(cube_made, "packed RGBA10X6 cube image/view accepted");
+        ok = ok && cube_made;
+        destroy_image(ctx, &cube);
+        Image carr{};
+        const bool carr_made = create_image_array(
+            ctx, &carr, 4, 4, 1, 12, kFmt, a_usage,
+            VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 12,
+            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT);
+        EXPECT(carr_made, "packed RGBA10X6 cube-array image/view accepted");
+        ok = ok && carr_made;
+        destroy_image(ctx, &carr);
+        // Attachment/storage usage still rejects at image creation.
+        for (VkImageUsageFlags bu :
+             {VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+              VK_IMAGE_USAGE_STORAGE_BIT}) {
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = VK_IMAGE_TYPE_2D;
+            ii.format = kFmt;
+            ii.extent = {4, 4, 1};
+            ii.mipLevels = 1;
+            ii.arrayLayers = 1;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = bu;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage badimg = VK_NULL_HANDLE;
+            const VkResult br =
+                vkCreateImage(ctx.device, &ii, nullptr, &badimg);
+            if (badimg) vkDestroyImage(ctx.device, badimg, nullptr);
+            EXPECT(br == VK_ERROR_FEATURE_NOT_PRESENT,
+                   bu == VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+                       ? "packed RGBA10X6 colour attachment image rejected"
+                       : "packed RGBA10X6 storage image rejected");
+        }
     }
     destroy_image(ctx, &img);
     (void)out_path;

@@ -13387,6 +13387,58 @@ void test_image_gather() {
                             gok = false;
                     }
                     CHECK(gok, "cube gather generic-format path exact");
+                    // Additive generic descriptor ID 157 (RGBA8_SNORM) on the
+                    // same cube gather path: decoded signed-normalized B
+                    // components match the CPU decode for every gather tap.
+                    if (gok) {
+                        for (const auto& b : lr.result.bindings) {
+                            if (b.binding == 0) {
+                                const uint32_t td =
+                                    aurora::abi::texture_descriptor_offset(
+                                        b.const_bank_offset);
+                                put_u32(k.constants,
+                                        td + aurora::abi::TEXTURE_FORMAT,
+                                        157u);
+                            }
+                        }
+                        put_f32(k.constants,
+                                aurora::abi::PUSH_CONSTANT + 0, d[0]);
+                        put_f32(k.constants,
+                                aurora::abi::PUSH_CONSTANT + 4, d[1]);
+                        put_f32(k.constants,
+                                aurora::abi::PUSH_CONSTANT + 8, d[2]);
+                        aurora::DispatchResult nr =
+                            aurora::make_ref_backend()->dispatch(k, mem);
+                        bool nok = nr.ok;
+                        uint8_t ngot[16] = {0};
+                        if (nok)
+                            nok = mem.read(out, ngot, 16, &err);
+                        if (nok) {
+                            uint32_t xb = 0, yb = 0, zb = 0;
+                            std::memcpy(&xb, &d[0], 4);
+                            std::memcpy(&yb, &d[1], 4);
+                            std::memcpy(&zb, &d[2], 4);
+                            aurora::abi::TextureCubeCoord cc{};
+                            nok = aurora::abi::texture_cube_map(
+                                xb, yb, zb, &cc);
+                            for (uint32_t t = 0; t < 4 && nok; ++t) {
+                                const auto ct =
+                                    aurora::abi::texture_cube_gather_tap(
+                                        cc.face, cc.s_q16, cc.t_q16, 4, t);
+                                const uint8_t raw =
+                                    px(ct.face, ct.x, ct.y, 2);
+                                const int sv = raw >= 128 ? int(raw) - 256
+                                                          : int(raw);
+                                const float want = static_cast<float>(
+                                    std::max(sv / 127.0, -1.0));
+                                float g = 0.0f;
+                                std::memcpy(&g, ngot + t * 4, 4);
+                                if (std::fabs(g - want) > 1e-6f) nok = false;
+                            }
+                        }
+                        CHECK(nok,
+                              "cube gather additive generic SNORM path exact");
+                    }
                 }
             }
         }

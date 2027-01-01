@@ -455,10 +455,12 @@ static VkResult query_image_format_properties_impl(
         return VK_SUCCESS;
     }
     if (is_rgba10x6_format(format)) {
-        // VK_EXT_rgba10x6_formats bounded 2D single-mip/single-layer
+        // VK_EXT_rgba10x6_formats bounded 2D/2D-array/cube single-mip
         // sampled/transfer-only surface.  Sampled 4x/8x MSAA is available on
-        // both tilings (the sampled image layout is linear in memory).
+        // non-cube 2D images on both tilings (the sampled image layout is
+        // linear in memory); cube-compatible images are single-sampled.
         const VkImageCreateFlags allowed_rgba10x6_flags =
+            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
             VK_IMAGE_CREATE_PROTECTED_BIT |
             VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
             VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
@@ -467,20 +469,21 @@ static VkResult query_image_format_properties_impl(
             VK_IMAGE_USAGE_SAMPLED_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        if (type != VK_IMAGE_TYPE_2D || cube_flags ||
+        if (type != VK_IMAGE_TYPE_2D ||
             (flags & ~allowed_rgba10x6_flags) != 0 ||
             usage == 0 || (usage & ~allowed_rgba10x6_usage) != 0) {
             ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: R10X6G10X6"
-                     "B10X6A10X6_UNORM_4PACK16 requires a non-cube 2D image, "
-                     "flags=MUTABLE_FORMAT/EXTENDED_USAGE/PROTECTED/ALIAS and "
-                     "SAMPLED/TRANSFER_SRC/TRANSFER_DST usage");
+                     "B10X6A10X6_UNORM_4PACK16 requires a 2D image, "
+                     "flags=CUBE_COMPATIBLE/MUTABLE_FORMAT/EXTENDED_USAGE/"
+                     "PROTECTED/ALIAS and SAMPLED/TRANSFER_SRC/TRANSFER_DST "
+                     "usage");
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
         out.maxExtent = {4096, 4096, 1};
         out.maxMipLevels = 1;
-        out.maxArrayLayers = 1;
+        out.maxArrayLayers = cube_flags ? 60u : kMaxImageArrayLayers;
         out.sampleCounts =
-            (usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0
+            !cube_flags && (usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0
                 ? (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT |
                    VK_SAMPLE_COUNT_8_BIT)
                 : VK_SAMPLE_COUNT_1_BIT;

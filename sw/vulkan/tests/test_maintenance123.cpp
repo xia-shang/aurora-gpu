@@ -2316,6 +2316,26 @@ void test_maintenance2_block_texel(Ctx& c) {
         vkDestroyImageView(c.device, rf16, nullptr);
         c.destroy_image(big16);
 
+        // Uncompressed block-texel views stay bounded to 2D/2D_ARRAY
+        // single-layer views: CUBE view types reject loudly.
+        Image cube_comp = c.make_image(
+            VK_IMAGE_TYPE_2D, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, {8, 8, 1}, 1,
+            6,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+                VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT);
+        VkResult bcube_res = VK_SUCCESS;
+        VkImageView bcube_view = c.make_view(
+            cube_comp.image, VK_IMAGE_VIEW_TYPE_CUBE,
+            VK_FORMAT_R16G16B16A16_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+            6, nullptr, &bcube_res);
+        EXPECT(bcube_res != VK_SUCCESS && bcube_view == VK_NULL_HANDLE,
+               "uncompressed block-texel CUBE view rejected loudly");
+        if (bcube_view) vkDestroyImageView(c.device, bcube_view, nullptr);
+        c.destroy_image(cube_comp);
+
         vkDestroySampler(c.device, isamp, nullptr);
         vkDestroyDescriptorPool(c.device, dp, nullptr);
         vkDestroyPipelineLayout(c.device, pl, nullptr);

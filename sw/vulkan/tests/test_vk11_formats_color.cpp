@@ -761,6 +761,104 @@ void test_queries_and_transfer(Ctx& c) {
         }
         c.destroy_image(im);
     }
+
+    // Bounded generic-format array/cube image and view acceptance.  Nearest
+    // single-mip descriptors support 2D-array and cube/cube-array views while
+    // unsupported view types keep rejecting loudly.
+    {
+        struct GenArrayCase {
+            VkFormat f;
+            const char* name;
+        };
+        const GenArrayCase gcs[] = {
+            {VK_FORMAT_R5G6B5_UNORM_PACK16, "R5G6B5"},
+            {VK_FORMAT_R8_UINT, "R8_UINT"},
+            {VK_FORMAT_R8_SINT, "R8_SINT"},
+            {VK_FORMAT_R16_SFLOAT, "R16_SFLOAT"},
+            {VK_FORMAT_R16G16_UINT, "R16G16_UINT"},
+            {VK_FORMAT_R16G16B16A16_SNORM, "RGBA16_SNORM"},
+            {VK_FORMAT_R32G32_SFLOAT, "R32G32_SFLOAT"},
+            {VK_FORMAT_A2B10G10R10_UNORM_PACK32, "A2B10G10R10"},
+            {VK_FORMAT_B10G11R11_UFLOAT_PACK32, "B10G11R11"},
+            {VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, "E5B9G9R9"},
+        };
+        const VkImageUsageFlags sampled =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        for (const GenArrayCase& g : gcs) {
+            VkImageFormatProperties ifp{};
+            CHECK(vkGetPhysicalDeviceImageFormatProperties(
+                      c.phys, g.f, VK_IMAGE_TYPE_2D,
+                      VK_IMAGE_TILING_LINEAR, sampled, 0, &ifp) ==
+                          VK_SUCCESS &&
+                      ifp.maxMipLevels >= 1 && ifp.maxArrayLayers >= 2,
+                  g.name);
+            CHECK(vkGetPhysicalDeviceImageFormatProperties(
+                      c.phys, g.f, VK_IMAGE_TYPE_2D,
+                      VK_IMAGE_TILING_LINEAR, sampled,
+                      VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, &ifp) ==
+                      VK_SUCCESS &&
+                      ifp.maxArrayLayers == 60,
+                  "generic cube query faces");
+
+            Img arr = c.make_image(g.f, 4, 4, sampled,
+                                   VK_IMAGE_LAYOUT_UNDEFINED, 0, 1, 3);
+            CHECK(arr.im != VK_NULL_HANDLE,
+                  "generic 2D-array image created");
+            if (arr.im) {
+                VkImageViewCreateInfo vi{};
+                vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                vi.image = arr.im;
+                vi.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+                vi.format = g.f;
+                vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                       3};
+                VkImageView view = VK_NULL_HANDLE;
+                CHECK(vkCreateImageView(c.device, &vi, nullptr, &view) ==
+                              VK_SUCCESS &&
+                          view != VK_NULL_HANDLE,
+                      "generic 2D-array view accepted");
+                if (view) vkDestroyImageView(c.device, view, nullptr);
+                vi.viewType = VK_IMAGE_VIEW_TYPE_3D;
+                vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                       1};
+                view = VK_NULL_HANDLE;
+                CHECK(vkCreateImageView(c.device, &vi, nullptr, &view) !=
+                              VK_SUCCESS &&
+                          view == VK_NULL_HANDLE,
+                      "generic 3D view on 2D array image rejected");
+                c.destroy_image(arr);
+            }
+            Img cube = c.make_image(g.f, 4, 4, sampled,
+                                    VK_IMAGE_LAYOUT_UNDEFINED,
+                                    VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, 1,
+                                    6);
+            CHECK(cube.im != VK_NULL_HANDLE,
+                  "generic cube-compatible image created");
+            if (cube.im) {
+                VkImageViewCreateInfo vi{};
+                vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                vi.image = cube.im;
+                vi.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
+                vi.format = g.f;
+                vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                       6};
+                VkImageView view = VK_NULL_HANDLE;
+                CHECK(vkCreateImageView(c.device, &vi, nullptr, &view) ==
+                              VK_SUCCESS &&
+                          view != VK_NULL_HANDLE,
+                      "generic cube view accepted");
+                if (view) vkDestroyImageView(c.device, view, nullptr);
+                vi.viewType = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+                view = VK_NULL_HANDLE;
+                CHECK(vkCreateImageView(c.device, &vi, nullptr, &view) !=
+                              VK_SUCCESS &&
+                          view == VK_NULL_HANDLE,
+                      "generic cube-array view requires imageCubeArray "
+                      "feature");
+                c.destroy_image(cube);
+            }
+        }
+    }
 }
 
 // Generic compute helper for one combined-sampler + storage-buffer dispatch.

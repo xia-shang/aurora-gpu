@@ -1154,6 +1154,7 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     }
     if (is_rgba10x6_format(pCreateInfo->format)) {
         const VkImageCreateFlags allowed_rgba10x6_flags =
+            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
             VK_IMAGE_CREATE_PROTECTED_BIT |
             VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
             VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
@@ -1163,14 +1164,16 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         if (pCreateInfo->imageType != VK_IMAGE_TYPE_2D ||
-            pCreateInfo->mipLevels != 1 || pCreateInfo->arrayLayers != 1 ||
+            pCreateInfo->mipLevels != 1 ||
+            pCreateInfo->arrayLayers == 0 ||
+            pCreateInfo->arrayLayers > kMaxImageArrayLayers ||
             pCreateInfo->extent.depth != 1 ||
             (pCreateInfo->flags & ~allowed_rgba10x6_flags) != 0) {
             ICD_ERROR("vkCreateImage: R10X6G10X6B10X6A10X6_UNORM_4PACK16 is "
-                      "bounded to 2D single-layer, single-mip images with "
-                      "flags=MUTABLE_FORMAT/EXTENDED_USAGE/PROTECTED/ALIAS "
-                      "(got type %d, %u layers, %u mips, depth %u, flags "
-                      "0x%x)",
+                      "bounded to 2D/2D-array/cube single-mip images with "
+                      "flags=CUBE_COMPATIBLE/MUTABLE_FORMAT/EXTENDED_USAGE/"
+                      "PROTECTED/ALIAS (got type %d, %u layers, %u mips, "
+                      "depth %u, flags 0x%x)",
                       static_cast<int>(pCreateInfo->imageType),
                       pCreateInfo->arrayLayers, pCreateInfo->mipLevels,
                       pCreateInfo->extent.depth,
@@ -2152,14 +2155,19 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                   "single 2D layer/mip");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (is_rgba10x6_format(view_format) &&
-        (pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_2D ||
-         resolved_levels != 1 || r.baseMipLevel != 0 ||
-         r.baseArrayLayer != 0 || resolved_layers != 1)) {
-        ICD_ERROR("vkCreateImageView: R10X6G10X6B10X6A10X6_UNORM_4PACK16 "
-                  "views are bounded to a 2D single-mip single-layer single-"
-                  "aspect view");
-        return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (is_rgba10x6_format(view_format)) {
+        const bool rgba10x6_view_ok =
+            pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_2D ||
+            pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY ||
+            pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_CUBE ||
+            pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+        if (!rgba10x6_view_ok || resolved_levels != 1 ||
+            r.baseMipLevel != 0 || resolved_layers == 0) {
+            ICD_ERROR("vkCreateImageView: R10X6G10X6B10X6A10X6_UNORM_4PACK16 "
+                      "views are bounded to single-mip 2D/2D_ARRAY/CUBE/"
+                      "CUBE_ARRAY views (1D and 3D views are unsupported)");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
     }
     if (cube_view || cube_array_view) {
         if (cube_array_view && !view_dev->image_cube_array) {

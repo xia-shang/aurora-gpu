@@ -1080,15 +1080,22 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             }
             const bool legacy_r16_compare =
                 view_format == VK_FORMAT_R16_UNORM && descriptor_compare;
-            if (device->backend && device->backend->rtl_graphics() &&
-                generic_fmt != 0 && !legacy_r16_compare) {
-                // Bounded RTL TMU generic-format slice (descriptor IDs
-                // 128..166): unfiltered single-mip non-arrayed 2D sampling/
-                // fetch and sampler2DMS TLD fetches only.  Compare-enabled
-                // R16_UNORM shadow sampling keeps legacy descriptor ID 13.
-                // Host RefBackend keeps its wider generic-table path; the
-                // RTL rejects these descriptor forms loudly instead of
-                // silently falling back.
+            const bool rtl_generic =
+                device->backend && device->backend->rtl_graphics();
+            // Bounded generic-format slice (descriptor IDs 128..166):
+            // unfiltered single-mip 2D/2D-array/cube/cube-array sampling and
+            // fetching plus 2D sampler2DMS TLD fetches.  The RTL path gates
+            // every generic descriptor form; the host RefBackend keeps its
+            // wider generic 2D path (linear filtering / packed mip ladder)
+            // while its new array/cube forms share the same bounded nearest
+            // single-mip contract.  Compare-enabled R16_UNORM shadow sampling
+            // keeps legacy descriptor ID 13.  Unsupported forms reject
+            // loudly instead of silently falling back.
+            const bool generic_bounded_form =
+                generic_fmt != 0 && !legacy_r16_compare &&
+                (rtl_generic || view_cube ||
+                 (view_arrayed && !view_1d) || view_volume);
+            if (generic_bounded_form) {
                 const bool linear_filter =
                     !view_ms && img.sampler &&
                     (img.sampler->min_filter == VK_FILTER_LINEAR ||
@@ -1102,16 +1109,15 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                         VK_SAMPLER_MIPMAP_MODE_LINEAR;
                 const uint32_t view_mips =
                     img.view->mip_levels ? img.view->mip_levels : 1u;
-                if (view_1d || view_cube || view_arrayed || view_volume ||
-                    view_mips != 1u || linear_filter || aniso_filter ||
-                    trilinear_filter ||
+                if (view_1d || view_volume || view_mips != 1u ||
+                    linear_filter || aniso_filter || trilinear_filter ||
                     reduction_mode !=
                         VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) {
-                    *error = "bounded RTL TMU generic-format sampling "
-                             "supports nearest single-mip non-arrayed 2D/"
-                             "sampler2DMS fetches only (no linear, "
-                             "anisotropy, trilinear, multi-mip, array, cube, "
-                             "volume or min/max reduction)";
+                    *error = "bounded generic-format sampling supports "
+                             "nearest single-mip 2D/2D-array/cube/cube-array "
+                             "and sampler2DMS fetches only (no linear, "
+                             "anisotropy, trilinear, multi-mip, 1D, volume "
+                             "or min/max reduction)";
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
             }

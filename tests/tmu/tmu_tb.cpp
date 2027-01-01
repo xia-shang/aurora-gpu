@@ -1933,11 +1933,12 @@ static void testGenericFormats() {
   check(gn1.fault && gn1.code == 1, "generic linear filter faults code 1");
   gb.filter = 0;
   gb.flags = 1u << 7;
-  gb.layerCount = 4;
+  gb.layerCount = 0;
   writeDesc(0x900, gb);
   pulseInvalidate();
   Sample gn2 = runTmu(false, 0x900, 0x1, u, v);
-  check(gn2.fault && gn2.code == 1, "generic array flag faults code 1");
+  check(gn2.fault && gn2.code == 1,
+        "generic array layer count 0 faults code 1");
   gb.flags = 0; gb.layerCount = 0; gb.mipCount = 2;
   writeDesc(0x900, gb);
   pulseInvalidate();
@@ -2197,8 +2198,11 @@ static void testGenericFormats() {
     Desc nlin = nb; nlin.filter = 1;
     Desc naniso = nb; naniso.flags = 1u << 4;
     Desc ntri = nb; ntri.flags = 1u;
-    Desc narray = nb; narray.flags = 1u << 7; narray.layerCount = 2;
-    Desc ncube = nb; ncube.flags = 1u << 27; ncube.layerCount = 6;
+    Desc narray = nb; narray.flags = 1u << 7; narray.layerCount = 0;
+    Desc narraybig = nb; narraybig.flags = 1u << 7;
+    narraybig.layerCount = 257;
+    Desc ncube = nb; ncube.flags = 1u << 27; ncube.layerCount = 5;
+    Desc ncube12 = nb; ncube12.flags = 1u << 27; ncube12.layerCount = 12;
     Desc nvol = nb; nvol.flags = 1u << 28; nvol.layerCount = 2;
     Desc nminmax = nb; nminmax.flags = 1u << 16;
     Desc ncmp = nb; ncmp.flags = 1u << 6;
@@ -2206,8 +2210,10 @@ static void testGenericFormats() {
         {nlin, "generic SNORM linear filter faults code 1"},
         {naniso, "generic SNORM anisotropy faults code 1"},
         {ntri, "generic SNORM trilinear flag faults code 1"},
-        {narray, "generic SNORM array faults code 1"},
-        {ncube, "generic SNORM cube faults code 1"},
+        {narray, "generic SNORM array layer count 0 faults code 1"},
+        {narraybig, "generic SNORM array layer count 257 faults code 1"},
+        {ncube, "generic SNORM cube layer count 5 faults code 1"},
+        {ncube12, "generic SNORM single-cube layer count 12 faults code 1"},
         {nvol, "generic SNORM volume faults code 1"},
         {nminmax, "generic SNORM min/max reduction faults code 1"},
         {ncmp, "generic SNORM compare flag faults code 1"},
@@ -2517,8 +2523,11 @@ static void testGenericFormats() {
       };
       Desc nlin = nb; nlin.filter = 1;
       Desc nmip = nb; nmip.mipCount = 2;
-      Desc narr = nb; narr.flags = 1u << 7; narr.layerCount = 2;
-      Desc ncube = nb; ncube.flags = 1u << 27; ncube.layerCount = 6;
+      Desc narr = nb; narr.flags = 1u << 7; narr.layerCount = 0;
+      Desc narrbig = nb; narrbig.flags = 1u << 7;
+      narrbig.layerCount = 257;
+      Desc ncube = nb; ncube.flags = 1u << 27; ncube.layerCount = 5;
+      Desc ncube12 = nb; ncube12.flags = 1u << 27; ncube12.layerCount = 12;
       Desc nvol = nb; nvol.flags = 1u << 28; nvol.layerCount = 2;
       Desc ntri = nb; ntri.flags = 1u;
       Desc naniso = nb; naniso.flags = 1u << 4;
@@ -2531,8 +2540,10 @@ static void testGenericFormats() {
       BadPacked bads[] = {
           {nlin, false, "linear filter"},
           {nmip, false, "multi-mip"},
-          {narr, false, "array flag"},
-          {ncube, false, "cube flag"},
+          {narr, false, "array layer count 0"},
+          {narrbig, false, "array layer count 257"},
+          {ncube, false, "cube layer count 5"},
+          {ncube12, false, "single cube layer count 12"},
           {nvol, false, "volume flag"},
           {ntri, false, "trilinear flag"},
           {naniso, false, "anisotropy"},
@@ -2746,8 +2757,11 @@ static void testGenericFormats() {
     struct Bad10 { Desc d; bool tld; const char *what; };
     Desc nlin = nb; nlin.filter = 1;
     Desc nmip = nb; nmip.mipCount = 2;
-    Desc narr = nb; narr.flags = 1u << 7; narr.layerCount = 2;
-    Desc ncube = nb; ncube.flags = 1u << 27; ncube.layerCount = 6;
+    Desc narr = nb; narr.flags = 1u << 7; narr.layerCount = 0;
+    Desc narrbig = nb; narrbig.flags = 1u << 7;
+    narrbig.layerCount = 257;
+    Desc ncube = nb; ncube.flags = 1u << 27; ncube.layerCount = 5;
+    Desc ncube12 = nb; ncube12.flags = 1u << 27; ncube12.layerCount = 12;
     Desc nvol = nb; nvol.flags = 1u << 28; nvol.layerCount = 2;
     Desc ntri = nb; ntri.flags = 1u;
     Desc naniso = nb; naniso.flags = 1u << 4;
@@ -2760,8 +2774,10 @@ static void testGenericFormats() {
     Bad10 bads[] = {
         {nlin, false, "linear filter"},
         {nmip, false, "multi-mip"},
-        {narr, false, "array flag"},
-        {ncube, false, "cube flag"},
+        {narr, false, "array layer count 0"},
+        {narrbig, false, "array layer count 257"},
+        {ncube, false, "cube layer count 5"},
+        {ncube12, false, "single cube layer count 12"},
         {nvol, false, "volume flag"},
         {ntri, false, "trilinear flag"},
         {naniso, false, "anisotropy"},
@@ -2781,6 +2797,444 @@ static void testGenericFormats() {
       std::snprintf(label, sizeof(label),
                     "generic ID 166 RGBA10X6 %s faults code 1", bp.what);
       check(r.fault && r.code == 1, label);
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Additive generic IDs 128..166 on 2D-array and cube/cube-array
+  // descriptors: nearest single-mip TEX/TLD exact decode for representative
+  // UNORM, SNORM, UINT, SINT, SFLOAT, packed UFLOAT and RGBA10X6 formats,
+  // layer-major indexing, address modes and loud descriptor/index faults.
+  // ------------------------------------------------------------------
+  {
+    struct GenSpec { uint32_t fmt, bpp; const char *name; };
+    const GenSpec specs[] = {
+        {155, 2, "R8G8_UNORM"}, {156, 2, "R8G8_SNORM"},
+        {132, 2, "R8G8_UINT"},  {133, 2, "R8G8_SINT"},
+        {153, 16, "RGBA32F"},   {164, 4, "B10G11R11"},
+        {165, 4, "E5B9G9R9"},   {166, 8, "RGBA10X6"},
+    };
+    auto fillRaw = [](uint32_t fmt, uint32_t layer, uint32_t x, uint32_t y,
+                      uint8_t *raw, uint32_t bpp) {
+      for (uint32_t i = 0; i < bpp; ++i)
+        raw[i] = static_cast<uint8_t>((fmt * 37u + layer * 71u + y * 19u +
+                                       x * 7u + i * 23u + 5u) & 0xffu);
+    };
+    auto decodeGen = [](uint32_t fmt, const uint8_t *raw, uint32_t out[4]) {
+      out[0] = out[1] = out[2] = out[3] = 0;
+      switch (fmt) {
+        case 155:
+          out[0] = unorm_ref_bits(raw[0], 8);
+          out[1] = unorm_ref_bits(raw[1], 8);
+          out[2] = 0;
+          out[3] = f2b(1.0f);
+          break;
+        case 156:
+          out[0] = snorm_ref_bits(raw[0], 8);
+          out[1] = snorm_ref_bits(raw[1], 8);
+          out[2] = 0;
+          out[3] = f2b(1.0f);
+          break;
+        case 132:
+          out[0] = raw[0];
+          out[1] = raw[1];
+          out[2] = 0;
+          out[3] = 1u;
+          break;
+        case 133:
+          out[0] = static_cast<uint32_t>(
+              static_cast<int32_t>(static_cast<int8_t>(raw[0])));
+          out[1] = static_cast<uint32_t>(
+              static_cast<int32_t>(static_cast<int8_t>(raw[1])));
+          out[2] = 0;
+          out[3] = 1u;
+          break;
+        case 153:
+          std::memcpy(out, raw, 16);
+          break;
+        case 164: {
+          uint32_t w = 0;
+          std::memcpy(&w, raw, 4);
+          decode_b10g11r11_ref(w, out);
+          break;
+        }
+        case 165: {
+          uint32_t w = 0;
+          std::memcpy(&w, raw, 4);
+          decode_e5b9g9r9_ref(w, out);
+          break;
+        }
+        case 166:
+          for (uint32_t c = 0; c < 4; ++c) {
+            uint16_t h = 0;
+            std::memcpy(&h, raw + c * 2, 2);
+            out[c] = unorm_ref_bits((h >> 6) & 0x3ffu, 10);
+          }
+          break;
+        default:
+          break;
+      }
+    };
+    auto wantAt = [&](uint32_t fmt, uint32_t bpp, uint32_t layer, uint32_t x,
+                      uint32_t y, uint32_t out[4]) {
+      uint8_t raw[16] = {0};
+      fillRaw(fmt, layer, x, y, raw, bpp);
+      decodeGen(fmt, raw, out);
+    };
+    auto writeImage = [&](uint64_t base, uint32_t fmt, uint32_t bpp,
+                          uint32_t w, uint32_t h, uint32_t pitch,
+                          uint32_t layers) {
+      for (uint32_t layer = 0; layer < layers; ++layer)
+        for (uint32_t y = 0; y < h; ++y)
+          for (uint32_t x = 0; x < w; ++x) {
+            uint8_t raw[16] = {0};
+            fillRaw(fmt, layer, x, y, raw, bpp);
+            putBytes(base + static_cast<uint64_t>(layer) * pitch * h +
+                         y * pitch + x * bpp, raw, bpp);
+          }
+    };
+    auto sameWords = [](const Sample &s, uint32_t lane, const uint32_t w[4]) {
+      return s.r[lane] == w[0] && s.g[lane] == w[1] &&
+             s.b[lane] == w[2] && s.a[lane] == w[3];
+    };
+    for (uint32_t si = 0; si < sizeof(specs) / sizeof(specs[0]); ++si) {
+      const GenSpec &sp = specs[si];
+      const uint64_t base = 0x60000 + si * 0x1000;
+      const uint32_t arrW = 3, arrH = 2, arrLayers = 3;
+      const uint32_t arrPitch = arrW * sp.bpp;
+      const uint32_t cubeW = 2, cubeH = 2, cubeLayers = 6;
+      const uint32_t cubePitch = cubeW * sp.bpp;
+      const uint32_t carrLayers = 12;
+      const uint64_t cubeBase = base + 0x800;
+      const uint64_t carrBase = base + 0x1000;
+      writeImage(base, sp.fmt, sp.bpp, arrW, arrH, arrPitch, arrLayers);
+      writeImage(cubeBase, sp.fmt, sp.bpp, cubeW, cubeH, cubePitch,
+                 cubeLayers);
+      writeImage(carrBase, sp.fmt, sp.bpp, cubeW, cubeH, cubePitch,
+                 carrLayers);
+
+      char label[128];
+      uint32_t gu[32]{}, gv[32]{}, gz[32]{}, gl[32]{}, gmark[32]{};
+      // 2D-array TEX (layers 0..2, mixed texel coordinates).
+      Desc da;
+      da.base = base; da.width = arrW; da.height = arrH;
+      da.pitch = arrPitch; da.format = sp.fmt; da.mipCount = 1;
+      da.layerCount = arrLayers; da.flags = 1u << 7; da.filter = 0;
+      writeDesc(0x900, da);
+      pulseInvalidate();
+      const uint32_t ax[3] = {0, 2, 1};
+      const uint32_t ay[3] = {0, 1, 0};
+      for (uint32_t l = 0; l < 3; ++l) {
+        float fu = (static_cast<float>(ax[l]) + 0.5f) / arrW;
+        float fv = (static_cast<float>(ay[l]) + 0.5f) / arrH;
+        std::memcpy(&gu[l], &fu, 4);
+        std::memcpy(&gv[l], &fv, 4);
+        gl[l] = f2b(static_cast<float>(l));
+      }
+      Sample atex = runTmu(false, 0x900, 0x7, gu, gv, 200000, false, nullptr,
+                           nullptr, false, nullptr, nullptr, nullptr,
+                           nullptr, gl);
+      bool ok = !atex.fault;
+      for (uint32_t l = 0; l < 3 && ok; ++l) {
+        uint32_t want[4];
+        wantAt(sp.fmt, sp.bpp, l, ax[l], ay[l], want);
+        if (!sameWords(atex, l, want)) ok = false;
+      }
+      std::snprintf(label, sizeof(label),
+                    "generic %u %s 2D-array TEX exact", sp.fmt, sp.name);
+      check(ok, label);
+
+      // 2D-array TLD per layer.
+      for (uint32_t l = 0; l < 3; ++l) {
+        gu[l] = ax[l]; gv[l] = ay[l]; gl[l] = l;
+      }
+      Sample atld = runTmu(true, 0x900, 0x7, gu, gv, 200000, false, nullptr,
+                           nullptr, false, nullptr, nullptr, nullptr,
+                           nullptr, gl);
+      ok = !atld.fault;
+      for (uint32_t l = 0; l < 3 && ok; ++l) {
+        uint32_t want[4];
+        wantAt(sp.fmt, sp.bpp, l, ax[l], ay[l], want);
+        if (!sameWords(atld, l, want)) ok = false;
+      }
+      std::snprintf(label, sizeof(label),
+                    "generic %u %s 2D-array TLD exact", sp.fmt, sp.name);
+      check(ok, label);
+
+      // Cube TEX six axis directions -> faces 0..5 centres (1,1).
+      Desc dc;
+      dc.base = cubeBase; dc.width = cubeW; dc.height = cubeH;
+      dc.pitch = cubePitch; dc.format = sp.fmt; dc.mipCount = 1;
+      dc.layerCount = cubeLayers; dc.flags = 1u << 27; dc.filter = 0;
+      writeDesc(0x900, dc);
+      pulseInvalidate();
+      const float dirs[6][3] = {{1, 0, 0},  {-1, 0, 0}, {0, 1, 0},
+                                {0, -1, 0}, {0, 0, 1},  {0, 0, -1}};
+      for (uint32_t f = 0; f < 6; ++f) {
+        gu[f] = f2b(dirs[f][0]);
+        gv[f] = f2b(dirs[f][1]);
+        gz[f] = f2b(dirs[f][2]);
+      }
+      Sample ctex = runTmu(false, 0x900, 0x3f, gu, gv, 200000, false,
+                           nullptr, nullptr, false, nullptr, nullptr,
+                           nullptr, nullptr, nullptr, gz);
+      ok = !ctex.fault;
+      for (uint32_t f = 0; f < 6 && ok; ++f) {
+        uint32_t want[4];
+        wantAt(sp.fmt, sp.bpp, f, 1, 1, want);
+        if (!sameWords(ctex, f, want)) ok = false;
+      }
+      std::snprintf(label, sizeof(label),
+                    "generic %u %s cube TEX face exact", sp.fmt, sp.name);
+      check(ok, label);
+
+      // Cube TLD selector 4 flattened face/layer fetch.
+      for (uint32_t f = 0; f < 6; ++f) {
+        gu[f] = 1; gv[f] = 0; gmark[f] = 4u; gz[f] = f; gl[f] = 0;
+      }
+      Sample ctld = runTmu(true, 0x900, 0x3f, gu, gv, 200000, false, gmark,
+                           nullptr, false, nullptr, nullptr, nullptr,
+                           nullptr, nullptr, gz);
+      ok = !ctld.fault;
+      for (uint32_t f = 0; f < 6 && ok; ++f) {
+        uint32_t want[4];
+        wantAt(sp.fmt, sp.bpp, f, 1, 0, want);
+        if (!sameWords(ctld, f, want)) ok = false;
+      }
+      std::snprintf(label, sizeof(label),
+                    "generic %u %s cube TLD exact", sp.fmt, sp.name);
+      check(ok, label);
+
+      // Cube-array TEX: cube index 0/1 selects layers f / f+6.
+      Desc dca = dc;
+      dca.base = carrBase; dca.layerCount = carrLayers;
+      dca.flags = (1u << 27) | (1u << 7);
+      writeDesc(0x900, dca);
+      pulseInvalidate();
+      for (uint32_t l = 0; l < 12; ++l) {
+        const uint32_t f = l % 6;
+        gu[l] = f2b(dirs[f][0]);
+        gv[l] = f2b(dirs[f][1]);
+        gz[l] = f2b(dirs[f][2]);
+        gl[l] = f2b(static_cast<float>(l / 6));
+      }
+      Sample catex = runTmu(false, 0x900, 0xfff, gu, gv, 200000, false,
+                            nullptr, nullptr, false, nullptr, nullptr,
+                            nullptr, nullptr, gl, gz);
+      ok = !catex.fault;
+      for (uint32_t l = 0; l < 12 && ok; ++l) {
+        uint32_t want[4];
+        wantAt(sp.fmt, sp.bpp, l, 1, 1, want);
+        if (!sameWords(catex, l, want)) ok = false;
+      }
+      std::snprintf(label, sizeof(label),
+                    "generic %u %s cube-array TEX exact", sp.fmt, sp.name);
+      check(ok, label);
+
+      // Cube-array TLD flattened layer 0..11.
+      for (uint32_t l = 0; l < 12; ++l) {
+        gu[l] = 1; gv[l] = 0; gmark[l] = 4u; gz[l] = l; gl[l] = 0;
+      }
+      Sample catld = runTmu(true, 0x900, 0xfff, gu, gv, 200000, false,
+                            gmark, nullptr, false, nullptr, nullptr,
+                            nullptr, nullptr, nullptr, gz);
+      ok = !catld.fault;
+      for (uint32_t l = 0; l < 12 && ok; ++l) {
+        uint32_t want[4];
+        wantAt(sp.fmt, sp.bpp, l, 1, 0, want);
+        if (!sameWords(catld, l, want)) ok = false;
+      }
+      std::snprintf(label, sizeof(label),
+                    "generic %u %s cube-array TLD exact", sp.fmt, sp.name);
+      check(ok, label);
+    }
+
+    // Array addressing modes (independent of layer indexing) on R8G8_UNORM
+    // and integer border values on R8G8_UINT.
+    {
+      const uint64_t base = 0x6e000;
+      const uint32_t bpp = 2, w = 3, h = 2, pitch = w * bpp;
+      Desc da;
+      da.base = base; da.width = w; da.height = h; da.pitch = pitch;
+      da.format = 155; da.mipCount = 1; da.layerCount = 2;
+      da.flags = 1u << 7; da.filter = 0; da.wrapU = 1; da.wrapV = 1;
+      for (uint32_t l = 0; l < 2; ++l)
+        for (uint32_t y = 0; y < h; ++y)
+          for (uint32_t x = 0; x < w; ++x) {
+            uint8_t raw[2] = {
+                static_cast<uint8_t>(20 + l * 50 + x * 9 + y * 3),
+                static_cast<uint8_t>(180 - l * 40 + x * 5 - y * 7)};
+            putBytes(base + l * pitch * h + y * pitch + x * bpp, raw, 2);
+          }
+      writeDesc(0x900, da);
+      pulseInvalidate();
+      uint32_t u[32]{}, v[32]{}, lyr[32]{};
+      float fu = -0.25f, fv = 1.25f;  // repeat -> (.75,.25) -> x2,y0
+      u[0] = f2b(fu); v[0] = f2b(fv); lyr[0] = f2b(1.0f);
+      Sample r = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
+                        nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                        lyr);
+      uint8_t raw[2] = {
+          static_cast<uint8_t>(20 + 1 * 50 + 2 * 9 + 0 * 3),
+          static_cast<uint8_t>(180 - 1 * 40 + 2 * 5 - 0 * 7)};
+      check(!r.fault && r.r[0] == unorm_ref_bits(raw[0], 8) &&
+                r.g[0] == unorm_ref_bits(raw[1], 8) && r.b[0] == 0 &&
+                r.a[0] == f2b(1.0f),
+            "generic array R8G8_UNORM repeat layer addressing exact");
+
+      Desc dab = da;
+      dab.wrapU = 3; dab.wrapV = 3; dab.flags = (1u << 7) | (2u << 2);
+      writeDesc(0x900, dab);
+      pulseInvalidate();
+      float bu = -0.2f, bv = 0.5f;
+      u[0] = f2b(bu); v[0] = f2b(bv); lyr[0] = f2b(0.0f);
+      Sample bw = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         lyr);
+      check(!bw.fault && bw.r[0] == f2b(1.0f) && bw.g[0] == f2b(1.0f) &&
+                bw.b[0] == f2b(1.0f) && bw.a[0] == f2b(1.0f),
+            "generic array R8G8_UNORM border white exact");
+
+      Desc dai = da;
+      dai.format = 132; dai.wrapU = 3; dai.wrapV = 3;
+      dai.flags = (1u << 7);  // transparent black integer border
+      writeDesc(0x900, dai);
+      pulseInvalidate();
+      Sample bi = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         lyr);
+      check(!bi.fault && bi.r[0] == 0 && bi.g[0] == 0 && bi.b[0] == 0 &&
+                bi.a[0] == 0,
+            "generic array R8G8_UINT border transparent exact");
+    }
+
+    // Additive layer-stride mode (single-mip view whose base points at the
+    // view mip inside the first layer; MIP_STRIDE is the full layer stride).
+    {
+      const uint64_t base = 0x6f000;
+      Desc dl;
+      dl.base = base; dl.width = 2; dl.height = 2; dl.pitch = 4;
+      dl.format = 155; dl.mipCount = 1; dl.layerCount = 2;
+      dl.flags = 1u << 7; dl.filter = 0;
+      dl.layerStrideMode = true; dl.mipStride = 0x40;
+      for (uint32_t l = 0; l < 2; ++l)
+        for (uint32_t y = 0; y < 2; ++y)
+          for (uint32_t x = 0; x < 2; ++x) {
+            uint8_t raw[2] = {static_cast<uint8_t>(11 + l * 60 + x * 5 + y),
+                              static_cast<uint8_t>(200 - l * 50 + x * 7)};
+            putBytes(base + l * 0x40 + y * 4 + x * 2, raw, 2);
+          }
+      writeDesc(0x900, dl);
+      pulseInvalidate();
+      uint32_t u[32]{}, v[32]{}, lyr[32]{};
+      u[0] = 1; v[0] = 1; lyr[0] = 1;
+      Sample r = runTmu(true, 0x900, 0x1, u, v, 200000, false, nullptr,
+                        nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                        lyr);
+      uint8_t raw[2] = {static_cast<uint8_t>(11 + 1 * 60 + 1 * 5 + 1),
+                        static_cast<uint8_t>(200 - 1 * 50 + 1 * 7)};
+      check(!r.fault && r.r[0] == unorm_ref_bits(raw[0], 8) &&
+                r.g[0] == unorm_ref_bits(raw[1], 8) && r.b[0] == 0 &&
+                r.a[0] == f2b(1.0f),
+            "generic array layer-stride mode TLD layer 1 exact");
+    }
+
+    // Generic array/cube loud faults: descriptor validation code 1 and
+    // out-of-range layer/cube-index faults code 3.
+    {
+      Desc b;
+      b.base = 0x70000; b.width = 2; b.height = 2; b.pitch = 32;
+      b.format = 153; b.mipCount = 1; b.layerCount = 2;
+      b.flags = 1u << 7; b.filter = 0;
+      uint32_t u[32]{}, v[32]{}, lyr[32]{};
+      u[0] = 0; v[0] = 0;
+      struct BadGen { Desc d; bool tld; const char *what; };
+      Desc lin = b; lin.filter = 1;
+      Desc aniso = b; aniso.flags |= 1u << 4;
+      Desc tri = b; tri.flags |= 1u;
+      Desc mip = b; mip.mipCount = 2;
+      Desc vol = b; vol.flags = 1u << 28; vol.layerCount = 2;
+      Desc arr0 = b; arr0.layerCount = 0;
+      Desc arrbig = b; arrbig.layerCount = 257;
+      Desc lstr0 = b; lstr0.layerStrideMode = true; lstr0.mipStride = 0;
+      Desc cube = b; cube.flags = 1u << 27; cube.layerCount = 5;
+      Desc cubesq = b; cubesq.flags = 1u << 27; cubesq.layerCount = 6;
+      cubesq.height = 1; cubesq.pitch = 32;
+      Desc cubearr = b; cubearr.flags = (1u << 27) | (1u << 7);
+      cubearr.layerCount = 7;
+      Desc cmp = b; cmp.flags |= 1u << 6;
+      Desc red = b; red.flags |= 1u << 16;
+      BadGen bads[] = {
+          {lin, false, "generic array linear filter"},
+          {aniso, false, "generic array anisotropy"},
+          {tri, false, "generic array trilinear"},
+          {mip, false, "generic array multi-mip"},
+          {vol, false, "generic volume flag"},
+          {arr0, false, "generic array layer count 0"},
+          {arrbig, false, "generic array layer count 257"},
+          {lstr0, false, "generic layer-stride without stride"},
+          {cube, false, "generic cube layer count 5"},
+          {cubesq, false, "generic non-square cube"},
+          {cubearr, false, "generic cube array layer count 7"},
+          {cmp, false, "generic array compare"},
+          {red, false, "generic array min/max reduction"},
+      };
+      char label[128];
+      for (const BadGen &bg : bads) {
+        writeDesc(0x900, bg.d);
+        pulseInvalidate();
+        Sample r = runTmu(bg.tld, 0x900, 0x1, u, v, 200000, false, nullptr,
+                          nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                          lyr);
+        std::snprintf(label, sizeof(label), "%s faults code 1", bg.what);
+        check(r.fault && r.code == 1, label);
+      }
+      // Valid array descriptor with layer 2 of 2 faults code 3 (TEX/TLD).
+      writeDesc(0x900, b);
+      pulseInvalidate();
+      u[0] = f2b(0.25f); v[0] = f2b(0.25f); lyr[0] = f2b(2.0f);
+      Sample f1 = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         lyr);
+      check(f1.fault && f1.code == 3,
+            "generic array TEX layer 2 of 2 faults code 3");
+      u[0] = 0; v[0] = 0; lyr[0] = 2;
+      Sample f2 = runTmu(true, 0x900, 0x1, u, v, 200000, false, nullptr,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         lyr);
+      check(f2.fault && f2.code == 3,
+            "generic array TLD layer 2 of 2 faults code 3");
+      lyr[0] = static_cast<uint32_t>(-1);
+      Sample f3 = runTmu(true, 0x900, 0x1, u, v, 200000, false, nullptr,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         lyr);
+      check(f3.fault && f3.code == 3,
+            "generic array TLD negative layer faults code 3");
+      // Cube array index and flattened layer bounds fault code 3.
+      Desc cb = b; cb.width = 2; cb.height = 2; cb.pitch = 32;
+      cb.flags = (1u << 27) | (1u << 7); cb.layerCount = 12;
+      cb.format = 153;
+      writeDesc(0x900, cb);
+      pulseInvalidate();
+      uint32_t u3[32]{}, v3[32]{}, z3[32]{}, l3[32]{}, mark[32]{};
+      u3[0] = f2b(1.0f); v3[0] = 0; z3[0] = 0; l3[0] = f2b(2.0f);
+      Sample fc = runTmu(false, 0x900, 0x1, u3, v3, 200000, false, nullptr,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         l3, z3);
+      check(fc.fault && fc.code == 3,
+            "generic cube-array TEX cube index 2 of 2 faults code 3");
+      u3[0] = 0; v3[0] = 0; z3[0] = 12; mark[0] = 4u; l3[0] = 0;
+      Sample ft = runTmu(true, 0x900, 0x1, u3, v3, 200000, false, mark,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         nullptr, z3);
+      check(ft.fault && ft.code == 3,
+            "generic cube-array TLD layer 12 of 12 faults code 3");
+      // Zero cube direction faults code 3.
+      Sample fz = runTmu(false, 0x900, 0x1, u3, v3, 200000, false, nullptr,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         l3, z3);
+      check(fz.fault && fz.code == 3,
+            "generic cube zero direction faults code 3");
     }
   }
 }
