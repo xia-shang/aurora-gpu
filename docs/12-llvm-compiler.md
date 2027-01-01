@@ -634,7 +634,11 @@ into each dominated use block before its first use, only when no memory
 clobber can execute on any CFG path from the load to that use.  This closes
 the loop/switch clustered i64/u64 vec3/vec4 subgroup-rotate pressure shape
 without changing ordinary successful shaders; a retry that still exceeds the
-budget preserves the original loud 23-GPR reject.  The 1,279-case
+budget preserves the original loud 23-GPR reject.  The same retry path can
+also sink plain single-use loads and their private constant-offset GEP chains
+to a later disjoint-address-space store consumer (e.g. descriptor/global to
+workgroup/shared) when no clobber intervenes; same-space or clobbered cases
+still take the loud reject.  The 1,279-case
 compute probe and 2,431-case
 graphics 16-bit-storage probe now have zero supported-case failures after
 these reductions (1,166 Pass / 113 NotSupported and 706 Pass / 1,725

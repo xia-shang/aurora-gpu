@@ -127,8 +127,10 @@ semantics. Candidate families:
   variants; only the 8 scalar float32 compute/compute_shared leaves are
   proposed for this bounded slice, and the `*_compute_reference` leaves stay
   out until their exact contract is checked against a pinned dEQP build).
-  These are candidate cases only until a pinned dEQP run records results and
-  are not added to the checked-in tracked list; no CTS pass is claimed.
+  A bounded local RefBackend probe of all 8 leaves passed 8/8 after the
+  disjoint-space load-sinking pressure retry; these remain candidate cases
+  only until a pinned dEQP run records results and are not added to the
+  checked-in tracked list; no CTS pass is claimed.
 - `dEQP-VK.glsl.texture_functions.*` — bounded offset/projection plus
   `shaderResourceMinLod` breadth (non-sparse `textureoffset`,
   `texelFetchOffset`, `textureLodOffset`, `textureGradOffset`, `textureProj*`,

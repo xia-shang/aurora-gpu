@@ -2604,6 +2604,87 @@ void test_pressure_vector_store_scalarize() {
     CHECK(stg32 == 16, "pressure block emits 16 scalar STG.U32 stores");
 }
 
+void test_store_consumed_load_pressure() {
+    // A straight-line copy of 32 values from a storage buffer into workgroup
+    // memory (the scalar float32 shared-atomic initialization shape) keeps
+    // every load live until the store region in LLVM IR, exceeding the
+    // 23-GPR budget unless each single-use load (and private GEP chain) is
+    // sunk to its disjoint-space store in the pressure-relief retry.
+    std::string ir =
+        "declare ptr @aurora.buffer(i32)\n"
+        "declare ptr @aurora.shared(i32)\n"
+        "define void @main() {\nentry:\n"
+        "  %dst = call ptr @aurora.shared(i32 0)\n"
+        "  %src = call ptr @aurora.buffer(i32 0)\n";
+    for (int k = 0; k < 32; ++k) {
+        if (k != 0)
+            ir += "  %lp" + std::to_string(k) +
+                  " = getelementptr i8, ptr %src, i64 " +
+                  std::to_string(4 * k) + "\n";
+        ir += "  %v" + std::to_string(k) + " = load float, ptr " +
+              (k == 0 ? std::string("%src") : "%lp" + std::to_string(k)) +
+              ", align 4\n";
+    }
+    for (int k = 0; k < 32; ++k) {
+        if (k != 0)
+            ir += "  %dp" + std::to_string(k) +
+                  " = getelementptr i8, ptr %dst, i64 " +
+                  std::to_string(4 * k) + "\n";
+        ir += "  store float %v" + std::to_string(k) + ", ptr " +
+              (k == 0 ? std::string("%dst") : "%dp" + std::to_string(k)) +
+              ", align 4\n";
+    }
+    ir += "  ret void\n}\n";
+    aurora::llvm_backend::BackendResult be =
+        aurora::llvm_backend::llvm_ir_to_aisa(ir, {}, {}, 0);
+    CHECK(be.ok, ("store-consumed load pressure: " + be.error).c_str());
+    if (be.ok) {
+        uint32_t ldg = 0, sts = 0;
+        for (uint64_t word : be.code) {
+            const aurora::aisa::Instr in = aurora::aisa::Instr::decode(word);
+            if (in.cls != aurora::aisa::CLS_MEM) continue;
+            if (in.op_base() == aurora::aisa::mem::LDG &&
+                in.typ == aurora::aisa::TYP_U32)
+                ++ldg;
+            if (in.op_base() == aurora::aisa::mem::STS) ++sts;
+        }
+        CHECK(ldg == 32 && sts == 32,
+              "store-consumed load pressure preserves 32 LDG/32 STS");
+    }
+
+    // Same-space copies are not sunk across potentially-aliasing stores; a
+    // genuinely over-budget same-space block still rejects loudly.
+    std::string same =
+        "declare ptr @aurora.buffer(i32)\n"
+        "define void @main() {\nentry:\n"
+        "  %src = call ptr @aurora.buffer(i32 0)\n"
+        "  %dst = call ptr @aurora.buffer(i32 1)\n";
+    for (int k = 0; k < 32; ++k) {
+        if (k != 0)
+            same += "  %lp" + std::to_string(k) +
+                    " = getelementptr i8, ptr %src, i64 " +
+                    std::to_string(4 * k) + "\n";
+        same += "  %v" + std::to_string(k) + " = load float, ptr " +
+                (k == 0 ? std::string("%src") : "%lp" + std::to_string(k)) +
+                ", align 4\n";
+    }
+    for (int k = 0; k < 32; ++k) {
+        if (k != 0)
+            same += "  %dp" + std::to_string(k) +
+                    " = getelementptr i8, ptr %dst, i64 " +
+                    std::to_string(4 * k) + "\n";
+        same += "  store float %v" + std::to_string(k) + ", ptr " +
+                (k == 0 ? std::string("%dst") : "%dp" + std::to_string(k)) +
+                ", align 4\n";
+    }
+    same += "  ret void\n}\n";
+    aurora::llvm_backend::BackendResult over =
+        aurora::llvm_backend::llvm_ir_to_aisa(same, {}, {}, 0);
+    CHECK(!over.ok, "same-space copy pressure rejected");
+    CHECK(over.error.find("23 GPR SSA budget") != std::string::npos,
+          "same-space copy pressure diagnostic names the 23-GPR budget");
+}
+
 void test_stage_input_load_sink() {
     // Graphics pass-through varyings are loaded in the entry block and stored
     // after a compute region.  With twenty live values crossing the branch the
@@ -13565,6 +13646,7 @@ int main() {
     test_half_matrix_pack_pressure();
     test_pressure_vector_store_scalarize();
     test_stage_input_load_sink();
+    test_store_consumed_load_pressure();
     test_i64_shift_pressure();
     test_subgroup_rotate_pressure();
     if (g_failures) {

@@ -5940,6 +5940,316 @@ std::vector<std::string> remat_label_targets(const std::string& code) {
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// Pressure-relief load sinking to single store consumers.
+//
+// A large straight-line initialization/copy block (for example 64+ values
+// copied from a storage buffer into workgroup memory) as emitted by LLVM can
+// contain every load before every store.  Without a machine scheduler the
+// backend's linear-emission liveness then keeps every loaded value live until
+// the store region and exceeds the 23-GPR budget even though each loaded value
+// has exactly one store consumer.  When a first lowering attempt exceeds the
+// budget, retry after sinking each such plain load (and its private constant
+// GEP address chain) to immediately before its consuming store, but only when
+// the load and store pointers are provably in disjoint address spaces
+// (descriptor/global vs workgroup/shared) and no intervening instruction can
+// clobber the loaded space or observe the reordering.  Relative order of all
+// stores, atomics, barriers, calls and same-space memory operations is kept.
+// Ordinary successful shaders are untouched and a retry that still exceeds
+// the budget preserves the original loud 23-GPR reject.
+// ---------------------------------------------------------------------------
+std::string sink_store_consumed_loads(const std::string& ir) {
+    enum class MemSpace { Unknown, Global, Shared };
+
+    auto ptr_operand_after = [](const std::string& instr,
+                                const std::string& kw) -> std::string {
+        const std::string needle = " " + kw + " ";
+        const size_t pos = instr.find(needle);
+        if (pos == std::string::npos) return "";
+        std::string tail = trim(instr.substr(pos + needle.size()));
+        const size_t comma = tail.find(',');
+        if (comma != std::string::npos) tail = trim(tail.substr(0, comma));
+        if (tail.empty() || tail[0] != '%') return "";
+        if (tail.find_first_of(" ()[]{}<>") != std::string::npos) return "";
+        return tail;
+    };
+
+    std::istringstream is(ir);
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(is, line)) lines.push_back(line);
+
+    struct SDef {
+        int line = -1;
+        std::string block;
+        std::string rhs;
+    };
+
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < lines.size()) {
+        if (remat_strip(lines[i]).rfind("define ", 0) != 0) {
+            out.push_back(lines[i++]);
+            continue;
+        }
+        const std::string header = lines[i++];
+        std::vector<std::string> body;
+        std::string close;
+        while (i < lines.size()) {
+            if (remat_strip(lines[i]) == "}") {
+                close = lines[i++];
+                break;
+            }
+            body.push_back(lines[i++]);
+        }
+
+        const int n = static_cast<int>(body.size());
+        std::vector<std::string> code(n);
+        std::vector<std::string> block_of(n);
+        std::map<std::string, SDef> defs;
+        std::map<std::string, std::vector<int>> uses;
+        std::string cur_block;
+        bool bad = false;
+        for (int j = 0; j < n; ++j) {
+            code[j] = remat_strip(body[j]);
+            if (code[j].empty()) {
+                block_of[j] = cur_block;
+                continue;
+            }
+            if (remat_is_label(code[j])) {
+                cur_block = remat_strip_pct(
+                    trim(code[j].substr(0, code[j].size() - 1)));
+                block_of[j] = cur_block;
+                continue;
+            }
+            block_of[j] = cur_block;
+            std::string lhs, instr;
+            if (remat_parse_assign(code[j], &lhs, &instr)) {
+                if (defs.count(lhs)) {
+                    bad = true;
+                    break;
+                }
+                defs[lhs] =
+                    SDef{j, cur_block, instr};
+            } else {
+                instr = code[j];
+            }
+            for (const std::string& op : ssa_operands(instr))
+                uses[op].push_back(j);
+        }
+        if (bad) {
+            out.push_back(header);
+            for (const std::string& b : body) out.push_back(b);
+            if (!close.empty()) out.push_back(close);
+            continue;
+        }
+
+        std::function<MemSpace(const std::string&, int)> infer_space =
+            [&](const std::string& ptr, int depth) -> MemSpace {
+            if (depth <= 0 || ptr.empty() || ptr[0] != '%')
+                return MemSpace::Unknown;
+            auto dit = defs.find(ptr);
+            if (dit == defs.end()) return MemSpace::Unknown;
+            const std::string& r = dit->second.rhs;
+            if (r.rfind("call ptr @aurora.shared(", 0) == 0 ||
+                r.rfind("call ptr @aurora.shared_ptr(", 0) == 0)
+                return MemSpace::Shared;
+            if (r.rfind("call ptr @aurora.buffer(", 0) == 0 ||
+                r.rfind("call ptr @aurora.uniform_buffer(", 0) == 0 ||
+                r.rfind("call ptr @aurora.buffer_array(", 0) == 0 ||
+                r.rfind("call ptr @aurora.uniform_buffer_array(", 0) == 0)
+                return MemSpace::Global;
+            if (r.rfind("getelementptr", 0) == 0 ||
+                r.rfind("bitcast", 0) == 0) {
+                const std::string base = ptr_operand_after(r, "ptr");
+                if (base.empty()) return MemSpace::Unknown;
+                return infer_space(base, depth - 1);
+            }
+            return MemSpace::Unknown;
+        };
+
+        auto clobbers_space = [&](const std::string& c,
+                                  MemSpace space) -> bool {
+            if (c.empty() || remat_is_label(c)) return true;
+            std::string lhs, instr;
+            remat_parse_assign(c, &lhs, &instr);
+            const std::vector<std::string> w = words(instr);
+            if (w.empty()) return false;
+            const std::string& op = w[0];
+            if (op == "store") {
+                if (instr.find("volatile") != std::string::npos ||
+                    instr.find("atomic") != std::string::npos)
+                    return true;
+                const std::string p = ptr_operand_after(instr, "ptr");
+                const MemSpace ss = infer_space(p, 12);
+                return !(ss != MemSpace::Unknown && ss != space);
+            }
+            if (op == "load") {
+                return instr.find("volatile") != std::string::npos ||
+                       instr.find("atomic") != std::string::npos;
+            }
+            if (op == "atomicrmw" || op == "cmpxchg" || op == "fence" ||
+                op == "va_arg")
+                return true;
+            if (op == "call") {
+                const std::string target = remat_call_target(instr);
+                if (target.empty()) return true;
+                if (target == "@aurora.shared" ||
+                    target == "@aurora.stage_in" ||
+                    target == "@aurora.stage_out")
+                    return false;
+                return !(remat_pure_call(target) ||
+                         remat_cloneable_call(target));
+            }
+            return !remat_cloneable(instr);
+        };
+
+        struct Move {
+            std::vector<int> src_lines;
+            int insert_before = -1;
+        };
+        std::vector<Move> moves;
+        std::set<int> removed;
+
+        for (const auto& kv : defs) {
+            const std::string& load_name = kv.first;
+            const SDef& ld = kv.second;
+            if (ld.rhs.rfind("load ", 0) != 0 ||
+                ld.rhs.find("volatile") != std::string::npos ||
+                ld.rhs.find("atomic") != std::string::npos)
+                continue;
+            const std::string load_ptr = ptr_operand_after(ld.rhs, "ptr");
+            if (load_ptr.empty()) continue;
+            const MemSpace lspace = infer_space(load_ptr, 12);
+            if (lspace == MemSpace::Unknown) continue;
+
+            auto luit = uses.find(load_name);
+            if (luit == uses.end() || luit->second.size() != 1) continue;
+            const int ul = luit->second[0];
+            if (ul <= ld.line || ul >= n) continue;
+            if (block_of[ul] != ld.block) continue;
+            const std::string& ucode = code[ul];
+            if (ucode.rfind("store ", 0) != 0 ||
+                ucode.find("volatile") != std::string::npos ||
+                ucode.find("atomic") != std::string::npos)
+                continue;
+            const std::vector<std::string> uparts =
+                split_top(trim(ucode.substr(6)), ',');
+            if (uparts.size() < 2) continue;
+            const std::string& vpart = uparts[0];
+            const size_t vsp = vpart.rfind(' ');
+            if (vsp == std::string::npos) continue;
+            if (trim(vpart.substr(vsp + 1)) != load_name) continue;
+            const std::string& ppart = uparts[1];
+            if (ppart.rfind("ptr ", 0) != 0) continue;
+            const std::string store_ptr = trim(ppart.substr(4));
+            if (store_ptr.empty() || store_ptr[0] != '%' ||
+                store_ptr.find_first_of(" ()[]{}<>") != std::string::npos)
+                continue;
+            const MemSpace sspace = infer_space(store_ptr, 12);
+            if (sspace == MemSpace::Unknown || sspace == lspace) continue;
+
+            bool safe = true;
+            for (int li = ld.line + 1; li < ul; ++li) {
+                if (block_of[li] != ld.block) {
+                    safe = false;
+                    break;
+                }
+                if (clobbers_space(code[li], lspace)) {
+                    safe = false;
+                    break;
+                }
+            }
+            if (!safe) continue;
+
+            // Collect the private constant-offset GEP chain feeding the load
+            // so the address computations die with the sunk load.
+            std::vector<int> chain_lines;
+            std::set<int> move_set;
+            std::set<std::string> chain_names;
+            move_set.insert(ld.line);
+            std::string p = load_ptr;
+            bool chain_ok = true;
+            for (int depth = 0; depth < 8; ++depth) {
+                if (p.empty() || p[0] != '%') {
+                    chain_ok = false;
+                    break;
+                }
+                if (chain_names.count(p)) {
+                    chain_ok = false;
+                    break;
+                }
+                auto dit = defs.find(p);
+                if (dit == defs.end()) break;
+                const SDef& d = dit->second;
+                if (d.block != ld.block || d.line >= ld.line) break;
+                if (d.rhs.rfind("getelementptr", 0) != 0) break;
+                chain_names.insert(p);
+                chain_lines.push_back(d.line);
+                move_set.insert(d.line);
+                const std::string base = ptr_operand_after(d.rhs, "ptr");
+                if (base.empty()) {
+                    chain_ok = false;
+                    break;
+                }
+                p = base;
+            }
+            if (!chain_ok) continue;
+
+            bool private_ok = true;
+            for (const std::string& n : chain_names) {
+                auto nu = uses.find(n);
+                if (nu == uses.end() || nu->second.empty()) {
+                    private_ok = false;
+                    break;
+                }
+                for (int uline : nu->second) {
+                    if (!move_set.count(uline)) {
+                        private_ok = false;
+                        break;
+                    }
+                }
+                if (!private_ok) break;
+            }
+            if (!private_ok) continue;
+
+            bool disjoint = true;
+            for (int sl : move_set) {
+                if (removed.count(sl)) {
+                    disjoint = false;
+                    break;
+                }
+            }
+            if (!disjoint) continue;
+
+            Move mv;
+            mv.src_lines.assign(chain_lines.begin(), chain_lines.end());
+            mv.src_lines.push_back(ld.line);
+            std::sort(mv.src_lines.begin(), mv.src_lines.end());
+            mv.insert_before = ul;
+            for (int sl : mv.src_lines) removed.insert(sl);
+            moves.push_back(std::move(mv));
+        }
+
+        std::vector<std::string> new_body;
+        for (int j = 0; j < n; ++j) {
+            for (const Move& mv : moves) {
+                if (mv.insert_before != j) continue;
+                for (int sl : mv.src_lines) new_body.push_back(body[sl]);
+            }
+            if (removed.count(j)) continue;
+            new_body.push_back(body[j]);
+        }
+        out.push_back(header);
+        for (const std::string& b : new_body) out.push_back(b);
+        if (!close.empty()) out.push_back(close);
+    }
+
+    std::ostringstream os;
+    for (const std::string& l : out) os << l << "\n";
+    return os.str();
+}
+
 std::string rematerialize_cross_block_loads(const std::string& ir) {
     std::istringstream is(ir);
     std::vector<std::string> lines;
@@ -6512,8 +6822,10 @@ bool Backend::run(const std::string& ir, std::vector<uint64_t>* code,
         }
     }
     joined = reorder_terminal_blocks(joined);
-    if (value_limit_ == kNormalValueEnd && pressure_relief_)
+    if (value_limit_ == kNormalValueEnd && pressure_relief_) {
+        joined = sink_store_consumed_loads(joined);
         joined = rematerialize_cross_block_loads(joined);
+    }
     if (value_limit_ == kNormalValueEnd) {
         joined = sink_stage_in_loads(joined);
         joined = fold_packed_half_extracts(joined);
