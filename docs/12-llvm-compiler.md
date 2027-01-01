@@ -494,7 +494,12 @@ Executed and tested (all through the LLVM path):
   component independently reads zero/discards while in-range components
   execute (tested with a 24-byte vector descriptor range partial overlap);
   `robustImageAccess2` uses the same per-format storage-image OOB zero/discard
-  guards on both backends;
+  guards on both backends; `VK_EXT_pipeline_robustness` adds additive
+  `CompileOptions` per-class overrides (`pipeline_robustness_override`,
+  `robust_storage_buffer_access[_2]`, `robust_uniform_buffer_access[_2]`) so
+  ICD-resolved per-pipeline `VkPipelineRobustnessCreateInfoEXT` storage/uniform
+  behaviors apply independently on RefBackend and RTL with absent-structure
+  behavior unchanged;
 - generic `PhysicalStorageBuffer` BDA (S6.3): in addition to scalar/vector
   physical loads/stores, the front end accepts `OpPtrAccessChain`/
   `OpInBoundsPtrAccessChain`, `OpPtrEqual`/`OpPtrNotEqual`, `OpPtrDiff`,
