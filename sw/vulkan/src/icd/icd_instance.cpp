@@ -302,21 +302,7 @@ static VkResult query_image_format_properties_impl(
     VkImageFormatProperties* pImageFormatProperties) {
     if (!pImageFormatProperties) return VK_ERROR_INITIALIZATION_FAILED;
     std::memset(pImageFormatProperties, 0, sizeof *pImageFormatProperties);
-    // Promoted from VK_EXT_ycbcr_2plane_444_formats (not advertised) to
-    // Vulkan 1.3; reject on a 1.1/1.2 instance profile.
-    if (format == VK_FORMAT_G8_B8R8_2PLANE_444_UNORM &&
-        api_version < VK_API_VERSION_1_3) {
-        ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: "
-                 "G8_B8R8_2PLANE_444_UNORM requires Vulkan 1.3");
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    }
-    if (is_highbit_ycbcr_2plane_444_format(format)) {
-        ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: high-bit "
-                 "2-plane 4:4:4 format %d requires "
-                 "VK_EXT_ycbcr_2plane_444_formats (not advertised)",
-                 static_cast<int>(format));
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    }
+    (void)api_version;  // 2-plane 4:4:4 query support is extension/core-wide
     VkImageFormatProperties out{};
     const VkImageCreateFlags allowed_flags =
         VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
@@ -1099,6 +1085,19 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
                 f->samplerYcbcrConversion = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_2_PLANE_444_FORMATS_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceYcbcr2Plane444FormatsFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_2_PLANE_444_FORMATS_FEATURES_EXT;
+                f->ycbcr2plane444Formats =
+                    find_device_extension(
+                        "VK_EXT_ycbcr_2plane_444_formats")
+                        ? VK_TRUE
+                        : VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES: {

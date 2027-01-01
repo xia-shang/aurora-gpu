@@ -2324,6 +2324,10 @@ struct VkDevice_T {
     // VK_KHR_sampler_ycbcr_conversion).  Conversion creation, sampler/view
     // conversion info and multi-planar image creation are gated on it.
     bool sampler_ycbcr_conversion = false;
+    // VK_EXT_ycbcr_2plane_444_formats ycbcr2plane444Formats feature enabled
+    // at device creation (pre-Vulkan-1.3 formats are gated on it; core 1.3
+    // exposes the formats as optional core support).
+    bool ycbcr_2plane_444_formats = false;
     // Lazy 64-byte zero-load and discard-store scratch allocations backing
     // guarded buffer accesses, plus a 4 KiB zero texture backing null
     // sampled image descriptors.  Released in vkDestroyDevice.

@@ -47,10 +47,12 @@ inline bool ycbcr_config_equal(const YcbcrConfig& a, const YcbcrConfig& b) {
 //   12-bit: 2-plane G12X4_B12X4R12X4 420/422 and 3-plane G12X4_B12X4_R12X4
 //           420/422/444
 //   16-bit: 2-plane G16_B16R16 420/422 and 3-plane G16_B16_R16 420/422/444
-// The optional VK_EXT_ycbcr_2plane_444_formats high-bit tokens and the
-// single-plane packed 422/4PACK16 formats are not advertised; their format
-// properties stay zero so CTS skips them truthfully and direct use rejects
-// loudly.  The 8-bit 2-plane 444 token remains API-1.3-gated as before.
+// The VK_EXT_ycbcr_2plane_444_formats 2-plane 4:4:4 tokens (8-bit core in
+// Vulkan 1.3 plus the optional 10/12/16-bit formats) are supported with the
+// extension advertised; pre-1.3 devices gate their use on the
+// ycbcr2plane444Formats feature, while Vulkan 1.3 devices expose the formats
+// as core optional formats.  Single-plane packed 422/4PACK16 formats stay
+// unadvertised and loudly rejected.
 inline bool is_ycbcr_planar_format(VkFormat format) {
     switch (format) {
         case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:
@@ -61,16 +63,19 @@ inline bool is_ycbcr_planar_format(VkFormat format) {
         case VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM:
         case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16:
         case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16:
+        case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16:
         case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_420_UNORM_3PACK16:
         case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_422_UNORM_3PACK16:
         case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16:
         case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16:
         case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16:
+        case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16:
         case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_420_UNORM_3PACK16:
         case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_422_UNORM_3PACK16:
         case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_444_UNORM_3PACK16:
         case VK_FORMAT_G16_B16R16_2PLANE_420_UNORM:
         case VK_FORMAT_G16_B16R16_2PLANE_422_UNORM:
+        case VK_FORMAT_G16_B16R16_2PLANE_444_UNORM:
         case VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM:
         case VK_FORMAT_G16_B16_R16_3PLANE_422_UNORM:
         case VK_FORMAT_G16_B16_R16_3PLANE_444_UNORM:
@@ -118,8 +123,17 @@ inline bool is_ycbcr_422_format(VkFormat format) {
            format == VK_FORMAT_G16_B16R16_2PLANE_422_UNORM ||
            format == VK_FORMAT_G16_B16_R16_3PLANE_422_UNORM;
 }
-inline bool is_ycbcr_444_format(VkFormat format) {
+inline bool is_highbit_ycbcr_2plane_444_format(VkFormat format) {
+    return format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16 ||
+           format == VK_FORMAT_G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16 ||
+           format == VK_FORMAT_G16_B16R16_2PLANE_444_UNORM;
+}
+inline bool is_ycbcr_2plane_444_format(VkFormat format) {
     return format == VK_FORMAT_G8_B8R8_2PLANE_444_UNORM ||
+           is_highbit_ycbcr_2plane_444_format(format);
+}
+inline bool is_ycbcr_444_format(VkFormat format) {
+    return is_ycbcr_2plane_444_format(format) ||
            format == VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM ||
            format == VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16 ||
            format == VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_444_UNORM_3PACK16 ||
@@ -142,18 +156,21 @@ inline uint32_t ycbcr_bits(VkFormat format) {
     switch (format) {
         case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16:
         case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16:
+        case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16:
         case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_420_UNORM_3PACK16:
         case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_422_UNORM_3PACK16:
         case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16:
             return 10u;
         case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16:
         case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16:
+        case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16:
         case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_420_UNORM_3PACK16:
         case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_422_UNORM_3PACK16:
         case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_444_UNORM_3PACK16:
             return 12u;
         case VK_FORMAT_G16_B16R16_2PLANE_420_UNORM:
         case VK_FORMAT_G16_B16R16_2PLANE_422_UNORM:
+        case VK_FORMAT_G16_B16R16_2PLANE_444_UNORM:
         case VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM:
         case VK_FORMAT_G16_B16_R16_3PLANE_422_UNORM:
         case VK_FORMAT_G16_B16_R16_3PLANE_444_UNORM:
@@ -167,13 +184,6 @@ inline uint32_t ycbcr_bytes_per_sample(VkFormat format) {
 }
 inline bool is_highbit_ycbcr_format(VkFormat format) {
     return is_ycbcr_planar_format(format) && ycbcr_bits(format) != 8u;
-}
-// Optional VK_EXT_ycbcr_2plane_444_formats / Vulkan 1.3 high-bit 2-plane 444
-// tokens (kept unadvertised and loudly rejected in this core-1.1 slice).
-inline bool is_highbit_ycbcr_2plane_444_format(VkFormat format) {
-    return format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16 ||
-           format == VK_FORMAT_G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16 ||
-           format == VK_FORMAT_G16_B16R16_2PLANE_444_UNORM;
 }
 // Companion single-plane formats introduced for high-bit plane views/copies.
 inline bool is_highbit_ycbcr_companion_format(VkFormat format) {
@@ -220,6 +230,8 @@ inline uint32_t ycbcr_internal_format(VkFormat format) {
             return aurora::ycbcr::TEXTURE_FORMAT_G10X6_B10X6R10X6_2PLANE_420;
         case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16:
             return aurora::ycbcr::TEXTURE_FORMAT_G10X6_B10X6R10X6_2PLANE_422;
+        case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16:
+            return aurora::ycbcr::TEXTURE_FORMAT_G10X6_B10X6R10X6_2PLANE_444;
         case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_420_UNORM_3PACK16:
             return aurora::ycbcr::TEXTURE_FORMAT_G10X6_B10X6_R10X6_3PLANE_420;
         case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_422_UNORM_3PACK16:
@@ -230,6 +242,8 @@ inline uint32_t ycbcr_internal_format(VkFormat format) {
             return aurora::ycbcr::TEXTURE_FORMAT_G12X4_B12X4R12X4_2PLANE_420;
         case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16:
             return aurora::ycbcr::TEXTURE_FORMAT_G12X4_B12X4R12X4_2PLANE_422;
+        case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16:
+            return aurora::ycbcr::TEXTURE_FORMAT_G12X4_B12X4R12X4_2PLANE_444;
         case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_420_UNORM_3PACK16:
             return aurora::ycbcr::TEXTURE_FORMAT_G12X4_B12X4_R12X4_3PLANE_420;
         case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_422_UNORM_3PACK16:
@@ -240,6 +254,8 @@ inline uint32_t ycbcr_internal_format(VkFormat format) {
             return aurora::ycbcr::TEXTURE_FORMAT_G16_B16R16_2PLANE_420;
         case VK_FORMAT_G16_B16R16_2PLANE_422_UNORM:
             return aurora::ycbcr::TEXTURE_FORMAT_G16_B16R16_2PLANE_422;
+        case VK_FORMAT_G16_B16R16_2PLANE_444_UNORM:
+            return aurora::ycbcr::TEXTURE_FORMAT_G16_B16R16_2PLANE_444;
         case VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM:
             return aurora::ycbcr::TEXTURE_FORMAT_G16_B16_R16_3PLANE_420;
         case VK_FORMAT_G16_B16_R16_3PLANE_422_UNORM:

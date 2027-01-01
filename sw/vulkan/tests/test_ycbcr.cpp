@@ -117,18 +117,21 @@ uint32_t fmt_bits(VkFormat f) {
     switch (f) {
         case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16:
         case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16:
+        case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16:
         case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_420_UNORM_3PACK16:
         case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_422_UNORM_3PACK16:
         case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16:
             return 10;
         case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16:
         case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16:
+        case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16:
         case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_420_UNORM_3PACK16:
         case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_422_UNORM_3PACK16:
         case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_444_UNORM_3PACK16:
             return 12;
         case VK_FORMAT_G16_B16R16_2PLANE_420_UNORM:
         case VK_FORMAT_G16_B16R16_2PLANE_422_UNORM:
+        case VK_FORMAT_G16_B16R16_2PLANE_444_UNORM:
         case VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM:
         case VK_FORMAT_G16_B16_R16_3PLANE_422_UNORM:
         case VK_FORMAT_G16_B16_R16_3PLANE_444_UNORM:
@@ -1014,13 +1017,28 @@ bool test_features_and_conversion(Ctx& ctx) {
         }
     }
     EXPECT(found, "VK_KHR_sampler_ycbcr_conversion enumerated");
+    bool found_2plane444 = false;
+    for (const auto& e : exts) {
+        if (std::strcmp(e.extensionName,
+                        "VK_EXT_ycbcr_2plane_444_formats") == 0) {
+            found_2plane444 = true;
+            EXPECT(e.specVersion == 1,
+                   "VK_EXT_ycbcr_2plane_444_formats spec version 1");
+        }
+    }
+    EXPECT(found_2plane444,
+           "VK_EXT_ycbcr_2plane_444_formats enumerated");
 
     VkPhysicalDeviceVulkan11Features v11{};
     v11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
     VkPhysicalDeviceSamplerYcbcrConversionFeatures yc{};
     yc.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
+    VkPhysicalDeviceYcbcr2Plane444FormatsFeaturesEXT y444{};
+    y444.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_2_PLANE_444_FORMATS_FEATURES_EXT;
     v11.pNext = &yc;
+    yc.pNext = &y444;
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext = &v11;
@@ -1029,6 +1047,8 @@ bool test_features_and_conversion(Ctx& ctx) {
            "Vulkan11Features samplerYcbcrConversion advertised");
     EXPECT(yc.samplerYcbcrConversion == VK_TRUE,
            "SamplerYcbcrConversionFeatures advertised");
+    EXPECT(y444.ycbcr2plane444Formats == VK_TRUE,
+           "Ycbcr2Plane444FormatsFeaturesEXT advertised");
 
     const std::vector<VkFormat> kSupported = {
         VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
@@ -1039,16 +1059,19 @@ bool test_features_and_conversion(Ctx& ctx) {
         VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM,
         VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
         VK_FORMAT_G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16,
+        VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16,
         VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_420_UNORM_3PACK16,
         VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_422_UNORM_3PACK16,
         VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16,
         VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16,
         VK_FORMAT_G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16,
+        VK_FORMAT_G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16,
         VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_420_UNORM_3PACK16,
         VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_422_UNORM_3PACK16,
         VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_444_UNORM_3PACK16,
         VK_FORMAT_G16_B16R16_2PLANE_420_UNORM,
         VK_FORMAT_G16_B16R16_2PLANE_422_UNORM,
+        VK_FORMAT_G16_B16R16_2PLANE_444_UNORM,
         VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM,
         VK_FORMAT_G16_B16_R16_3PLANE_422_UNORM,
         VK_FORMAT_G16_B16_R16_3PLANE_444_UNORM,
@@ -1114,9 +1137,6 @@ bool test_features_and_conversion(Ctx& ctx) {
                "YCbCr storage usage format rejected");
     }
     for (VkFormat unsupported : {
-             VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16,
-             VK_FORMAT_G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16,
-             VK_FORMAT_G16_B16R16_2PLANE_444_UNORM,
              VK_FORMAT_G8B8G8R8_422_UNORM,
              VK_FORMAT_B8G8R8G8_422_UNORM,
              VK_FORMAT_G10X6B10X6G10X6R10X6_422_UNORM_4PACK16,
@@ -1296,20 +1316,6 @@ bool test_features_and_conversion(Ctx& ctx) {
                    VK_CHROMA_LOCATION_COSITED_EVEN,
                    VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_NEAREST, ident,
                    VK_FALSE);
-    bad_conversion("high-bit 2-plane 444 format rejected",
-                   VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16,
-                   VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
-                   VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
-                   VK_CHROMA_LOCATION_COSITED_EVEN,
-                   VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_NEAREST, ident,
-                   VK_FALSE);
-    bad_conversion("high-bit 2-plane 444 16-bit format rejected",
-                   VK_FORMAT_G16_B16R16_2PLANE_444_UNORM,
-                   VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
-                   VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
-                   VK_CHROMA_LOCATION_COSITED_EVEN,
-                   VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_NEAREST, ident,
-                   VK_FALSE);
     bad_conversion("single-plane packed 422 format rejected",
                    VK_FORMAT_G8B8G8R8_422_UNORM,
                    VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
@@ -1320,6 +1326,282 @@ bool test_features_and_conversion(Ctx& ctx) {
     if (found && v11.samplerYcbcrConversion == VK_TRUE &&
         yc.samplerYcbcrConversion == VK_TRUE)
         std::printf("ok   ycbcr extension/feature/format/conversion\n");
+    return g_failures == 0;
+}
+
+// ---------------------------------------------------------------------------
+// Vulkan 1.0/1.1/1.2 extension gating vs core 1.3 optional support.
+// ---------------------------------------------------------------------------
+struct ApiInstance {
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+
+    bool init(uint32_t api, const std::vector<const char*>& exts) {
+        VkApplicationInfo app{};
+        app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        app.apiVersion = api;
+        VkInstanceCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ici.pApplicationInfo = &app;
+        ici.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+        ici.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
+        if (vkCreateInstance(&ici, nullptr, &instance) != VK_SUCCESS)
+            return false;
+        uint32_t n = 1;
+        if (vkEnumeratePhysicalDevices(instance, &n, &phys) != VK_SUCCESS ||
+            n != 1)
+            return false;
+        return true;
+    }
+    void destroy() {
+        if (instance) vkDestroyInstance(instance, nullptr);
+        instance = VK_NULL_HANDLE;
+        phys = VK_NULL_HANDLE;
+    }
+};
+
+VkResult create_device_ext(
+    VkPhysicalDevice phys, const std::vector<const char*>& exts,
+    bool sampler_ycbcr_feature, bool plane444_struct, bool plane444_bit,
+    VkDevice* out) {
+    *out = VK_NULL_HANDLE;
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{};
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = 0;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+    VkPhysicalDeviceSamplerYcbcrConversionFeatures yc{};
+    yc.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
+    yc.samplerYcbcrConversion = sampler_ycbcr_feature ? VK_TRUE : VK_FALSE;
+    VkPhysicalDeviceYcbcr2Plane444FormatsFeaturesEXT y2{};
+    y2.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_2_PLANE_444_FORMATS_FEATURES_EXT;
+    y2.ycbcr2plane444Formats = plane444_bit ? VK_TRUE : VK_FALSE;
+    VkDeviceCreateInfo dci{};
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+    dci.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
+    if (plane444_struct) {
+        yc.pNext = &y2;
+        dci.pNext = &yc;
+    } else if (sampler_ycbcr_feature) {
+        dci.pNext = &yc;
+    }
+    return vkCreateDevice(phys, &dci, nullptr, out);
+}
+
+VkResult create_image_raw(VkDevice device, VkFormat fmt, uint32_t w,
+                          uint32_t h, VkImage* out) {
+    *out = VK_NULL_HANDLE;
+    VkImageCreateInfo ii{};
+    ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = fmt;
+    ii.extent = {w, h, 1};
+    ii.mipLevels = 1;
+    ii.arrayLayers = 1;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_LINEAR;
+    ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return vkCreateImage(device, &ii, nullptr, out);
+}
+
+VkResult create_conversion_raw(VkDevice device, VkFormat fmt,
+                               VkSamplerYcbcrConversion* out) {
+    *out = VK_NULL_HANDLE;
+    VkSamplerYcbcrConversionCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO;
+    ci.format = fmt;
+    ci.ycbcrModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709;
+    ci.ycbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
+    ci.components = {VK_COMPONENT_SWIZZLE_IDENTITY,
+                     VK_COMPONENT_SWIZZLE_IDENTITY,
+                     VK_COMPONENT_SWIZZLE_IDENTITY,
+                     VK_COMPONENT_SWIZZLE_IDENTITY};
+    ci.xChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
+    ci.yChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
+    ci.chromaFilter = VK_FILTER_NEAREST;
+    return vkCreateSamplerYcbcrConversion(device, &ci, nullptr, out);
+}
+
+bool test_api_version_gating() {
+    const VkFormat k444Formats[] = {
+        VK_FORMAT_G8_B8R8_2PLANE_444_UNORM,
+        VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16,
+        VK_FORMAT_G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16,
+        VK_FORMAT_G16_B16R16_2PLANE_444_UNORM,
+    };
+    const VkFormatFeatureFlags need =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+        VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT |
+        VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT;
+
+    for (uint32_t api : {VK_API_VERSION_1_0, VK_API_VERSION_1_1,
+                         VK_API_VERSION_1_2, VK_API_VERSION_1_3}) {
+        ApiInstance ai;
+        std::vector<const char*> iexts;
+        if (api < VK_API_VERSION_1_1)
+            iexts.push_back("VK_KHR_get_physical_device_properties2");
+        EXPECT(ai.init(api, iexts), "api gating instance created");
+        if (!ai.instance) {
+            ai.destroy();
+            continue;
+        }
+        // The extension is advertised on every API profile; all four formats
+        // report their feature bits and image-format query support.
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(ai.phys, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> exts(n);
+        vkEnumerateDeviceExtensionProperties(ai.phys, nullptr, &n,
+                                             exts.data());
+        bool has_ext = false;
+        for (const auto& e : exts)
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_ycbcr_2plane_444_formats") == 0)
+                has_ext = e.specVersion == 1;
+        EXPECT(has_ext, "2-plane 444 extension advertised across API versions");
+        for (VkFormat f : k444Formats) {
+            VkFormatProperties fp{};
+            vkGetPhysicalDeviceFormatProperties(ai.phys, f, &fp);
+            EXPECT((fp.linearTilingFeatures & need) == need &&
+                       (fp.optimalTilingFeatures & need) == need,
+                   "2-plane 444 format properties across API versions");
+            VkImageFormatProperties ifp{};
+            EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+                       ai.phys, f, VK_IMAGE_TYPE_2D,
+                       VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+                       &ifp) == VK_SUCCESS,
+                   "2-plane 444 image format query across API versions");
+        }
+        if (api < VK_API_VERSION_1_3) {
+            const std::vector<const char*> khr_only =
+                api >= VK_API_VERSION_1_1
+                    ? std::vector<const char*>{}
+                    : std::vector<const char*>{
+                          "VK_KHR_sampler_ycbcr_conversion",
+                          "VK_KHR_maintenance1", "VK_KHR_bind_memory2",
+                          "VK_KHR_get_memory_requirements2"};
+            const std::vector<const char*> khr_with_ext =
+                api >= VK_API_VERSION_1_1
+                    ? std::vector<const char*>{
+                          "VK_EXT_ycbcr_2plane_444_formats"}
+                    : std::vector<const char*>{
+                          "VK_EXT_ycbcr_2plane_444_formats",
+                          "VK_KHR_sampler_ycbcr_conversion",
+                          "VK_KHR_maintenance1", "VK_KHR_bind_memory2",
+                          "VK_KHR_get_memory_requirements2"};
+            // Without the extension/feature the formats reject loudly.
+            VkDevice d = VK_NULL_HANDLE;
+            EXPECT(create_device_ext(ai.phys, khr_only, true, false, false,
+                                     &d) == VK_SUCCESS,
+                   "pre-1.3 device without 2-plane 444 extension created");
+            if (d) {
+                for (VkFormat f : k444Formats) {
+                    VkImage im = VK_NULL_HANDLE;
+                    EXPECT(create_image_raw(d, f, 8, 8, &im) ==
+                                   VK_ERROR_FORMAT_NOT_SUPPORTED &&
+                               im == VK_NULL_HANDLE,
+                           "pre-1.3 rejects 2-plane 444 image without feature");
+                    VkSamplerYcbcrConversion conv = VK_NULL_HANDLE;
+                    EXPECT(create_conversion_raw(d, f, &conv) ==
+                                   VK_ERROR_FORMAT_NOT_SUPPORTED &&
+                               conv == VK_NULL_HANDLE,
+                           "pre-1.3 rejects 2-plane 444 conversion without "
+                           "feature");
+                }
+                vkDestroyDevice(d, nullptr);
+            }
+            // Feature true without enabling the extension is rejected at
+            // device creation.
+            d = VK_NULL_HANDLE;
+            EXPECT(create_device_ext(ai.phys, khr_only, true, true, true,
+                                     &d) == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       d == VK_NULL_HANDLE,
+                   "pre-1.3 ycbcr2plane444Formats requires extension enable");
+            // Extension enabled without the feature bit still rejects use.
+            d = VK_NULL_HANDLE;
+            EXPECT(create_device_ext(ai.phys, khr_with_ext, true, false, false,
+                                     &d) == VK_SUCCESS,
+                   "pre-1.3 extension-only device created");
+            if (d) {
+                VkImage im = VK_NULL_HANDLE;
+                EXPECT(create_image_raw(d, k444Formats[1], 8, 8, &im) ==
+                               VK_ERROR_FORMAT_NOT_SUPPORTED &&
+                           im == VK_NULL_HANDLE,
+                       "pre-1.3 extension without feature rejects format");
+                vkDestroyDevice(d, nullptr);
+            }
+            // Positive extension + feature path.
+            d = VK_NULL_HANDLE;
+            EXPECT(create_device_ext(ai.phys, khr_with_ext, true, true, true,
+                                     &d) == VK_SUCCESS,
+                   "pre-1.3 extension + feature device created");
+            if (d) {
+                for (VkFormat f : k444Formats) {
+                    VkImage im = VK_NULL_HANDLE;
+                    EXPECT(create_image_raw(d, f, 8, 8, &im) == VK_SUCCESS &&
+                               im != VK_NULL_HANDLE,
+                           "pre-1.3 extension + feature image positive");
+                    if (im) vkDestroyImage(d, im, nullptr);
+                    VkSamplerYcbcrConversion conv = VK_NULL_HANDLE;
+                    EXPECT(create_conversion_raw(d, f, &conv) ==
+                                   VK_SUCCESS &&
+                               conv != VK_NULL_HANDLE,
+                           "pre-1.3 extension + feature conversion positive");
+                    if (conv)
+                        vkDestroySamplerYcbcrConversion(d, conv, nullptr);
+                }
+                vkDestroyDevice(d, nullptr);
+            }
+            if (api == VK_API_VERSION_1_0) {
+                // The extension dependency on VK_KHR_sampler_ycbcr_conversion
+                // is enforced on a Vulkan 1.0 instance.
+                VkDevice bad = VK_NULL_HANDLE;
+                EXPECT(create_device_ext(
+                           ai.phys, {"VK_EXT_ycbcr_2plane_444_formats"}, true,
+                           true, true, &bad) ==
+                               VK_ERROR_FEATURE_NOT_PRESENT &&
+                           bad == VK_NULL_HANDLE,
+                       "1.0 extension dependency on sampler_ycbcr enforced");
+            }
+        } else {
+            // Vulkan 1.3 core optional support: no extension or feature
+            // struct is needed for the four formats.
+            VkDevice d = VK_NULL_HANDLE;
+            EXPECT(create_device_ext(ai.phys, {}, true, false, false, &d) ==
+                       VK_SUCCESS,
+                   "1.3 core device without 2-plane 444 extension created");
+            if (d) {
+                for (VkFormat f : k444Formats) {
+                    VkImage im = VK_NULL_HANDLE;
+                    EXPECT(create_image_raw(d, f, 8, 8, &im) == VK_SUCCESS &&
+                               im != VK_NULL_HANDLE,
+                           "1.3 core 2-plane 444 image positive");
+                    if (im) vkDestroyImage(d, im, nullptr);
+                    VkSamplerYcbcrConversion conv = VK_NULL_HANDLE;
+                    EXPECT(create_conversion_raw(d, f, &conv) == VK_SUCCESS &&
+                               conv != VK_NULL_HANDLE,
+                           "1.3 core 2-plane 444 conversion positive");
+                    if (conv)
+                        vkDestroySamplerYcbcrConversion(d, conv, nullptr);
+                }
+                vkDestroyDevice(d, nullptr);
+            }
+        }
+        ai.destroy();
+    }
     return g_failures == 0;
 }
 
@@ -1892,16 +2174,19 @@ bool test_image_view_sampler_copies(Ctx& ctx) {
         const std::vector<VkFormat> kHighBit = {
             VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
             VK_FORMAT_G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16,
+            VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16,
             VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_420_UNORM_3PACK16,
             VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_422_UNORM_3PACK16,
             VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16,
             VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16,
             VK_FORMAT_G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16,
+            VK_FORMAT_G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16,
             VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_420_UNORM_3PACK16,
             VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_422_UNORM_3PACK16,
             VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_444_UNORM_3PACK16,
             VK_FORMAT_G16_B16R16_2PLANE_420_UNORM,
             VK_FORMAT_G16_B16R16_2PLANE_422_UNORM,
+            VK_FORMAT_G16_B16R16_2PLANE_444_UNORM,
             VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM,
             VK_FORMAT_G16_B16_R16_3PLANE_422_UNORM,
             VK_FORMAT_G16_B16_R16_3PLANE_444_UNORM,
@@ -2152,7 +2437,7 @@ bool test_image_view_sampler_copies(Ctx& ctx) {
             EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &im) != VK_SUCCESS &&
                        im == VK_NULL_HANDLE,
                    "high-bit 420 odd width rejected");
-            // 4:4:4 allows odd extents.
+            // 4:4:4 allows odd extents (3-plane and 2-plane optional).
             ii.format = h444;
             ii.extent = {7, 5, 1};
             im = VK_NULL_HANDLE;
@@ -2160,18 +2445,18 @@ bool test_image_view_sampler_copies(Ctx& ctx) {
                        im != VK_NULL_HANDLE,
                    "high-bit 3-plane 444 odd extent allowed");
             if (im) vkDestroyImage(ctx.device, im, nullptr);
-            // High-bit 2-plane 444 optional tokens reject at image creation.
             for (VkFormat opt :
                  {VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16,
                   VK_FORMAT_G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16,
                   VK_FORMAT_G16_B16R16_2PLANE_444_UNORM}) {
                 ii.format = opt;
-                ii.extent = {8, 8, 1};
+                ii.extent = {7, 5, 1};
                 im = VK_NULL_HANDLE;
-                EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &im) !=
+                EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &im) ==
                                VK_SUCCESS &&
-                           im == VK_NULL_HANDLE,
-                       "high-bit 2-plane 444 image rejected");
+                           im != VK_NULL_HANDLE,
+                       "high-bit 2-plane 444 odd extent allowed");
+                if (im) vkDestroyImage(ctx.device, im, nullptr);
             }
             // Misaligned bufferOffset for a high-bit 2-plane chroma plane
             // (block size 4) must reject loudly without modifying the image.
@@ -2313,7 +2598,7 @@ bool test_image_view_sampler_copies(Ctx& ctx) {
 // RefBackend sampling against CPU reference + differential dump.
 // ---------------------------------------------------------------------------
 bool test_sampling(Ctx& ctx, const char* out_path) {
-    constexpr uint32_t kCases = 23;
+    constexpr uint32_t kCases = 26;
     constexpr uint32_t kPlaneViewCases = 3;
     constexpr uint32_t kLanes = 64;
     constexpr uint32_t kOutBytes = kLanes * 16;
@@ -2457,6 +2742,24 @@ bool test_sampling(Ctx& ctx, const char* out_path) {
         {"16bit_3plane_422_709_full_cosited_linear",
          VK_FORMAT_G16_B16_R16_3PLANE_422_UNORM,
          VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709,
+         VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
+         VK_CHROMA_LOCATION_COSITED_EVEN,
+         VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_LINEAR, ident},
+        {"10bit_2plane_444_709_narrow_midpoint_linear",
+         VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16,
+         VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709,
+         VK_SAMPLER_YCBCR_RANGE_ITU_NARROW,
+         VK_CHROMA_LOCATION_MIDPOINT, VK_CHROMA_LOCATION_MIDPOINT,
+         VK_FILTER_LINEAR, ident},
+        {"12bit_2plane_444_2020_full_cosited_nearest",
+         VK_FORMAT_G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16,
+         VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020,
+         VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
+         VK_CHROMA_LOCATION_COSITED_EVEN,
+         VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_NEAREST, ident},
+        {"16bit_2plane_444_601_full_cosited_linear",
+         VK_FORMAT_G16_B16R16_2PLANE_444_UNORM,
+         VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
          VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
          VK_CHROMA_LOCATION_COSITED_EVEN,
          VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_LINEAR, ident},
@@ -2724,6 +3027,7 @@ int main() {
         return 1;
     }
     test_features_and_conversion(ctx);
+    test_api_version_gating();
     test_image_view_sampler_copies(ctx);
     test_sampling(ctx, out_path);
     ctx.destroy();

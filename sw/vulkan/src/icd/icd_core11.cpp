@@ -584,17 +584,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateSamplerYcbcrConversion(
                   "VK_KHR_sampler_ycbcr_conversion) to be enabled");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (pCreateInfo->format == VK_FORMAT_G8_B8R8_2PLANE_444_UNORM &&
-        dev->instance_api_version < VK_API_VERSION_1_3) {
-        ICD_ERROR("vkCreateSamplerYcbcrConversion: "
-                  "G8_B8R8_2PLANE_444_UNORM requires Vulkan 1.3 or "
-                  "VK_EXT_ycbcr_2plane_444_formats (not advertised)");
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    }
-    if (is_highbit_ycbcr_2plane_444_format(pCreateInfo->format)) {
-        ICD_ERROR("vkCreateSamplerYcbcrConversion: high-bit 2-plane 4:4:4 "
-                  "format %d requires VK_EXT_ycbcr_2plane_444_formats "
-                  "(not advertised; unsupported in this core-1.1 subset)",
+    if (is_ycbcr_2plane_444_format(pCreateInfo->format) &&
+        !ycbcr_2plane444_formats_usable(dev)) {
+        ICD_ERROR("vkCreateSamplerYcbcrConversion: 2-plane 4:4:4 format %d "
+                  "requires Vulkan 1.3 or the enabled "
+                  "VK_EXT_ycbcr_2plane_444_formats ycbcr2plane444Formats "
+                  "feature",
                   static_cast<int>(pCreateInfo->format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }

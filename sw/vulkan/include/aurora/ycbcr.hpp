@@ -40,9 +40,12 @@ namespace ycbcr {
 //     114 G16_B16_R16_3PLANE_420_UNORM
 //     115 G16_B16_R16_3PLANE_422_UNORM
 //     116 G16_B16_R16_3PLANE_444_UNORM
-// IDs 92..95 remain loud-rejected BC6H/BC7 holes.  The 10/12/16-bit
-// 2-plane 4:4:4 formats (VK_EXT_ycbcr_2plane_444_formats / Vulkan 1.3) are
-// intentionally absent from this core-1.1 ID range.
+//   Optional VK_EXT_ycbcr_2plane_444_formats / Vulkan 1.3 2-plane 4:4:4
+//   formats (full-size interleaved Cb,Cr plane, same geometry as ID 101):
+//     117 G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16
+//     118 G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16
+//     119 G16_B16R16_2PLANE_444_UNORM
+// IDs 92..95 remain loud-rejected BC6H/BC7 holes.
 constexpr uint32_t TEXTURE_FORMAT_G8_B8R8_2PLANE_420 = 96;
 constexpr uint32_t TEXTURE_FORMAT_G8_B8R8_2PLANE_422 = 97;
 constexpr uint32_t TEXTURE_FORMAT_G8_B8_R8_3PLANE_420 = 98;
@@ -64,13 +67,14 @@ constexpr uint32_t TEXTURE_FORMAT_G16_B16R16_2PLANE_422 = 113;
 constexpr uint32_t TEXTURE_FORMAT_G16_B16_R16_3PLANE_420 = 114;
 constexpr uint32_t TEXTURE_FORMAT_G16_B16_R16_3PLANE_422 = 115;
 constexpr uint32_t TEXTURE_FORMAT_G16_B16_R16_3PLANE_444 = 116;
-constexpr uint32_t TEXTURE_FORMAT_MAX = 116;
+constexpr uint32_t TEXTURE_FORMAT_G10X6_B10X6R10X6_2PLANE_444 = 117;
+constexpr uint32_t TEXTURE_FORMAT_G12X4_B12X4R12X4_2PLANE_444 = 118;
+constexpr uint32_t TEXTURE_FORMAT_G16_B16R16_2PLANE_444 = 119;
+constexpr uint32_t TEXTURE_FORMAT_MAX = 119;
 
 inline bool texture_is_ycbcr_format(uint32_t format) {
-    return (format >= TEXTURE_FORMAT_G8_B8R8_2PLANE_420 &&
-            format <= TEXTURE_FORMAT_G8_B8R8_2PLANE_444) ||
-           (format >= TEXTURE_FORMAT_G10X6_B10X6R10X6_2PLANE_420 &&
-            format <= TEXTURE_FORMAT_G16_B16_R16_3PLANE_444);
+    return format >= TEXTURE_FORMAT_G8_B8R8_2PLANE_420 &&
+           format <= TEXTURE_FORMAT_MAX;
 }
 inline bool texture_ycbcr_is_3plane(uint32_t format) {
     switch (format) {
@@ -130,14 +134,17 @@ inline bool texture_ycbcr_y_subsampled(uint32_t format) {
     }
 }
 inline uint32_t texture_ycbcr_bits(uint32_t format) {
-    if (format >= TEXTURE_FORMAT_G10X6_B10X6R10X6_2PLANE_420 &&
-        format <= TEXTURE_FORMAT_G10X6_B10X6_R10X6_3PLANE_444)
+    if ((format >= TEXTURE_FORMAT_G10X6_B10X6R10X6_2PLANE_420 &&
+         format <= TEXTURE_FORMAT_G10X6_B10X6_R10X6_3PLANE_444) ||
+        format == TEXTURE_FORMAT_G10X6_B10X6R10X6_2PLANE_444)
         return 10u;
-    if (format >= TEXTURE_FORMAT_G12X4_B12X4R12X4_2PLANE_420 &&
-        format <= TEXTURE_FORMAT_G12X4_B12X4_R12X4_3PLANE_444)
+    if ((format >= TEXTURE_FORMAT_G12X4_B12X4R12X4_2PLANE_420 &&
+         format <= TEXTURE_FORMAT_G12X4_B12X4_R12X4_3PLANE_444) ||
+        format == TEXTURE_FORMAT_G12X4_B12X4R12X4_2PLANE_444)
         return 12u;
-    if (format >= TEXTURE_FORMAT_G16_B16R16_2PLANE_420 &&
-        format <= TEXTURE_FORMAT_G16_B16_R16_3PLANE_444)
+    if ((format >= TEXTURE_FORMAT_G16_B16R16_2PLANE_420 &&
+         format <= TEXTURE_FORMAT_G16_B16_R16_3PLANE_444) ||
+        format == TEXTURE_FORMAT_G16_B16R16_2PLANE_444)
         return 16u;
     return 8u;
 }

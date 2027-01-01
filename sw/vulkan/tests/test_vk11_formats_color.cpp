@@ -2558,6 +2558,145 @@ void test_vertex_fetch(Ctx& c) {
     }
 }
 
+void test_ycbcr_2plane_444_gating(Ctx& c) {
+    // VK_EXT_ycbcr_2plane_444_formats is advertised at the 1.1 profile, but
+    // actual device use is gated on enabling the extension and its
+    // ycbcr2plane444Formats feature.
+    uint32_t n = 0;
+    vkEnumerateDeviceExtensionProperties(c.phys, nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> exts(n);
+    vkEnumerateDeviceExtensionProperties(c.phys, nullptr, &n, exts.data());
+    bool has_ext = false;
+    for (const auto& e : exts)
+        if (std::strcmp(e.extensionName,
+                        "VK_EXT_ycbcr_2plane_444_formats") == 0)
+            has_ext = e.specVersion == 1;
+    CHECK(has_ext, "VK_EXT_ycbcr_2plane_444_formats advertised on 1.1");
+
+    VkPhysicalDeviceYcbcr2Plane444FormatsFeaturesEXT y2{};
+    y2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_2_PLANE_444_FORMATS_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &y2;
+    vkGetPhysicalDeviceFeatures2(c.phys, &f2);
+    CHECK(y2.ycbcr2plane444Formats == VK_TRUE,
+          "ycbcr2plane444Formats reported true on 1.1");
+
+    const VkFormat fmts[] = {
+        VK_FORMAT_G8_B8R8_2PLANE_444_UNORM,
+        VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16,
+        VK_FORMAT_G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16,
+        VK_FORMAT_G16_B16R16_2PLANE_444_UNORM,
+    };
+    const VkFormatFeatureFlags need =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+        VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT |
+        VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT;
+    for (VkFormat f : fmts) {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(c.phys, f, &fp);
+        CHECK((fp.linearTilingFeatures & need) == need &&
+                  (fp.optimalTilingFeatures & need) == need &&
+                  fp.bufferFeatures == 0,
+              "1.1 profile reports 2-plane 444 format features");
+        VkImageFormatProperties ifp{};
+        CHECK(vkGetPhysicalDeviceImageFormatProperties(
+                  c.phys, f, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                  VK_IMAGE_USAGE_SAMPLED_BIT, 0, &ifp) == VK_SUCCESS,
+              "1.1 profile accepts 2-plane 444 image format query");
+    }
+
+    auto make_ci = [](VkFormat f) {
+        VkImageCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = f;
+        ci.extent = {8, 8, 1};
+        ci.mipLevels = 1;
+        ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_LINEAR;
+        ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        return ci;
+    };
+    // The existing 1.1 device has no ycbcr features enabled: all four formats
+    // reject loudly.
+    for (VkFormat f : fmts) {
+        VkImageCreateInfo ci = make_ci(f);
+        VkImage im = VK_NULL_HANDLE;
+        CHECK(vkCreateImage(c.device, &ci, nullptr, &im) ==
+                      VK_ERROR_FORMAT_NOT_SUPPORTED &&
+                  im == VK_NULL_HANDLE,
+              "1.1 device without extension/feature rejects 2-plane 444");
+    }
+
+    // Device with the extension + feature gives full layout support.
+    VkPhysicalDeviceSamplerYcbcrConversionFeatures ycf{};
+    ycf.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
+    ycf.samplerYcbcrConversion = VK_TRUE;
+    ycf.pNext = &y2;
+    y2.ycbcr2plane444Formats = VK_TRUE;
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{};
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = 0;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+    const char* ext_name = "VK_EXT_ycbcr_2plane_444_formats";
+    VkDeviceCreateInfo dci{};
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.pNext = &ycf;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = 1;
+    dci.ppEnabledExtensionNames = &ext_name;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkResult dr = vkCreateDevice(c.phys, &dci, nullptr, &dev);
+    CHECK(dr == VK_SUCCESS && dev != VK_NULL_HANDLE,
+          "1.1 extension + feature device created");
+    if (dev) {
+        for (uint32_t i = 0; i < 4; ++i) {
+            const VkFormat f = fmts[i];
+            const uint32_t bps = i == 0 ? 1u : 2u;
+            VkImageCreateInfo ci = make_ci(f);
+            VkImage im = VK_NULL_HANDLE;
+            VkResult ir = vkCreateImage(dev, &ci, nullptr, &im);
+            CHECK(ir == VK_SUCCESS && im != VK_NULL_HANDLE,
+                  "1.1 extension + feature 2-plane 444 image created");
+            if (ir == VK_SUCCESS && im) {
+                VkMemoryRequirements mr{};
+                vkGetImageMemoryRequirements(dev, im, &mr);
+                const uint64_t plane0 = 8ull * 8ull * bps;
+                const uint64_t p1off = (plane0 + 63ull) & ~63ull;
+                const uint64_t p1bytes = 8ull * 2ull * bps * 8ull;
+                CHECK(mr.size == p1off + p1bytes && mr.alignment == 64,
+                      "2-plane 444 memory size/alignment");
+                VkSubresourceLayout l0{}, l1{};
+                VkImageSubresource sr{};
+                sr.aspectMask = VK_IMAGE_ASPECT_PLANE_0_BIT;
+                vkGetImageSubresourceLayout(dev, im, &sr, &l0);
+                sr.aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT;
+                vkGetImageSubresourceLayout(dev, im, &sr, &l1);
+                CHECK(l0.offset == 0 && l0.rowPitch == 8 * bps &&
+                          l0.size == plane0 && l1.offset == p1off &&
+                          l1.rowPitch == 16 * bps && l1.size == p1bytes,
+                      "2-plane 444 subresource layouts");
+                vkDestroyImage(dev, im, nullptr);
+            }
+        }
+        vkDestroyDevice(dev, nullptr);
+    }
+}
+
 std::vector<float> sample_float_center(Ctx& c, Img& im, VkFormat view_fmt) {
     return sample_float_all(c, im, view_fmt, VK_FILTER_LINEAR, true);
 }
@@ -2691,6 +2830,7 @@ int main() {
         test_compressed_blit(c);
     } else {
         test_format_features(c);
+        test_ycbcr_2plane_444_gating(c);
         test_queries_and_transfer(c);
         test_compressed_blit(c);
         test_sampling(c);

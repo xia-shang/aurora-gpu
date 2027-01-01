@@ -1309,16 +1309,17 @@ static void pulseInvalidate() {
 
 // ------------------------------------------------------------ YCbCr model
 // Independent fixed-point contract for the bounded multi-planar YCbCr TMU
-// path (internal format IDs 96..116; 8/10/12/16-bit samples).
+// path (internal format IDs 96..119; 8/10/12/16-bit samples).
 static uint32_t yc_bits(uint32_t fmt) {
-  if (fmt >= 102 && fmt <= 106) return 10;
-  if (fmt >= 107 && fmt <= 111) return 12;
-  if (fmt >= 112 && fmt <= 116) return 16;
+  if ((fmt >= 102 && fmt <= 106) || fmt == 117) return 10;
+  if ((fmt >= 107 && fmt <= 111) || fmt == 118) return 12;
+  if ((fmt >= 112 && fmt <= 116) || fmt == 119) return 16;
   return 8;
 }
 static uint32_t yc_bps(uint32_t fmt) { return yc_bits(fmt) == 8 ? 1 : 2; }
 static uint32_t yc_geo(uint32_t fmt) {
   if (fmt <= 101) return fmt;
+  if (fmt >= 117 && fmt <= 119) return 101;
   if (fmt <= 106) return fmt - 6;
   if (fmt <= 111) return fmt - 11;
   return fmt - 16;
@@ -5266,7 +5267,7 @@ int main(int argc, char **argv) {
     std::printf("ok   matrix closure: %zu negative format/flag cases fault "
                 "code 1\n", bads.size());
   }
-  // High-bit multi-planar YCbCr TMU support (internal IDs 96..116):
+  // High-bit multi-planar YCbCr TMU support (internal IDs 96..119):
   // 8/10/12/16-bit unpacking, word/pair/plane geometry, shared fixed-point
   // conversion contract and descriptor negative matrix.
   {
@@ -5380,6 +5381,12 @@ int main(int argc, char **argv) {
                  yc_config(0, false, false, false, false, 1), 0);
     runYcbcrCase("ycbcr 16bit 3plane422 709 linear", 115, 8, 8,
                  yc_config(2, false, true, true, false), 1);
+    runYcbcrCase("ycbcr 10bit 2plane444 709 narrow linear", 117, 8, 8,
+                 yc_config(2, true, false, false, true), 1);
+    runYcbcrCase("ycbcr 12bit 2plane444 601 full nearest", 118, 8, 8,
+                 yc_config(3, false, true, true, false), 0);
+    runYcbcrCase("ycbcr 16bit 2plane444 2020 alpha_zero linear", 119, 8, 8,
+                 yc_config(4, false, false, false, true, 1), 1);
 
     // Loud descriptor rejects for high-bit YCbCr forms.
     Desc bad;
@@ -5420,12 +5427,12 @@ int main(int argc, char **argv) {
       check(s.fault && s.code == 1, "ycbcr high-bit TLD rejected");
     }
     Desc badFmt = bad;
-    badFmt.format = 117;
+    badFmt.format = 120;
     writeDesc(0x900, badFmt);
     pulseInvalidate();
     {
       Sample s = runTmu(false, 0x900, 0x1, zeroU, zeroV);
-      check(s.fault && s.code == 1, "ycbcr format ID above 116 rejected");
+      check(s.fault && s.code == 1, "ycbcr format ID above 119 rejected");
     }
   }
   std::printf("tmu-tb summary: cycles=%llu mem=%llu insts=%u tlds=%u "

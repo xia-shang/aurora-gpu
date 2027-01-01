@@ -1241,7 +1241,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                          "(R10X6/R10X6G10X6/R12X4/R12X4G12X4/R16/R16G16) are "
                          "RefBackend generic-table plane-view formats; the "
                          "RTL TMU decodes multi-planar YCbCr descriptor IDs "
-                         "96..116 directly, so sample the multi-planar "
+                         "96..119 directly, so sample the multi-planar "
                          "format or use the RefBackend";
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }

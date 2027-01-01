@@ -5,11 +5,12 @@ Runs ``test_ycbcr`` once on the host RefBackend and once on the RTL
 SimBackend.  The executable checks extension/feature/format/conversion
 gating, image/view/sampler/memory/layout/copy validation and twenty-six
 64-lane compute cases (8-bit 2-plane 4:2:0/4:2:2/4:4:4 and 3-plane
-4:2:0/4:2:2/4:4:4 plus 10/12/16-bit 2/3-plane high-bit formats,
+4:2:0/4:2:2/4:4:4 plus 10/12/16-bit 2/3-plane high-bit formats including
+the VK_EXT_ycbcr_2plane_444_formats 2-plane 4:4:4 tokens,
 RGB/YCbCr-identity/601/709/2020 models, full/narrow range, cosited/midpoint
 chroma, nearest/linear filtering, R/B chroma and alpha swizzles, plus R8
 plane-view sampling) against a fixed-point CPU reference.
-The concatenated 26624-byte output dump must be byte-identical between the
+The concatenated 29696-byte output dump must be byte-identical between the
 two backends and the RTL run must dispatch the sampling kernels on the
 SimBackend.
 
@@ -23,7 +24,7 @@ import os
 import subprocess
 import sys
 
-CASES = 26
+CASES = 29
 CASE_BYTES = 64 * 16
 BYTES = CASES * CASE_BYTES
 TIMEOUT = 3600
@@ -53,6 +54,9 @@ MARKERS = (
     "ycbcr sample 20 12bit_3plane_420_601_narrow_cosited_nearest",
     "ycbcr sample 21 16bit_2plane_420_rgb_identity_alpha_zero_nearest",
     "ycbcr sample 22 16bit_3plane_422_709_full_cosited_linear",
+    "ycbcr sample 23 10bit_2plane_444_709_narrow_midpoint_linear",
+    "ycbcr sample 24 12bit_2plane_444_2020_full_cosited_nearest",
+    "ycbcr sample 25 16bit_2plane_444_601_full_cosited_linear",
     "ycbcr plane_view 0 R8_plane_0",
     "ycbcr plane_view 1 R8_plane_1",
     "ycbcr plane_view 2 R8_plane_2",

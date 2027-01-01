@@ -216,6 +216,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool di_runtime_descriptor_array = false;
     bool sampler_ycbcr_requested = false;
     bool v11_sampler_ycbcr = false;
+    bool ycbcr_2plane444_requested = false;
     bool inherited_queries_requested = false;
     bool occlusion_query_precise_requested = false;
     bool index_type_uint8_requested = false;
@@ -1104,6 +1105,28 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 if (f->samplerYcbcrConversion) sampler_ycbcr_requested = true;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_2_PLANE_444_FORMATS_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceYcbcr2Plane444FormatsFeaturesEXT*>(s);
+                if (f->ycbcr2plane444Formats != VK_FALSE &&
+                    f->ycbcr2plane444Formats != VK_TRUE) {
+                    ICD_ERROR("vkCreateDevice: ycbcr2plane444Formats must be "
+                              "a boolean value");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->ycbcr2plane444Formats) {
+                    if (enabled_ext_names.count(
+                            "VK_EXT_ycbcr_2plane_444_formats") == 0) {
+                        ICD_ERROR("vkCreateDevice: ycbcr2plane444Formats "
+                                  "requires the "
+                                  "VK_EXT_ycbcr_2plane_444_formats extension "
+                                  "to be enabled");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    ycbcr_2plane444_requested = true;
+                }
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceShaderDrawParametersFeatures*>(s);
                 if (f->shaderDrawParameters != VK_FALSE &&
@@ -1920,6 +1943,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->sampler_mirror_clamp_to_edge =
         sampler_mirror_clamp_requested || mirror_clamp_ext_enabled;
     dev->sampler_ycbcr_conversion = sampler_ycbcr_requested;
+    dev->ycbcr_2plane_444_formats = ycbcr_2plane444_requested;
     dev->inherited_queries = inherited_queries_requested;
     dev->occlusion_query_precise = occlusion_query_precise_requested;
     dev->index_type_uint8 = index_type_uint8_requested;

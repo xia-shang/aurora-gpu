@@ -871,7 +871,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val laneMsSample = RegInit(0.U(4.W))
   val descBad = RegInit(false.B)
 
-  // YCbCr multi-planar descriptor state (format IDs 96..101; conversion
+  // YCbCr multi-planar descriptor state (format IDs 96..119; conversion
   // config in MIP_STRIDE, plane 1/2 bases derived from rowPitch*height and
   // chroma plane bytes aligned to 64).
   val texYcbcr = RegInit(false.B)
@@ -2908,15 +2908,19 @@ class TextureUnit(c: AuroraConfig) extends Module {
         85.U -> 6.U(4.W), 86.U -> 5.U(4.W), 87.U -> 6.U(4.W),
         88.U -> 8.U(4.W), 89.U -> 10.U(4.W), 90.U -> 10.U(4.W),
         91.U -> 12.U(4.W)))
-      val ycbcrFormat = format >= 96.U && format <= 116.U
+      val ycbcrFormat = format >= 96.U && format <= 119.U
       val ycbcrIs8 = format <= 101.U
       val ycbcrBps = Mux(ycbcrIs8, 1.U(2.W), 2.U(2.W))
+      val ycbcrIsOpt444 = format >= 117.U && format <= 119.U
       val ycbcrBits = Mux(ycbcrIs8, 8.U(5.W),
-        Mux(format <= 106.U, 10.U(5.W),
-          Mux(format <= 111.U, 12.U(5.W), 16.U(5.W))))
+        Mux((format >= 102.U && format <= 106.U) || format === 117.U,
+          10.U(5.W),
+          Mux((format >= 107.U && format <= 111.U) || format === 118.U,
+            12.U(5.W), 16.U(5.W))))
       val ycbcrGeo = Mux(ycbcrIs8, format,
-        Mux(format <= 106.U, format - 6.U,
-          Mux(format <= 111.U, format - 11.U, format - 16.U)))
+        Mux(ycbcrIsOpt444, 101.U(32.W),
+          Mux(format <= 106.U, format - 6.U,
+            Mux(format <= 111.U, format - 11.U, format - 16.U))))
       val ycbcr3Plane = ycbcrGeo >= 98.U && ycbcrGeo <= 100.U
       val ycbcrXSub = ycbcrGeo >= 96.U && ycbcrGeo <= 99.U
       val ycbcrYSub = ycbcrGeo === 96.U || ycbcrGeo === 98.U
@@ -2969,7 +2973,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val bad = width === 0.U || height === 0.U || width > 4096.U ||
         height > 4096.U || rowPitch < rowBytes || filterBad ||
         addressUWord(15, 8).orR || addressUWord(31, 28).orR ||
-        swizzleBad || wrapU > 4.U || wrapV > 4.U || format > 116.U ||
+        swizzleBad || wrapU > 4.U || wrapV > 4.U || format > 119.U ||
         (format >= 60.U && format <= 63.U) ||
         (format >= 92.U && format <= 95.U) ||
         ycbcrBad ||

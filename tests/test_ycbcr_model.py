@@ -4,8 +4,9 @@ The model mirrors the shared descriptor/config, plane geometry and pixel-math
 contract used by the Vulkan ICD, RefBackend and RTL TMU for the bounded core
 Vulkan 1.1 multi-planar UNORM subset:
 
-* internal descriptor IDs 96..116: 8-bit and 10/12/16-bit 2-plane
-  4:2:0/4:2:2 and 3-plane 4:2:0/4:2:2/4:4:4 (plus 8-bit 2-plane 4:4:4);
+* internal descriptor IDs 96..119: 8-bit and 10/12/16-bit 2-plane
+  4:2:0/4:2:2 and 3-plane 4:2:0/4:2:2/4:4:4 plus 2-plane 4:4:4 formats
+  (8-bit core and optional VK_EXT_ycbcr_2plane_444_formats high-bit forms);
 * each sample is 1 byte for 8-bit or a little-endian 16-bit word with the
   valid UNORM sample in the MSBs and residual low X bits ignored for
   10/12-bit; plane 0 row pitch = width * bytes_per_sample, plane 1 starts at
@@ -49,6 +50,9 @@ TEXTURE_FORMATS = {
     114: ("3plane", "420", 16),
     115: ("3plane", "422", 16),
     116: ("3plane", "444", 16),
+    117: ("2plane", "444", 10),
+    118: ("2plane", "444", 12),
+    119: ("2plane", "444", 16),
 }
 MODEL_RGB_IDENTITY = 0
 MODEL_YCBCR_IDENTITY = 1
@@ -364,7 +368,7 @@ def f32_to_q16_clamp(bits_or_float, round_half=False) -> int:
 
 class YcbcrModelTests(unittest.TestCase):
     def test_formats_and_plane_layout(self):
-        self.assertEqual(set(TEXTURE_FORMATS), set(range(96, 117)))
+        self.assertEqual(set(TEXTURE_FORMATS), set(range(96, 120)))
         self.assertEqual(plane_layout(96, 8, 8),
                          [(0, 8, 64), (64, 8, 32)])
         self.assertEqual(plane_layout(97, 8, 8),
@@ -397,6 +401,12 @@ class YcbcrModelTests(unittest.TestCase):
                          [(0, 16, 128), (128, 16, 128)])
         self.assertEqual(plane_layout(116, 4, 2),
                          [(0, 8, 16), (64, 8, 16), (128, 8, 16)])
+        self.assertEqual(plane_layout(117, 8, 8),
+                         [(0, 16, 128), (128, 32, 256)])
+        self.assertEqual(plane_layout(118, 4, 2),
+                         [(0, 8, 16), (64, 16, 32)])
+        self.assertEqual(plane_layout(119, 4, 2),
+                         [(0, 8, 16), (64, 16, 32)])
         # 10/12-bit sample words are 16-bit little-endian with the residual X
         # bits in the low positions ignored.
         self.assertEqual(decode_sample_word(102, (0x155 << 6) | 0x3F), 0x155)
@@ -639,7 +649,8 @@ class YcbcrModelTests(unittest.TestCase):
         # High-bit 10/12/16-bit sampling uses raw-domain filtering and the
         # per-depth range expansion; nearest at a 4:4:4 texel centre equals
         # direct conversion of that texel.
-        for bits, fmt3 in ((10, 106), (12, 111), (16, 116)):
+        for bits, fmt3, fmt2 in ((10, 106, 117), (12, 111, 118),
+                                 (16, 116, 119)):
             maxv = (1 << bits) - 1
             w2, h2 = 4, 2
             luma2 = [(10 + i * 13) % (maxv + 1) for i in range(w2 * h2)]
@@ -654,6 +665,18 @@ class YcbcrModelTests(unittest.TestCase):
                 convert_bits(cfg444, luma2[1 * w2 + 2],
                              chroma2[1 * w2 + 2][0],
                              chroma2[1 * w2 + 2][1], bits))
+            # Optional high-bit 2-plane 4:4:4 has a full-size interleaved
+            # chroma plane and samples identically to the 3-plane layout.
+            self.assertEqual(
+                sample_bits(fmt2, luma2, chroma2, w2, h2, cfg444, u2, v2),
+                sample_bits(fmt3, luma2, chroma2, w2, h2, cfg444, u2, v2))
+            self.assertEqual(
+                sample_bits(fmt2, luma2, chroma2, w2, h2,
+                            make_config(MODEL_YCBCR_601, chroma_linear=True),
+                            f32_bits(1.25 / w2), f32_bits(1.75 / h2)),
+                sample_bits(fmt3, luma2, chroma2, w2, h2,
+                            make_config(MODEL_YCBCR_601, chroma_linear=True),
+                            f32_bits(1.25 / w2), f32_bits(1.75 / h2)))
         # High-bit linear filtering retains Q16 fractional raw precision;
         # a 50% blend of raw 0 and 1023 is exactly 0.5 in RGB identity.
         half_q16 = bilin_q16(0, 1023, 0, 1023, 32768, 0, 10)

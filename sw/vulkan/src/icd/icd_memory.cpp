@@ -780,16 +780,11 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
-    if (pCreateInfo->format == VK_FORMAT_G8_B8R8_2PLANE_444_UNORM &&
-        dev->instance_api_version < VK_API_VERSION_1_3) {
-        ICD_ERROR("vkCreateImage: G8_B8R8_2PLANE_444_UNORM requires Vulkan "
-                  "1.3 or VK_EXT_ycbcr_2plane_444_formats (not advertised)");
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    }
-    if (is_highbit_ycbcr_2plane_444_format(pCreateInfo->format)) {
-        ICD_ERROR("vkCreateImage: high-bit 2-plane 4:4:4 format %d requires "
-                  "VK_EXT_ycbcr_2plane_444_formats (not advertised; "
-                  "unsupported in this core-1.1 subset)",
+    if (is_ycbcr_2plane_444_format(pCreateInfo->format) &&
+        !ycbcr_2plane444_formats_usable(dev)) {
+        ICD_ERROR("vkCreateImage: 2-plane 4:4:4 format %d requires Vulkan 1.3 "
+                  "or the enabled VK_EXT_ycbcr_2plane_444_formats "
+                  "ycbcr2plane444Formats feature",
                   static_cast<int>(pCreateInfo->format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
@@ -1747,6 +1742,15 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     if (!is_obj(&img->h, ObjType::Image)) {
         ICD_ERROR("vkCreateImageView: invalid image");
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (is_ycbcr_2plane_444_format(pCreateInfo->format) &&
+        !ycbcr_2plane444_formats_usable(view_dev)) {
+        ICD_ERROR("vkCreateImageView: 2-plane 4:4:4 view format %d requires "
+                  "Vulkan 1.3 or the enabled "
+                  "VK_EXT_ycbcr_2plane_444_formats ycbcr2plane444Formats "
+                  "feature",
+                  static_cast<int>(pCreateInfo->format));
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     if (pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_1D &&
         pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_1D_ARRAY &&

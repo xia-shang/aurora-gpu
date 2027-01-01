@@ -33,6 +33,17 @@
 
 #include "icd_types.hpp"
 
+// 2-plane 4:4:4 formats are optional core Vulkan 1.3 formats; before 1.3 they
+// require the VK_EXT_ycbcr_2plane_444_formats extension and its
+// ycbcr2plane444Formats feature (VUID-VkImageCreateInfo-None-12279).
+inline bool ycbcr_2plane444_formats_usable(const VkDevice_T* dev) {
+    if (!dev) return false;
+    if (dev->instance_api_version >= VK_API_VERSION_1_3) return true;
+    return dev->ycbcr_2plane_444_formats &&
+           dev->enabled_extensions.count("VK_EXT_ycbcr_2plane_444_formats") !=
+               0;
+}
+
 // Loader-facing Vulkan entry point declarations (definitions live in the
 // icd_*.cpp entry-point modules).
 extern "C" {

@@ -1225,41 +1225,63 @@ void test_profile11() {
                                &good));
         if (good) vkDestroyDevice(good, nullptr);
     }
-    // Promoted 2-plane 4:4:4 format requires Vulkan 1.3 (the extension is
-    // not advertised); 3-plane 4:4:4 remains core Vulkan 1.1.
+    // VK_EXT_ycbcr_2plane_444_formats is advertised at 1.1 and gates the
+    // four 2-plane 4:4:4 formats on the ycbcr2plane444Formats feature.
     {
-        VkFormatProperties fp{};
-        vkGetPhysicalDeviceFormatProperties(
-            phys, VK_FORMAT_G8_B8R8_2PLANE_444_UNORM, &fp);
-        EXPECT(fp.linearTilingFeatures == 0 && fp.optimalTilingFeatures == 0 &&
-                   fp.bufferFeatures == 0,
-               "1.1 profile reports no 2-plane 444 format features");
-        VkImageFormatProperties ifp{};
-        EXPECT(vkGetPhysicalDeviceImageFormatProperties(
-                   phys, VK_FORMAT_G8_B8R8_2PLANE_444_UNORM,
-                   VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
-                   VK_IMAGE_USAGE_SAMPLED_BIT, 0, &ifp) ==
-                   VK_ERROR_FORMAT_NOT_SUPPORTED,
-               "1.1 profile rejects 2-plane 444 image format query");
+        EXPECT(has_ext(dexts, "VK_EXT_ycbcr_2plane_444_formats"),
+               "1.1 profile advertises VK_EXT_ycbcr_2plane_444_formats");
+        const VkFormat k2plane444[] = {
+            VK_FORMAT_G8_B8R8_2PLANE_444_UNORM,
+            VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16,
+            VK_FORMAT_G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16,
+            VK_FORMAT_G16_B16R16_2PLANE_444_UNORM,
+        };
+        VkPhysicalDeviceYcbcr2Plane444FormatsFeaturesEXT y2f{};
+        y2f.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_2_PLANE_444_FORMATS_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &y2f;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(y2f.ycbcr2plane444Formats == VK_TRUE,
+               "1.1 profile reports ycbcr2plane444Formats true");
+        const VkFormatFeatureFlags need =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+            VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT |
+            VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT;
+        for (VkFormat fmt : k2plane444) {
+            VkFormatProperties fp{};
+            vkGetPhysicalDeviceFormatProperties(phys, fmt, &fp);
+            EXPECT((fp.linearTilingFeatures & need) == need &&
+                       (fp.optimalTilingFeatures & need) == need &&
+                       fp.bufferFeatures == 0,
+                   "1.1 profile reports 2-plane 444 format features");
+            VkImageFormatProperties ifp{};
+            EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+                       phys, fmt, VK_IMAGE_TYPE_2D,
+                       VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+                       &ifp) == VK_SUCCESS,
+                   "1.1 profile accepts 2-plane 444 image format query");
+        }
         VkFormatProperties fp3{};
         vkGetPhysicalDeviceFormatProperties(
             phys, VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM, &fp3);
         EXPECT((fp3.optimalTilingFeatures &
                 VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0,
                "1.1 profile keeps 3-plane 444 sample support");
+
         VkPhysicalDeviceSamplerYcbcrConversionFeatures ycf{};
         ycf.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
         ycf.samplerYcbcrConversion = VK_TRUE;
-        VkDevice d = VK_NULL_HANDLE;
-        EXPECT(create_device(phys, {}, &ycf, &d) == VK_SUCCESS &&
-                   d != VK_NULL_HANDLE,
-               "1.1 ycbcr device created for 2-plane 444 rejection");
-        if (d) {
+        auto try_image = [](VkDevice dev, VkFormat fmt) {
             VkImageCreateInfo ci{};
             ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
             ci.imageType = VK_IMAGE_TYPE_2D;
-            ci.format = VK_FORMAT_G8_B8R8_2PLANE_444_UNORM;
+            ci.format = fmt;
             ci.extent = {8, 8, 1};
             ci.mipLevels = 1;
             ci.arrayLayers = 1;
@@ -1271,14 +1293,15 @@ void test_profile11() {
             ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
             ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             VkImage img = VK_NULL_HANDLE;
-            EXPECT(vkCreateImage(d, &ci, nullptr, &img) ==
-                       VK_ERROR_FORMAT_NOT_SUPPORTED &&
-                       img == VK_NULL_HANDLE,
-                   "1.1 profile rejects 2-plane 444 image creation");
+            VkResult r = vkCreateImage(dev, &ci, nullptr, &img);
+            if (img) vkDestroyImage(dev, img, nullptr);
+            return r;
+        };
+        auto try_conv = [](VkDevice dev, VkFormat fmt) {
             VkSamplerYcbcrConversionCreateInfo kci{};
             kci.sType =
                 VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO;
-            kci.format = VK_FORMAT_G8_B8R8_2PLANE_444_UNORM;
+            kci.format = fmt;
             kci.ycbcrModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY;
             kci.ycbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
             kci.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
@@ -1289,10 +1312,58 @@ void test_profile11() {
             kci.yChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
             kci.chromaFilter = VK_FILTER_NEAREST;
             VkSamplerYcbcrConversion conv = VK_NULL_HANDLE;
-            EXPECT(vkCreateSamplerYcbcrConversion(d, &kci, nullptr, &conv) ==
-                       VK_ERROR_FORMAT_NOT_SUPPORTED &&
-                       conv == VK_NULL_HANDLE,
-                   "1.1 profile rejects 2-plane 444 ycbcr conversion");
+            VkResult r = vkCreateSamplerYcbcrConversion(dev, &kci, nullptr,
+                                                         &conv);
+            if (conv) vkDestroySamplerYcbcrConversion(dev, conv, nullptr);
+            return r;
+        };
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT(create_device(phys, {}, &ycf, &d) == VK_SUCCESS &&
+                   d != VK_NULL_HANDLE,
+               "1.1 ycbcr device created for 2-plane 444 rejection");
+        if (d) {
+            for (VkFormat fmt : k2plane444) {
+                EXPECT(try_image(d, fmt) == VK_ERROR_FORMAT_NOT_SUPPORTED,
+                       "1.1 profile rejects 2-plane 444 image without "
+                       "extension/feature");
+                EXPECT(try_conv(d, fmt) == VK_ERROR_FORMAT_NOT_SUPPORTED,
+                       "1.1 profile rejects 2-plane 444 conversion without "
+                       "extension/feature");
+            }
+            vkDestroyDevice(d, nullptr);
+        }
+        // Feature true without extension enable is refused.
+        y2f.ycbcr2plane444Formats = VK_TRUE;
+        ycf.pNext = &y2f;
+        d = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {}, &ycf, &d),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "1.1 ycbcr2plane444Formats requires extension enable");
+        EXPECT(d == VK_NULL_HANDLE, "failed feature device not created");
+        // Extension enabled without the feature still rejects formats.
+        y2f.ycbcr2plane444Formats = VK_FALSE;
+        d = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_EXT_ycbcr_2plane_444_formats"}, &ycf, &d));
+        if (d) {
+            EXPECT(try_image(d, VK_FORMAT_G8_B8R8_2PLANE_444_UNORM) ==
+                       VK_ERROR_FORMAT_NOT_SUPPORTED,
+                   "1.1 extension without feature rejects 2-plane 444");
+            vkDestroyDevice(d, nullptr);
+        }
+        // Extension + feature enables the formats on 1.1.
+        y2f.ycbcr2plane444Formats = VK_TRUE;
+        d = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_EXT_ycbcr_2plane_444_formats"}, &ycf, &d));
+        if (d) {
+            for (VkFormat fmt : k2plane444) {
+                EXPECT(try_image(d, fmt) == VK_SUCCESS,
+                       "1.1 extension + feature 2-plane 444 image positive");
+                EXPECT(try_conv(d, fmt) == VK_SUCCESS,
+                       "1.1 extension + feature 2-plane 444 conversion "
+                       "positive");
+            }
             vkDestroyDevice(d, nullptr);
         }
     }

@@ -1185,7 +1185,7 @@ bool validate_subpass_dependency(const VkSubpassDependency& d,
 
 // High-bit YCbCr companion single-plane formats are generic-table formats
 // sampled on the RefBackend; the RTL TMU decodes only the multi-planar YCbCr
-// descriptor IDs 96..116 directly.  On the sim backend these formats keep
+// descriptor IDs 96..119 directly.  On the sim backend these formats keep
 // their transfer/image-view role (plane views and plane copies) but do not
 // advertise sampled/linear features they cannot execute.
 static VkFormatFeatureFlags color_table_image_features(VkFormat format,
@@ -1441,12 +1441,11 @@ void compute_format_properties_for_api(VkFormat format, uint32_t api_version,
                                        VkFormatProperties* out) {
     if (!out) return;
     std::memset(out, 0, sizeof *out);
-    // VK_FORMAT_G8_B8R8_2PLANE_444_UNORM is promoted to Vulkan 1.3 from
-    // VK_EXT_ycbcr_2plane_444_formats (formats only; the extension is not
-    // advertised).  A Vulkan 1.1 profile must report no format properties.
-    if (format == VK_FORMAT_G8_B8R8_2PLANE_444_UNORM &&
-        api_version < VK_API_VERSION_1_3)
-        return;
+    // All four 2-plane 4:4:4 formats (8-bit core 1.3 + optional 10/12/16-bit)
+    // are exposed while VK_EXT_ycbcr_2plane_444_formats is advertised; the
+    // device-level use of the pre-1.3 extension path is gated on the enabled
+    // ycbcr2plane444Formats feature (VUID-VkImageCreateInfo-None-12279).
+    (void)api_version;
     // Mandatory Vulkan 1.1 colour/vertex format table: exact per-format
     // linear/optimal feature words and buffer features (vertex, uniform/
     // storage texel buffer and atomics).  Vertex-only formats return zero

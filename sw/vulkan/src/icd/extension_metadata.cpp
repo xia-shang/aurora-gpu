@@ -54,6 +54,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_sampler_filter_minmax", 2},
     {"VK_KHR_sampler_mirror_clamp_to_edge", 3},
     {"VK_KHR_sampler_ycbcr_conversion", 14},
+    {"VK_EXT_ycbcr_2plane_444_formats", 1},
     {"VK_EXT_index_type_uint8", 1},
     {"VK_KHR_index_type_uint8", 1},
     {"VK_EXT_extended_dynamic_state", 1},
@@ -250,6 +251,9 @@ const DepAtom kDepAtoms[] = {
     {"VK_VERSION_1_1", 0x00401000u, false},
     // VK_EXT_shader_atomic_float2: VK_EXT_shader_atomic_float
     {"VK_EXT_shader_atomic_float", 0u, false},
+    // VK_EXT_ycbcr_2plane_444_formats: (VK_KHR_sampler_ycbcr_conversion) OR (VK_VERSION_1_1)
+    {"VK_KHR_sampler_ycbcr_conversion", 0u, false},
+    {"VK_VERSION_1_1", 0x00401000u, false},
 };
 const DepTerm kDepTerms[] = {
     {0, 1},  // VK_KHR_get_physical_device_properties2
@@ -364,6 +368,8 @@ const DepTerm kDepTerms[] = {
     {124, 1},  // VK_KHR_get_physical_device_properties2
     {125, 1},  // VK_VERSION_1_1
     {126, 1},  // VK_EXT_shader_atomic_float
+    {127, 1},  // VK_KHR_sampler_ycbcr_conversion
+    {128, 1},  // VK_VERSION_1_1
 };
 const DepExtension kDepExtensions[] = {
     {"VK_EXT_color_write_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
@@ -426,6 +432,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_EXT_primitive_topology_list_restart", 107, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_shader_atomic_float", 109, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_shader_atomic_float2", 111, 1},  // VK_EXT_shader_atomic_float
+    {"VK_EXT_ycbcr_2plane_444_formats", 112, 2},  // (VK_KHR_sampler_ycbcr_conversion) OR (VK_VERSION_1_1)
 };
 
 struct CommandEntry {

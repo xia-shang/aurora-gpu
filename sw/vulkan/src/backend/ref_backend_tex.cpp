@@ -1417,7 +1417,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                          " (RGBA8_UNORM/SRGB/UINT/SINT, BC1..BC5, "
                          "R8/R16/D16/D32, ASTC LDR 16..59, ASTC HDR RGBA16F "
                          "2D 64..77, ASTC HDR RGBA16F 2D-slice volumes "
-                         "78..91, YCbCr 96..116; 60..63 and 92..95 "
+                         "78..91, YCbCr 96..119; 60..63 and 92..95 "
                          "reserved)");
     }
     if (astc_hdr_profile && (!astc_fmt || (format & 1u) != 0)) {
