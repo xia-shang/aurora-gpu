@@ -59,6 +59,44 @@ static uint32_t snorm_ref_bits(uint32_t raw, uint32_t bits) {
   return f2b(static_cast<float>(v));
 }
 
+// Exact packed unsigned-float reference matching format_info.cpp helpers.
+static uint32_t ufloat11_ref_bits(uint32_t v) {
+  const uint32_t exp = (v >> 6) & 0x1fu;
+  const uint32_t mant = v & 0x3fu;
+  if (exp == 0)
+    return f2b(static_cast<float>(mant) / 64.0f * std::ldexp(1.0f, -14));
+  if (exp == 31) return mant == 0 ? 0x7f800000u : 0x7fc00000u;
+  return f2b((1.0f + static_cast<float>(mant) / 64.0f) *
+             std::ldexp(1.0f, static_cast<int>(exp) - 15));
+}
+static uint32_t ufloat10_ref_bits(uint32_t v) {
+  const uint32_t exp = (v >> 5) & 0x1fu;
+  const uint32_t mant = v & 0x1fu;
+  if (exp == 0)
+    return f2b(static_cast<float>(mant) / 32.0f * std::ldexp(1.0f, -14));
+  if (exp == 31) return mant == 0 ? 0x7f800000u : 0x7fc00000u;
+  return f2b((1.0f + static_cast<float>(mant) / 32.0f) *
+             std::ldexp(1.0f, static_cast<int>(exp) - 15));
+}
+static uint32_t e5b9g9r9_ref_bits(uint32_t word, uint32_t shift) {
+  const uint32_t exp = (word >> 27) & 0x1fu;
+  const uint32_t mant = (word >> shift) & 0x1ffu;
+  return f2b(static_cast<float>(mant) *
+             std::ldexp(1.0f, -24 + static_cast<int>(exp)));
+}
+static void decode_b10g11r11_ref(uint32_t word, uint32_t out[4]) {
+  out[0] = ufloat11_ref_bits(word & 0x7ffu);
+  out[1] = ufloat11_ref_bits((word >> 11) & 0x7ffu);
+  out[2] = ufloat10_ref_bits((word >> 22) & 0x3ffu);
+  out[3] = f2b(1.0f);
+}
+static void decode_e5b9g9r9_ref(uint32_t word, uint32_t out[4]) {
+  out[0] = e5b9g9r9_ref_bits(word, 0);
+  out[1] = e5b9g9r9_ref_bits(word, 9);
+  out[2] = e5b9g9r9_ref_bits(word, 18);
+  out[3] = f2b(1.0f);
+}
+
 // ---------------------------------------------------------------- fixed model
 // floor(clamp01(x) * 65536)
 static uint32_t q16_clamped(float x) {
@@ -1701,7 +1739,7 @@ static void putBytes(uint64_t a, const uint8_t *b, uint32_t n) {
 }
 
 static void testGenericFormats() {
-  // Additive generic descriptor IDs 128..163: MSAA sample fetch (4x/8x),
+  // Additive generic descriptor IDs 128..165: MSAA sample fetch (4x/8x),
   // uncompressed block-texel view fetch/sampling and loud bounded negatives.
   Desc d;
   d.base = 0x20000;
@@ -1905,11 +1943,11 @@ static void testGenericFormats() {
   pulseInvalidate();
   Sample gn3 = runTmu(false, 0x900, 0x1, u, v);
   check(gn3.fault && gn3.code == 1, "generic multi-mip faults code 1");
-  gb.mipCount = 1; gb.format = 164;
+  gb.mipCount = 1; gb.format = 166;
   writeDesc(0x900, gb);
   pulseInvalidate();
   Sample gn4 = runTmu(false, 0x900, 0x1, u, v);
-  check(gn4.fault && gn4.code == 1, "generic format 164 faults code 1");
+  check(gn4.fault && gn4.code == 1, "generic format 166 faults code 1");
   gb.format = 153;
   gb.pitch = 33;
   writeDesc(0x900, gb);
@@ -2212,6 +2250,311 @@ static void testGenericFormats() {
                          lyr);
   check(mpitch.fault && mpitch.code == 1,
         "generic MSAA bad rowPitch faults code 1");
+
+  // ------------------------------------------------------------------
+  // Packed unsigned-float generic IDs 164 (B10G11R11/UFLOAT_PACK32) and
+  // 165 (E5B9G9R9/UFLOAT_PACK32): exact edge/subnormal/inf/NaN decode,
+  // 2D TEX/TLD, MSAA sample-index TLD, raw/block-texel-style views,
+  // border/swizzle and loud invalid-descriptor rejects.
+  // ------------------------------------------------------------------
+  {
+    auto pack_b10 = [](uint32_t r, uint32_t g, uint32_t b) -> uint32_t {
+      return (b << 22) | (g << 11) | r;
+    };
+    auto u11 = [](uint32_t e, uint32_t m) -> uint32_t {
+      return (e << 6) | m;
+    };
+    auto u10 = [](uint32_t e, uint32_t m) -> uint32_t {
+      return (e << 5) | m;
+    };
+    auto pack_e5 = [](uint32_t e, uint32_t r, uint32_t g,
+                      uint32_t b) -> uint32_t {
+      return (e << 27) | (b << 18) | (g << 9) | r;
+    };
+    const uint32_t words164[8] = {
+        pack_b10(0, 0, 0),
+        pack_b10(u11(0, 1), u11(0, 63), u10(0, 1)),
+        pack_b10(u11(1, 0), u11(30, 63), u10(30, 31)),
+        pack_b10(u11(31, 0), u11(31, 0), u10(31, 0)),
+        pack_b10(u11(31, 1), u11(31, 63), u10(31, 1)),
+        pack_b10(u11(15, 0), u11(15, 32), u10(15, 0)),
+        pack_b10(u11(14, 0), u11(16, 0), u10(14, 0)),
+        pack_b10(u11(0, 63), u11(1, 0), u10(0, 31)),
+    };
+    const uint32_t words165[8] = {
+        pack_e5(0, 0, 0, 0),
+        pack_e5(0, 1, 511, 1),
+        pack_e5(1, 511, 1, 256),
+        pack_e5(15, 0, 511, 1),
+        pack_e5(16, 256, 128, 511),
+        pack_e5(24, 511, 255, 1),
+        pack_e5(31, 511, 511, 511),
+        pack_e5(31, 1, 0, 511),
+    };
+    struct PackedUf {
+      uint32_t fmt;
+      const uint32_t *words;
+      const char *name;
+    };
+    const PackedUf pufs[2] = {
+        {164, words164, "B10G11R11"},
+        {165, words165, "E5B9G9R9"},
+    };
+    for (const PackedUf &pf : pufs) {
+      auto decode = [&](uint32_t word, uint32_t out[4]) {
+        if (pf.fmt == 164) decode_b10g11r11_ref(word, out);
+        else decode_e5b9g9r9_ref(word, out);
+      };
+      char label[128];
+
+      // 4x4 raw 4-byte texel grid with padded rowPitch=24 (aligned to the
+      // 4-byte texel).  Eight edge words repeat across the grid.
+      Desc pd;
+      pd.base = 0x50000;
+      pd.width = 4; pd.height = 4; pd.pitch = 24;
+      pd.format = pf.fmt; pd.mipCount = 1; pd.layerCount = 0;
+      pd.wrapU = 0; pd.wrapV = 0; pd.flags = 0; pd.filter = 0;
+      for (uint32_t y = 0; y < 4; y++)
+        for (uint32_t x = 0; x < 4; x++)
+          put32(pd.base + y * pd.pitch + x * 4,
+                pf.words[(y * 4 + x) & 7]);
+      writeDesc(0x900, pd);
+      pulseInvalidate();
+
+      // 2D nearest TEX at the 16 texel centers.
+      uint32_t gu[32]{}, gv[32]{};
+      for (uint32_t i = 0; i < 16; i++) {
+        const float fu = (static_cast<float>(i & 3u) + 0.5f) / 4.0f;
+        const float fv = (static_cast<float>(i >> 2) + 0.5f) / 4.0f;
+        std::memcpy(&gu[i], &fu, 4);
+        std::memcpy(&gv[i], &fv, 4);
+      }
+      Sample gtex = runTmu(false, 0x900, 0xffffu, gu, gv);
+      bool gtok = !gtex.fault;
+      for (uint32_t i = 0; i < 16 && gtok; i++) {
+        uint32_t want[4];
+        decode(pf.words[i & 7], want);
+        if (gtex.r[i] != want[0] || gtex.g[i] != want[1] ||
+            gtex.b[i] != want[2] || gtex.a[i] != want[3])
+          gtok = false;
+      }
+      std::snprintf(label, sizeof(label),
+                    "generic %u %s 2D TEX nearest exact decode", pf.fmt,
+                    pf.name);
+      check(gtok, label);
+
+      // 2D TLD fetch over all 16 texels.
+      for (uint32_t i = 0; i < 16; i++) {
+        gu[i] = i & 3u;
+        gv[i] = i >> 2;
+      }
+      Sample gtld = runTmu(true, 0x900, 0xffffu, gu, gv);
+      bool gtldok = !gtld.fault;
+      for (uint32_t i = 0; i < 16 && gtldok; i++) {
+        uint32_t want[4];
+        decode(pf.words[i & 7], want);
+        if (gtld.r[i] != want[0] || gtld.g[i] != want[1] ||
+            gtld.b[i] != want[2] || gtld.a[i] != want[3])
+          gtldok = false;
+      }
+      std::snprintf(label, sizeof(label),
+                    "generic %u %s 2D TLD fetch exact decode", pf.fmt,
+                    pf.name);
+      check(gtldok, label);
+
+      // CLAMP_TO_BORDER white/opaque-black/transparent on float border.
+      Desc pb = pd;
+      pb.width = 2; pb.height = 2; pb.pitch = 8;
+      pb.wrapU = 3; pb.wrapV = 3;
+      float bou = -0.25f, bov = 0.5f;
+      uint32_t bu[32]{}, bv[32]{};
+      std::memcpy(&bu[0], &bou, 4);
+      std::memcpy(&bv[0], &bov, 4);
+      pb.flags = 2u << 2;  // opaque white
+      writeDesc(0x900, pb);
+      pulseInvalidate();
+      Sample bwhite = runTmu(false, 0x900, 0x1, bu, bv);
+      check(!bwhite.fault && bwhite.r[0] == f2b(1.0f) &&
+                bwhite.g[0] == f2b(1.0f) && bwhite.b[0] == f2b(1.0f) &&
+                bwhite.a[0] == f2b(1.0f),
+            "generic packed UFLOAT border white returns 1.0 channels");
+      pb.flags = 1u << 2;  // opaque black: RGB 0, A 1
+      writeDesc(0x900, pb);
+      pulseInvalidate();
+      Sample bblack = runTmu(false, 0x900, 0x1, bu, bv);
+      check(!bblack.fault && bblack.r[0] == 0 && bblack.g[0] == 0 &&
+                bblack.b[0] == 0 && bblack.a[0] == f2b(1.0f),
+            "generic packed UFLOAT opaque border returns A=1");
+      pb.flags = 0;  // transparent black
+      writeDesc(0x900, pb);
+      pulseInvalidate();
+      Sample bclear = runTmu(false, 0x900, 0x1, bu, bv);
+      check(!bclear.fault && bclear.r[0] == 0 && bclear.g[0] == 0 &&
+                bclear.b[0] == 0 && bclear.a[0] == 0,
+            "generic packed UFLOAT transparent border returns zero");
+
+      // Component swizzle on a decoded texel: (0, 1, src.R, src.G).
+      Desc sw = pd;
+      sw.swizzle = 1u | (2u << 3) | (3u << 6) | (4u << 9);
+      writeDesc(0x900, sw);
+      pulseInvalidate();
+      uint32_t su[32]{}, sv[32]{};
+      su[0] = 1; sv[0] = 0;
+      Sample swr = runTmu(true, 0x900, 0x1, su, sv);
+      uint32_t swant[4];
+      decode(pf.words[1], swant);
+      check(!swr.fault && swr.r[0] == 0 && swr.g[0] == f2b(1.0f) &&
+                swr.b[0] == swant[0] && swr.a[0] == swant[1],
+            "generic packed UFLOAT component swizzle exact");
+
+      // 4x MSAA TLD: interleaved sample layout, sample index in ra+7.
+      Desc pm;
+      pm.base = 0x52000;
+      pm.width = 2; pm.height = 2; pm.pitch = 32;
+      pm.format = pf.fmt; pm.mipCount = 1; pm.layerCount = 4;
+      pm.wrapU = 0; pm.wrapV = 0; pm.flags = 0; pm.filter = 0;
+      for (uint32_t y = 0; y < 2; y++)
+        for (uint32_t x = 0; x < 2; x++)
+          for (uint32_t sm = 0; sm < 4; sm++)
+            put32(pm.base + y * pm.pitch + (x * 4 + sm) * 4,
+                  pf.words[(x + y * 2 + sm) & 7]);
+      writeDesc(0x900, pm);
+      pulseInvalidate();
+      uint32_t mu[32]{}, mv[32]{}, ml[32]{};
+      for (uint32_t sm = 0; sm < 4; sm++) {
+        mu[sm] = 1; mv[sm] = 1; ml[sm] = sm;
+      }
+      Sample ms = runTmu(true, 0x900, 0xf, mu, mv, 200000, false, nullptr,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         ml);
+      bool msok = !ms.fault;
+      for (uint32_t sm = 0; sm < 4 && msok; sm++) {
+        uint32_t want[4];
+        decode(pf.words[(1 + 1 * 2 + sm) & 7], want);
+        if (ms.r[sm] != want[0] || ms.g[sm] != want[1] ||
+            ms.b[sm] != want[2] || ms.a[sm] != want[3])
+          msok = false;
+      }
+      std::snprintf(label, sizeof(label),
+                    "generic %u %s 4x MSAA TLD sample fetch exact", pf.fmt,
+                    pf.name);
+      check(msok, label);
+
+      // Out-of-range MSAA sample index and TEX on MSAA are loud faults.
+      uint32_t badLayer[32]{};
+      badLayer[0] = 4;
+      uint32_t oneU[32]{}, oneV[32]{};
+      Sample msbad = runTmu(true, 0x900, 0x1, oneU, oneV, 200000, false,
+                            nullptr, nullptr, false, nullptr, nullptr,
+                            nullptr, nullptr, badLayer);
+      check(msbad.fault && msbad.code == 3,
+            "generic packed UFLOAT MSAA out-of-range sample faults code 3");
+      Sample mstex = runTmu(false, 0x900, 0x1, oneU, oneV);
+      check(mstex.fault && mstex.code == 1,
+            "generic packed UFLOAT MSAA TEX faults code 1");
+
+      // Uncompressed raw/block-texel-style 2x2 grid with pitch 16
+      // (8-byte rows padded to 16): nearest TEX/TLD exact.
+      Desc pv;
+      pv.base = 0x54000;
+      pv.width = 2; pv.height = 2; pv.pitch = 16;
+      pv.format = pf.fmt; pv.mipCount = 1; pv.layerCount = 0;
+      pv.wrapU = 0; pv.wrapV = 0; pv.flags = 0; pv.filter = 0;
+      for (uint32_t t = 0; t < 4; t++)
+        put32(pv.base + (t >> 1) * pv.pitch + (t & 1) * 4,
+              pf.words[t]);
+      writeDesc(0x900, pv);
+      pulseInvalidate();
+      uint32_t vu[32]{}, vv[32]{};
+      const float c2[4][2] = {{0.25f, 0.25f}, {0.75f, 0.25f},
+                              {0.25f, 0.75f}, {0.75f, 0.75f}};
+      for (uint32_t t = 0; t < 4; t++) {
+        std::memcpy(&vu[t], &c2[t][0], 4);
+        std::memcpy(&vv[t], &c2[t][1], 4);
+      }
+      Sample pvt = runTmu(false, 0x900, 0xf, vu, vv);
+      bool pvok = !pvt.fault;
+      for (uint32_t t = 0; t < 4 && pvok; t++) {
+        uint32_t want[4];
+        decode(pf.words[t], want);
+        if (pvt.r[t] != want[0] || pvt.g[t] != want[1] ||
+            pvt.b[t] != want[2] || pvt.a[t] != want[3])
+          pvok = false;
+      }
+      std::snprintf(label, sizeof(label),
+                    "generic %u %s raw block-texel-view TEX exact", pf.fmt,
+                    pf.name);
+      check(pvok, label);
+      for (uint32_t t = 0; t < 4; t++) {
+        vu[t] = t & 1u;
+        vv[t] = t >> 1;
+      }
+      Sample pvf = runTmu(true, 0x900, 0xf, vu, vv);
+      bool pvfok = !pvf.fault;
+      for (uint32_t t = 0; t < 4 && pvfok; t++) {
+        uint32_t want[4];
+        decode(pf.words[t], want);
+        if (pvf.r[t] != want[0] || pvf.g[t] != want[1] ||
+            pvf.b[t] != want[2] || pvf.a[t] != want[3])
+          pvfok = false;
+      }
+      std::snprintf(label, sizeof(label),
+                    "generic %u %s raw block-texel-view TLD exact", pf.fmt,
+                    pf.name);
+      check(pvfok, label);
+
+      // Loud invalid generic descriptors for IDs 164/165 (all code 1).
+      Desc nb = pd;
+      nb.base = 0x50000;
+      nb.width = 2; nb.height = 2; nb.pitch = 8;
+      nb.mipCount = 1; nb.layerCount = 0;
+      nb.wrapU = 0; nb.wrapV = 0; nb.flags = 0; nb.filter = 0;
+      nb.swizzle = 0;
+      struct BadPacked {
+        Desc d;
+        bool tld;
+        const char *what;
+      };
+      Desc nlin = nb; nlin.filter = 1;
+      Desc nmip = nb; nmip.mipCount = 2;
+      Desc narr = nb; narr.flags = 1u << 7; narr.layerCount = 2;
+      Desc ncube = nb; ncube.flags = 1u << 27; ncube.layerCount = 6;
+      Desc nvol = nb; nvol.flags = 1u << 28; nvol.layerCount = 2;
+      Desc ntri = nb; ntri.flags = 1u;
+      Desc naniso = nb; naniso.flags = 1u << 4;
+      Desc nred = nb; nred.flags = 1u << 16;
+      Desc ncmp = nb; ncmp.flags = 1u << 6;
+      Desc npitch = nb; npitch.pitch = 10;
+      Desc nsmall = nb; nsmall.pitch = 4;
+      Desc nbase = nb; nbase.base = 0x50002;
+      Desc nmsbad = nb; nmsbad.layerCount = 4; nmsbad.pitch = 8;
+      BadPacked bads[] = {
+          {nlin, false, "linear filter"},
+          {nmip, false, "multi-mip"},
+          {narr, false, "array flag"},
+          {ncube, false, "cube flag"},
+          {nvol, false, "volume flag"},
+          {ntri, false, "trilinear flag"},
+          {naniso, false, "anisotropy"},
+          {nred, false, "min/max reduction"},
+          {ncmp, false, "compare flag"},
+          {npitch, false, "unaligned rowPitch"},
+          {nsmall, false, "short rowPitch"},
+          {nbase, false, "unaligned base"},
+          {nmsbad, true, "bad MSAA rowPitch"},
+      };
+      uint32_t zu[32]{}, zv[32]{};
+      for (const BadPacked &bp : bads) {
+        writeDesc(0x900, bp.d);
+        pulseInvalidate();
+        Sample r = runTmu(bp.tld, 0x900, 0x1, zu, zv);
+        std::snprintf(label, sizeof(label),
+                      "generic %u %s %s faults code 1", pf.fmt, pf.name,
+                      bp.what);
+        check(r.fault && r.code == 1, label);
+      }
+    }
+  }
 }
 
 int main(int argc, char **argv) {
@@ -3766,11 +4109,11 @@ int main(int argc, char **argv) {
         pulseInvalidate();
         r = runTmu(true, 0x900, 0x1, tx, ty);
         check(r.fault && r.code == 1, "input D16 unaligned row pitch fault");
-        d = base; d.format = 164;
+        d = base; d.format = 166;
         writeDesc(0x900, d);
         pulseInvalidate();
         r = runTmu(true, 0x900, 0x1, tx, ty);
-        check(r.fault && r.code == 1, "format ID above 163 fault");
+        check(r.fault && r.code == 1, "format ID above 165 fault");
       }
     }
 
@@ -6630,12 +6973,12 @@ int main(int argc, char **argv) {
       check(s.fault && s.code == 1, "ycbcr high-bit TLD rejected");
     }
     Desc badFmt = bad;
-    badFmt.format = 164;
+    badFmt.format = 166;
     writeDesc(0x900, badFmt);
     pulseInvalidate();
     {
       Sample s = runTmu(false, 0x900, 0x1, zeroU, zeroV);
-      check(s.fault && s.code == 1, "format ID above 163 rejected");
+      check(s.fault && s.code == 1, "format ID above 165 rejected");
     }
   }
   // ------------------------------------------------------------------

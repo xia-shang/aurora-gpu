@@ -298,10 +298,10 @@ def _snorm_raw_to_f32_bits(raw: int, bits: int) -> int:
         fb |= 0x80000000
     return fb
 
-# Bounded additive generic TEX descriptor IDs 128..163 (see
+# Bounded additive generic TEX descriptor IDs 128..165 (see
 # sw/vulkan/include/aurora/tex_formats.hpp).  Layout codes enumerate the
 # fixed component widths/offsets; kind 0 UNORM, 1 UINT, 2 SINT, 3 SFLOAT,
-# 4 SNORM.
+# 4 SNORM, 5 packed B10G11R11 UFLOAT, 6 packed E5B9G9R9 UFLOAT.
 _GENERIC_FORMAT_SPECS = {
     128: (2, 0, 0), 129: (2, 1, 0),
     130: (1, 2, 1), 131: (1, 2, 2),
@@ -316,6 +316,7 @@ _GENERIC_FORMAT_SPECS = {
     154: (1, 2, 4), 155: (2, 3, 0), 156: (2, 3, 4),
     157: (4, 11, 4), 158: (2, 5, 0), 159: (2, 5, 4),
     160: (4, 6, 0), 161: (4, 6, 4), 162: (8, 7, 0), 163: (8, 7, 4),
+    164: (4, 12, 5), 165: (4, 13, 6),
 }
 # Layout component list: (bits, bit_offset) per channel, None = absent.
 _GENERIC_LAYOUTS = {
@@ -331,13 +332,59 @@ _GENERIC_LAYOUTS = {
     9: [(32, 0), (32, 32), None, None],
     10: [(32, 0), (32, 32), (32, 64), (32, 96)],
     11: [(8, 0), (8, 8), (8, 16), (8, 24)],
+    12: [(11, 0), (11, 11), (10, 22), None],
+    13: [(9, 0), (9, 9), (9, 18), None],
 }
+
+
+def _ufloat_component_to_f32_bits(raw: int, mant_bits: int) -> int:
+    """Exact unsigned packed-float component (5-bit exp, bias 15) -> F32.
+
+    Matches format_info.cpp ufloat11_decode/ufloat10_decode bit-for-bit:
+    subnormal exp=0 scales mant*2^(-14-mant_bits), exp=31 is +inf when the
+    mantissa is zero and the canonical quiet NaN 0x7fc00000 otherwise."""
+    exp = (raw >> mant_bits) & 0x1F
+    mant = raw & ((1 << mant_bits) - 1)
+    if exp == 31:
+        return 0x7F800000 if mant == 0 else 0x7FC00000
+    sig = mant if exp == 0 else ((1 << mant_bits) | mant)
+    if sig == 0:
+        return 0
+    k = sig.bit_length() - 1
+    p = (-14 - mant_bits) if exp == 0 else (exp - 15 - mant_bits)
+    exp_field = 127 + k + p
+    frac = (sig << (23 - k)) & 0x7FFFFF
+    return (exp_field << 23) | frac
+
+
+def _e5b9g9r9_component_to_f32_bits(word: int, shift: int) -> int:
+    """Exact E5B9G9R9 component (shared 5-bit exp, 9-bit mant) -> F32.
+
+    Matches format_info.cpp e5b9g9r9_component: mant * 2^(exp - 24)."""
+    exp = (word >> 27) & 0x1F
+    mant = (word >> shift) & 0x1FF
+    if mant == 0:
+        return 0
+    k = mant.bit_length() - 1
+    exp_field = 127 + k + (exp - 24)
+    frac = (mant << (23 - k)) & 0x7FFFFF
+    return (exp_field << 23) | frac
 
 
 def _decode_generic_texel(fmt: int, raw_bytes: bytes) -> tuple[int, int, int, int]:
     """Decode one bounded generic additive-format texel to four output words."""
     _bpp, layout, kind = _GENERIC_FORMAT_SPECS[fmt]
     word = int.from_bytes(raw_bytes, "little")
+    if kind == 5:  # B10G11R11_UFLOAT_PACK32 (R 11, G 11, B 10; A=1)
+        return (_ufloat_component_to_f32_bits(word & 0x7FF, 6),
+                _ufloat_component_to_f32_bits((word >> 11) & 0x7FF, 6),
+                _ufloat_component_to_f32_bits((word >> 22) & 0x3FF, 5),
+                0x3F800000)
+    if kind == 6:  # E5B9G9R9_UFLOAT_PACK32 (shared exp; A=1)
+        return (_e5b9g9r9_component_to_f32_bits(word, 0),
+                _e5b9g9r9_component_to_f32_bits(word, 9),
+                _e5b9g9r9_component_to_f32_bits(word, 18),
+                0x3F800000)
     out: list[int] = []
     is_float = kind in (0, 3, 4)
     for c, spec in enumerate(_GENERIC_LAYOUTS[layout]):
@@ -2231,13 +2278,13 @@ class _Sim:
                          f"width={width} "
                          f"height={height} wrapU={wrap_u} wrapV={wrap_v}; "
                          "1..4096, wrap 0..4)")
-        if 128 <= fmt <= 163:
-            # Bounded additive generic-format path (IDs 128..163): unfiltered
+        if 128 <= fmt <= 165:
+            # Bounded additive generic-format path (IDs 128..165): unfiltered
             # single-mip non-arrayed 2D sampling/fetch and sampler2DMS TLD
             # sample fetches.  Mirrors the RTL TMU texture-wide path exactly;
             # all other generic forms fault code 1 loudly.
             _bpp, _layout, kind = _GENERIC_FORMAT_SPECS[fmt]
-            is_float = kind in (0, 3, 4)
+            is_float = kind in (0, 3, 4, 5, 6)
             is_int = not is_float
             border_mode = (flags >> 2) & 3
             allowed_flags = 0x07F8FF0C

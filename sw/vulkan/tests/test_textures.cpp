@@ -20,6 +20,7 @@
 #include "spirv_patch.hpp"
 #include "spirv13_modules.hpp"
 #include "../include/aurora/backend.hpp"
+#include "../include/aurora/tex_formats.hpp"
 
 #include <algorithm>
 #include <array>
@@ -190,6 +191,159 @@ std::vector<uint8_t> make_cube_fetch_module(bool arrayed, bool integer_image,
     m.ins(56, {});
     m.set_bound(id);
     return m.bytes();
+}
+
+// Hand-built SPIR-V 2D float texelFetch probe: fetches the constant ivec2
+// coordinate at Lod 0 and stores the four result floats to binding 1 (matching
+// the integer/cube fetch fixture layout).  Used by the packed UFLOAT TLD
+// exact-decode checks without adding a new shader file.
+std::vector<uint8_t> make_tex2d_fetch_module(int32_t x, int32_t y) {
+    using aurora_spirv13_test::Module;
+    Module m(aurora_spirv13_test::kVersion13);
+    uint32_t id = 1;
+    auto nid = [&]() { return id++; };
+    const uint32_t void_t = nid();
+    const uint32_t fn_t = nid();
+    const uint32_t float_t = nid();
+    const uint32_t int_t = nid();
+    const uint32_t uint_t = nid();
+    const uint32_t coord_t = nid();
+    const uint32_t v4_t = nid();
+    const uint32_t arr_t = nid();
+    const uint32_t block_t = nid();
+    const uint32_t ptr_block_t = nid();
+    const uint32_t ptr_scalar_t = nid();
+    const uint32_t img_t = nid();
+    const uint32_t samp_t = nid();
+    const uint32_t ptr_samp_t = nid();
+    const uint32_t out_var = nid();
+    const uint32_t tex_var = nid();
+    const uint32_t ci0 = nid();
+    const uint32_t ci1 = nid();
+    const uint32_t ci2 = nid();
+    const uint32_t ci3 = nid();
+    const uint32_t ci4 = nid();
+    const uint32_t c_x = nid();
+    const uint32_t c_y = nid();
+    const uint32_t c_lod = nid();
+    const uint32_t coord_val = nid();
+    const uint32_t mainf = nid();
+    const uint32_t label = nid();
+    const uint32_t sampv = nid();
+    const uint32_t imgv = nid();
+    const uint32_t res = nid();
+
+    m.ins(17, {1});                    // OpCapability Shader
+    m.ins(14, {0, 1});                 // Logical GLSL450
+    m.entry_point_vec(5, mainf, "main", {out_var, tex_var});
+    m.ins(16, {mainf, 17, 1, 1, 1});   // LocalSize 1 1 1
+    m.ins(71, {arr_t, 6, 4});          // ArrayStride 4
+    m.ins(71, {block_t, 2});           // Block
+    m.ins(72, {block_t, 0, 35, 0});    // member 0 offset 0
+    m.ins(71, {out_var, 34, 0});       // DescriptorSet 0
+    m.ins(71, {out_var, 33, 1});       // Binding 1
+    m.ins(71, {tex_var, 34, 0});
+    m.ins(71, {tex_var, 33, 0});       // Binding 0
+    m.ins(19, {void_t});
+    m.ins(33, {fn_t, void_t});
+    m.ins(22, {float_t, 32});
+    m.ins(21, {int_t, 32, 1});
+    m.ins(21, {uint_t, 32, 0});
+    m.ins(23, {coord_t, int_t, 2});
+    m.ins(23, {v4_t, float_t, 4});
+    m.ins(25, {img_t, float_t, 1u, 0u, 0u, 0u, 1u, 0u});
+    m.ins(27, {samp_t, img_t});
+    m.ins(32, {ptr_samp_t, 0, samp_t});
+    m.ins(43, {int_t, ci0, 0});
+    m.ins(43, {int_t, ci1, 1});
+    m.ins(43, {int_t, ci2, 2});
+    m.ins(43, {int_t, ci3, 3});
+    m.ins(43, {int_t, ci4, 4});
+    m.ins(43, {int_t, c_x, static_cast<uint32_t>(x)});
+    m.ins(43, {int_t, c_y, static_cast<uint32_t>(y)});
+    m.ins(43, {int_t, c_lod, 0});
+    m.ins(44, {coord_t, coord_val, c_x, c_y});  // OpCompositeConstruct
+    m.ins(28, {arr_t, float_t, ci4});  // float[4]
+    m.ins(30, {block_t, arr_t});
+    m.ins(32, {ptr_block_t, 12, block_t});
+    m.ins(32, {ptr_scalar_t, 12, float_t});
+    m.ins(59, {ptr_samp_t, tex_var, 0});
+    m.ins(59, {ptr_block_t, out_var, 12});
+    m.ins(54, {void_t, mainf, 0, fn_t});
+    m.ins(248, {label});
+    m.ins(61, {samp_t, sampv, tex_var});
+    m.ins(100, {img_t, imgv, sampv});
+    // OpImageFetch with ImageOperands Lod (0x2) pinned to Lod 0.
+    m.ins(95, {v4_t, res, imgv, coord_val, 0x2u, c_lod});
+    const uint32_t idxs[4] = {ci0, ci1, ci2, ci3};
+    for (uint32_t c = 0; c < 4; ++c) {
+        const uint32_t v = nid();
+        m.ins(81, {float_t, v, res, c});  // OpCompositeExtract
+        const uint32_t ptr = nid();
+        m.ins(65, {ptr_scalar_t, ptr, out_var, ci0, idxs[c]});
+        m.ins(62, {ptr, v});
+    }
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(id);
+    return m.bytes();
+}
+
+// Exact packed UFLOAT decode reference matching format_info.cpp.
+uint32_t packed_ufloat11_ref_bits(uint32_t v) {
+    const uint32_t exp = (v >> 6) & 0x1fu;
+    const uint32_t mant = v & 0x3fu;
+    if (exp == 0) {
+        const float f = static_cast<float>(mant) / 64.0f *
+                        std::ldexp(1.0f, -14);
+        uint32_t b = 0;
+        std::memcpy(&b, &f, 4);
+        return b;
+    }
+    if (exp == 31) return mant == 0 ? 0x7f800000u : 0x7fc00000u;
+    const float f = (1.0f + static_cast<float>(mant) / 64.0f) *
+                    std::ldexp(1.0f, static_cast<int>(exp) - 15);
+    uint32_t b = 0;
+    std::memcpy(&b, &f, 4);
+    return b;
+}
+uint32_t packed_ufloat10_ref_bits(uint32_t v) {
+    const uint32_t exp = (v >> 5) & 0x1fu;
+    const uint32_t mant = v & 0x1fu;
+    if (exp == 0) {
+        const float f = static_cast<float>(mant) / 32.0f *
+                        std::ldexp(1.0f, -14);
+        uint32_t b = 0;
+        std::memcpy(&b, &f, 4);
+        return b;
+    }
+    if (exp == 31) return mant == 0 ? 0x7f800000u : 0x7fc00000u;
+    const float f = (1.0f + static_cast<float>(mant) / 32.0f) *
+                    std::ldexp(1.0f, static_cast<int>(exp) - 15);
+    uint32_t b = 0;
+    std::memcpy(&b, &f, 4);
+    return b;
+}
+uint32_t packed_e5b9_ref_bits(uint32_t word, uint32_t shift) {
+    const uint32_t exp = (word >> 27) & 0x1fu;
+    const uint32_t mant = (word >> shift) & 0x1ffu;
+    const float f = static_cast<float>(mant) *
+                    std::ldexp(1.0f, -24 + static_cast<int>(exp));
+    uint32_t b = 0;
+    std::memcpy(&b, &f, 4);
+    return b;
+}
+void packed_ufloat_ref_decode(VkFormat fmt, uint32_t word, uint32_t out[4]) {
+    if (fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32) {
+        out[0] = packed_ufloat11_ref_bits(word & 0x7ffu);
+        out[1] = packed_ufloat11_ref_bits((word >> 11) & 0x7ffu);
+        out[2] = packed_ufloat10_ref_bits((word >> 22) & 0x3ffu);
+    } else {
+        out[0] = packed_e5b9_ref_bits(word, 0);
+        out[1] = packed_e5b9_ref_bits(word, 9);
+        out[2] = packed_e5b9_ref_bits(word, 18);
+    }
+    out[3] = 0x3f800000u;
 }
 
 struct Ctx {
@@ -14758,6 +14912,500 @@ bool test_separate_sampler(Ctx& ctx) {
     return ok;
 }
 
+// ---------------------------------------------------------------------------
+// Packed unsigned-float generic descriptor coverage for
+// VK_FORMAT_B10G11R11_UFLOAT_PACK32 (ID 164) and
+// VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 (ID 165).  Runs on the host RefBackend and
+// on the RTL SimBackend (AURORA_VK_BACKEND=sim): nearest 2D TEX/TLD exact bit
+// patterns including zero/subnormal/inf/NaN edge words, format property and
+// MSAA image-eligibility checks, host linear filtering, and the RTL bounded
+// generic descriptor rejection gate (linear/anisotropic sampler forms).
+// ---------------------------------------------------------------------------
+bool test_packed_ufloat(Ctx& ctx, const char* out_path) {
+    bool ok = true;
+    char label[160];
+    auto f2b = [](float f) -> uint32_t {
+        uint32_t b = 0;
+        std::memcpy(&b, &f, 4);
+        return b;
+    };
+    auto pack_b10 = [](uint32_t r, uint32_t g, uint32_t b) -> uint32_t {
+        return (b << 22) | (g << 11) | r;
+    };
+    auto u11 = [](uint32_t e, uint32_t m) -> uint32_t {
+        return (e << 6) | m;
+    };
+    auto u10 = [](uint32_t e, uint32_t m) -> uint32_t {
+        return (e << 5) | m;
+    };
+    auto pack_e5 = [](uint32_t e, uint32_t r, uint32_t g,
+                      uint32_t b) -> uint32_t {
+        return (e << 27) | (b << 18) | (g << 9) | r;
+    };
+
+    // Additive descriptor ID table/kind/layout metadata checks.
+    EXPECT(aurora::texfmt::GENERIC_ID_MAX == 165,
+           "generic TEX descriptor max ID bumped to 165");
+    EXPECT(aurora::texfmt::generic_id(
+               VK_FORMAT_B10G11R11_UFLOAT_PACK32) == 164 &&
+               aurora::texfmt::generic_id(
+                   VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) == 165,
+           "packed UFLOAT formats map to additive IDs 164/165");
+    EXPECT(aurora::texfmt::generic_vkformat(164) ==
+               VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+               aurora::texfmt::generic_vkformat(165) ==
+                   VK_FORMAT_E5B9G9R9_UFLOAT_PACK32,
+           "additive IDs 164/165 decode back to packed UFLOAT VkFormats");
+    EXPECT(aurora::texfmt::generic_bpp(164) == 4 &&
+               aurora::texfmt::generic_bpp(165) == 4,
+           "packed UFLOAT generic descriptor IDs are 4 bytes/texel");
+    EXPECT(aurora::texfmt::is_generic_id(164) &&
+               aurora::texfmt::is_generic_id(165) &&
+               !aurora::texfmt::is_generic_id(166),
+           "generic ID range covers 164/165 and rejects 166");
+
+    const VkFormat fmts[2] = {VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+                              VK_FORMAT_E5B9G9R9_UFLOAT_PACK32};
+    const char* fnames[2] = {"B10G11R11", "E5B9G9R9"};
+
+    // Format properties, view/image creation and MSAA descriptor eligibility.
+    for (int fi = 0; fi < 2; ++fi) {
+        const VkFormat fmt = fmts[fi];
+        const char* fn = fnames[fi];
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(ctx.phys, fmt, &fp);
+        EXPECT((fp.linearTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) &&
+                   (fp.optimalTilingFeatures &
+                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT),
+               "packed UFLOAT format advertises sampled image support");
+        EXPECT((fp.linearTilingFeatures &
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
+                   (fp.optimalTilingFeatures &
+                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT),
+               "packed UFLOAT format advertises linear filtering");
+        EXPECT((fp.linearTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) != 0,
+               "packed UFLOAT format advertises blit-source support");
+        if (fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32) {
+            EXPECT((fp.bufferFeatures &
+                    VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT) != 0,
+                   "B10G11R11 advertises uniform texel buffer support");
+        } else {
+            EXPECT(fp.bufferFeatures == 0,
+                   "E5B9G9R9 has no texel-buffer feature bits");
+        }
+        VkImageFormatProperties ifp{};
+        const VkResult qr = vkGetPhysicalDeviceImageFormatProperties(
+            ctx.phys, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+            VK_IMAGE_USAGE_SAMPLED_BIT, 0, &ifp);
+        EXPECT(qr == VK_SUCCESS &&
+                   (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0 &&
+                   (ifp.sampleCounts & VK_SAMPLE_COUNT_8_BIT) != 0,
+               "packed UFLOAT generic sampled format advertises 4x/8x MSAA");
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = fmt;
+        ii.extent = {4, 4, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_4_BIT;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage msimg = VK_NULL_HANDLE;
+        const VkResult mr = vkCreateImage(ctx.device, &ii, nullptr, &msimg);
+        EXPECT(mr == VK_SUCCESS,
+               "packed UFLOAT 4x MSAA sampled image accepted");
+        if (msimg) vkDestroyImage(ctx.device, msimg, nullptr);
+        (void)fn;
+    }
+
+    const uint32_t edge164[16] = {
+        pack_b10(0, 0, 0),
+        pack_b10(u11(0, 1), u11(0, 63), u10(0, 1)),
+        pack_b10(u11(0, 63), u11(0, 1), u10(0, 31)),
+        pack_b10(u11(1, 0), u11(1, 0), u10(1, 0)),
+        pack_b10(u11(30, 63), u11(30, 63), u10(30, 31)),
+        pack_b10(u11(31, 0), u11(31, 0), u10(31, 0)),
+        pack_b10(u11(31, 1), u11(31, 63), u10(31, 1)),
+        pack_b10(u11(15, 0), u11(15, 32), u10(15, 0)),
+        pack_b10(u11(14, 0), u11(16, 0), u10(14, 0)),
+        pack_b10(u11(15, 0), u11(16, 32), u10(17, 15)),
+        pack_b10(u11(20, 1), u11(10, 63), u10(5, 17)),
+        pack_b10(u11(3, 40), u11(25, 12), u10(29, 19)),
+        pack_b10(u11(8, 7), u11(9, 8), u10(10, 11)),
+        pack_b10(u11(31, 0), u11(15, 0), u10(31, 1)),
+        pack_b10(u11(15, 0), u11(31, 5), u10(15, 0)),
+        pack_b10(u11(0, 33), u11(0, 63), u10(2, 3)),
+    };
+    const uint32_t edge165[16] = {
+        pack_e5(0, 0, 0, 0),
+        pack_e5(0, 1, 511, 1),
+        pack_e5(1, 511, 1, 256),
+        pack_e5(2, 1, 2, 4),
+        pack_e5(7, 300, 128, 511),
+        pack_e5(12, 256, 64, 32),
+        pack_e5(15, 0, 511, 1),
+        pack_e5(16, 256, 128, 511),
+        pack_e5(20, 511, 255, 1),
+        pack_e5(24, 1, 0, 511),
+        pack_e5(24, 511, 511, 511),
+        pack_e5(30, 333, 111, 444),
+        pack_e5(31, 511, 511, 511),
+        pack_e5(31, 1, 0, 511),
+        pack_e5(8, 17, 34, 68),
+        pack_e5(23, 100, 200, 300),
+    };
+    const uint32_t* edges[2] = {edge164, edge165};
+
+    // Explicit edge-decode spot checks against the format_info.cpp contract:
+    // B10 zero/subnormal/inf/NaN and E5B9 zero/max/one; alpha is always 1.0.
+    {
+        uint32_t out[4];
+        packed_ufloat_ref_decode(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 0u, out);
+        EXPECT(out[0] == 0 && out[1] == 0 && out[2] == 0 &&
+                   out[3] == 0x3f800000u,
+               "B10G11R11 reference zero decode");
+        packed_ufloat_ref_decode(
+            VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+            pack_b10(u11(0, 1), u11(31, 0), u10(31, 1)), out);
+        EXPECT(out[0] == f2b(std::ldexp(1.0f, -20)) &&
+                   out[1] == 0x7f800000u && out[2] == 0x7fc00000u &&
+                   out[3] == 0x3f800000u,
+               "B10G11R11 reference subnormal/inf/NaN bit patterns");
+        packed_ufloat_ref_decode(
+            VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, pack_e5(24, 1, 2, 3), out);
+        EXPECT(out[0] == 0x3f800000u && out[1] == 0x40000000u &&
+                   out[2] == 0x40400000u && out[3] == 0x3f800000u,
+               "E5B9G9R9 reference one/two/three bit patterns");
+        packed_ufloat_ref_decode(
+            VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, pack_e5(0, 1, 0, 511), out);
+        EXPECT(out[0] == f2b(std::ldexp(1.0f, -24)) && out[1] == 0 &&
+                   out[2] == f2b(511.0f * std::ldexp(1.0f, -24)) &&
+                   out[3] == 0x3f800000u,
+               "E5B9G9R9 reference zero/subnormal/max-shared-exp bits");
+    }
+
+    const VkImageUsageFlags usage =
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const char* backend_env = std::getenv("AURORA_VK_BACKEND");
+    const bool rtl_sim = backend_env && std::string(backend_env) == "sim";
+    FILE* dump = out_path && *out_path ? std::fopen(out_path, "wb") : nullptr;
+
+    // Linear 2x2 values 1,2,3,4 (all channels, alpha 1) -> bilinear 2.5.
+    const uint32_t lin164[4] = {
+        pack_b10(u11(15, 0), u11(15, 0), u10(15, 0)),
+        pack_b10(u11(16, 0), u11(16, 0), u10(16, 0)),
+        pack_b10(u11(16, 32), u11(16, 32), u10(16, 16)),
+        pack_b10(u11(17, 0), u11(17, 0), u10(17, 0)),
+    };
+    const uint32_t lin165[4] = {
+        pack_e5(24, 1, 1, 1),
+        pack_e5(24, 2, 2, 2),
+        pack_e5(24, 3, 3, 3),
+        pack_e5(24, 4, 4, 4),
+    };
+    const uint32_t* lin_words[2] = {lin164, lin165};
+
+    for (int fi = 0; fi < 2; ++fi) {
+        const VkFormat fmt = fmts[fi];
+        const char* fn = fnames[fi];
+        const uint32_t* edge = edges[fi];
+
+        Image img{};
+        bool made = create_image_format(ctx, &img, 8, 8, usage, fmt);
+        std::snprintf(label, sizeof(label), "%s sampled image/view created",
+                      fn);
+        EXPECT(made, label);
+        if (!made) {
+            ok = false;
+            continue;
+        }
+        std::vector<uint8_t> raw(64 * 4);
+        for (uint32_t i = 0; i < 64; ++i) {
+            const uint32_t w = edge[i & 15u];
+            std::memcpy(raw.data() + i * 4, &w, 4);
+        }
+        const bool up = upload_scalar(ctx, img, fmt, raw, 8, 8);
+        std::snprintf(label, sizeof(label), "%s raw texel upload", fn);
+        EXPECT(up, label);
+        ok = ok && up;
+
+        VkSampler nearest = VK_NULL_HANDLE;
+        const bool smp_ok = create_int_sampler(
+            ctx, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, &nearest);
+        std::snprintf(label, sizeof(label), "%s nearest sampler created", fn);
+        EXPECT(smp_ok, label);
+        ok = ok && smp_ok;
+
+        // Nearest 2D TEX (textureLod 0) over all 64 texels.
+        IntPipeline p{};
+        VkDeviceMemory out_mem = VK_NULL_HANDLE;
+        VkBuffer out = VK_NULL_HANDLE;
+        bool tex_ok = smp_ok && create_int_pipeline(
+                                    ctx, "format_list_sample.spv", &p);
+        if (tex_ok) {
+            out = make_buffer(ctx, 64 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                              &out_mem);
+            tex_ok = out != VK_NULL_HANDLE;
+        }
+        VkResult submit = VK_SUCCESS;
+        if (tex_ok) {
+            update_int_desc(ctx, p, img.view, nearest, out, 64 * 16);
+            tex_ok = dispatch_int(ctx, p, &submit) && submit == VK_SUCCESS;
+        }
+        uint32_t mismatches = 0;
+        if (tex_ok) {
+            void* mapped = nullptr;
+            if (vkMapMemory(ctx.device, out_mem, 0, VK_WHOLE_SIZE, 0,
+                            &mapped) == VK_SUCCESS) {
+                const uint8_t* got = static_cast<const uint8_t*>(mapped);
+                if (dump) std::fwrite(got, 1, 64 * 16, dump);
+                for (uint32_t i = 0; i < 64; ++i) {
+                    uint32_t want[4];
+                    packed_ufloat_ref_decode(fmt, edge[i & 15u], want);
+                    for (int c = 0; c < 4; ++c) {
+                        uint32_t g = 0;
+                        std::memcpy(&g, got + (i * 4 + c) * 4, 4);
+                        if (g != want[c]) {
+                            if (mismatches < 4)
+                                std::fprintf(
+                                    stderr,
+                                    "  %s TEX lane %u ch %d got %08x want "
+                                    "%08x\n",
+                                    fn, i, c, g, want[c]);
+                            ++mismatches;
+                        }
+                    }
+                }
+                vkUnmapMemory(ctx.device, out_mem);
+            } else {
+                tex_ok = false;
+            }
+        }
+        std::snprintf(label, sizeof(label),
+                      "%s nearest 2D TEX exact bit patterns", fn);
+        EXPECT(tex_ok && mismatches == 0, label);
+        if (tex_ok && mismatches == 0) {
+            std::printf("ok   %s nearest 2D TEX: 64/64 texels exact\n", fn);
+            ok = ok && true;
+        } else {
+            ok = false;
+        }
+        destroy_buffer(ctx, out, out_mem);
+        destroy_int_pipeline(ctx, &p);
+
+        // TLD exact fetch of each of the 16 edge words with a custom SPIR-V
+        // OpImageFetch fixture (constant ivec2 + Lod 0).
+        bool tld_ok = smp_ok;
+        for (uint32_t t = 0; t < 16 && tld_ok; ++t) {
+            const int32_t tx = static_cast<int32_t>(t & 7u);
+            const int32_t ty = static_cast<int32_t>(t >> 3);
+            const std::vector<uint8_t> blob = make_tex2d_fetch_module(tx, ty);
+            IntPipeline tp{};
+            VkDeviceMemory tm = VK_NULL_HANDLE;
+            bool good = create_int_pipeline_blob(ctx, blob, &tp);
+            VkBuffer tb = VK_NULL_HANDLE;
+            if (good) {
+                tb = make_buffer(ctx, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                 &tm);
+                good = tb != VK_NULL_HANDLE;
+            }
+            VkResult ts = VK_SUCCESS;
+            if (good) {
+                update_int_desc(ctx, tp, img.view, nearest, tb, 16);
+                good = dispatch_int(ctx, tp, &ts) && ts == VK_SUCCESS;
+            }
+            if (good) {
+                void* mapped = nullptr;
+                if (vkMapMemory(ctx.device, tm, 0, VK_WHOLE_SIZE, 0,
+                                &mapped) == VK_SUCCESS) {
+                    const uint8_t* got = static_cast<const uint8_t*>(mapped);
+                    uint32_t want[4];
+                    packed_ufloat_ref_decode(fmt, edge[t], want);
+                    for (int c = 0; c < 4; ++c) {
+                        uint32_t g = 0;
+                        std::memcpy(&g, got + c * 4, 4);
+                        if (g != want[c]) {
+                            std::fprintf(stderr,
+                                         "  %s TLD edge %u ch %d got %08x "
+                                         "want %08x\n",
+                                         fn, t, c, g, want[c]);
+                            good = false;
+                        }
+                    }
+                    vkUnmapMemory(ctx.device, tm);
+                } else {
+                    good = false;
+                }
+            } else {
+                good = false;
+            }
+            destroy_buffer(ctx, tb, tm);
+            destroy_int_pipeline(ctx, &tp);
+            tld_ok = tld_ok && good;
+        }
+        std::snprintf(label, sizeof(label),
+                      "%s 2D TLD exact edge/subnormal/inf/NaN bits", fn);
+        EXPECT(tld_ok, label);
+        if (tld_ok) {
+            std::printf("ok   %s 2D TLD: 16/16 edge texels exact\n", fn);
+            ok = ok && true;
+        } else {
+            ok = false;
+        }
+
+        if (nearest) vkDestroySampler(ctx.device, nearest, nullptr);
+
+        // Linear filtering on the host, RTL negative gate on SimBackend.
+        if (!rtl_sim) {
+            Image limg{};
+            bool lin_ok = create_image_format(ctx, &limg, 2, 2, usage, fmt);
+            std::vector<uint8_t> lraw(4 * 4);
+            const uint32_t order[4] = {0, 2, 1, 3};
+            for (uint32_t i = 0; i < 4; ++i) {
+                const uint32_t w = lin_words[fi][order[i]];
+                std::memcpy(lraw.data() + i * 4, &w, 4);
+            }
+            lin_ok = lin_ok && upload_scalar(ctx, limg, fmt, lraw, 2, 2);
+            VkSampler ls = VK_NULL_HANDLE;
+            lin_ok = lin_ok &&
+                     create_int_sampler(ctx, VK_FILTER_LINEAR,
+                                        VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                                        VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+                                        &ls);
+            IntPipeline lp{};
+            VkDeviceMemory lm = VK_NULL_HANDLE;
+            VkBuffer lb = VK_NULL_HANDLE;
+            lin_ok = lin_ok &&
+                     create_int_pipeline(ctx, "vk11_fmt_linear_sample.spv",
+                                         &lp);
+            if (lin_ok) {
+                lb = make_buffer(ctx, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                 &lm);
+                lin_ok = lb != VK_NULL_HANDLE;
+            }
+            VkResult lsub = VK_SUCCESS;
+            if (lin_ok) {
+                update_int_desc(ctx, lp, limg.view, ls, lb, 16);
+                lin_ok = dispatch_int(ctx, lp, &lsub) && lsub == VK_SUCCESS;
+            }
+            uint32_t lgot[4] = {0, 0, 0, 0};
+            if (lin_ok) {
+                void* mapped = nullptr;
+                if (vkMapMemory(ctx.device, lm, 0, VK_WHOLE_SIZE, 0,
+                                &mapped) == VK_SUCCESS) {
+                    std::memcpy(lgot, mapped, 16);
+                    vkUnmapMemory(ctx.device, lm);
+                } else {
+                    lin_ok = false;
+                }
+            }
+            const uint32_t lwant[4] = {f2b(2.5f), f2b(2.5f), f2b(2.5f),
+                                       f2b(1.0f)};
+            bool lexact = lin_ok && lgot[0] == lwant[0] &&
+                          lgot[1] == lwant[1] && lgot[2] == lwant[2] &&
+                          lgot[3] == lwant[3];
+            std::snprintf(label, sizeof(label),
+                          "%s host linear 2x2 average 2.5 exact", fn);
+            EXPECT(lexact, label);
+            if (lexact)
+                std::printf("ok   %s host linear sample: 2.5/2.5/2.5/1.0 "
+                            "exact\n",
+                            fn);
+            else
+                std::fprintf(stderr,
+                             "  %s linear got %08x %08x %08x %08x\n", fn,
+                             lgot[0], lgot[1], lgot[2], lgot[3]);
+            ok = ok && lexact;
+            destroy_buffer(ctx, lb, lm);
+            destroy_int_pipeline(ctx, &lp);
+            if (ls) vkDestroySampler(ctx.device, ls, nullptr);
+            destroy_image(ctx, &limg);
+        } else {
+            // RTL SimBackend: linear/anisotropic generic descriptors must
+            // reject loudly with VK_ERROR_FEATURE_NOT_PRESENT instead of
+            // silently falling back to the host.
+            for (int neg = 0; neg < 2; ++neg) {
+                Ctx n;
+                if (!n.init(false)) {
+                    EXPECT(false, "RTL packed UFLOAT negative context");
+                    ok = false;
+                    continue;
+                }
+                Image nimg{};
+                bool good =
+                    create_image_format(n, &nimg, 2, 2, usage, fmt);
+                std::vector<uint8_t> nraw(4 * 4);
+                for (uint32_t i = 0; i < 4; ++i) {
+                    const uint32_t w = lin_words[fi][i];
+                    std::memcpy(nraw.data() + i * 4, &w, 4);
+                }
+                good = good &&
+                       upload_scalar(n, nimg, fmt, nraw, 2, 2);
+                VkSampler ns = VK_NULL_HANDLE;
+                if (good) {
+                    VkSamplerCreateInfo si{};
+                    si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+                    si.magFilter = neg == 0 ? VK_FILTER_LINEAR
+                                            : VK_FILTER_NEAREST;
+                    si.minFilter = si.magFilter;
+                    si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+                    si.addressModeU = si.addressModeV = si.addressModeW =
+                        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                    si.borderColor =
+                        VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+                    si.anisotropyEnable = neg == 1 ? VK_TRUE : VK_FALSE;
+                    si.maxAnisotropy = neg == 1 ? 2.0f : 1.0f;
+                    si.maxLod = 0.0f;
+                    good = vkCreateSampler(n.device, &si, nullptr, &ns) ==
+                           VK_SUCCESS;
+                }
+                IntPipeline np{};
+                VkDeviceMemory nm = VK_NULL_HANDLE;
+                VkBuffer nb = VK_NULL_HANDLE;
+                good = good &&
+                       create_int_pipeline(n, "format_list_sample.spv", &np);
+                if (good) {
+                    nb = make_buffer(n, 64 * 16,
+                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                     &nm);
+                    good = nb != VK_NULL_HANDLE;
+                }
+                VkResult sr = VK_SUCCESS;
+                if (good) {
+                    update_int_desc(n, np, nimg.view, ns, nb, 64 * 16);
+                    const bool submitted = dispatch_int(n, np, &sr);
+                    good = !submitted &&
+                           sr == VK_ERROR_FEATURE_NOT_PRESENT;
+                } else {
+                    good = false;
+                }
+                std::snprintf(
+                    label, sizeof(label),
+                    "%s RTL bounded generic %s sampler rejected loudly", fn,
+                    neg == 0 ? "linear" : "anisotropic");
+                EXPECT(good, label);
+                if (good)
+                    std::printf("ok   %s RTL %s sampler rejected "
+                                "VK_ERROR_FEATURE_NOT_PRESENT\n",
+                                fn, neg == 0 ? "linear" : "anisotropic");
+                ok = ok && good;
+                destroy_buffer(n, nb, nm);
+                destroy_int_pipeline(n, &np);
+                if (ns) vkDestroySampler(n.device, ns, nullptr);
+                destroy_image(n, &nimg);
+                n.destroy();
+            }
+        }
+        destroy_image(ctx, &img);
+    }
+    if (dump) std::fclose(dump);
+    return ok;
+}
+
 int main() {
     const bool minmax_mode =
         std::getenv("AURORA_VK_FILTER_MINMAX_ONLY") ||
@@ -14769,6 +15417,23 @@ int main() {
     if (!ctx.init(true, minmax_mode, mirror_clamp_mode)) {
         std::fprintf(stderr, "test_textures: setup failed\n");
         return 1;
+    }
+
+    if (std::getenv("AURORA_VK_PACKED_UFLOAT_ONLY") ||
+        std::getenv("AURORA_VK_PACKED_UFLOAT_OUT")) {
+        const char* pu_out = std::getenv("AURORA_VK_PACKED_UFLOAT_OUT");
+        const bool pu_ok = test_packed_ufloat(ctx, pu_out);
+        ctx.destroy();
+        EXPECT(aurora_icd_live_objects() == 0,
+               "packed_ufloat test leaves no live ICD objects");
+        if (!pu_ok || g_failures) {
+            std::fprintf(stderr,
+                         "test_textures packed_ufloat: %d failure(s)\n",
+                         g_failures);
+            return 1;
+        }
+        std::printf("test_textures packed_ufloat: PASS\n");
+        return 0;
     }
 
     if (const char* mirror_out =
@@ -15991,6 +16656,14 @@ int main() {
                    "compare-only sampler accepted");
             if (ok_cmp) vkDestroySampler(ctx.device, ok_cmp, nullptr);
         }
+        // Bounded packed UFLOAT generic descriptor IDs 164/165: nearest
+        // 2D TEX/TLD exact bit patterns plus host linear / RTL negative gate.
+        {
+            const bool packed_ok = test_packed_ufloat(ctx, nullptr);
+            EXPECT(packed_ok, "packed UFLOAT generic descriptor coverage");
+            ok = ok && packed_ok;
+        }
+
         // G6.6g: integer sampled-image compute cases on the host backend.
         // Run before the negative submit cases below (a failed submit marks
         // the synchronous device lost).  The RTL row is covered by the

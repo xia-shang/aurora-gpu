@@ -2983,7 +2983,8 @@ add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
   shader_integer_implicit
   shader_sep_sampler_frag shader_sep_multi_frag shader_sep_shadow_frag
   shader_sep_sampler_array_frag shader_sep_array_frag shader_sep_cube_frag
-  shader_sep_volume_frag shader_sep_query_frag shader_sep_integer
+  shader_sep_volume_frag shader_sep_query_frag shader_sep_fetch_frag
+  shader_sep_integer
   shader_array_sample_frag shader_array_fetch shader_array_fetch_i
   shader_view_base_mip_array
   shader_filter_minmax_2d shader_filter_minmax_mip
@@ -3009,7 +3010,8 @@ add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
   shader_image1d_sample_frag shader_image1d_grad_frag
   shader_image1d_array_sample_frag shader_image1d_lod_array_frag
   shader_image1d_shadow_frag shader_image1d_array_shadow_frag
-  shader_image1d_fetch_u shader_image1d_array_fetch_i)
+  shader_image1d_fetch_u shader_image1d_array_fetch_i
+  shader_format_list_sample shader_vk11_fmt_linear_sample)
 add_test(NAME texture_sampling COMMAND test_textures)
 add_test(NAME texture_lod COMMAND test_textures)
 set_tests_properties(texture_lod PROPERTIES

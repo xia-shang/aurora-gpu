@@ -286,7 +286,7 @@ class EmulatorMinMaxTests(unittest.TestCase):
                 self.assertEqual(got, want,
                                  f"int {int_fmt} lane {lane}")
 
-        # Additive bounded generic descriptor IDs 128..163: RGBA32F
+        # Additive bounded generic descriptor IDs 128..165: RGBA32F
         # block-texel-style nearest TEX/TLD on the 8x8 raw kernel.
         image = bytearray(base_image)
         bank = bytearray(base_bank)
@@ -408,7 +408,7 @@ class EmulatorMinMaxTests(unittest.TestCase):
             self.assertEqual(got, want, f"generic MSAA RGBA16F lane {lane}")
         # Bounded generic negatives fault code 1 (linear filter, unsupported
         # format ID, unaligned pitch).
-        for desc in (dict(filt=1), dict(fmt=164), dict(pitch=33)):
+        for desc in (dict(filt=1), dict(fmt=166), dict(pitch=33)):
             nimg = bytearray(msimg)
             nbank = bytearray(msbank)
             kw = dict(filt=0, wu=0, wv=0, width=2, height=2, pitch=64,
@@ -418,6 +418,129 @@ class EmulatorMinMaxTests(unittest.TestCase):
             res = rts.run_emulator(msprog, bytes(nimg), nbank,
                                    expect_fault=True, tld_oob=False)
             self.assertEqual(res.fault.code, 1, f"generic negative {desc}")
+
+        # Packed UFLOAT generic IDs 164/165: full-emulator nearest TEX/TLD
+        # decode matches the format_info bit contract (zero/subnormal/inf/NaN
+        # edges and shared-exponent E5B9G9R9), and linear rejects loudly.
+        def uf_component_bits(raw: int, mant_bits: int) -> int:
+            exp = (raw >> mant_bits) & 0x1F
+            mant = raw & ((1 << mant_bits) - 1)
+            if exp == 31:
+                return 0x7F800000 if mant == 0 else 0x7FC00000
+            sig = mant if exp == 0 else ((1 << mant_bits) | mant)
+            if sig == 0:
+                return 0
+            k = sig.bit_length() - 1
+            p = (-14 - mant_bits) if exp == 0 else (exp - 15 - mant_bits)
+            return ((127 + k + p) << 23) | ((sig << (23 - k)) & 0x7FFFFF)
+
+        def e5_component_bits(word: int, shift: int) -> int:
+            exp = (word >> 27) & 0x1F
+            mant = (word >> shift) & 0x1FF
+            if mant == 0:
+                return 0
+            k = mant.bit_length() - 1
+            return ((127 + k + exp - 24) << 23) | (
+                (mant << (23 - k)) & 0x7FFFFF)
+
+        def uf_decode(fmt: int, word: int) -> tuple[int, int, int, int]:
+            if fmt == 164:
+                return (
+                    uf_component_bits(word & 0x7FF, 6),
+                    uf_component_bits((word >> 11) & 0x7FF, 6),
+                    uf_component_bits((word >> 22) & 0x3FF, 5),
+                    0x3F800000)
+            return (
+                e5_component_bits(word, 0),
+                e5_component_bits(word, 9),
+                e5_component_bits(word, 18),
+                0x3F800000)
+
+        def pack_b10(r: int, g: int, b: int) -> int:
+            return ((b & 0x3FF) << 22) | ((g & 0x7FF) << 11) | (r & 0x7FF)
+
+        def pack_e5(e: int, r: int, g: int, b: int) -> int:
+            return ((e & 0x1F) << 27) | ((b & 0x1FF) << 18) | (
+                (g & 0x1FF) << 9) | (r & 0x1FF)
+
+        def u11(e: int, m: int) -> int:
+            return (e << 6) | m
+
+        def u10(e: int, m: int) -> int:
+            return (e << 5) | m
+
+        uf_edges = {
+            164: [
+                pack_b10(0, 0, 0),
+                pack_b10(u11(0, 1), u11(0, 63), u10(0, 1)),
+                pack_b10(u11(0, 63), u11(0, 1), u10(0, 31)),
+                pack_b10(u11(1, 0), u11(1, 0), u10(1, 0)),
+                pack_b10(u11(30, 63), u11(30, 63), u10(30, 31)),
+                pack_b10(u11(31, 0), u11(31, 0), u10(31, 0)),
+                pack_b10(u11(31, 1), u11(31, 63), u10(31, 1)),
+                pack_b10(u11(0, 63), u11(1, 0), u10(0, 31)),
+            ],
+            165: [
+                pack_e5(0, 0, 0, 0),
+                pack_e5(0, 1, 511, 1),
+                pack_e5(1, 511, 1, 256),
+                pack_e5(15, 0, 511, 1),
+                pack_e5(16, 256, 128, 511),
+                pack_e5(24, 511, 255, 1),
+                pack_e5(31, 511, 511, 511),
+                pack_e5(31, 1, 0, 511),
+            ],
+        }
+        for fmt, edges in uf_edges.items():
+            uimg = bytearray(base_image)
+            ubase = 0x3800
+            if len(uimg) < ubase + 64 * 4:
+                uimg.extend(b"\0" * (ubase + 64 * 4 - len(uimg)))
+            uwords = [edges[t & 7] for t in range(64)]
+            for t, w in enumerate(uwords):
+                struct.pack_into("<I", uimg, ubase + t * 4, w)
+            ubank = bytearray(base_bank)
+            rts.put_desc(uimg, ubank, filt=0, wu=0, wv=0, width=8,
+                         height=8, pitch=32, fmt=fmt, base=ubase,
+                         mip_count=1)
+            uref = self._run(prog, bytes(uimg), ubank)
+            for lane in range(32):
+                ub, vb = struct.unpack_from("<II", uimg,
+                                            0x1100 + lane * 8)
+                fx = bits_f32(ub)
+                fy = bits_f32(vb)
+                tx = min(max(int(math.floor(fx * 8.0)), 0), 7)
+                ty = min(max(int(math.floor(fy * 8.0)), 0), 7)
+                if fx >= 1.0:
+                    tx = 7
+                if fy >= 1.0:
+                    ty = 7
+                if fx <= 0.0:
+                    tx = 0
+                if fy <= 0.0:
+                    ty = 0
+                want = uf_decode(fmt, edges[(ty * 8 + tx) & 7])
+                got = struct.unpack_from("<IIII", uref.memory,
+                                         rts.OUT_TEX + lane * 16)
+                self.assertEqual(got, want,
+                                 f"packed UFLOAT fmt {fmt} TEX lane {lane}")
+                x, y = struct.unpack_from("<ii", uimg, 0x1200 + lane * 8)
+                want_tld = uf_decode(fmt, edges[(y * 8 + x) & 7])
+                got_tld = struct.unpack_from("<IIII", uref.memory,
+                                             rts.OUT_TLD + lane * 16)
+                self.assertEqual(
+                    got_tld, want_tld,
+                    f"packed UFLOAT fmt {fmt} TLD lane {lane}")
+            # Linear filtering is RefBackend-only for generic IDs 164/165 and
+            # faults code 1 in the bounded emulator.
+            nimg = bytearray(uimg)
+            nbank = bytearray(ubank)
+            rts.put_desc(nimg, nbank, filt=1, wu=0, wv=0, width=8, height=8,
+                         pitch=32, fmt=fmt, base=ubase, mip_count=1)
+            res = rts.run_emulator(prog, bytes(nimg), nbank,
+                                   expect_fault=True, tld_oob=False)
+            self.assertEqual(res.fault.code, 1,
+                             f"packed UFLOAT fmt {fmt} linear rejected")
 
     def test_mip_trilinear_min_max_matches_reference(self):
         prog, base_image, base_bank = rts.build_mip_data()

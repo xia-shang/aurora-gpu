@@ -672,11 +672,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
   require(!c.textureMmu || (c.useMmu && c.addrBits == MMU.PA_BITS),
     "textureMmu requires useMmu with 40-bit physical addresses")
 
-  /** Additive generic descriptor format metadata (IDs 128..163, see
+  /** Additive generic descriptor format metadata (IDs 128..165, see
     * sw/vulkan/include/aurora/tex_formats.hpp): packed
     * {bpp[4:0], layout[3:0], kind[2:0]} where kind is 0 UNORM, 1 UINT,
-    * 2 SINT, 3 SFLOAT, 4 SNORM and layout selects the fixed component-bit
-    * table.  Unmapped/legacy/reserved IDs return zero. */
+    * 2 SINT, 3 SFLOAT, 4 SNORM, 5 packed B10G11R11 UFLOAT, 6 packed
+    * E5B9G9R9 UFLOAT and layout selects the fixed component-bit table.
+    * Unmapped/legacy/reserved IDs return zero. */
   private val genFormatSpecs = Seq(
     (128, 2, 0, 0), (129, 2, 1, 0),
     (130, 1, 2, 1), (131, 1, 2, 2),
@@ -690,7 +691,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
     (151, 16, 10, 1), (152, 16, 10, 2), (153, 16, 10, 3),
     (154, 1, 2, 4), (155, 2, 3, 0), (156, 2, 3, 4),
     (157, 4, 11, 4), (158, 2, 5, 0), (159, 2, 5, 4),
-    (160, 4, 6, 0), (161, 4, 6, 4), (162, 8, 7, 0), (163, 8, 7, 4))
+    (160, 4, 6, 0), (161, 4, 6, 4), (162, 8, 7, 0), (163, 8, 7, 4),
+    (164, 4, 12, 5), (165, 4, 13, 6))
   private def genMetaFor(fmt: UInt): UInt =
     MuxLookup(fmt, 0.U(12.W))(genFormatSpecs.map { case (id, bpp, lay, kind) =>
       id.U -> Cat(bpp.U(5.W), lay.U(4.W), kind.U(3.W))
@@ -853,14 +855,14 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val texBorderMode = RegInit(0.U(2.W))
   /** Bytes per texel of the sampled format (1/2/4/8/16 for the supported
     * uncompressed formats, including the bounded depth/stencil input
-    * layouts and the additive generic formats 128..163). */
+    * layouts and the additive generic formats 128..165). */
   val texBpp = RegInit(4.U(5.W))
   /** Bounded RTL depth/stencil input-attachment read (additive format IDs
     * 120..127): TLD-only decode of the selected aspect from the linear
     * depth/stencil image layout, matching the RefBackend semantics. */
   val texDepthInput = RegInit(false.B)
   val texInputStencil = RegInit(false.B)
-  /** Additive generic-format fetch path (descriptor IDs 128..163): bounded
+  /** Additive generic-format fetch path (descriptor IDs 128..165): bounded
     * unfiltered single-mip 2D / multisampled TLD decode with 32-bit output
     * words shared with RefBackend/emulator. */
   val texGeneric = RegInit(false.B)
@@ -2828,7 +2830,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
      pick(texSwzB, b0), pick(texSwzA, a0))
   }
 
-  /** Bounded additive generic-format decode (descriptor IDs 128..163):
+  /** Bounded additive generic-format decode (descriptor IDs 128..165):
     * extracts one 1/2/4/8/16-byte texel from the fetched 64-byte line,
     * decodes the fixed layout/numeric class to four 32-bit output words
     * (IEEE F32 bits for UNORM/SNORM/SFLOAT, raw extended words for
@@ -2896,6 +2898,52 @@ class TextureUnit(c: AuroraConfig) extends Module {
     val c16g = norm16ToF32(s(31, 16))
     val c16b = norm16ToF32(s(47, 32))
     val c16a = norm16ToF32(s(63, 48))
+    /** Normalize sig * 2^P, where expField carries 127 + P already, into
+      * IEEE-754 binary32 bits.  Zero sig yields +0.0. */
+    def sigToF32(sig: UInt, sigBits: Int, expField: UInt): UInt = {
+      val k = Wire(UInt(4.W))
+      k := 0.U
+      for (i <- 0 until sigBits) {
+        when(sig(i)) { k := i.U }
+      }
+      val sh = 23.U(5.W) - k.pad(5)
+      val frac =
+        (((sig.pad(32) << sh)(31, 0)) & "h007fffff".U(32.W))(22, 0)
+      val expAdj = (expField +& k.pad(8))(7, 0)
+      val normal = Cat(0.U(1.W), expAdj, frac)
+      Mux(sig === 0.U, 0.U(32.W), normal)
+    }
+    /** Unsigned packed float component (5-bit exp bias 15, mantBits mantissa)
+      * matching format_info.cpp ufloat11_decode/ufloat10_decode exactly. */
+    def ufloatToF32(raw: UInt, mantBits: Int, expBits: Int): UInt = {
+      val expMax = (1 << expBits) - 1
+      val exp = raw(mantBits + expBits - 1, mantBits)
+      val mant = raw(mantBits - 1, 0)
+      val sigBits = mantBits + 1
+      val sig = Wire(UInt(sigBits.W))
+      sig := Mux(exp === 0.U, mant.pad(sigBits), Cat(1.U(1.W), mant))
+      val expBase = Mux(exp === 0.U,
+        (127 - 14 - mantBits).U(8.W),
+        ((112 - mantBits).U(8.W) + exp.pad(8))(7, 0))
+      val norm = sigToF32(sig, sigBits, expBase)
+      val special = Mux(mant === 0.U, "h7f800000".U(32.W),
+        "h7fc00000".U(32.W))
+      Mux(exp === expMax.U, special, norm)
+    }
+    /** E5B9G9R9 shared-exponent 9-bit mantissa component: mant*2^(exp-24),
+      * matching format_info.cpp e5b9g9r9_component bit-for-bit. */
+    def e5b9g9r9ToF32(mant: UInt, exp: UInt): UInt = {
+      val expBase = (103.U(8.W) + exp.pad(8))(7, 0)
+      sigToF32(mant, 9, expBase)
+    }
+    val w32 = s(31, 0)
+    val b10R = ufloatToF32(w32(10, 0), 6, 5)
+    val b10G = ufloatToF32(w32(21, 11), 6, 5)
+    val b10B = ufloatToF32(w32(31, 22), 5, 5)
+    val e5Exp = w32(31, 27)
+    val e5R = e5b9g9r9ToF32(w32(8, 0), e5Exp)
+    val e5G = e5b9g9r9ToF32(w32(17, 9), e5Exp)
+    val e5B = e5b9g9r9ToF32(w32(26, 18), e5Exp)
     def fw(id: Int, r: UInt, g: UInt, b: UInt, a: UInt): (UInt, UInt) =
       id.U -> Cat(r, g, b, a)
     val packed = MuxLookup(texFormat, 0.U(128.W))(Seq(
@@ -2941,7 +2989,9 @@ class TextureUnit(c: AuroraConfig) extends Module {
       fw(160, c16r, c16g, z, oneF),
       fw(161, c16r, c16g, z, oneF),
       fw(162, c16r, c16g, c16b, c16a),
-      fw(163, c16r, c16g, c16b, c16a)
+      fw(163, c16r, c16g, c16b, c16a),
+      fw(164, b10R, b10G, b10B, oneF),
+      fw(165, e5R, e5G, e5B, oneF)
     ))
     val isIntKind = texGenKind === 1.U || texGenKind === 2.U
     val borderOne = Mux(isIntKind, oneI, oneF)
@@ -3295,7 +3345,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
         height > 4096.U || rowPitch < rowBytes || filterBad ||
         addressUWord(15, 8).orR || addressUWord(31, 28).orR ||
         swizzleBad || wrapU > 4.U || wrapV > 4.U ||
-        (format > 163.U && !isMagic4444) ||
+        (format > 165.U && !isMagic4444) ||
         (isMagic4444 && (flags(0) || rowPitch(0) || base(0))) ||
         (format >= 60.U && format <= 63.U) ||
         (format >= 92.U && format <= 95.U) ||

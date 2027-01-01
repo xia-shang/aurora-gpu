@@ -1075,7 +1075,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             if (device->backend && device->backend->rtl_graphics() &&
                 generic_fmt != 0 && !legacy_r16_compare) {
                 // Bounded RTL TMU generic-format slice (descriptor IDs
-                // 128..163): unfiltered single-mip non-arrayed 2D sampling/
+                // 128..165): unfiltered single-mip non-arrayed 2D sampling/
                 // fetch and sampler2DMS TLD fetches only.  Compare-enabled
                 // R16_UNORM shadow sampling keeps legacy descriptor ID 13.
                 // Host RefBackend keeps its wider generic-table path; the
@@ -1574,6 +1574,17 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 case VK_FORMAT_D32_SFLOAT:
                     format = aurora::abi::TEXTURE_FORMAT_D32_SFLOAT;
                     break;
+                case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+                case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+                    // Packed unsigned-float sampled formats share the bounded
+                    // generic descriptor path (IDs 164/165) on RefBackend,
+                    // the emulator and the RTL TMU.
+                    format = generic_fmt != 0
+                                 ? generic_fmt
+                                 : (aurora::abi::TEXTURE_FORMAT_VULKAN_MAGIC |
+                                    static_cast<uint32_t>(view_format));
+                    srgb = false;
+                    break;
                 case VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK:
                 case VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK:
                 case VK_FORMAT_ASTC_8x8_SFLOAT_BLOCK:
@@ -1592,7 +1603,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     break;
                 default:
                     if (generic_fmt != 0) {
-                        // Additive bounded generic descriptor IDs 128..163
+                        // Additive bounded generic descriptor IDs 128..165
                         // shared by RefBackend, emulator and the RTL TMU.
                         format = generic_fmt;
                         srgb = false;
