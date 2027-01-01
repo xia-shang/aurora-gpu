@@ -41,9 +41,9 @@ duplicate live roadmap/status snapshots across other documents.
 - **Board:** Backlog 0 / Ready 0 / In progress 0 / Review 0 / Done 142
   (batch 14 seven tasks, batch 15 eleven tasks and the CTS closure task
   archived Done; no open backlog items remain).
-- **Verification snapshot:** Python **1,370 tests / 5 skipped** (non-legacy
-  release-gate denominator **1,341**); configured Vulkan CTest **364 rows /
-  209 `SKIP_RETURN_CODE` properties**; Vulkan 1.1 feature-completion swarm
+- **Verification snapshot:** Python **1,376 tests / 5 skipped** (non-legacy
+  release-gate denominator **1,347**); configured Vulkan CTest **366 rows /
+  210 `SKIP_RETURN_CODE` properties**; Vulkan 1.1 feature-completion swarm
   merged with host/RTL differentials and fresh default contracts
   (`docs/06` §72-§77); fresh unified default RTL build ABI
   **`L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU 238`** and exact

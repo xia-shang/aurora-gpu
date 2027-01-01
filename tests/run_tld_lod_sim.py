@@ -164,8 +164,9 @@ def main() -> int:
         cycles, status, _code, dump, out = run_rtl(
             args.sim, mem, tmp, str(len(positives)))
         total_cycles += cycles
-        check(name, status == 0 and dump == want,
-              f"{cycles} cycles, {len(dump)} bytes, "
+        done_ok = (status & 0x2) != 0 and (status & 0x4) == 0
+        check(name, done_ok and dump == want,
+              f"{cycles} cycles, status=0x{status:x}, {len(dump)} bytes, "
               f"{sum(a != b for a, b in zip(dump, want))} diffs")
 
     faults = [
