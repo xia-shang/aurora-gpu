@@ -2604,6 +2604,75 @@ void test_pressure_vector_store_scalarize() {
     CHECK(stg32 == 16, "pressure block emits 16 scalar STG.U32 stores");
 }
 
+void test_sampler_array_pressure() {
+    // The YCbCr conversion CTS sampler-array compute shader shape: four
+    // combined-sampler descriptors in one array, sixteen TEX samples (four
+    // per 16-byte output vector), and four dynamic-offset 128-bit stores.
+    // All sixteen TEX results are live across the store region, so the
+    // aligned four-register STG.128 windows exceed the 23-GPR SSA budget.
+    // High-pressure vector-store scalarization must compile it to scalar
+    // STG.U32 stores without changing the TEX count.
+    std::string ir = "define void @main() {\nentry:\n";
+    ir += "  %idx = call i32 @aurora.workgroup_id_x()\n";
+    ir += "  %uv_off = shl i32 %idx, 3\n";
+    ir += "  %uv_off64 = sext i32 %uv_off to i64\n";
+    ir += "  %in = call ptr @aurora.buffer(i32 0)\n";
+    ir += "  %inp = getelementptr i8, ptr %in, i64 %uv_off64\n";
+    ir += "  %u = load float, ptr %inp, align 4\n";
+    ir += "  %vp = getelementptr i8, ptr %inp, i64 4\n";
+    ir += "  %v = load float, ptr %vp, align 4\n";
+    for (int s = 0; s < 4; ++s)
+        for (int c = 0; c < 4; ++c)
+            ir += "  %t" + std::to_string(s) + "_" + std::to_string(c) +
+                  " = call float @aurora.texture_sample(i32 " +
+                  std::to_string(2400 + 48 * s) + ", float %u, float %v, i32 " +
+                  std::to_string(c) + ")\n";
+    ir += "  %out_off = shl i32 %idx, 6\n";
+    ir += "  %out_off64 = sext i32 %out_off to i64\n";
+    ir += "  %out = call ptr @aurora.buffer(i32 1)\n";
+    ir += "  %outp = getelementptr i8, ptr %out, i64 %out_off64\n";
+    for (int s = 0; s < 4; ++s) {
+        if (s != 0)
+            ir += "  %outp" + std::to_string(s) +
+                  " = getelementptr i8, ptr %outp, i64 " +
+                  std::to_string(16 * s) + "\n";
+        const std::string ptr =
+            s == 0 ? "%outp" : "%outp" + std::to_string(s);
+        for (int c = 0; c < 4; ++c) {
+            const std::string src =
+                c == 0 ? "poison"
+                       : "%v" + std::to_string(s) + "_" + std::to_string(c - 1);
+            ir += "  %v" + std::to_string(s) + "_" + std::to_string(c) +
+                  " = insertelement <4 x float> " + src + ", float %t" +
+                  std::to_string(s) + "_" + std::to_string(c) + ", i64 " +
+                  std::to_string(c) + "\n";
+        }
+        ir += "  store <4 x float> %v" + std::to_string(s) + "_3, ptr " +
+              ptr + ", align 16\n";
+    }
+    ir += "  ret void\n}\n";
+    aurora::llvm_backend::BackendResult be =
+        aurora::llvm_backend::llvm_ir_to_aisa(ir, {}, {}, 0);
+    CHECK(be.ok, ("sampler array pressure: " + be.error).c_str());
+    if (!be.ok) return;
+    uint32_t tex = 0, stg128 = 0, stg32 = 0;
+    for (uint64_t word : be.code) {
+        const aurora::aisa::Instr in = aurora::aisa::Instr::decode(word);
+        if (in.cls == aurora::aisa::CLS_TEX &&
+            in.op_base() == aurora::aisa::tex::TEX)
+            ++tex;
+        if (in.cls != aurora::aisa::CLS_MEM) continue;
+        if (in.op_base() == aurora::aisa::mem::STG) {
+            if (in.typ == aurora::aisa::TYP_128) ++stg128;
+            if (in.typ == aurora::aisa::TYP_U32) ++stg32;
+        }
+    }
+    CHECK(tex == 16, "sampler array pressure emits 16 TEX samples");
+    CHECK(stg128 == 0, "sampler array pressure scalarizes vector stores");
+    CHECK(stg32 == 16,
+          "sampler array pressure emits 16 scalar STG.U32 stores");
+}
+
 void test_store_consumed_load_pressure() {
     // A straight-line copy of 32 values from a storage buffer into workgroup
     // memory (the scalar float32 shared-atomic initialization shape) keeps
@@ -14094,6 +14163,7 @@ int main() {
     test_fragment_outputs();
     test_half_matrix_pack_pressure();
     test_pressure_vector_store_scalarize();
+    test_sampler_array_pressure();
     test_stage_input_load_sink();
     test_store_consumed_load_pressure();
     test_i64_shift_pressure();
