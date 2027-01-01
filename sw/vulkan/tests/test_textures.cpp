@@ -4172,9 +4172,9 @@ bool test_1d(Ctx& ctx, const char* out_path) {
                                  1, 1, one, 0,
                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                                  VK_FORMAT_R16_UNORM);
-    ok = ok && expect_image_fail("1D non-sampled format", 8, 1, 1, 1, 1,
+    ok = ok && expect_image_fail("1D vertex-only format", 8, 1, 1, 1, 1,
                                  one, 0, sampled_usage,
-                                 VK_FORMAT_R16G16B16A16_UNORM);
+                                 VK_FORMAT_R32G32B32_SFLOAT);
     ok = ok && expect_image_fail("1D non-attachment R8G8_SNORM", 8, 1, 1, 1,
                                  1, one, 0,
                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
@@ -11830,9 +11830,9 @@ bool test_cube(Ctx& ctx, const char* out_path) {
             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, base_usage,
             VK_FORMAT_R8G8B8A8_UNORM);
         ok = ok && expect_image_fail(
-            "cube non-sampled colour format", k2D, 6, VK_SAMPLE_COUNT_1_BIT,
+            "cube non-image format", k2D, 6, VK_SAMPLE_COUNT_1_BIT,
             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, base_usage,
-            VK_FORMAT_R16G16B16A16_UNORM);
+            VK_FORMAT_R32G32B32_SFLOAT);
         {
             VkImageCreateInfo ii{};
             ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -13946,9 +13946,9 @@ bool test_volume(Ctx& ctx, const char* out_path) {
             "3D D24S8 depth format", k3D, 4, 1,
             VK_SAMPLE_COUNT_1_BIT, 0, vol_usage, VK_FORMAT_D24_UNORM_S8_UINT);
         ok = ok && expect_image_fail(
-            "3D non-sampled colour format", k3D, 4, 1,
+            "3D non-image format", k3D, 4, 1,
             VK_SAMPLE_COUNT_1_BIT, 0, vol_usage,
-            VK_FORMAT_R16G16B16A16_UNORM);
+            VK_FORMAT_R32G32B32_SFLOAT);
         ok = ok && expect_image_fail(
             "3D cube-compatible flag", k3D, 4, 1,
             VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,

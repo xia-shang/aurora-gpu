@@ -1,6 +1,7 @@
 // Instance creation and physical-device queries.
 // (split from sw/vulkan/src/icd/icd.cpp; see icd_internal.hpp for shared declarations.)
 #include "icd_internal.hpp"
+#include <aurora/tex_formats.hpp>
 
 // ---------------------------------------------------------------------------
 // Instance
@@ -551,6 +552,11 @@ static VkResult query_image_format_properties_impl(
         !is_rgba32f_image_format(format) &&
         (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
         (usage & ~msaa_color_allowed) == 0;
+    const bool generic_sampled_msaa_usage =
+        !depth_format && aurora::texfmt::generic_id(format) != 0 &&
+        aurora::fmt::has_sampled_feature(format) &&
+        (usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0 &&
+        (usage & ~msaa_color_allowed) == 0;
     if (tiling != VK_IMAGE_TILING_OPTIMAL) {
         out.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
     } else if (depth_format) {
@@ -569,7 +575,7 @@ static VkResult query_image_format_properties_impl(
                    VK_SAMPLE_COUNT_8_BIT)
                 : VK_SAMPLE_COUNT_1_BIT;
     } else {
-        out.sampleCounts = color_msaa_usage
+        out.sampleCounts = (color_msaa_usage || generic_sampled_msaa_usage)
                                ? (VK_SAMPLE_COUNT_1_BIT |
                                   VK_SAMPLE_COUNT_4_BIT |
                                   VK_SAMPLE_COUNT_8_BIT)

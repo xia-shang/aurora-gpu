@@ -2,15 +2,17 @@
 //
 // Legacy TEX descriptor format IDs 0..127 (RGBA8/BC/ASTC/depth/R8..D32/
 // YCbCr 96..119/depth-stencil input 120..127) keep their exact meanings and
-// encodings.  This header defines additive IDs 128..153 for the Vulkan 1.1
-// mandatory colour formats shared by:
+// encodings.  This header defines additive IDs 128..163 for the Vulkan 1.1
+// mandatory colour/MSAA formats shared by:
 //   * generic-format multisampled TLD sample fetches (sampler2DMS /
 //     OpImageFetch with sample index) beyond the legacy RGBA8 subset, and
 //   * uncompressed block-texel image views of compressed images (R16G16B16A16*
-//     / R32G32* / R32G32B32A32* view formats).
+//     / R32G32* / R32G32B32A32* view formats), and
+//   * bounded UNORM/SNORM 2D nearest fetches/sampling for formats that
+//     otherwise only had the RefBackend Vulkan-magic encoding.
 //
 // The ID encodes the fixed texel layout and numeric class so the RTL TMU and
-// the Python AISA emulator decode without carrying a 27-entry VkFormat switch:
+// the Python AISA emulator decode without carrying a large VkFormat switch:
 //
 //   ID  VkFormat                        bytes/kind
 //   128 R5G6B5_UNORM_PACK16              2  UNORM 5/6/5
@@ -39,8 +41,20 @@
 //   151 R32G32B32A32_UINT               16  UINT 32x4
 //   152 R32G32B32A32_SINT               16  SINT 32x4
 //   153 R32G32B32A32_SFLOAT             16  SFLOAT 32x4
+//   154 R8_SNORM                          1  SNORM 8
+//   155 R8G8_UNORM                        2  UNORM 8/8
+//   156 R8G8_SNORM                        2  SNORM 8/8
+//   157 R8G8B8A8_SNORM                    4  SNORM 8x4
+//       (A8B8G8R8_SNORM_PACK32 is the canonical RGBA8 alias of 157)
+//   158 R16_UNORM                         2  UNORM 16
+//       (compare-enabled R16_UNORM shadow sampling keeps legacy ID 13)
+//   159 R16_SNORM                         2  SNORM 16
+//   160 R16G16_UNORM                      4  UNORM 16/16
+//   161 R16G16_SNORM                      4  SNORM 16/16
+//   162 R16G16B16A16_UNORM                8  UNORM 16x4
+//   163 R16G16B16A16_SNORM                8  SNORM 16x4
 //
-// IDs above 153 and the legacy Vulkan-magic encoding remain RefBackend-only
+// IDs above 163 and the legacy Vulkan-magic encoding remain RefBackend-only
 // (the RTL TMU and emulator reject them loudly with code 1).  The bounded RTL
 // TMU path supports unfiltered 2D sampling/fetch and multisampled TLD fetches
 // for these IDs; the ICD rejects unsupported descriptor forms (linear/aniso/
@@ -56,7 +70,7 @@ namespace aurora {
 namespace texfmt {
 
 constexpr uint32_t GENERIC_ID_MIN = 128;
-constexpr uint32_t GENERIC_ID_MAX = 153;
+constexpr uint32_t GENERIC_ID_MAX = 163;
 
 inline bool is_generic_id(uint32_t id) {
     return id >= GENERIC_ID_MIN && id <= GENERIC_ID_MAX;
@@ -90,6 +104,17 @@ inline uint32_t generic_id(VkFormat f) {
         case VK_FORMAT_R32G32B32A32_UINT: return 151;
         case VK_FORMAT_R32G32B32A32_SINT: return 152;
         case VK_FORMAT_R32G32B32A32_SFLOAT: return 153;
+        case VK_FORMAT_R8_SNORM: return 154;
+        case VK_FORMAT_R8G8_UNORM: return 155;
+        case VK_FORMAT_R8G8_SNORM: return 156;
+        case VK_FORMAT_R8G8B8A8_SNORM: return 157;
+        case VK_FORMAT_A8B8G8R8_SNORM_PACK32: return 157;
+        case VK_FORMAT_R16_UNORM: return 158;
+        case VK_FORMAT_R16_SNORM: return 159;
+        case VK_FORMAT_R16G16_UNORM: return 160;
+        case VK_FORMAT_R16G16_SNORM: return 161;
+        case VK_FORMAT_R16G16B16A16_UNORM: return 162;
+        case VK_FORMAT_R16G16B16A16_SNORM: return 163;
         default: return 0;
     }
 }
@@ -122,18 +147,33 @@ inline VkFormat generic_vkformat(uint32_t id) {
         case 151: return VK_FORMAT_R32G32B32A32_UINT;
         case 152: return VK_FORMAT_R32G32B32A32_SINT;
         case 153: return VK_FORMAT_R32G32B32A32_SFLOAT;
+        case 154: return VK_FORMAT_R8_SNORM;
+        case 155: return VK_FORMAT_R8G8_UNORM;
+        case 156: return VK_FORMAT_R8G8_SNORM;
+        case 157: return VK_FORMAT_R8G8B8A8_SNORM;
+        case 158: return VK_FORMAT_R16_UNORM;
+        case 159: return VK_FORMAT_R16_SNORM;
+        case 160: return VK_FORMAT_R16G16_UNORM;
+        case 161: return VK_FORMAT_R16G16_SNORM;
+        case 162: return VK_FORMAT_R16G16B16A16_UNORM;
+        case 163: return VK_FORMAT_R16G16B16A16_SNORM;
         default: return VK_FORMAT_UNDEFINED;
     }
 }
 
 inline uint32_t generic_bpp(uint32_t id) {
-    if (id >= 128 && id <= 129) return 2;
-    if (id == 130 || id == 131) return 1;
-    if (id == 132 || id == 133 || id == 136 || id == 137 || id == 138) return 2;
+    if (id == 130 || id == 131 || id == 154) return 1;
+    if (id == 128 || id == 129 || id == 132 || id == 133 || id == 136 ||
+        id == 137 || id == 138 || (id >= 155 && id <= 156) ||
+        (id >= 158 && id <= 159))
+        return 2;
     if ((id >= 134 && id <= 135) || (id >= 139 && id <= 141) ||
-        (id >= 145 && id <= 147))
+        (id >= 145 && id <= 147) || id == 157 ||
+        (id >= 160 && id <= 161))
         return 4;
-    if ((id >= 142 && id <= 144) || (id >= 148 && id <= 150)) return 8;
+    if ((id >= 142 && id <= 144) || (id >= 148 && id <= 150) ||
+        (id >= 162 && id <= 163))
+        return 8;
     if (id >= 151 && id <= 153) return 16;
     return 0;
 }

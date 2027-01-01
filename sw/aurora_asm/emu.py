@@ -280,9 +280,28 @@ def _unorm_raw_to_f32_bits(raw: int, bits: int) -> int:
     exp = 127 + msb - bits
     return (exp << 23) | frac
 
-# Bounded additive generic TEX descriptor IDs 128..153 (see
+
+def _snorm_raw_to_f32_bits(raw: int, bits: int) -> int:
+    """Exact signed-normalized integer -> IEEE-754 binary32 bits.
+
+    The negative minimum code (-2^(bits-1)) clamps to -1.0, matching the
+    Vulkan SNORM contract, RefBackend double decode and RTL TMU decode."""
+    sign = (raw >> (bits - 1)) & 1
+    mask = (1 << bits) - 1
+    mag = raw & mask
+    if sign:
+        mag = (1 << bits) - mag
+    # |v| = mag / (2^(bits-1) - 1); the minimum negative magnitude exceeds
+    # the positive maximum and takes the exact -1.0 clamp branch.
+    fb = _unorm_raw_to_f32_bits(mag, bits - 1)
+    if sign:
+        fb |= 0x80000000
+    return fb
+
+# Bounded additive generic TEX descriptor IDs 128..163 (see
 # sw/vulkan/include/aurora/tex_formats.hpp).  Layout codes enumerate the
-# fixed component widths/offsets; kind 0 UNORM, 1 UINT, 2 SINT, 3 SFLOAT.
+# fixed component widths/offsets; kind 0 UNORM, 1 UINT, 2 SINT, 3 SFLOAT,
+# 4 SNORM.
 _GENERIC_FORMAT_SPECS = {
     128: (2, 0, 0), 129: (2, 1, 0),
     130: (1, 2, 1), 131: (1, 2, 2),
@@ -294,6 +313,9 @@ _GENERIC_FORMAT_SPECS = {
     145: (4, 8, 1), 146: (4, 8, 2), 147: (4, 8, 3),
     148: (8, 9, 1), 149: (8, 9, 2), 150: (8, 9, 3),
     151: (16, 10, 1), 152: (16, 10, 2), 153: (16, 10, 3),
+    154: (1, 2, 4), 155: (2, 3, 0), 156: (2, 3, 4),
+    157: (4, 11, 4), 158: (2, 5, 0), 159: (2, 5, 4),
+    160: (4, 6, 0), 161: (4, 6, 4), 162: (8, 7, 0), 163: (8, 7, 4),
 }
 # Layout component list: (bits, bit_offset) per channel, None = absent.
 _GENERIC_LAYOUTS = {
@@ -308,6 +330,7 @@ _GENERIC_LAYOUTS = {
     8: [(32, 0), None, None, None],
     9: [(32, 0), (32, 32), None, None],
     10: [(32, 0), (32, 32), (32, 64), (32, 96)],
+    11: [(8, 0), (8, 8), (8, 16), (8, 24)],
 }
 
 
@@ -316,7 +339,7 @@ def _decode_generic_texel(fmt: int, raw_bytes: bytes) -> tuple[int, int, int, in
     _bpp, layout, kind = _GENERIC_FORMAT_SPECS[fmt]
     word = int.from_bytes(raw_bytes, "little")
     out: list[int] = []
-    is_float = kind in (0, 3)
+    is_float = kind in (0, 3, 4)
     for c, spec in enumerate(_GENERIC_LAYOUTS[layout]):
         if spec is None:
             if is_float:
@@ -328,6 +351,8 @@ def _decode_generic_texel(fmt: int, raw_bytes: bytes) -> tuple[int, int, int, in
         raw = (word >> off) & ((1 << bits) - 1)
         if kind == 0:
             out.append(_unorm_raw_to_f32_bits(raw, bits))
+        elif kind == 4:
+            out.append(_snorm_raw_to_f32_bits(raw, bits))
         elif kind == 1:
             out.append(raw & MASK32)
         elif kind == 2:
@@ -2206,13 +2231,13 @@ class _Sim:
                          f"width={width} "
                          f"height={height} wrapU={wrap_u} wrapV={wrap_v}; "
                          "1..4096, wrap 0..4)")
-        if 128 <= fmt <= 153:
-            # Bounded additive generic-format path (IDs 128..153): unfiltered
+        if 128 <= fmt <= 163:
+            # Bounded additive generic-format path (IDs 128..163): unfiltered
             # single-mip non-arrayed 2D sampling/fetch and sampler2DMS TLD
             # sample fetches.  Mirrors the RTL TMU texture-wide path exactly;
             # all other generic forms fault code 1 loudly.
             _bpp, _layout, kind = _GENERIC_FORMAT_SPECS[fmt]
-            is_float = kind in (0, 3)
+            is_float = kind in (0, 3, 4)
             is_int = not is_float
             border_mode = (flags >> 2) & 3
             allowed_flags = 0x07F8FF0C

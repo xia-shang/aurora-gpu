@@ -1,6 +1,7 @@
 // Device memory, buffers, and images.
 // (split from sw/vulkan/src/icd/icd.cpp; see icd_internal.hpp for shared declarations.)
 #include "icd_internal.hpp"
+#include <aurora/tex_formats.hpp>
 
 // ---------------------------------------------------------------------------
 // Memory
@@ -1365,16 +1366,22 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                       static_cast<int>(pCreateInfo->samples));
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
+        const bool msaa_generic_sampled =
+            aurora::texfmt::generic_id(pCreateInfo->format) != 0 &&
+            aurora::fmt::has_sampled_feature(pCreateInfo->format) &&
+            (pCreateInfo->usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
         const bool msaa_color =
-            is_color_attachment_format(pCreateInfo->format) &&
-            !is_narrow_color_attachment_format(pCreateInfo->format);
+            (is_color_attachment_format(pCreateInfo->format) &&
+             !is_narrow_color_attachment_format(pCreateInfo->format)) ||
+            msaa_generic_sampled;
         const bool msaa_depth =
             pCreateInfo->format == VK_FORMAT_D32_SFLOAT ||
             pCreateInfo->format == VK_FORMAT_D24_UNORM_S8_UINT ||
             pCreateInfo->format == VK_FORMAT_D32_SFLOAT_S8_UINT;
         if (!msaa_color && !msaa_depth) {
             ICD_ERROR("vkCreateImage: multisample MSAA is implemented only "
-                      "for RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 colour and "
+                      "for RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 colour, bounded "
+                      "generic sampled formats and "
                       "D32_SFLOAT/D24_UNORM_S8_UINT/D32_SFLOAT_S8_UINT depth "
                       "(format %d)",
                       static_cast<int>(pCreateInfo->format));

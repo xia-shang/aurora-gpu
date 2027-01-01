@@ -286,7 +286,7 @@ class EmulatorMinMaxTests(unittest.TestCase):
                 self.assertEqual(got, want,
                                  f"int {int_fmt} lane {lane}")
 
-        # Additive bounded generic descriptor IDs 128..153: RGBA32F
+        # Additive bounded generic descriptor IDs 128..163: RGBA32F
         # block-texel-style nearest TEX/TLD on the 8x8 raw kernel.
         image = bytearray(base_image)
         bank = bytearray(base_bank)
@@ -328,6 +328,53 @@ class EmulatorMinMaxTests(unittest.TestCase):
             self.assertEqual(got_tld, exp_texels[y * 8 + x],
                              f"generic RGBA32F TLD lane {lane}")
 
+        # Additive UNORM/SNORM IDs 154..163: RGBA8_SNORM nearest TEX/TLD
+        # through the full emulator, compared with the signed-normalized
+        # reference (negative minimum clamps to -1.0).
+        def snorm_bits(raw: int, bits: int) -> int:
+            sign = 1 << (bits - 1)
+            s = raw - (1 << bits) if raw & sign else raw
+            maxv = sign - 1
+            return f32_bits(max(s / float(maxv), -1.0))
+
+        simg = bytearray(base_image)
+        sbank = bytearray(base_bank)
+        sgen = 0x3000
+        if len(simg) < sgen + 64 * 4:
+            simg.extend(b"\0" * (sgen + 64 * 4 - len(simg)))
+        snorm_texels = []
+        for t in range(64):
+            raw = bytes(((t * 7 + 1) & 0xFF, (0xC0 + t) & 0xFF,
+                         (0x40 + t * 3) & 0xFF, (0x80 + t * 5) & 0xFF))
+            simg[sgen + t * 4:sgen + t * 4 + 4] = raw
+            snorm_texels.append(tuple(snorm_bits(b, 8) for b in raw))
+        rts.put_desc(simg, sbank, filt=0, wu=0, wv=0, width=8, height=8,
+                     pitch=8 * 4, fmt=157, base=sgen, mip_count=1)
+        sref = self._run(prog, bytes(simg), sbank)
+        for lane in range(32):
+            ub, vb = struct.unpack_from("<II", simg, 0x1100 + lane * 8)
+            ub = bits_f32(ub)
+            vb = bits_f32(vb)
+            tx = min(max(int(math.floor(ub * 8.0)), 0), 7)
+            ty = min(max(int(math.floor(vb * 8.0)), 0), 7)
+            if ub >= 1.0:
+                tx = 7
+            if vb >= 1.0:
+                ty = 7
+            if ub <= 0.0:
+                tx = 0
+            if vb <= 0.0:
+                ty = 0
+            got = struct.unpack_from("<IIII", sref.memory,
+                                     rts.OUT_TEX + lane * 16)
+            self.assertEqual(got, snorm_texels[ty * 8 + tx],
+                             f"generic RGBA8_SNORM TEX lane {lane}")
+            x, y = struct.unpack_from("<ii", simg, 0x1200 + lane * 8)
+            got_tld = struct.unpack_from("<IIII", sref.memory,
+                                         rts.OUT_TLD + lane * 16)
+            self.assertEqual(got_tld, snorm_texels[y * 8 + x],
+                             f"generic RGBA8_SNORM TLD lane {lane}")
+
         # Additive generic MSAA sample fetch: 4x RGBA16F via the unpatched
         # TLD-Lod kernel (0x1300 supplies the ra+7 sample index).
         msprog = rts.assembler.assemble_file(
@@ -361,7 +408,7 @@ class EmulatorMinMaxTests(unittest.TestCase):
             self.assertEqual(got, want, f"generic MSAA RGBA16F lane {lane}")
         # Bounded generic negatives fault code 1 (linear filter, unsupported
         # format ID, unaligned pitch).
-        for desc in (dict(filt=1), dict(fmt=154), dict(pitch=33)):
+        for desc in (dict(filt=1), dict(fmt=164), dict(pitch=33)):
             nimg = bytearray(msimg)
             nbank = bytearray(msbank)
             kw = dict(filt=0, wu=0, wv=0, width=2, height=2, pitch=64,

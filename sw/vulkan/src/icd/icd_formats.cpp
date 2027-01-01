@@ -1190,8 +1190,16 @@ bool validate_subpass_dependency(const VkSubpassDependency& d,
 // advertise sampled/linear features they cannot execute.
 static VkFormatFeatureFlags color_table_image_features(VkFormat format,
                                                         const aurora::fmt::FormatDesc* fd) {
+    // R10X6/R12X4 companion formats remain RefBackend-only generic-table
+    // formats on the RTL SimBackend.  R16G16_UNORM (and R16_UNORM) now have
+    // bounded generic descriptor IDs and keep their sampled features.
+    const bool refbackend_only_companion =
+        format == VK_FORMAT_R10X6_UNORM_PACK16 ||
+        format == VK_FORMAT_R10X6G10X6_UNORM_2PACK16 ||
+        format == VK_FORMAT_R12X4_UNORM_PACK16 ||
+        format == VK_FORMAT_R12X4G12X4_UNORM_2PACK16;
     if (fd && fd->image_supported && sim_backend_requested() &&
-        is_highbit_ycbcr_companion_format(format)) {
+        refbackend_only_companion) {
         return VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
                VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     }

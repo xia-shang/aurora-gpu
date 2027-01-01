@@ -1793,7 +1793,8 @@ bool test_format_matrix(Ctx& ctx) {
     expect(VK_FORMAT_A2B10G10R10_UNORM_PACK32,
            kColorBlit | kTransfer | kSampled | kLinear,
            "RGB10A2 feature matrix", kVertexBuffer | kUniformTexel);
-    expect(VK_FORMAT_R16G16B16A16_UNORM, kColorAttach | kTransfer,
+    expect(VK_FORMAT_R16G16B16A16_UNORM,
+           kColorAttach | kTransfer | kSampled | kLinear,
            "RGBA16_UNORM feature matrix", kVertexBuffer);
     expect(VK_FORMAT_R32G32B32A32_SFLOAT,
            kColorBlit | kTransfer | kSampled | kStorage,

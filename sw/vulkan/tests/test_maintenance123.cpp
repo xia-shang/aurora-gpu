@@ -1943,7 +1943,8 @@ void test_maintenance2_block_texel(Ctx& c) {
     // the view grid is 8x8 compressed blocks of a 32x32 image, and each block
     // is read with the uncompressed view format encoding.  Both RefBackend
     // and the RTL SimBackend execute the additive generic descriptor IDs
-    // 128..153 (R16G16B16A16*/R32G32*/R32G32B32A32* view formats).
+    // 128..163 (R16G16B16A16*/R16G16B16A16_SNORM/R32G32*/
+    // R32G32B32A32* view formats).
     {
         Image big = c.make_image(
             VK_IMAGE_TYPE_2D, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, {32, 32, 1}, 1,
@@ -2172,6 +2173,90 @@ void test_maintenance2_block_texel(Ctx& c) {
         c.destroy_buffer(rfout);
         vkDestroyPipeline(c.device, rpipe, nullptr);
         vkDestroyImageView(c.device, rfview, nullptr);
+
+        // R16G16B16A16_UNORM / SNORM 8-byte block-texel views of BC1.
+        for (int snorm = 0; snorm < 2; ++snorm) {
+            const VkFormat bvf = snorm ? VK_FORMAT_R16G16B16A16_SNORM
+                                       : VK_FORMAT_R16G16B16A16_UNORM;
+            std::vector<uint8_t> braw(64 * 8, 0);
+            for (size_t b = 0; b < 64; ++b) {
+                uint16_t vals[4];
+                if (snorm) {
+                    const int16_t sv[4] = {
+                        static_cast<int16_t>(-1000 - static_cast<int>(b)),
+                        static_cast<int16_t>(32767 - static_cast<int>(b)),
+                        static_cast<int16_t>(-32768 + static_cast<int>(b)),
+                        static_cast<int16_t>(static_cast<int>(b) * 100)};
+                    std::memcpy(vals, sv, 8);
+                } else {
+                    const uint16_t uv[4] = {
+                        static_cast<uint16_t>(b * 100 + 1),
+                        static_cast<uint16_t>(b * 100 + 5000),
+                        static_cast<uint16_t>(65000 - b),
+                        static_cast<uint16_t>(b + 1234)};
+                    std::memcpy(vals, uv, 8);
+                }
+                std::memcpy(braw.data() + b * 8, vals, 8);
+            }
+            c.fill_image(big, braw);
+            VkImageView bv = c.make_view(
+                big.image, VK_IMAGE_VIEW_TYPE_2D, bvf,
+                VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, nullptr, &r);
+            EXPECT(r == VK_SUCCESS,
+                   snorm ? "R16G16B16A16_SNORM block-texel view created"
+                         : "R16G16B16A16_UNORM block-texel view created");
+            VkPipeline bpipe = make_compute(c, pl, "format_list_sample.spv");
+            VkDescriptorImageInfo bfi{};
+            bfi.sampler = isamp;
+            bfi.imageView = bv;
+            bfi.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            Buffer bout =
+                c.make_buffer(64 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            VkDescriptorBufferInfo bbi{bout.buffer, 0, bout.size};
+            writes[0].pImageInfo = &bfi;
+            writes[1].pBufferInfo = &bbi;
+            vkUpdateDescriptorSets(c.device, 2, writes, 0, nullptr);
+            c.begin();
+            vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, bpipe);
+            vkCmdBindDescriptorSets(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl,
+                                    0, 1, &set, 0, nullptr);
+            vkCmdDispatch(c.cb, 1, 1, 1);
+            c.submit();
+            std::vector<uint8_t> bgot = c.read_buffer(bout, 64 * 16);
+            const float* bw = reinterpret_cast<const float*>(bgot.data());
+            bool bok = true;
+            for (size_t b = 0; b < 64; ++b) {
+                for (int k = 0; k < 4; ++k) {
+                    double want = 0.0;
+                    if (snorm) {
+                        const int32_t sv[4] = {
+                            -1000 - static_cast<int32_t>(b),
+                            32767 - static_cast<int32_t>(b),
+                            -32768 + static_cast<int32_t>(b),
+                            static_cast<int32_t>(b) * 100};
+                        want = std::max(
+                            static_cast<double>(sv[k]) / 32767.0, -1.0);
+                    } else {
+                        const uint32_t uv[4] = {
+                            static_cast<uint32_t>(b * 100 + 1),
+                            static_cast<uint32_t>(b * 100 + 5000),
+                            static_cast<uint32_t>(65000 - b),
+                            static_cast<uint32_t>(b + 1234)};
+                        want = static_cast<double>(uv[k]) / 65535.0;
+                    }
+                    if (std::fabs(static_cast<double>(bw[b * 4 + k]) - want) >
+                        1e-6) {
+                        bok = false;
+                    }
+                }
+            }
+            EXPECT(bok,
+                   snorm ? "R16G16B16A16_SNORM block-texel sampling exact"
+                         : "R16G16B16A16_UNORM block-texel sampling exact");
+            c.destroy_buffer(bout);
+            vkDestroyPipeline(c.device, bpipe, nullptr);
+            vkDestroyImageView(c.device, bv, nullptr);
+        }
 
         // R32G32B32A32_SFLOAT block-texel sampling over 16-byte BC2 blocks.
         Image big16 = c.make_image(

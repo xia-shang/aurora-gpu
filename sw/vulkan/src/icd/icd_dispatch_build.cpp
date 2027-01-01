@@ -1070,13 +1070,17 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                          "sampled image";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            const bool legacy_r16_compare =
+                view_format == VK_FORMAT_R16_UNORM && descriptor_compare;
             if (device->backend && device->backend->rtl_graphics() &&
-                generic_fmt != 0) {
+                generic_fmt != 0 && !legacy_r16_compare) {
                 // Bounded RTL TMU generic-format slice (descriptor IDs
-                // 128..153): unfiltered single-mip non-arrayed 2D sampling/
-                // fetch and sampler2DMS TLD fetches only.  Host RefBackend
-                // keeps its wider generic-table path; the RTL rejects these
-                // descriptor forms loudly instead of silently falling back.
+                // 128..163): unfiltered single-mip non-arrayed 2D sampling/
+                // fetch and sampler2DMS TLD fetches only.  Compare-enabled
+                // R16_UNORM shadow sampling keeps legacy descriptor ID 13.
+                // Host RefBackend keeps its wider generic-table path; the
+                // RTL rejects these descriptor forms loudly instead of
+                // silently falling back.
                 const bool linear_filter =
                     !view_ms && img.sampler &&
                     (img.sampler->min_filter == VK_FILTER_LINEAR ||
@@ -1265,9 +1269,10 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             // (generic table formats are RefBackend-only); reject the
             // sampled path loudly instead of dispatching an illegal format.
             const bool highbit_generic_plane =
-                is_highbit_ycbcr_companion_format(view_format) ||
                 view_format == VK_FORMAT_R10X6_UNORM_PACK16 ||
+                view_format == VK_FORMAT_R10X6G10X6_UNORM_2PACK16 ||
                 view_format == VK_FORMAT_R12X4_UNORM_PACK16 ||
+                view_format == VK_FORMAT_R12X4G12X4_UNORM_2PACK16 ||
                 (img.view->ycbcr_plane_view &&
                  is_ycbcr_planar_format(image->info.format) &&
                  is_highbit_ycbcr_format(image->info.format));
@@ -1285,8 +1290,9 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 device->backend->rtl_graphics() && generic_fmt == 0) {
                 *error = "uncompressed block-texel image view format has no "
                          "bounded RTL TMU generic descriptor encoding; use a "
-                         "size-compatible R16G16B16A16*/R32G32*/"
-                         "R32G32B32A32* view format or the RefBackend";
+                         "size-compatible R16G16B16A16*/R16G16B16A16_SNORM/"
+                         "R32G32*/R32G32B32A32* view format or the "
+                         "RefBackend";
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
             const bool plane_view = img.view->ycbcr_plane_view;
@@ -1550,7 +1556,13 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     break;
                 case VK_FORMAT_R16_UNORM:
                     if (descriptor_compare) {
+                        // Compare-enabled R16_UNORM shadow sampling keeps the
+                        // legacy descriptor ID 13.
                         format = aurora::abi::TEXTURE_FORMAT_R16_UNORM;
+                    } else if (generic_fmt != 0) {
+                        // Non-compare R16_UNORM uses additive generic ID 158
+                        // on both RefBackend and the bounded RTL TMU path.
+                        format = generic_fmt;
                     } else {
                         format = aurora::abi::TEXTURE_FORMAT_VULKAN_MAGIC |
                                  static_cast<uint32_t>(view_format);
@@ -1580,7 +1592,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     break;
                 default:
                     if (generic_fmt != 0) {
-                        // Additive bounded generic descriptor IDs 128..153
+                        // Additive bounded generic descriptor IDs 128..163
                         // shared by RefBackend, emulator and the RTL TMU.
                         format = generic_fmt;
                         srgb = false;

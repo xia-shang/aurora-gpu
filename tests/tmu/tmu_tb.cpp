@@ -43,6 +43,21 @@ static uint32_t f2b(float f) {
   std::memcpy(&v, &f, 4);
   return v;
 }
+// Exact UNORM/SNORM raw -> F32 bits reference matching RefBackend decode_f32
+// (double division rounded to binary32; SNORM clamps -min to -1.0).
+static uint32_t unorm_ref_bits(uint32_t raw, uint32_t bits) {
+  const double maxv = static_cast<double>((1ull << bits) - 1ull);
+  return f2b(static_cast<float>(static_cast<double>(raw) / maxv));
+}
+static uint32_t snorm_ref_bits(uint32_t raw, uint32_t bits) {
+  const int64_t sign = int64_t{1} << (bits - 1);
+  const int64_t maxv = sign - 1;
+  int64_t s = static_cast<int64_t>(raw & ((1u << bits) - 1u));
+  if (s & sign) s -= (int64_t{1} << bits);
+  double v = static_cast<double>(s) / static_cast<double>(maxv);
+  if (v < -1.0) v = -1.0;
+  return f2b(static_cast<float>(v));
+}
 
 // ---------------------------------------------------------------- fixed model
 // floor(clamp01(x) * 65536)
@@ -106,6 +121,8 @@ struct Desc {
   uint32_t filter = 0, wrapU = 0, wrapV = 0, format = 0;
   uint32_t mipCount = 0, mipStride = 0, flags = 0;
   uint32_t layerCount = 0;  // high 16 bits of the MIP_COUNT word
+  // Packed VkImageView component swizzle word (ADDRESS_U bits 16..27).
+  uint32_t swizzle = 0;
   // Low MIP_COUNT bit 15: mipStride carries the absolute per-layer stride
   // while the view's mip levels remain packed relative to its base mip.
   bool layerStrideMode = false;
@@ -116,7 +133,7 @@ static void writeDesc(uint64_t addr, const Desc &d) {
   put32(addr + 0x0c, d.height);
   put32(addr + 0x10, d.pitch);
   put32(addr + 0x14, d.filter);
-  put32(addr + 0x18, d.wrapU);
+  put32(addr + 0x18, d.wrapU | (d.swizzle << 16));
   put32(addr + 0x1c, d.wrapV);
   put32(addr + 0x20, d.format);
   put32(addr + 0x24,
@@ -1670,7 +1687,7 @@ static void putBytes(uint64_t a, const uint8_t *b, uint32_t n) {
 }
 
 static void testGenericFormats() {
-  // Additive generic descriptor IDs 128..153: MSAA sample fetch (4x/8x),
+  // Additive generic descriptor IDs 128..163: MSAA sample fetch (4x/8x),
   // uncompressed block-texel view fetch/sampling and loud bounded negatives.
   Desc d;
   d.base = 0x20000;
@@ -1874,11 +1891,11 @@ static void testGenericFormats() {
   pulseInvalidate();
   Sample gn3 = runTmu(false, 0x900, 0x1, u, v);
   check(gn3.fault && gn3.code == 1, "generic multi-mip faults code 1");
-  gb.mipCount = 1; gb.format = 154;
+  gb.mipCount = 1; gb.format = 164;
   writeDesc(0x900, gb);
   pulseInvalidate();
   Sample gn4 = runTmu(false, 0x900, 0x1, u, v);
-  check(gn4.fault && gn4.code == 1, "generic format 154 faults code 1");
+  check(gn4.fault && gn4.code == 1, "generic format 164 faults code 1");
   gb.format = 153;
   gb.pitch = 33;
   writeDesc(0x900, gb);
@@ -1894,7 +1911,7 @@ static void testGenericFormats() {
   {
     struct SingleCase {
       uint32_t fmt, bpp;
-      uint8_t bytes[4];
+      uint8_t bytes[8];
       uint32_t want[4];
     };
     const SingleCase singles[] = {
@@ -1911,6 +1928,46 @@ static void testGenericFormats() {
          {aurora::tex::astc_half_to_f32(0x3E00u), 0, 0, f2b(1.0f)}},
         {145, 4, {0xEF, 0xCD, 0xAB, 0x89},
          {0x89ABCDEFu, 0, 0, 1u}},
+        // Mandatory UNORM/SNORM additive IDs 154..163.
+        {154, 1, {0x80, 0, 0, 0, 0, 0, 0, 0},
+         {snorm_ref_bits(0x80u, 8), 0, 0, f2b(1.0f)}},
+        {154, 1, {0x40, 0, 0, 0, 0, 0, 0, 0},
+         {snorm_ref_bits(0x40u, 8), 0, 0, f2b(1.0f)}},
+        {154, 1, {0xFF, 0, 0, 0, 0, 0, 0, 0},
+         {snorm_ref_bits(0xFFu, 8), 0, 0, f2b(1.0f)}},
+        {155, 2, {0x40, 0xBF, 0, 0, 0, 0, 0, 0},
+         {unorm_ref_bits(0x40u, 8), unorm_ref_bits(0xBFu, 8), 0,
+          f2b(1.0f)}},
+        {156, 2, {0xC0, 0x20, 0, 0, 0, 0, 0, 0},
+         {snorm_ref_bits(0xC0u, 8), snorm_ref_bits(0x20u, 8), 0,
+          f2b(1.0f)}},
+        {157, 4, {0x80, 0x7F, 0x40, 0xC0, 0, 0, 0, 0},
+         {snorm_ref_bits(0x80u, 8), snorm_ref_bits(0x7Fu, 8),
+          snorm_ref_bits(0x40u, 8), snorm_ref_bits(0xC0u, 8)}},
+        {158, 2, {0x00, 0x80, 0, 0, 0, 0, 0, 0},
+         {unorm_ref_bits(0x8000u, 16), 0, 0, f2b(1.0f)}},
+        {158, 2, {0xFF, 0xFF, 0, 0, 0, 0, 0, 0},
+         {f2b(1.0f), 0, 0, f2b(1.0f)}},
+        {159, 2, {0x00, 0x80, 0, 0, 0, 0, 0, 0},
+         {snorm_ref_bits(0x8000u, 16), 0, 0, f2b(1.0f)}},
+        {159, 2, {0xFF, 0x7F, 0, 0, 0, 0, 0, 0},
+         {f2b(1.0f), 0, 0, f2b(1.0f)}},
+        {159, 2, {0x00, 0x40, 0, 0, 0, 0, 0, 0},
+         {snorm_ref_bits(0x4000u, 16), 0, 0, f2b(1.0f)}},
+        {159, 2, {0x00, 0xC0, 0, 0, 0, 0, 0, 0},
+         {snorm_ref_bits(0xC000u, 16), 0, 0, f2b(1.0f)}},
+        {160, 4, {0x34, 0x12, 0xCD, 0xAB, 0, 0, 0, 0},
+         {unorm_ref_bits(0x1234u, 16), unorm_ref_bits(0xABCDu, 16), 0,
+          f2b(1.0f)}},
+        {161, 4, {0x00, 0x80, 0x00, 0x40, 0, 0, 0, 0},
+         {snorm_ref_bits(0x8000u, 16), snorm_ref_bits(0x4000u, 16), 0,
+          f2b(1.0f)}},
+        {162, 8, {0x00, 0x00, 0x00, 0x80, 0xFF, 0xFF, 0x00, 0x40},
+         {0, unorm_ref_bits(0x8000u, 16), f2b(1.0f),
+          unorm_ref_bits(0x4000u, 16)}},
+        {163, 8, {0x00, 0x80, 0xFF, 0x7F, 0x00, 0xC0, 0x00, 0x40},
+         {snorm_ref_bits(0x8000u, 16), f2b(1.0f),
+          snorm_ref_bits(0xC000u, 16), snorm_ref_bits(0x4000u, 16)}},
     };
     for (const SingleCase& sc : singles) {
       d.base = 0x34000;
@@ -1935,6 +1992,179 @@ static void testGenericFormats() {
       std::snprintf(label, sizeof(label),
                     "generic single-texel format %u decode exact", sc.fmt);
       check(ok1, label);
+    }
+  }
+
+  // Bounded UNORM/SNORM MSAA sample-index fetch and block-texel fetches.
+  {
+    // 8x R16G16_UNORM: pitch = width * 4 * 8 = 64.
+    Desc msu;
+    msu.base = 0x36000; msu.width = 2; msu.height = 2; msu.pitch = 64;
+    msu.format = 160; msu.mipCount = 1; msu.layerCount = 8;
+    msu.wrapU = 0; msu.wrapV = 0; msu.flags = 0; msu.filter = 0;
+    for (uint32_t sm = 0; sm < 8; sm++) {
+      uint16_t rg[2] = {static_cast<uint16_t>(0x1000u + sm * 0x1111u),
+                        static_cast<uint16_t>(0x8000u + sm * 0x0800u)};
+      putBytes(msu.base + 1 * msu.pitch + (1 * 8 + sm) * 4,
+               reinterpret_cast<const uint8_t *>(rg), 4);
+    }
+    writeDesc(0x900, msu);
+    pulseInvalidate();
+    uint32_t mu[32]{}, mv[32]{}, ml[32]{};
+    for (int l = 0; l < 8; l++) { mu[l] = 1; mv[l] = 1; ml[l] = l; }
+    Sample m8 = runTmu(true, 0x900, 0xff, mu, mv, 200000, false, nullptr,
+                       nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                       ml);
+    bool m8ok = !m8.fault;
+    for (int l = 0; l < 8 && m8ok; l++) {
+      const uint16_t rg[2] = {
+          static_cast<uint16_t>(0x1000u + l * 0x1111u),
+          static_cast<uint16_t>(0x8000u + l * 0x0800u)};
+      if (m8.r[l] != unorm_ref_bits(rg[0], 16) ||
+          m8.g[l] != unorm_ref_bits(rg[1], 16) || m8.b[l] != 0 ||
+          m8.a[l] != f2b(1.0f))
+        m8ok = false;
+    }
+    check(m8ok, "generic R16G16_UNORM 8x MSAA TLD sample fetch exact");
+
+    // 4x R16G16B16A16_SNORM: pitch = width * 8 * 4 = 64.
+    Desc mss;
+    mss.base = 0x37000; mss.width = 2; mss.height = 2; mss.pitch = 64;
+    mss.format = 163; mss.mipCount = 1; mss.layerCount = 4;
+    mss.wrapU = 0; mss.wrapV = 0; mss.flags = 0; mss.filter = 0;
+    for (uint32_t sm = 0; sm < 4; sm++) {
+      int16_t v[4] = {static_cast<int16_t>(-32768 + sm * 1000),
+                      static_cast<int16_t>(32767 - sm * 2000),
+                      static_cast<int16_t>(-16384 + sm * 3000),
+                      static_cast<int16_t>(16384 - sm * 4000)};
+      putBytes(mss.base + 0 * mss.pitch + (1 * 4 + sm) * 8,
+               reinterpret_cast<const uint8_t *>(v), 8);
+    }
+    writeDesc(0x900, mss);
+    pulseInvalidate();
+    for (int l = 0; l < 4; l++) { mu[l] = 1; mv[l] = 0; ml[l] = l; }
+    Sample msn = runTmu(true, 0x900, 0xf, mu, mv, 200000, false, nullptr,
+                        nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                        ml);
+    bool msnok = !msn.fault;
+    for (int l = 0; l < 4 && msnok; l++) {
+      const int16_t v[4] = {static_cast<int16_t>(-32768 + l * 1000),
+                            static_cast<int16_t>(32767 - l * 2000),
+                            static_cast<int16_t>(-16384 + l * 3000),
+                            static_cast<int16_t>(16384 - l * 4000)};
+      if (msn.r[l] != snorm_ref_bits(static_cast<uint16_t>(v[0]), 16) ||
+          msn.g[l] != snorm_ref_bits(static_cast<uint16_t>(v[1]), 16) ||
+          msn.b[l] != snorm_ref_bits(static_cast<uint16_t>(v[2]), 16) ||
+          msn.a[l] != snorm_ref_bits(static_cast<uint16_t>(v[3]), 16))
+        msnok = false;
+    }
+    check(msnok, "generic R16G16B16A16_SNORM 4x MSAA TLD sample fetch exact");
+
+    // Raw block-texel view TEX nearest on 8-byte SNORM blocks (2x2 grid).
+    Desc bsn;
+    bsn.base = 0x38000; bsn.width = 2; bsn.height = 2; bsn.pitch = 16;
+    bsn.format = 163; bsn.mipCount = 1; bsn.layerCount = 0;
+    bsn.wrapU = 0; bsn.wrapV = 0; bsn.flags = 0; bsn.filter = 0;
+    for (uint32_t t = 0; t < 4; t++) {
+      int16_t v[4] = {static_cast<int16_t>(-32768 + t * 10000),
+                      static_cast<int16_t>(32767 - t * 5000),
+                      static_cast<int16_t>(-1000 * (t + 1)),
+                      static_cast<int16_t>(1000 * (t + 1))};
+      putBytes(bsn.base + (t / 2) * bsn.pitch + (t % 2) * 8,
+               reinterpret_cast<const uint8_t *>(v), 8);
+    }
+    writeDesc(0x900, bsn);
+    pulseInvalidate();
+    float buv[4][2] = {{0.25f, 0.25f}, {0.75f, 0.25f},
+                       {0.25f, 0.75f}, {0.75f, 0.75f}};
+    for (int l = 0; l < 4; l++) {
+      u[l] = 0; v[l] = 0;
+      std::memcpy(&u[l], &buv[l][0], 4);
+      std::memcpy(&v[l], &buv[l][1], 4);
+    }
+    Sample bsnr = runTmu(false, 0x900, 0xf, u, v);
+    bool bsnok = !bsnr.fault;
+    for (int l = 0; l < 4 && bsnok; l++) {
+      const int16_t v[4] = {static_cast<int16_t>(-32768 + l * 10000),
+                           static_cast<int16_t>(32767 - l * 5000),
+                           static_cast<int16_t>(-1000 * (l + 1)),
+                           static_cast<int16_t>(1000 * (l + 1))};
+      if (bsnr.r[l] != snorm_ref_bits(static_cast<uint16_t>(v[0]), 16) ||
+          bsnr.g[l] != snorm_ref_bits(static_cast<uint16_t>(v[1]), 16) ||
+          bsnr.b[l] != snorm_ref_bits(static_cast<uint16_t>(v[2]), 16) ||
+          bsnr.a[l] != snorm_ref_bits(static_cast<uint16_t>(v[3]), 16))
+        bsnok = false;
+    }
+    check(bsnok, "generic R16G16B16A16_SNORM block-texel TEX nearest exact");
+
+    // SNORM border uses float 0/1 values (not raw integer 0/1) and the
+    // component swizzle maps decoded SNORM channels.
+    Desc bsw;
+    bsw.base = 0x34000; bsw.width = 2; bsw.height = 2; bsw.pitch = 2;
+    bsw.format = 154; bsw.mipCount = 1; bsw.layerCount = 0;
+    bsw.wrapU = 3; bsw.wrapV = 3; bsw.flags = 2u << 2; bsw.filter = 0;
+    writeDesc(0x900, bsw);
+    pulseInvalidate();
+    float ou = -0.25f, ov = 0.5f;
+    u[0] = 0; v[0] = 0;
+    std::memcpy(&u[0], &ou, 4);
+    std::memcpy(&v[0], &ov, 4);
+    Sample bwhite = runTmu(false, 0x900, 0x1, u, v);
+    check(!bwhite.fault && bwhite.r[0] == f2b(1.0f) &&
+              bwhite.g[0] == f2b(1.0f) && bwhite.b[0] == f2b(1.0f) &&
+              bwhite.a[0] == f2b(1.0f),
+          "generic SNORM border white returns float 1.0");
+    bsw.flags = 0;
+    writeDesc(0x900, bsw);
+    pulseInvalidate();
+    Sample bblack = runTmu(false, 0x900, 0x1, u, v);
+    check(!bblack.fault && bblack.r[0] == 0 && bblack.g[0] == 0 &&
+              bblack.b[0] == 0 && bblack.a[0] == 0,
+          "generic SNORM border transparent black returns zero");
+    Desc swz;
+    swz.base = 0x35000; swz.width = 2; swz.height = 2; swz.pitch = 4;
+    swz.format = 156; swz.mipCount = 1; swz.layerCount = 0;
+    swz.wrapU = 0; swz.wrapV = 0; swz.flags = 0; swz.filter = 0;
+    uint8_t srg[2] = {0x40, 0xC0};  // 64/127, -64/127
+    putBytes(swz.base + 0 * swz.pitch + 1 * 2, srg, 2);
+    // Output (0, 1, src.R, src.G) = swizzle codes 1,2,3,4.
+    swz.swizzle = 1u | (2u << 3) | (3u << 6) | (4u << 9);
+    writeDesc(0x900, swz);
+    pulseInvalidate();
+    u[0] = 1; v[0] = 0;
+    Sample swr = runTmu(true, 0x900, 0x1, u, v);
+    check(!swr.fault && swr.r[0] == 0 && swr.g[0] == f2b(1.0f) &&
+              swr.b[0] == snorm_ref_bits(0x40u, 8) &&
+              swr.a[0] == snorm_ref_bits(0xC0u, 8),
+          "generic SNORM component swizzle exact");
+
+    // Unsupported generic forms on the new SNORM ID stay loud (code 1).
+    Desc nb = swz;
+    nb.swizzle = 0; nb.wrapU = 0; nb.wrapV = 0; nb.flags = 0;
+    struct GenNeg { Desc d; const char *what; };
+    Desc nlin = nb; nlin.filter = 1;
+    Desc naniso = nb; naniso.flags = 1u << 4;
+    Desc ntri = nb; ntri.flags = 1u;
+    Desc narray = nb; narray.flags = 1u << 7; narray.layerCount = 2;
+    Desc ncube = nb; ncube.flags = 1u << 27; ncube.layerCount = 6;
+    Desc nvol = nb; nvol.flags = 1u << 28; nvol.layerCount = 2;
+    Desc nminmax = nb; nminmax.flags = 1u << 16;
+    Desc ncmp = nb; ncmp.flags = 1u << 6;
+    GenNeg ngs[] = {
+        {nlin, "generic SNORM linear filter faults code 1"},
+        {naniso, "generic SNORM anisotropy faults code 1"},
+        {ntri, "generic SNORM trilinear flag faults code 1"},
+        {narray, "generic SNORM array faults code 1"},
+        {ncube, "generic SNORM cube faults code 1"},
+        {nvol, "generic SNORM volume faults code 1"},
+        {nminmax, "generic SNORM min/max reduction faults code 1"},
+        {ncmp, "generic SNORM compare flag faults code 1"},
+    };
+    for (const GenNeg &ng : ngs) {
+      writeDesc(0x900, ng.d);
+      pulseInvalidate();
+      Sample r = runTmu(false, 0x900, 0x1, u, v);
+      check(r.fault && r.code == 1, ng.what);
     }
   }
 
@@ -3497,11 +3727,11 @@ int main(int argc, char **argv) {
         pulseInvalidate();
         r = runTmu(true, 0x900, 0x1, tx, ty);
         check(r.fault && r.code == 1, "input D16 unaligned row pitch fault");
-        d = base; d.format = 154;
+        d = base; d.format = 164;
         writeDesc(0x900, d);
         pulseInvalidate();
         r = runTmu(true, 0x900, 0x1, tx, ty);
-        check(r.fault && r.code == 1, "format ID above 153 fault");
+        check(r.fault && r.code == 1, "format ID above 163 fault");
       }
     }
 
@@ -6336,12 +6566,12 @@ int main(int argc, char **argv) {
       check(s.fault && s.code == 1, "ycbcr high-bit TLD rejected");
     }
     Desc badFmt = bad;
-    badFmt.format = 154;
+    badFmt.format = 164;
     writeDesc(0x900, badFmt);
     pulseInvalidate();
     {
       Sample s = runTmu(false, 0x900, 0x1, zeroU, zeroV);
-      check(s.fault && s.code == 1, "format ID above 153 rejected");
+      check(s.fault && s.code == 1, "format ID above 163 rejected");
     }
   }
   // ------------------------------------------------------------------

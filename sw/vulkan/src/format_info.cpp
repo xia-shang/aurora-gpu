@@ -488,7 +488,7 @@ const FormatDesc* find_format(VkFormat format) {
         add(VK_FORMAT_R16_UNORM, NumericType::UNORM, SpecialLayout::None,
             {16}, {0}, 2, SAIM | SIFL, VERT);
         add(VK_FORMAT_R16_SNORM, NumericType::SNORM, SpecialLayout::None,
-            {16}, {0}, 2, 0, VERT, false, false);
+            {16}, {0}, 2, SAIM | SIFL, VERT);
         add(VK_FORMAT_R16_UINT, NumericType::UINT, SpecialLayout::None,
             {16}, {0}, 2, SAIM | BLSR | COAT | BLDS | STIM, VERT | UTEX);
         add(VK_FORMAT_R16_SINT, NumericType::SINT, SpecialLayout::None,
@@ -509,7 +509,7 @@ const FormatDesc* find_format(VkFormat format) {
             SpecialLayout::None, {12, 12}, {4, 20}, 4, SAIM | BLSR | SIFL,
             VERT);
         add(VK_FORMAT_R16G16_SNORM, NumericType::SNORM, SpecialLayout::None,
-            {16, 16}, {0, 16}, 4, 0, VERT, false, false);
+            {16, 16}, {0, 16}, 4, SAIM | BLSR | SIFL, VERT);
         add(VK_FORMAT_R16G16_UINT, NumericType::UINT, SpecialLayout::None,
             {16, 16}, {0, 16}, 4, SAIM | BLSR | COAT | BLDS | STIM,
             VERT | UTEX);
@@ -521,10 +521,10 @@ const FormatDesc* find_format(VkFormat format) {
             VERT | UTEX);
         add(VK_FORMAT_R16G16B16A16_UNORM, NumericType::UNORM,
             SpecialLayout::None, {16, 16, 16, 16}, {0, 16, 32, 48}, 8,
-            COAT, VERT, false, true);
+            COAT | SAIM | SIFL, VERT, false, true);
         add(VK_FORMAT_R16G16B16A16_SNORM, NumericType::SNORM,
-            SpecialLayout::None, {16, 16, 16, 16}, {0, 16, 32, 48}, 8, 0,
-            VERT, false, false);
+            SpecialLayout::None, {16, 16, 16, 16}, {0, 16, 32, 48}, 8,
+            SAIM | SIFL, VERT);
         add(VK_FORMAT_R16G16B16A16_UINT, NumericType::UINT,
             SpecialLayout::None, {16, 16, 16, 16}, {0, 16, 32, 48}, 8,
             SAIM | BLSR | COAT | BLDS | STIM, VERT | UTEX | STEX);

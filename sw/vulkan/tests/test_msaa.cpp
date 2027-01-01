@@ -136,18 +136,30 @@ VkSampleCountFlagBits sample_bits(uint32_t samples) {
 uint32_t test_format_bpp(VkFormat format) {
     switch (format) {
         case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_R8G8B8A8_SNORM:
+        case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
         case VK_FORMAT_R8G8B8A8_UINT:
         case VK_FORMAT_R8G8B8A8_SINT:
         case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        case VK_FORMAT_R16G16_UNORM:
+        case VK_FORMAT_R16G16_SNORM:
         case VK_FORMAT_R16G16_UINT:
             return 4;
+        case VK_FORMAT_R8G8_UNORM:
+        case VK_FORMAT_R8G8_SNORM:
+        case VK_FORMAT_R16_UNORM:
+        case VK_FORMAT_R16_SNORM:
         case VK_FORMAT_R8G8_SINT:
         case VK_FORMAT_R5G6B5_UNORM_PACK16:
             return 2;
+        case VK_FORMAT_R16G16B16A16_UNORM:
+        case VK_FORMAT_R16G16B16A16_SNORM:
         case VK_FORMAT_R16G16B16A16_SFLOAT:
             return 8;
         case VK_FORMAT_R32G32B32A32_SFLOAT:
             return 16;
+        case VK_FORMAT_R8_SNORM:
+            return 1;
         default:
             return 4;
     }
@@ -184,6 +196,19 @@ uint32_t test_unorm_bits(uint32_t raw, uint32_t maxv) {
     uint32_t bits = 0;
     std::memcpy(&bits, &f, 4);
     return bits;
+}
+
+uint32_t test_snorm_bits(uint32_t raw, uint32_t bits) {
+    const int64_t sign = int64_t{1} << (bits - 1);
+    const int64_t maxv = sign - 1;
+    int64_t s = static_cast<int64_t>(raw & ((1u << bits) - 1u));
+    if (s & sign) s -= (int64_t{1} << bits);
+    double v = static_cast<double>(s) / static_cast<double>(maxv);
+    if (v < -1.0) v = -1.0;
+    float f = static_cast<float>(v);
+    uint32_t out = 0;
+    std::memcpy(&out, &f, 4);
+    return out;
 }
 
 struct FetchFormat {
@@ -235,6 +260,69 @@ void decode_r5g6b5(const uint8_t* raw, uint32_t out[4]) {
     out[1] = test_unorm_bits((v >> 5) & 0x3fu, 63);
     out[2] = test_unorm_bits(v & 0x1fu, 31);
     out[3] = 0x3f800000u;
+}
+void decode_r8snorm(const uint8_t* raw, uint32_t out[4]) {
+    out[0] = test_snorm_bits(raw[0], 8);
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 0x3f800000u;
+}
+void decode_r8g8unorm(const uint8_t* raw, uint32_t out[4]) {
+    out[0] = test_unorm_bits(raw[0], 255);
+    out[1] = test_unorm_bits(raw[1], 255);
+    out[2] = 0;
+    out[3] = 0x3f800000u;
+}
+void decode_r8g8snorm(const uint8_t* raw, uint32_t out[4]) {
+    out[0] = test_snorm_bits(raw[0], 8);
+    out[1] = test_snorm_bits(raw[1], 8);
+    out[2] = 0;
+    out[3] = 0x3f800000u;
+}
+void decode_r8g8b8a8snorm(const uint8_t* raw, uint32_t out[4]) {
+    for (int c = 0; c < 4; ++c) out[c] = test_snorm_bits(raw[c], 8);
+}
+void decode_r16unorm(const uint8_t* raw, uint32_t out[4]) {
+    uint16_t v = 0;
+    std::memcpy(&v, raw, 2);
+    out[0] = test_unorm_bits(v, 65535);
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 0x3f800000u;
+}
+void decode_r16snorm(const uint8_t* raw, uint32_t out[4]) {
+    uint16_t v = 0;
+    std::memcpy(&v, raw, 2);
+    out[0] = test_snorm_bits(v, 16);
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 0x3f800000u;
+}
+void decode_r16g16unorm(const uint8_t* raw, uint32_t out[4]) {
+    uint16_t v[2] = {0, 0};
+    std::memcpy(v, raw, 4);
+    out[0] = test_unorm_bits(v[0], 65535);
+    out[1] = test_unorm_bits(v[1], 65535);
+    out[2] = 0;
+    out[3] = 0x3f800000u;
+}
+void decode_r16g16snorm(const uint8_t* raw, uint32_t out[4]) {
+    uint16_t v[2] = {0, 0};
+    std::memcpy(v, raw, 4);
+    out[0] = test_snorm_bits(v[0], 16);
+    out[1] = test_snorm_bits(v[1], 16);
+    out[2] = 0;
+    out[3] = 0x3f800000u;
+}
+void decode_r16g16b16a16unorm(const uint8_t* raw, uint32_t out[4]) {
+    uint16_t v[4] = {0, 0, 0, 0};
+    std::memcpy(v, raw, 8);
+    for (int c = 0; c < 4; ++c) out[c] = test_unorm_bits(v[c], 65535);
+}
+void decode_r16g16b16a16snorm(const uint8_t* raw, uint32_t out[4]) {
+    uint16_t v[4] = {0, 0, 0, 0};
+    std::memcpy(v, raw, 8);
+    for (int c = 0; c < 4; ++c) out[c] = test_snorm_bits(v[c], 16);
 }
 
 bool create_image(GfxContext& ctx, Image* out, VkFormat format,
@@ -1485,11 +1573,14 @@ bool test_integer_msaa_fetch(GfxContext& ctx) {
 
 
 // Bounded generic-format sampler2DMS fetch probes: the additive descriptor
-// IDs 128..153 cover Vulkan 1.1 generic colour/MSAA formats beyond RGBA8.
+// IDs 128..163 cover Vulkan 1.1 generic UNORM/SNORM/UINT/SINT/SFLOAT/MSAA
+// formats beyond RGBA8.
 bool test_generic_msaa_fetch(GfxContext& ctx) {
     bool ok = true;
-    const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                                    VK_IMAGE_USAGE_SAMPLED_BIT;
+    // A generic sampled image can be memory-resident without colour-attachment
+    // usage; sampler2DMS fetch reads width*bpp*samples rows.
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     const FetchFormat fmts[] = {
         {VK_FORMAT_R16G16B16A16_SFLOAT, 8, false, "msaa_fetch.spv",
          decode_rgba16f},
@@ -1503,14 +1594,33 @@ bool test_generic_msaa_fetch(GfxContext& ctx) {
          decode_r16g16uint},
         {VK_FORMAT_R5G6B5_UNORM_PACK16, 2, false, "msaa_fetch.spv",
          decode_r5g6b5},
+        {VK_FORMAT_R8_SNORM, 1, false, "msaa_fetch.spv", decode_r8snorm},
+        {VK_FORMAT_R8G8_UNORM, 2, false, "msaa_fetch.spv",
+         decode_r8g8unorm},
+        {VK_FORMAT_R8G8_SNORM, 2, false, "msaa_fetch.spv",
+         decode_r8g8snorm},
+        {VK_FORMAT_R8G8B8A8_SNORM, 4, false, "msaa_fetch.spv",
+         decode_r8g8b8a8snorm},
+        {VK_FORMAT_A8B8G8R8_SNORM_PACK32, 4, false, "msaa_fetch.spv",
+         decode_r8g8b8a8snorm},
+        {VK_FORMAT_R16_UNORM, 2, false, "msaa_fetch.spv", decode_r16unorm},
+        {VK_FORMAT_R16_SNORM, 2, false, "msaa_fetch.spv", decode_r16snorm},
+        {VK_FORMAT_R16G16_UNORM, 4, false, "msaa_fetch.spv",
+         decode_r16g16unorm},
+        {VK_FORMAT_R16G16_SNORM, 4, false, "msaa_fetch.spv",
+         decode_r16g16snorm},
+        {VK_FORMAT_R16G16B16A16_UNORM, 8, false, "msaa_fetch.spv",
+         decode_r16g16b16a16unorm},
+        {VK_FORMAT_R16G16B16A16_SNORM, 8, false, "msaa_fetch.spv",
+         decode_r16g16b16a16snorm},
     };
-    for (const FetchFormat& ff : fmts) {
+    auto run_one = [&](const FetchFormat& ff, uint32_t samples) -> bool {
         Image img{};
         const VkImageTiling tiling =
             ff.format == VK_FORMAT_R32G32B32A32_SFLOAT
                 ? VK_IMAGE_TILING_OPTIMAL
                 : VK_IMAGE_TILING_LINEAR;
-        if (!create_image(ctx, &img, ff.format, 4, usage,
+        if (!create_image(ctx, &img, ff.format, samples, usage,
                           VK_IMAGE_ASPECT_COLOR_BIT, tiling))
             return false;
         void* mapped = nullptr;
@@ -1523,12 +1633,39 @@ bool test_generic_msaa_fetch(GfxContext& ctx) {
         for (size_t i = 0; i < bytes; ++i)
             p[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
         vkUnmapMemory(ctx.device, img.memory);
-        std::string tag = std::string("4x generic MSAA ") +
+        std::string tag = std::to_string(samples) +
+                          "x generic MSAA " +
                           std::to_string(static_cast<int>(ff.format));
-        ok = ok && run_msaa_fetch_probe(
-                       ctx, img, ff.spv, VK_IMAGE_LAYOUT_UNDEFINED,
-                       ff.integer, false, tag.c_str(), false, &ff, 5);
+        const bool passed = run_msaa_fetch_probe(
+            ctx, img, ff.spv, VK_IMAGE_LAYOUT_UNDEFINED, ff.integer, false,
+            tag.c_str(), false, &ff, 5);
         destroy_image(ctx, &img);
+        return passed;
+    };
+    for (const FetchFormat& ff : fmts) {
+        ok = ok && run_one(ff, 4);
+    }
+    // 8x sample-index fetch for representative new UNORM/SNORM layouts.
+    ok = ok && run_one(
+                   FetchFormat{VK_FORMAT_R16G16B16A16_UNORM, 8, false,
+                               "msaa_fetch.spv", decode_r16g16b16a16unorm},
+                   8);
+    ok = ok && run_one(
+                   FetchFormat{VK_FORMAT_R8G8_SNORM, 2, false,
+                               "msaa_fetch.spv", decode_r8g8snorm},
+                   8);
+    // Generic sampled-only formats advertise 4x/8x on optimal tiling.
+    for (VkFormat f : {VK_FORMAT_R8_SNORM, VK_FORMAT_R16_SNORM,
+                       VK_FORMAT_R16G16_UNORM,
+                       VK_FORMAT_R16G16B16A16_SNORM}) {
+        VkImageFormatProperties ifp{};
+        const VkResult qr = vkGetPhysicalDeviceImageFormatProperties(
+            ctx.phys, f, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+            VK_IMAGE_USAGE_SAMPLED_BIT, 0, &ifp);
+        EXPECT(qr == VK_SUCCESS &&
+                   (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0 &&
+                   (ifp.sampleCounts & VK_SAMPLE_COUNT_8_BIT) != 0,
+               "generic sampled format advertises 4x/8x sampler2DMS samples");
     }
     // A generic-format image still rejects a 1x sampler2DMS binding.
     {

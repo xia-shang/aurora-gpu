@@ -922,6 +922,8 @@ bool SimBackendImpl::relocate_constant_addresses(
         const bool astc_fmt = tex::is_astc_format(format);
         const bool astc_hdr_f16 = tex::is_astc_hdr_f16_format(format);
         const bool astc_any = astc_fmt || astc_hdr_f16;
+        // Additive generic descriptor IDs 128..163 use the shared bpp
+        // metadata (UNORM/SNORM/UINT/SINT/SFLOAT texel sizes).
         const bool generic_fmt = aurora::texfmt::is_generic_id(format);
         const bool compressed = !generic_fmt &&
             ((format >= 4 && format <= 11) || astc_any);
