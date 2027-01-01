@@ -9344,8 +9344,12 @@ struct QueryLodVariant {
     uint32_t result_vector = 2;
     bool result_int = false;
     bool image_extract = false;
+    uint32_t dim = 1;  // 0=1D, 1=2D, 2=3D, 3=Cube
+    bool arrayed = false;
+    bool depth = false;
+    bool ms = false;
+    uint32_t coord_comps = 2;
     bool coord_int = false;
-    bool cube = false;
     bool unknown_grad_coord = false;
     bool flat_input = false;
     bool image_query_cap = true;
@@ -9361,6 +9365,7 @@ std::vector<uint8_t> make_query_lod_module(const QueryLodVariant& v = {}) {
     const uint32_t float_t = nid();
     const uint32_t int_t = nid();
     const uint32_t v2f_t = nid();
+    const uint32_t v3f_t = nid();
     const uint32_t v2i_t = nid();
     const uint32_t result_t = nid();
     const uint32_t ptr_out_t = nid();
@@ -9385,6 +9390,7 @@ std::vector<uint8_t> make_query_lod_module(const QueryLodVariant& v = {}) {
 
     m.ins(17, {1});
     if (v.image_query_cap) m.ins(17, {50});
+    if (v.dim == 3 && v.arrayed) m.ins(17, {45});  // SampledCubeArray
     {
         std::vector<uint32_t> ext = {glsl};
         auto sw = Module::str_words("GLSL.std.450");
@@ -9405,6 +9411,7 @@ std::vector<uint8_t> make_query_lod_module(const QueryLodVariant& v = {}) {
     m.ins(22, {float_t, 32});
     m.ins(21, {int_t, 32, 1});
     m.ins(23, {v2f_t, float_t, 2});
+    m.ins(23, {v3f_t, float_t, 3});
     m.ins(23, {v2i_t, int_t, 2});
     const uint32_t scalar_t = v.result_int ? int_t : float_t;
     if (v.result_vector == 1) {
@@ -9415,10 +9422,15 @@ std::vector<uint8_t> make_query_lod_module(const QueryLodVariant& v = {}) {
     } else {
         m.ins(23, {result_t, scalar_t, v.result_vector});
     }
-    const uint32_t coord_t = v.coord_int ? v2i_t : v2f_t;
+    const uint32_t coord_t =
+        v.coord_int ? v2i_t
+                   : (v.coord_comps == 1
+                          ? float_t
+                          : (v.coord_comps == 2 ? v2f_t : v3f_t));
     m.ins(32, {ptr_out_t, 3, result_t});
     m.ins(32, {ptr_in_t, 1, coord_t});
-    m.ins(25, {img_t, float_t, v.cube ? 3u : 1u, 0, 0, 0, 1, 0});
+    m.ins(25, {img_t, float_t, v.dim, v.depth ? 1u : 0u,
+               v.arrayed ? 1u : 0u, v.ms ? 1u : 0u, 1u, 0u});
     m.ins(27, {samp_t, img_t});
     m.ins(32, {ptr_samp_t, 0, samp_t});
     m.ins(59, {ptr_out_t, out_var, 3});
@@ -10185,6 +10197,79 @@ void test_image_queries_and_log2() {
         }
     }
 
+    // Bounded queryLod shape coverage: spatial-only coordinates for 1D/
+    // 1DArray/2D/2DArray/3D/Cube/CubeArray and depth (shadow) variants.
+    {
+        struct ShapeCase {
+            const char* name;
+            QueryLodVariant v;
+            bool cube_projection;
+            bool volume_depth;
+        };
+        auto shape = [](uint32_t dim, bool arrayed, bool depth,
+                        uint32_t coord_comps) {
+            QueryLodVariant q;
+            q.dim = dim;
+            q.arrayed = arrayed;
+            q.depth = depth;
+            q.coord_comps = coord_comps;
+            return q;
+        };
+        const ShapeCase shapes[] = {
+            {"1D", shape(0, false, false, 1), false, false},
+            {"1DArray", shape(0, true, false, 1), false, false},
+            {"2D", shape(1, false, false, 2), false, false},
+            {"2DArray", shape(1, true, false, 2), false, false},
+            {"2DShadow", shape(1, false, true, 2), false, false},
+            {"3D", shape(2, false, false, 3), false, true},
+            {"Cube", shape(3, false, false, 3), true, false},
+            {"CubeArray", shape(3, true, false, 3), true, false},
+            {"CubeShadow", shape(3, false, true, 3), true, false},
+            {"CubeArrayShadow", shape(3, true, true, 3), true, false},
+            {"1DShadow", shape(0, false, true, 1), false, false},
+            {"1DArrayShadow", shape(0, true, true, 1), false, false},
+            {"2DArrayShadow", shape(1, true, true, 2), false, false},
+        };
+        for (const ShapeCase& sc : shapes) {
+            aurora::LlvmCompileResult lr =
+                llvm_compile_blob(make_query_lod_module(sc.v));
+            CHECK(lr.result.ok,
+                  (std::string("queryLod compiles ") + sc.name + ": " +
+                   lr.result.error)
+                      .c_str());
+            if (!lr.result.ok) continue;
+            CHECK(lr.result.graphics.has_derivatives &&
+                      lr.result.graphics.derivative_input_locations.size() ==
+                          1 &&
+                      lr.result.graphics.derivative_input_locations[0] == 0,
+                  (std::string("queryLod derivative area for ") + sc.name)
+                      .c_str());
+            CHECK(lr.spirv_ir.find("@aurora.texture_width") !=
+                          std::string::npos &&
+                      lr.spirv_ir.find("@aurora.texture_flags") !=
+                          std::string::npos,
+                  (std::string("queryLod metadata reads for ") + sc.name)
+                      .c_str());
+            if (sc.cube_projection) {
+                CHECK(lr.spirv_ir.find("@aurora.fabs") != std::string::npos,
+                      (std::string("queryLod cube face projection for ") +
+                       sc.name)
+                          .c_str());
+            }
+            if (sc.volume_depth) {
+                CHECK(lr.spirv_ir.find("@aurora.texture_depth") !=
+                          std::string::npos,
+                      (std::string("queryLod W gradient scaling for ") +
+                       sc.name)
+                          .c_str());
+            }
+            if (sc.v.dim == 3 && sc.v.arrayed) {
+                CHECK(lr.result.uses_image_cube_array,
+                      "queryLod cube-array records cube-array capability use");
+            }
+        }
+    }
+
     // Negative validation matrix for OpImageQueryLod.
     {
         QueryLodVariant cap = {};
@@ -10224,12 +10309,20 @@ void test_image_queries_and_log2() {
               ("queryLod rejects integer coordinates: " + r.result.error)
                   .c_str());
 
-        QueryLodVariant cube = {};
-        cube.cube = true;
-        r = llvm_compile_blob(make_query_lod_module(cube));
+        QueryLodVariant too_few = {};
+        too_few.dim = 2;  // 3D needs vec3
+        too_few.coord_comps = 2;
+        r = llvm_compile_blob(make_query_lod_module(too_few));
         CHECK(!r.result.ok &&
-                  r.result.error.find("cube") != std::string::npos,
-              "queryLod rejects unsupported cube shapes");
+                  r.result.error.find("too few") != std::string::npos,
+              "queryLod rejects coordinates with too few components");
+
+        QueryLodVariant ms = {};
+        ms.ms = true;
+        r = llvm_compile_blob(make_query_lod_module(ms));
+        CHECK(!r.result.ok &&
+                  r.result.error.find("multisampled") != std::string::npos,
+              "queryLod rejects multisampled sampled images");
 
         QueryLodVariant nograd = {};
         nograd.unknown_grad_coord = true;
@@ -10244,6 +10337,15 @@ void test_image_queries_and_log2() {
         r = llvm_compile_blob(make_query_lod_module(flat));
         CHECK(!r.result.ok && r.result.error.find("flat") != std::string::npos,
               ("queryLod rejects flat-qualified coordinates: " +
+               r.result.error).c_str());
+
+        QueryLodVariant flat_cube_z = {};
+        flat_cube_z.dim = 3;
+        flat_cube_z.coord_comps = 3;
+        flat_cube_z.flat_input = true;
+        r = llvm_compile_blob(make_query_lod_module(flat_cube_z));
+        CHECK(!r.result.ok && r.result.error.find("flat") != std::string::npos,
+              ("queryLod rejects flat cube z coordinate: " +
                r.result.error).c_str());
     }
 }

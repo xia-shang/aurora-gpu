@@ -522,6 +522,138 @@ bool create_texture_pipeline(Ctx& ctx, VkRenderPass rp,
     return true;
 }
 
+struct QueryVertex {
+    float pos[2];
+    float coord[3];
+    // The RTL primitive-assembly path requires a 16-byte-multiple vertex
+    // stride (the host/ICD stride validation accepts any non-zero stride).
+    float pad[3];
+};
+static_assert(sizeof(QueryVertex) == 32, "QueryVertex stride");
+
+// Pipeline for the focused OpImageQueryLod tests: query_lod.vert passes a
+// linear vec3 varying so fragment shaders can query LOD with 1D/2D/3D/cube
+// coordinates and screen-space derivative planes.
+bool create_query_lod_pipeline(Ctx& ctx, VkRenderPass rp,
+                               const std::string& frag_name, Pipeline* out,
+                               uint32_t size, VkResult* create_result = nullptr) {
+    out->vs = make_module(
+        ctx, std::string(AURORA_SPV_DIR) + "/query_lod.vert.spv");
+    out->fs = make_module(
+        ctx, std::string(AURORA_SPV_DIR) + "/" + frag_name + ".frag.spv");
+    if (!out->vs || !out->fs) return false;
+
+    VkDescriptorSetLayoutBinding b{};
+    b.binding = 0;
+    b.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    b.descriptorCount = 1;
+    b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo sli{};
+    sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.bindingCount = 1;
+    sli.pBindings = &b;
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr,
+                                         &out->set_layout));
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &out->set_layout;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &out->layout));
+    VkDescriptorPoolSize ps{};
+    ps.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    ps.descriptorCount = 4;
+    VkDescriptorPoolCreateInfo dpi{};
+    dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpi.maxSets = 4;
+    dpi.poolSizeCount = 1;
+    dpi.pPoolSizes = &ps;
+    VK_CHECK(vkCreateDescriptorPool(ctx.device, &dpi, nullptr,
+                                    &out->desc_pool));
+    VkDescriptorSetAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = out->desc_pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &out->set_layout;
+    VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &out->set));
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = out->vs;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = out->fs;
+    stages[1].pName = "main";
+
+    VkVertexInputBindingDescription binding{
+        0, sizeof(QueryVertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attrs[2]{};
+    attrs[0] = {0, 0, VK_FORMAT_R32G32_SFLOAT,
+                static_cast<uint32_t>(offsetof(QueryVertex, pos))};
+    attrs[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT,
+                static_cast<uint32_t>(offsetof(QueryVertex, coord))};
+    VkPipelineVertexInputStateCreateInfo vis{};
+    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &binding;
+    vis.vertexAttributeDescriptionCount = 2;
+    vis.pVertexAttributeDescriptions = attrs;
+
+    VkPipelineInputAssemblyStateCreateInfo ias{};
+    ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkViewport vp{0.0f, 0.0f, static_cast<float>(size),
+                  static_cast<float>(size), 0.0f, 1.0f};
+    VkRect2D sc{{0, 0}, {size, size}};
+    VkPipelineViewportStateCreateInfo vps{};
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = 1;
+    vps.pViewports = &vp;
+    vps.scissorCount = 1;
+    vps.pScissors = &sc;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.blendEnable = VK_FALSE;
+    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT |
+                         VK_COLOR_COMPONENT_G_BIT |
+                         VK_COLOR_COMPONENT_B_BIT |
+                         VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cbs{};
+    cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbs.attachmentCount = 1;
+    cbs.pAttachments = &cba;
+    VkGraphicsPipelineCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    ci.stageCount = 2;
+    ci.pStages = stages;
+    ci.pVertexInputState = &vis;
+    ci.pInputAssemblyState = &ias;
+    ci.pViewportState = &vps;
+    ci.pRasterizationState = &rs;
+    ci.pMultisampleState = &ms;
+    ci.pColorBlendState = &cbs;
+    ci.layout = out->layout;
+    ci.renderPass = rp;
+    const VkResult pipe_result =
+        vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &ci, nullptr,
+                                  &out->pipeline);
+    if (create_result) {
+        *create_result = pipe_result;
+        return pipe_result == VK_SUCCESS;
+    }
+    VK_CHECK(pipe_result);
+    return true;
+}
+
 void destroy_pipeline(Ctx& ctx, Pipeline* p) {
     if (p->desc_pool) vkDestroyDescriptorPool(ctx.device, p->desc_pool, nullptr);
     if (p->layout) vkDestroyPipelineLayout(ctx.device, p->layout, nullptr);
@@ -5919,6 +6051,8 @@ bool test_mirror_clamp(Ctx& ctx, const char* out_path) {
 // covered.  The concatenated case images are written to AURORA_VK_LOD_OUT so a
 // driver can require byte-identical RefBackend and RTL results.  A 16x16
 // target keeps the fully simulative RTL row inside a few minutes.
+bool test_query_lod(Ctx& ctx);
+
 bool test_lod(Ctx& ctx, const char* out_path) {
     constexpr uint32_t kLodSize = 16;
     const std::array<std::array<uint8_t, 4>, 4> colors = {{
@@ -6175,6 +6309,20 @@ bool test_lod(Ctx& ctx, const char* out_path) {
     destroy_image(ctx, &tex);
     destroy_image(ctx, &target);
     if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+
+    // OpImageQueryLod executes through the same derivative staging record and
+    // bounded shader lowering on RefBackend.  The RTL SimBackend keeps the
+    // historical texture_lod row wall time; its queryLod coverage runs through
+    // the AURORA_VK_QUERYLOD_ONLY mode below.
+    const char* backend_env = std::getenv("AURORA_VK_BACKEND");
+    if (backend_env && std::string(backend_env) == "sim") {
+        std::printf("skip: OpImageQueryLod in combined RTL lod row (use "
+                    "AURORA_VK_QUERYLOD_ONLY)\n");
+    } else {
+        const bool query_lod_ok = test_query_lod(ctx);
+        EXPECT(query_lod_ok, "bounded OpImageQueryLod shapes and LOD math");
+        ok = ok && query_lod_ok;
+    }
     return ok;
 }
 
@@ -8440,6 +8588,482 @@ bool create_image_array(Ctx& ctx, Image* out, uint32_t w, uint32_t h,
         return false;
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// OpImageQueryLod: bounded shape + derivative coverage executed on RefBackend
+// and the RTL SimBackend.  A 4x4 RGBA32F target exposes the exact float vec2
+// result (level, lod) for 1D/1DArray/2D/2DArray/3D/Cube/CubeArray and the
+// shadow 2D/cube-array variants, including linear mipmap rounding, signed
+// bias, minLod/maxLod clamps and 3D W gradients.  The flat-qualified shader
+// is rejected loudly at pipeline creation.
+// ---------------------------------------------------------------------------
+bool test_query_lod(Ctx& ctx) {
+    constexpr uint32_t kS = 4;
+    constexpr uint32_t kD = 8;
+    constexpr uint32_t kDepth = 4;
+    constexpr uint32_t kMips = 4;
+    const VkImageUsageFlags usage =
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+    VkAttachmentDescription att{};
+    att.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &ref;
+    VkSubpassDependency dep{};
+    dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+    dep.dstSubpass = 0;
+    dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.attachmentCount = 1;
+    rpi.pAttachments = &att;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &sub;
+    rpi.dependencyCount = 1;
+    rpi.pDependencies = &dep;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateRenderPass(ctx.device, &rpi, nullptr, &rp));
+    Image target{};
+    bool ok = create_image_format(ctx, &target, kS, kS,
+                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                  VK_FORMAT_R32G32B32A32_SFLOAT);
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (ok) ok = create_framebuffer(ctx, rp, target, &fb, kS);
+
+    auto create_1d = [&](Image* out, bool array, uint32_t layers,
+                         VkFormat fmt) -> bool {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_1D;
+        ii.format = fmt;
+        ii.extent = {kD, 1, 1};
+        ii.mipLevels = kMips;
+        ii.arrayLayers = layers;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = usage;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(ctx.device, &ii, nullptr, &out->image) !=
+            VK_SUCCESS)
+            return false;
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(ctx.device, out->image, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        if (vkAllocateMemory(ctx.device, &mai, nullptr, &out->memory) !=
+                VK_SUCCESS ||
+            vkBindImageMemory(ctx.device, out->image, out->memory, 0) !=
+                VK_SUCCESS)
+            return false;
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = out->image;
+        vi.viewType = array ? VK_IMAGE_VIEW_TYPE_1D_ARRAY
+                            : VK_IMAGE_VIEW_TYPE_1D;
+        vi.format = fmt;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, kMips, 0,
+                               layers};
+        return vkCreateImageView(ctx.device, &vi, nullptr, &out->view) ==
+               VK_SUCCESS;
+    };
+    auto create_3d = [&](Image* out) -> bool {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_3D;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {kD, kD, kDepth};
+        ii.mipLevels = kMips;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = usage;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(ctx.device, &ii, nullptr, &out->image) !=
+            VK_SUCCESS)
+            return false;
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(ctx.device, out->image, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        if (vkAllocateMemory(ctx.device, &mai, nullptr, &out->memory) !=
+                VK_SUCCESS ||
+            vkBindImageMemory(ctx.device, out->image, out->memory, 0) !=
+                VK_SUCCESS)
+            return false;
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = out->image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_3D;
+        vi.format = ii.format;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, kMips, 0, 1};
+        return vkCreateImageView(ctx.device, &vi, nullptr, &out->view) ==
+               VK_SUCCESS;
+    };
+
+    Image tex1d{}, tex1da{}, tex2d{}, tex2da{}, tex3d{}, texcube{},
+        texcubear{}, tex2dshadow{}, texcubearshadow{};
+    ok = ok && create_1d(&tex1d, false, 1, VK_FORMAT_R8G8B8A8_UNORM);
+    ok = ok && create_1d(&tex1da, true, 4, VK_FORMAT_R8G8B8A8_UNORM);
+    ok = ok && create_image_array(ctx, &tex2d, kD, kD, kMips, 1,
+                                  VK_FORMAT_R8G8B8A8_UNORM, usage,
+                                  VK_IMAGE_VIEW_TYPE_2D, 0, 1);
+    ok = ok && create_image_array(ctx, &tex2da, kD, kD, kMips, 4,
+                                  VK_FORMAT_R8G8B8A8_UNORM, usage,
+                                  VK_IMAGE_VIEW_TYPE_2D_ARRAY, 0, 4);
+    ok = ok && create_3d(&tex3d);
+    ok = ok && create_image_array(ctx, &texcube, kD, kD, kMips, 6,
+                                  VK_FORMAT_R8G8B8A8_UNORM, usage,
+                                  VK_IMAGE_VIEW_TYPE_CUBE, 0, 6,
+                                  VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT);
+    ok = ok && create_image_array(ctx, &texcubear, kD, kD, kMips, 12,
+                                  VK_FORMAT_R8G8B8A8_UNORM, usage,
+                                  VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 12,
+                                  VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT);
+    ok = ok && create_image_array(ctx, &tex2dshadow, kD, kD, kMips, 1,
+                                  VK_FORMAT_R16_UNORM, usage,
+                                  VK_IMAGE_VIEW_TYPE_2D, 0, 1);
+    ok = ok && create_image_array(ctx, &texcubearshadow, kD, kD, kMips, 12,
+                                  VK_FORMAT_R16_UNORM, usage,
+                                  VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 12,
+                                  VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT);
+    if (!ok) {
+        if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        destroy_image(ctx, &target);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        return false;
+    }
+
+    // Transition all sampled images to SHADER_READ_ONLY_OPTIMAL in one submit.
+    struct Bar {
+        VkImage image;
+        uint32_t mips;
+        uint32_t layers;
+    };
+    const Bar bars[] = {
+        {tex1d.image, kMips, 1},       {tex1da.image, kMips, 4},
+        {tex2d.image, kMips, 1},       {tex2da.image, kMips, 4},
+        {tex3d.image, kMips, 1},       {texcube.image, kMips, 6},
+        {texcubear.image, kMips, 12},  {tex2dshadow.image, kMips, 1},
+        {texcubearshadow.image, kMips, 12},
+    };
+    {
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        for (const Bar& b : bars) {
+            VkImageMemoryBarrier bar{};
+            bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex =
+                VK_QUEUE_FAMILY_IGNORED;
+            bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            bar.image = b.image;
+            bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, b.mips, 0,
+                                    b.layers};
+            vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &bar);
+        }
+        VK_CHECK(vkEndCommandBuffer(ctx.cb));
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &ctx.cb;
+        VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+        VK_CHECK(vkQueueWaitIdle(ctx.queue));
+    }
+
+    const char* pipe_names[] = {
+        "query_lod_1d",          "query_lod_1darray",
+        "query_lod_2d",          "query_lod_2darray",
+        "query_lod_3d",          "query_lod_cube",
+        "query_lod_cubearray",   "query_lod_2dshadow",
+        "query_lod_cubearrayshadow",
+    };
+    Pipeline pipes[9]{};
+    bool pipes_ok = true;
+    for (size_t i = 0; i < 9; ++i)
+        pipes_ok = create_query_lod_pipeline(ctx, rp, pipe_names[i], &pipes[i],
+                                             kS) &&
+                   pipes_ok;
+    if (!pipes_ok) ok = false;
+
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE, rb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof(QueryVertex) * 6,
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+    VkBuffer rb = make_buffer(ctx, kS * kS * 16,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb_mem);
+    if (!vb || !rb) ok = false;
+
+    struct Coords {
+        float origin[3];
+        float dx[3];
+        float dy[3];
+    };
+    const Coords c1d = {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f},
+                        {0.0f, 1.0f, 0.0f}};
+    const Coords c2d = c1d;
+    // W derivatives dominate the 3D texel-space magnitudes (depth 4):
+    // du/dx = dv/dy = 0.125*8 = 1, while dw/dx = dw/dy = 0.5*4 = 2, so
+    // omitting the W gradients would yield LOD 0 instead of 1.
+    const Coords c3d = {{0.0f, 0.0f, 0.0f}, {0.5f, 0.0f, 2.0f},
+                        {0.0f, 0.5f, 2.0f}};
+    const Coords cspan2 = {{0.0f, 0.0f, 0.0f}, {2.0f, 0.0f, 0.0f},
+                           {0.0f, 2.0f, 0.0f}};
+    const Coords ccube = {{0.0f, 0.0f, 2.0f}, {1.6f, 0.0f, 0.0f},
+                          {0.0f, 1.0f, 0.0f}};
+    const double kCubeLod = std::log2(0.8);
+    const double kVolLod = 1.0;
+
+    auto run_case = [&](const char* name, Pipeline& pipe, const Image& tex,
+                        VkFilter filter, VkSamplerMipmapMode mip, float bias,
+                        float min_lod, float max_lod, bool compare,
+                        const Coords& c, double want_lod,
+                        double want_level) -> bool {
+        bool cok = true;
+        VkSampler sampler = VK_NULL_HANDLE;
+        VkSamplerCreateInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        si.magFilter = filter;
+        si.minFilter = filter;
+        si.mipmapMode = mip;
+        si.addressModeU = si.addressModeV = si.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.mipLodBias = bias;
+        si.minLod = min_lod;
+        si.maxLod = max_lod;
+        si.compareEnable = compare ? VK_TRUE : VK_FALSE;
+        si.compareOp = VK_COMPARE_OP_LESS;
+        if (vkCreateSampler(ctx.device, &si, nullptr, &sampler) != VK_SUCCESS)
+            return false;
+
+        QueryVertex verts[6]{};
+        for (int i = 0; i < 6; ++i) {
+            verts[i].pos[0] = kQuad[i].pos[0];
+            verts[i].pos[1] = kQuad[i].pos[1];
+            const float u = kQuad[i].uv[0];
+            const float v = kQuad[i].uv[1];
+            for (int k = 0; k < 3; ++k)
+                verts[i].coord[k] = c.origin[k] + u * c.dx[k] + v * c.dy[k];
+        }
+        void* map = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &map));
+        std::memcpy(map, verts, sizeof verts);
+        vkUnmapMemory(ctx.device, vb_mem);
+
+        VkDescriptorImageInfo ii{};
+        ii.imageView = tex.view;
+        ii.sampler = sampler;
+        ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkWriteDescriptorSet w{};
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w.dstSet = pipe.set;
+        w.dstBinding = 0;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = &ii;
+        vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        VkClearValue clear{};
+        clear.color.float32[0] = -99.0f;
+        clear.color.float32[1] = -99.0f;
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rp;
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, {kS, kS}};
+        rbi.clearValueCount = 1;
+        rbi.pClearValues = &clear;
+        vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          pipe.pipeline);
+        vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                pipe.layout, 0, 1, &pipe.set, 0, nullptr);
+        VkDeviceSize offset = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        vkCmdEndRenderPass(ctx.cb);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {kS, kS, 1};
+        vkCmdCopyImageToBuffer(ctx.cb, target.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1,
+                               &region);
+        VK_CHECK(vkEndCommandBuffer(ctx.cb));
+        VkSubmitInfo sub_info{};
+        sub_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        sub_info.commandBufferCount = 1;
+        sub_info.pCommandBuffers = &ctx.cb;
+        VkResult sr = vkQueueSubmit(ctx.queue, 1, &sub_info, VK_NULL_HANDLE);
+        if (sr == VK_SUCCESS) sr = vkQueueWaitIdle(ctx.queue);
+        if (sr != VK_SUCCESS) {
+            std::fprintf(stderr, "queryLod %s: submit failed %d\n", name,
+                         static_cast<int>(sr));
+            cok = false;
+        } else {
+            void* rmap = nullptr;
+            VK_CHECK(vkMapMemory(ctx.device, rb_mem, 0, VK_WHOLE_SIZE, 0,
+                                 &rmap));
+            const float* got = static_cast<const float*>(rmap);
+            double got_x = 0.0, got_y = 0.0;
+            bool exact = true;
+            for (uint32_t p = 0; p < kS * kS; ++p) {
+                const float gx = got[p * 4 + 0];
+                const float gy = got[p * 4 + 1];
+                if (p == 0) {
+                    got_x = gx;
+                    got_y = gy;
+                }
+                if (!(std::fabs(static_cast<double>(gx) - want_level) <=
+                          5e-3 &&
+                      std::fabs(static_cast<double>(gy) - want_lod) <=
+                          5e-3))
+                    exact = false;
+            }
+            vkUnmapMemory(ctx.device, rb_mem);
+            if (!exact) {
+                std::fprintf(stderr,
+                             "queryLod %s: got level %.5f lod %.5f, want "
+                             "level %.5f lod %.5f\n",
+                             name, got_x, got_y, want_level, want_lod);
+                cok = false;
+            } else {
+                std::printf("ok   OpImageQueryLod %s: level %.4f lod %.4f\n",
+                            name, got_x, got_y);
+            }
+        }
+        if (sampler) vkDestroySampler(ctx.device, sampler, nullptr);
+        return cok;
+    };
+
+    struct Case {
+        const char* name;
+        size_t pipe_index;
+        const Image* tex;
+        VkFilter filter;
+        VkSamplerMipmapMode mip;
+        float bias;
+        float min_lod;
+        float max_lod;
+        bool compare;
+        const Coords* coords;
+        double want_lod;
+        double want_level;
+    };
+    const Case cases[] = {
+        {"1D", 0, &tex1d, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0.0f, 3.0f, false, &c1d,
+         1.0, 1.0},
+        {"1DArray", 1, &tex1da, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0.0f, 3.0f, false, &c1d,
+         1.0, 1.0},
+        {"2D nearest", 2, &tex2d, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0.0f, 3.0f, false, &c2d,
+         1.0, 1.0},
+        {"2D linear bias +0.75", 2, &tex2d, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.75f, 0.0f, 3.0f, false, &c2d,
+         1.75, 1.75},
+        {"2D nearest bias +0.75", 2, &tex2d, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.75f, 0.0f, 3.0f, false, &c2d,
+         1.75, 2.0},
+        {"2D linear minLod 2", 2, &tex2d, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 2.0f, 3.0f, false, &c2d,
+         1.0, 2.0},
+        {"2D linear maxLod 1", 2, &tex2d, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 0.0f, 1.0f, false, &cspan2,
+         2.0, 1.0},
+        {"2DArray", 3, &tex2da, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0.0f, 3.0f, false, &c2d,
+         1.0, 1.0},
+        {"3D W-gradient", 4, &tex3d, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0.0f, 3.0f, false, &c3d,
+         kVolLod, 1.0},
+        {"Cube", 5, &texcube, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0.0f, 3.0f, false, &ccube,
+         kCubeLod, 0.0},
+        {"CubeArray", 6, &texcubear, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0.0f, 3.0f, false, &ccube,
+         kCubeLod, 0.0},
+        {"2DShadow", 7, &tex2dshadow, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0.0f, 3.0f, true, &c2d,
+         1.0, 1.0},
+        {"CubeArrayShadow", 8, &texcubearshadow, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0.0f, 3.0f, true, &ccube,
+         kCubeLod, 0.0},
+    };
+    const char* case_filter = std::getenv("AURORA_VK_QUERYLOD_CASES");
+    bool cases_ok = pipes_ok && vb && rb;
+    if (cases_ok) {
+        for (const Case& c : cases) {
+            if (case_filter && *case_filter &&
+                std::strstr(case_filter, c.name) == nullptr)
+                continue;
+            cases_ok = run_case(c.name, pipes[c.pipe_index], *c.tex, c.filter,
+                                c.mip, c.bias, c.min_lod, c.max_lod,
+                                c.compare, *c.coords, c.want_lod,
+                                c.want_level) &&
+                       cases_ok;
+        }
+    }
+    EXPECT(cases_ok, "OpImageQueryLod shape/derivative cases");
+    ok = ok && cases_ok;
+
+    // Negative: flat-qualified coordinates have no interpolated gradient; the
+    // shader compiler must reject the pipeline loudly.
+    if (pipes_ok) {
+        Pipeline bad{};
+        VkResult bad_res = VK_SUCCESS;
+        const bool made = create_query_lod_pipeline(
+            ctx, rp, "query_lod_flat_bad", &bad, kS, &bad_res);
+        EXPECT(!made && bad_res != VK_SUCCESS,
+               "queryLod flat-qualified coordinate pipeline rejected loudly");
+        if (!made && bad_res != VK_SUCCESS)
+            std::printf("ok   OpImageQueryLod flat coordinate rejected "
+                        "loudly (%d)\n", static_cast<int>(bad_res));
+        destroy_pipeline(ctx, &bad);
+        ok = ok && !made;
+    }
+
+    for (Pipeline& p : pipes) destroy_pipeline(ctx, &p);
+    destroy_buffer(ctx, vb, vb_mem);
+    destroy_buffer(ctx, rb, rb_mem);
+    if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    destroy_image(ctx, &tex1d);
+    destroy_image(ctx, &tex1da);
+    destroy_image(ctx, &tex2d);
+    destroy_image(ctx, &tex2da);
+    destroy_image(ctx, &tex3d);
+    destroy_image(ctx, &texcube);
+    destroy_image(ctx, &texcubear);
+    destroy_image(ctx, &tex2dshadow);
+    destroy_image(ctx, &texcubearshadow);
+    destroy_image(ctx, &target);
+    if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+    return ok;
 }
 
 bool test_array(Ctx& ctx, const char* out_path) {
@@ -13011,6 +13635,22 @@ int main() {
             return 1;
         }
         std::printf("test_textures aniso: PASS\n");
+        return 0;
+    }
+
+    // Targeted OpImageQueryLod row (no CTest row; used for RefBackend/RTL
+    // differential checks without the unrelated implicit-LOD draw matrix).
+    if (std::getenv("AURORA_VK_QUERYLOD_ONLY")) {
+        const bool qlod_ok = test_query_lod(ctx);
+        ctx.destroy();
+        EXPECT(aurora_icd_live_objects() == 0,
+               "queryLod test leaves no live ICD objects");
+        if (!qlod_ok || g_failures) {
+            std::fprintf(stderr, "test_textures queryLod: %d failure(s)\n",
+                         g_failures);
+            return 1;
+        }
+        std::printf("test_textures queryLod: PASS\n");
         return 0;
     }
 

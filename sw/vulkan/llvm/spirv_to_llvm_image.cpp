@@ -4929,8 +4929,20 @@ namespace spirv_detail {
     //       maxAccessibleLevel], and rounded per the sampler mipmap mode
     //   y = lambda' (after bias, before clamps)
     // rho is the isotropic texel-space derivative magnitude max of the
-    // fragment-input screen-space gradients.  Cube face projection is not
-    // part of this bounded subset and is rejected loudly.
+    // fragment-input gradients (L-infinity across U/V/W and both screen axes,
+    // matching the non-anisotropic TMU/RefBackend/emulator LOD contract and
+    // satisfying the spec's monotone f_x/f_y bounds without requiring FDIV or
+    // FSQRT).  1D/1DArray/2D/2DArray/3D/Cube/CubeArray and their depth
+    // (shadow) variants are supported: cube directions project raw d/dx and
+    // d/dy onto the selected face's (s,t) coordinates with the same TMU table
+    // used by explicit/implicit cube sampling, and 3D includes W gradients.
+    // The coordinate has one component per spatial dimension (array layers
+    // and the shadow reference are not part of OpImageQueryLod).  The bounded
+    // contract covers isotropic samplers (maxAnisotropy = 1, matching the
+    // textureQueryLod CTS cases); anisotropic descriptors are not represented
+    // by this isotropic rho approximation.  Integer sampled images remain
+    // bounded by the existing one-mip descriptor contract (multi-mip integer
+    // images reject at image creation before this lowering runs).
     bool Frontend::image_query_lod(const Insn& ins, std::string* error) {
         if (ins.args.size() != 4)
             return fail(error, "malformed OpImageQueryLod");
@@ -4959,52 +4971,67 @@ namespace spirv_detail {
             return fail(error,
                         "OpImageQueryLod sampled image has no descriptor "
                         "slot");
-        if (image.sampled_cube)
+        if (image.sampled_ms)
             return fail(error,
-                        "OpImageQueryLod for cube/cube-array sampled images "
-                        "is not supported by the bounded subset");
+                        "OpImageQueryLod is not valid for multisampled sampled "
+                        "images");
         const bool one_d = image.sampled_1d;
         const bool volume = image.sampled_volume;
-        const bool arrayed = image.sampled_arrayed;
-        const uint32_t coord_min =
-            one_d ? (arrayed ? 2u : 1u)
-                  : (volume ? (arrayed ? 4u : 3u) : (arrayed ? 3u : 2u));
+        const bool cube = image.sampled_cube;
+        // OpImageQueryLod coordinates contain only the spatial components:
+        // float for 1D/1DArray, vec2 for 2D/2DArray, vec3 for 3D/Cube/
+        // CubeArray (GLSL textureQueryLod has no array-layer or dref operand).
+        const uint32_t coord_comps = one_d ? 1u : (volume || cube ? 3u : 2u);
         if (coord.is_vector()) {
-            if (coord.count() < coord_min)
+            if (coord.count() < coord_comps)
                 return fail(error,
                             "OpImageQueryLod coordinate has too few "
                             "components for the sampled image shape");
-            for (uint32_t c = 0; c < coord_min; ++c)
+            for (uint32_t c = 0; c < coord_comps; ++c)
                 if (coord.comp(c).ty != "float")
                     return fail(error,
                                 "OpImageQueryLod coordinate components must "
                                 "be 32-bit floats");
         } else {
-            if (coord_min != 1 || coord.ty != "float")
+            if (coord_comps != 1 || coord.ty != "float")
                 return fail(error,
                             "OpImageQueryLod coordinate must be a 32-bit "
                             "float vector for this image shape");
         }
-        bool coord_flat = coord.is_vector() ? coord.comp(0).deriv_uses_flat
-                                            : coord.deriv_uses_flat;
-        if (coord.is_vector() && coord_min > 1)
-            coord_flat = coord_flat || coord.comp(1).deriv_uses_flat;
-        if (coord_flat)
-            return fail(error,
-                        "OpImageQueryLod of a flat-qualified fragment input "
-                        "is not supported (flat inputs have no interpolated "
-                        "derivative gradient)");
-        std::string dux, duy, dvx = "0.000000e+00", dvy = "0.000000e+00";
+        for (uint32_t c = 0; c < coord_comps; ++c)
+            if (coord.comp(c).deriv_uses_flat)
+                return fail(error,
+                            "OpImageQueryLod of a flat-qualified fragment "
+                            "input is not supported (flat inputs have no "
+                            "interpolated derivative gradient)");
+        std::string dux = "0.000000e+00", duy = "0.000000e+00";
+        std::string dvx = "0.000000e+00", dvy = "0.000000e+00";
         std::string dwx = "0.000000e+00", dwy = "0.000000e+00";
-        bool grad_ok = value_derivative(coord.comp(0), false, &dux, error) &&
-                       value_derivative(coord.comp(0), true, &duy, error);
-        if (grad_ok && !one_d) {
-            grad_ok = value_derivative(coord.comp(1), false, &dvx, error) &&
-                      value_derivative(coord.comp(1), true, &dvy, error);
-        }
-        if (grad_ok && volume) {
-            grad_ok = value_derivative(coord.comp(2), false, &dwx, error) &&
-                      value_derivative(coord.comp(2), true, &dwy, error);
+        bool grad_ok = true;
+        if (cube) {
+            std::string gxx, gxy, gxz, gyx, gyy, gyz;
+            grad_ok = value_derivative(coord.comp(0), false, &gxx, error) &&
+                      value_derivative(coord.comp(0), true, &gyx, error) &&
+                      value_derivative(coord.comp(1), false, &gxy, error) &&
+                      value_derivative(coord.comp(1), true, &gyy, error) &&
+                      value_derivative(coord.comp(2), false, &gxz, error) &&
+                      value_derivative(coord.comp(2), true, &gyz, error);
+            if (grad_ok)
+                cube_face_gradients(coord, gxx, gxy, gxz, gyx, gyy, gyz,
+                                    &dux, &dvx, &duy, &dvy);
+        } else {
+            grad_ok = value_derivative(coord.comp(0), false, &dux, error) &&
+                      value_derivative(coord.comp(0), true, &duy, error);
+            if (grad_ok && !one_d) {
+                grad_ok =
+                    value_derivative(coord.comp(1), false, &dvx, error) &&
+                    value_derivative(coord.comp(1), true, &dvy, error);
+            }
+            if (grad_ok && volume) {
+                grad_ok =
+                    value_derivative(coord.comp(2), false, &dwx, error) &&
+                    value_derivative(coord.comp(2), true, &dwy, error);
+            }
         }
         if (!grad_ok) {
             if (error->empty())
@@ -5035,29 +5062,27 @@ namespace spirv_detail {
             "sitofp i32 " + width_i + " to float");
         const std::string height_f = tmp_expr(
             "sitofp i32 " + height_i + " to float");
-        const std::string sux = fmul(dux, width_f);
-        const std::string svx = fmul(dvx, height_f);
-        std::string sumx = fadd(fmul(sux, sux), fmul(svx, svx));
-        const std::string suy = fmul(duy, width_f);
-        const std::string svy = fmul(dvy, height_f);
-        std::string sumy = fadd(fmul(suy, suy), fmul(svy, svy));
+        auto fabsv = [&](const std::string& v) {
+            return tmp_expr("call float @aurora.fabs(float " + v + ")");
+        };
+        auto fmax2 = [&](const std::string& a, const std::string& b) {
+            return tmp_expr("call float @aurora.fmax(float " + a +
+                            ", float " + b + ")");
+        };
+        std::string rho = fmax2(
+            fmax2(fmul(fabsv(dux), width_f),
+                  fmul(fabsv(duy), width_f)),
+            fmax2(fmul(fabsv(dvx), height_f),
+                  fmul(fabsv(dvy), height_f)));
         if (volume) {
             const std::string depth_i = tmp_expr(
                 "call i32 @aurora.texture_depth(i32 " + desc + ")");
             const std::string depth_f = tmp_expr(
                 "sitofp i32 " + depth_i + " to float");
-            const std::string szx = fmul(dwx, depth_f);
-            const std::string szy = fmul(dwy, depth_f);
-            sumx = fadd(sumx, fmul(szx, szx));
-            sumy = fadd(sumy, fmul(szy, szy));
+            rho = fmax2(rho,
+                        fmax2(fmul(fabsv(dwx), depth_f),
+                              fmul(fabsv(dwy), depth_f)));
         }
-        const std::string rho_x = tmp_expr(
-            "call float @aurora.fsqrt(float " + sumx + ")");
-        const std::string rho_y = tmp_expr(
-            "call float @aurora.fsqrt(float " + sumy + ")");
-        const std::string rho = tmp_expr(
-            "call float @aurora.fmax(float " + rho_x + ", float " + rho_y +
-            ")");
         const std::string lod_raw = emit_float_log2(rho);
         const std::string flags = tmp_expr(
             "call i32 @aurora.texture_flags(i32 " + desc + ")");

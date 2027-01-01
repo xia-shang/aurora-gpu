@@ -904,8 +904,21 @@ add_custom_command(
   VERBATIM)
 add_custom_target(shader_texture_vert ALL
   DEPENDS "${DEMO_SPV_DIR}/texture.vert.spv")
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/query_lod.vert.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/query_lod.vert"
+          -o "${DEMO_SPV_DIR}/query_lod.vert.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/query_lod.vert"
+  COMMENT "glslangValidator query_lod.vert (fragment query)"
+  VERBATIM)
+add_custom_target(shader_query_lod_vert ALL
+  DEPENDS "${DEMO_SPV_DIR}/query_lod.vert.spv")
 foreach(shader texture_sample texture_wrap texture_fetch shadow shadow_aniso
-               discard frontfacing rop_style texture_lod_bad shadow_lod_bad occ_discard)
+               discard frontfacing rop_style texture_lod_bad shadow_lod_bad occ_discard
+               query_lod_1d query_lod_1darray query_lod_2d query_lod_2darray
+               query_lod_3d query_lod_cube query_lod_cubearray
+               query_lod_2dshadow query_lod_cubearrayshadow query_lod_flat_bad)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -2952,6 +2965,11 @@ target_compile_definitions(test_textures PRIVATE
 add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
   shader_texture_wrap_frag shader_texture_fetch_frag shader_shadow_frag
   shader_shadow_aniso_frag
+  shader_query_lod_vert shader_query_lod_1d_frag shader_query_lod_1darray_frag
+  shader_query_lod_2d_frag shader_query_lod_2darray_frag shader_query_lod_3d_frag
+  shader_query_lod_cube_frag shader_query_lod_cubearray_frag
+  shader_query_lod_2dshadow_frag shader_query_lod_cubearrayshadow_frag
+  shader_query_lod_flat_bad_frag
   shader_integer_fetch_u shader_integer_fetch_i shader_integer_sample_u
   shader_integer_sample_i shader_integer_mip_u shader_integer_mip_i
   shader_integer_implicit
