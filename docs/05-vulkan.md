@@ -1685,6 +1685,31 @@ with Z clamp/OOB zero-discard. 3D storage descriptor arrays,
 no new ISA opcode, MMIO window, register/port ABI or RTL hardware source is
 added.
 
+**Mutable descriptor types.** `VK_EXT_mutable_descriptor_type` (spec version 1;
+dependency metadata `VK_KHR_maintenance3` or `VK_VERSION_1_1`) is advertised
+with `mutableDescriptorType = TRUE` through `vkGetPhysicalDeviceFeatures2`
+and direct/nested device gating with extension/boolean validation
+(`docs/06` §126). `VkMutableDescriptorTypeCreateInfoEXT` on descriptor-set
+layout and pool pNext chains validates explicit unique allowed concrete type
+lists, requires a non-empty explicit list on layout mutable bindings and
+empty/absent lists on non-mutable bindings, and supports pool mutable sizes
+with explicit or no-list universal entries, subset matching at allocation,
+disjoint/equal overlap validation and loud rejection of mixed/partial overlap.
+Nested `MUTABLE_EXT`, dynamic buffers, inline uniform blocks, unsupported
+enums, duplicate structs, malformed pointers/counts and unknown pNext reject
+loudly. Active concrete types are tracked across `vkUpdateDescriptorSets`
+writes (including type changes, null descriptors and typed/untyped writes),
+copies between mutable/typed descriptors (VUID 04612/04613/04614 validation
+and per-element active type propagation), descriptor arrays, variable-count
+allocations and pool free/reset charge return; runtime consuming-type
+validation runs on both RefBackend and RTL SimBackend through the shared ICD
+descriptor resolution path, with immutable/typed descriptor behavior
+unchanged. Per spec, update templates on mutable layouts (VUID 04615) and
+push-descriptor layouts with mutable bindings (VUID 04591) reject loudly.
+`VK_DESCRIPTOR_POOL_CREATE_HOST_ONLY_BIT_EXT`, descriptor-buffer mutable
+paths, unsupported descriptor types and host-only/speculative variants are
+unadvertised/rejected; no RTL source, ISA, MMIO or ABI change is added.
+
 **Texel buffer alignment.** `VK_EXT_texel_buffer_alignment` (spec version 1;
 dependency metadata `(VK_KHR_get_physical_device_properties2) OR
 (VK_VERSION_1_1)`) is advertised with
@@ -1923,7 +1948,7 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_image_sliced_view_of_3d`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
 `VK_EXT_mesh_shader`,
