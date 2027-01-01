@@ -1818,6 +1818,20 @@ private:
                               const std::string& invq, bool ddy,
                               const char* what, std::string* out,
                               std::string* error);
+    // Project raw 3D direction-space screen derivatives onto the selected
+    // cube face's normalized (s,t) coordinates using the same face table and
+    // major-axis tie rules as the TMU contract.  Results are in the order
+    // (ds/dx, dt/dx, ds/dy, dt/dy) so the existing TEX.GRAD/TEX.CUBE
+    // derivative slots and width/height LOD scaling apply unchanged.
+    void cube_face_gradients(const Emitted& coord,
+                             const std::string& gxx,
+                             const std::string& gxy,
+                             const std::string& gxz,
+                             const std::string& gyx,
+                             const std::string& gyy,
+                             const std::string& gyz,
+                             std::string* dsdx, std::string* dtdx,
+                             std::string* dsdy, std::string* dtdy);
     std::string clamp_sampled_layer(const std::string& layer,
                                     const std::string& desc, bool cube);
 
@@ -2167,6 +2181,10 @@ private:
     uint32_t float_atomic_counter_ = 0;
     std::string deferred_functions_;
     bool uses_min_lod_ = false;
+    // Core imageCubeArray feature gating: the module declares the SPIR-V
+    // ImageCubeArray/SampledCubeArray capability or samples a cube-array
+    // view.  Pipeline creation requires imageCubeArray enabled.
+    bool uses_image_cube_array_ = false;
     bool declared_vertex_index_ = false;
     bool declared_instance_index_ = false;
     bool declared_base_vertex_ = false;

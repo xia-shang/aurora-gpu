@@ -1284,7 +1284,11 @@ for normalized sampling converted with exact `floor(x + 0.5)`, signed i32 for
 TLD).  Cube descriptors set flag bit 27, carry the face count (6 or 6*N) in
 the `MIP_COUNT` high 16 bits, and read direction F32 bits from `ra+0`, `ra+1`
 and `ra+6`; cube-array mode also sets bit 7 and passes the per-lane cube index
-in `ra+7` (validated over `layerCount/6`).  Each layer/face stores a complete
+in `ra+7` (validated over `layerCount/6`). Cube/cube-array gradient LOD uses
+compiler-projected face-local `(s,t)` derivatives (shared face table and
+major-axis tie rule), and 3D non-anisotropic gradient LOD includes W
+derivatives scaled by depth; implicit LOD is signed Q16.16 log2 so positive
+bias can cancel magnification LOD before minLod/maxLod clamping.  Each layer/face stores a complete
 mip ladder at `base + layer*layerStride` (`layerStride = mipStride*mips` when
 strided, otherwise the packed total of all levels, including BC/ASTC block
 rows); filtering/clamping/anisotropy/compare never cross into another layer.
@@ -1563,9 +1567,13 @@ contract in `texture_aniso_ellipse()` (`backend.hpp`) is:
   0x7fffffff),0x7fffffff))` where `dx=|xx-yy|`, `qmul(u,v)=min((u*v)>>16,
   0x7fffffff)`, `disc=isqrt(discSq<<16)`, `lambdaMax/LambdaMin =
   sat((trace ± disc)>>1)`;
-- minor footprint `minorLen = isqrt(lambdaMin<<16)` selects the implicit LOD
-  through the existing piecewise-linear `lod_from_rho` (bias and min/max clamp
-  unchanged); taps are 1 when `maxAnisotropy==1` or `lambdaMax==0`, cap when
+- minor footprint `minorLen = isqrt(lambdaMin<<16)` selects the signed Q16.16
+  implicit LOD through the existing piecewise-linear `lod_from_rho` (`rho==0`
+  maps to -128 levels so positive bias can cancel magnification LOD before
+  the bias and `[minLod,maxLod]` clamp); cube/cube-array gradients arrive with
+  direction derivatives already projected to face-local `(s,t)` and 3D
+  gradients include W derivatives scaled by depth; taps are 1 when
+  `maxAnisotropy==1` or `lambdaMax==0`, cap when
   `lambdaMin==0`, else 8/4/2 when the cap permits and `lambdaMax` is at least
   64/16/4 times `lambdaMin`, else 1;
 - major eigenvector `vx = max(lambdaMax-yy,0)`, `vy = xy`; zero vector
@@ -2364,7 +2372,7 @@ Useful environment knobs:
 | Memory scale | 254 MiB usable (2 MiB reserved); every dispatch moves the full 256 MiB image. |
 | Relocation / BDA | Default relocated-image addresses are unchanged for non-BDA devices; with `bufferDeviceAddress` enabled, image-address allocation makes device addresses directly valid in the simulator image, with compiler range/alignment guards and no generic pointer-graph rewrite. |
 | Descriptor indexing/robustness | Fixed/runtime 1..32 storage-buffer and 2..32 sampled/storage image descriptor arrays, partial binding, variable count, update-after-bind, conservative `robustBufferAccess`/`nullDescriptor`, per-component `robustBufferAccess2`, storage-image `robustImageAccess`/`robustImageAccess2` and bounded core dynamic state (viewport/scissor/count forms, line width, cull/front face, depth test/write/compare/bounds/bias, stencil test/op/masks/reference, primitive topology/restart, vertex binding stride) execute on both backends; unserialized/unmatched descriptor forms, blend/extended-dynamic-state3 states, transform feedback and geometry/tessellation remain loudly rejected. |
-| Compiler subset | The compiler accepts combined 2D sampled images (`sampler2D`, `usampler2D`, `isampler2D`) with `texelFetch`, explicit Lod 0, explicit Grad/nonzero TXL and (for float formats) implicit LOD, and the same TEX/TLD/TEX.GRAD ops execute on the RTL TMU; non-integer 1D/1D-array/2D/2D-array/3D `OpImageFetch` also accepts constant/dynamic Lod through TLD mip selection (`imm18=0x20|GPR`, signed per-lane i32 Lod). Integer formats require `uvec4`/`ivec4` results and reject implicit LOD/linear filtering/mips and nonzero fetch Lod; cube/texel-buffer/multisampled fetch Lod rejects loudly. The bounded 64-bit integer ALU/control-flow lowering, scalar 64-bit global/shared memory loads/stores (`int64_t`/`uint64_t`, `int64_mem.spv`, `int64_shared.spv`), all-selector 64-bit global/shared atomics (`atomic64.spv` ADD/EXCH/CAS, `atomic64_breadth.spv` all selectors with `.S64`/`.U64` MIN/MAX and shared contention) and bounded 128-bit vector global memory (`vec128_mem.spv`: whole `<4 x i32>`/`<4 x float>` storage-buffer `LDG.128`/`STG.128` lowering with dynamic/constant 16-byte indices) run on the RTL `SimBackend`; 16-byte atomics, shared/constant 128-bit memory, saturating/128-bit ALU forms, function calls (outside the bounded helper path) and unstructured divergent control flow remain unsupported (the latter enforced by the LLVM front-end). The RTL's 32-bit atomics are reachable from hand-written AISA kernels and `tests/run_atomics_sim.py`. |
+| Compiler subset | The compiler accepts combined 2D sampled images (`sampler2D`, `usampler2D`, `isampler2D`) with `texelFetch`, explicit Lod 0, explicit Grad/nonzero TXL and (for float formats) implicit LOD, and the same TEX/TLD/TEX.GRAD ops execute on the RTL TMU; non-integer 1D/1D-array/2D/2D-array/3D `OpImageFetch` also accepts constant/dynamic Lod through TLD mip selection (`imm18=0x20|GPR`, signed per-lane i32 Lod). `imageCubeArray` is advertised/gated and cube/cube-array/3D gradient LOD uses face-local projected derivatives, W-gradient depth scaling and signed Q16.16 LOD (RefBackend and RTL TMU). Integer formats require `uvec4`/`ivec4` results and reject implicit LOD/linear filtering/mips and nonzero fetch Lod; cube/texel-buffer/multisampled fetch Lod rejects loudly. The bounded 64-bit integer ALU/control-flow lowering, scalar 64-bit global/shared memory loads/stores (`int64_t`/`uint64_t`, `int64_mem.spv`, `int64_shared.spv`), all-selector 64-bit global/shared atomics (`atomic64.spv` ADD/EXCH/CAS, `atomic64_breadth.spv` all selectors with `.S64`/`.U64` MIN/MAX and shared contention) and bounded 128-bit vector global memory (`vec128_mem.spv`: whole `<4 x i32>`/`<4 x float>` storage-buffer `LDG.128`/`STG.128` lowering with dynamic/constant 16-byte indices) run on the RTL `SimBackend`; 16-byte atomics, shared/constant 128-bit memory, saturating/128-bit ALU forms, function calls (outside the bounded helper path) and unstructured divergent control flow remain unsupported (the latter enforced by the LLVM front-end). The RTL's 32-bit atomics are reachable from hand-written AISA kernels and `tests/run_atomics_sim.py`. |
 
 ## 10. Files
 

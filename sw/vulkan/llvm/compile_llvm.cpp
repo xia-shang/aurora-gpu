@@ -135,6 +135,7 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
     r.uses_shader_clip_distance = fe.uses_shader_clip_distance;
     r.uses_shader_cull_distance = fe.uses_shader_cull_distance;
     r.uses_min_lod = fe.uses_min_lod;
+    r.uses_image_cube_array = fe.uses_image_cube_array;
     r.listing = std::move(be.listing);
     r.warnings.push_back(
         "compiled through the LLVM pipeline (LLVM-18.1.8 opt: " +

@@ -682,15 +682,16 @@ def grad_sample_mip(desc: int, mag_index: int) -> tuple[int, int]:
     so rho = mag * 8 * 65536 in Q16.16."""
     rho = int(round(GRAD_MAGS[mag_index] * 8 * 65536))
     lod_q = _ref_lod_from_rho(rho)
-    if desc == 0:              # nearest mip
-        return min((lod_q + 0x8000) >> 16, 3), 0
     if desc == 2:              # +0.5 Q4.4 bias
         lod_q += 0x8000
     elif desc == 3:            # -0.5 Q4.4 bias
         lod_q -= 0x8000
-    elif desc == 4:            # minLod=1, maxLod=2
+    if desc == 4:              # minLod=1, maxLod=2
         lod_q = min(max(lod_q, 1 << 16), 2 << 16)
-    lod_q = min(max(lod_q, 0), 3 << 16)
+    else:
+        lod_q = min(max(lod_q, 0), 3 << 16)
+    if desc == 0:              # nearest mip (no trilinear blend)
+        return min((lod_q + 0x8000) >> 16, 3), 0
     a = lod_q >> 16
     frac = lod_q & 0xFFFF
     if a >= 3:
@@ -849,10 +850,11 @@ _REF_LOG2_Q16 = [
 
 
 def _ref_lod_from_rho(rho: int) -> int:
-    if rho < (1 << 16):
-        return 0
+    if rho == 0:
+        return -(128 << 16)
     msb = rho.bit_length() - 1
-    norm = rho >> (msb - 16)
+    shift = msb - 16
+    norm = rho >> shift if shift >= 0 else ((rho << -shift) & 0x1FFFF)
     x = norm - (1 << 16)
     idx = x >> 9
     rem = x & 0x1FF
@@ -861,7 +863,7 @@ def _ref_lod_from_rho(rho: int) -> int:
     frac = base + ((diff * rem + 256) >> 9)
     if frac > 65535:
         frac = 65535
-    return ((msb - 16) << 16) | frac
+    return shift * 65536 + frac
 
 
 def _ref_aniso_volume(a: int, b: int, c: int, d: int, e: int, f: int,

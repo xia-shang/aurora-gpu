@@ -1508,6 +1508,8 @@ namespace spirv_detail {
                         return false;
                     sampled_arrayed = image->image_arrayed != 0;
                     sampled_cube = image->image_dim == 3;
+                    if (sampled_cube && sampled_arrayed)
+                        uses_image_cube_array_ = true;
                     sampled_volume = image->image_dim == 2;
                     sampled_1d = image->image_dim == 0;
                     sampled_depth = image->image_depth != 0;

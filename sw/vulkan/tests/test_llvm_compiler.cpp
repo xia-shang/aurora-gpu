@@ -2100,6 +2100,8 @@ void test_array_textures() {
                 CHECK(b.sampled_cube,
                       "cube sampler metadata records SPIR-V Cube dimension");
             }
+            CHECK(lr.result.uses_image_cube_array == c.arrayed,
+                  "cube-array SPIR-V feature metadata matches arrayed bit");
             CHECK(found, "cube texture binding 0 present");
         }
         aurora::LlvmCompileResult bad =

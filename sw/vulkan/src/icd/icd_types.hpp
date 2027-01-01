@@ -2269,6 +2269,9 @@ struct VkDevice_T {
     bool shader_cull_distance = false;
     // Core shaderResourceMinLod feature enabled at device creation.
     bool shader_resource_min_lod = false;
+    // Core imageCubeArray feature enabled at device creation: gates
+    // CUBE_ARRAY image views and samplerCubeArray use.
+    bool image_cube_array = false;
     // Core Vulkan 1.2 vulkanMemoryModel feature.  Not advertised yet; shaders
     // declaring OpMemoryModel Vulkan or SPV_KHR_vulkan_memory_model are
     // rejected loudly until the memory model is claimed.

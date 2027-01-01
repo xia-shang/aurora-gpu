@@ -931,7 +931,7 @@ foreach(shader array_sample array_shadow array_bad_3d)
   add_custom_target(shader_${shader}_frag ALL
     DEPENDS "${DEMO_SPV_DIR}/${shader}.frag.spv")
 endforeach()
-foreach(shader cube_sample cube_array_sample cube_lod cube_shadow cube_array_shadow cube_shadow_implicit cube_array_shadow_implicit cube_integer_lod cube_bad_implicit_shadow)
+foreach(shader cube_sample cube_array_sample cube_lod cube_grad cube_shadow cube_array_shadow cube_shadow_implicit cube_array_shadow_implicit cube_shadow_aniso cube_integer_lod cube_bad_implicit_shadow)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -1053,7 +1053,7 @@ foreach(spec "format_list_draw.vert:format_list_draw_vert:vertex"
 endforeach()
 
 # ----- G6.6l bounded 3D/volume texture shaders ------------------------------
-foreach(shader volume_sample volume_lod volume_aniso volume_grad volume_lod_nz volume_shadow_src volume_shadow_lod_src)
+foreach(shader volume_sample volume_lod volume_aniso volume_grad volume_grad_w volume_lod_nz volume_shadow_src volume_shadow_lod_src)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -1937,7 +1937,7 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_cube_array_shadow_implicit_frag shader_cube_integer_lod_frag
   shader_cube_bad_implicit_shadow_frag
   shader_volume_sample_frag shader_volume_lod_frag
-  shader_volume_aniso_frag shader_volume_grad_frag
+  shader_volume_aniso_frag shader_volume_grad_frag shader_volume_grad_w_frag
   shader_volume_lod_nz_frag shader_volume_shadow_src_frag
   shader_volume_shadow_lod_src_frag
   shader_volume_fetch_u shader_volume_fetch_i
@@ -2905,8 +2905,10 @@ add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
   shader_cube_sample_frag shader_cube_array_sample_frag
   shader_cube_lod_frag shader_cube_shadow_frag
   shader_cube_shadow_implicit_frag shader_cube_array_shadow_implicit_frag
+  shader_cube_shadow_aniso_frag
+  shader_cube_grad_frag
   shader_volume_sample_frag shader_volume_lod_frag
-  shader_volume_aniso_frag shader_volume_grad_frag
+  shader_volume_aniso_frag shader_volume_grad_frag shader_volume_grad_w_frag
   shader_volume_lod_nz_frag shader_volume_shadow_src_frag
   shader_volume_shadow_lod_src_frag
   shader_volume_fetch_u shader_volume_fetch_i

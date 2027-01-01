@@ -2012,6 +2012,12 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (cube_view || cube_array_view) {
+        if (cube_array_view && !view_dev->image_cube_array) {
+            ICD_ERROR("vkCreateImageView: VK_IMAGE_VIEW_TYPE_CUBE_ARRAY "
+                      "requires the imageCubeArray feature enabled at device "
+                      "creation");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
         const bool cube_image =
             (img->info.flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0;
         if (!cube_image) {

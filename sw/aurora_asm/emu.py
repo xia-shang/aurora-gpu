@@ -276,15 +276,17 @@ _LOG2_Q16_TABLE = [
 
 
 def _lod_from_rho_q16(rho: int) -> int:
-    """Accurate Q16.16 log2 of a Q16.16 rho footprint (shared table).
+    """Signed Q16.16 log2 of a Q16.16 rho footprint (shared table).
 
     Mirrors backend.hpp texture_lod_from_rho_q16 and the RTL TMU ROM: 129
-    entries over log2(1 + i/128) with 9-bit linear interpolation.
+    entries over log2(1 + i/128) with 9-bit linear interpolation.  Negative
+    implicit LODs stay signed so positive bias can cancel them before clamp.
     """
-    if rho < (1 << 16):
-        return 0
+    if rho == 0:
+        return -(128 << 16)
     msb = rho.bit_length() - 1
-    norm = rho >> (msb - 16)
+    shift = msb - 16
+    norm = rho >> shift if shift >= 0 else ((rho << -shift) & 0x1FFFF)
     x = norm - (1 << 16)
     idx = x >> 9
     rem = x & 0x1FF
@@ -293,7 +295,7 @@ def _lod_from_rho_q16(rho: int) -> int:
     frac = base + ((diff * rem + 256) >> 9)
     if frac > 65535:
         frac = 65535
-    return ((msb - 16) << 16) | frac
+    return shift * 65536 + frac
 
 
 def _f16(bits: int) -> float:
@@ -3000,7 +3002,14 @@ class _Sim:
             return _lod_from_rho_q16(rho)
 
         def grad_rho(lane: int) -> int:
-            return max(grad_components(lane))
+            vals = list(grad_components(lane))
+            if volume:
+                vals.append(scaled_deriv(
+                    self._read_reg(warp, lane, inst.rc, False), depth))
+                vals.append(scaled_deriv(
+                    self._read_reg(warp, lane, (inst.rc + 1) & 31, False),
+                    depth))
+            return max(vals)
 
         def aniso_level(i: int, qu: int, qv: int, lane: int, layer: int,
                         ellipse: bool, cos_q: int, sin_q: int, uv_n: int,

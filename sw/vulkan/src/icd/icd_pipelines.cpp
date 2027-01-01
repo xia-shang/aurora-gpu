@@ -236,6 +236,14 @@ bool validate_vulkan12_shader_features(VkDevice_T* d,
         *error = VK_ERROR_FEATURE_NOT_PRESENT;
         return false;
     }
+    if (cr.uses_image_cube_array && !d->image_cube_array) {
+        ICD_ERROR("%s: %s stage '%s' uses cube-array image sampling "
+                  "(ImageCubeArray/SampledCubeArray) but the imageCubeArray "
+                  "feature is not enabled at device creation", api, stage,
+                  entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
     if (cr.uses_shader_clip_distance && !d->shader_clip_distance) {
         ICD_ERROR("%s: %s stage '%s' writes/declares ClipDistance but the "
                   "shaderClipDistance feature is not enabled at device "

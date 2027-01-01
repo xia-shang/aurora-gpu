@@ -977,8 +977,21 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                         deriv_mag_g(w.r[(i.ra + 5) & 31][lane])) *
                         height,
                     0xffffffffull);
-                const uint64_t rho =
+                uint64_t rho =
                     std::max(std::max(da, db), std::max(dc, dd));
+                if (g_volume) {
+                    const uint64_t de = std::min<uint64_t>(
+                        static_cast<uint64_t>(
+                            deriv_mag_g(w.r[i.rc & 31][lane])) *
+                            g_depth,
+                        0xffffffffull);
+                    const uint64_t df = std::min<uint64_t>(
+                        static_cast<uint64_t>(
+                            deriv_mag_g(w.r[(i.rc + 1) & 31][lane])) *
+                            g_depth,
+                        0xffffffffull);
+                    rho = std::max(rho, std::max(de, df));
+                }
                 lq = lod_from_rho_g(rho);
                 magnify = rho <= (1ull << 16);
             } else if (op == aisa::tex::TXL) {
@@ -2638,8 +2651,15 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                         scaled_deriv(w.r[(i.ra + 4) & 31][lane], width);
                     const uint64_t dd =
                         scaled_deriv(w.r[(i.ra + 5) & 31][lane], height);
-                    const uint64_t rho =
+                    uint64_t rho =
                         std::max(std::max(da, db), std::max(dc, dd));
+                    if (volume) {
+                        const uint64_t de = scaled_deriv(
+                            w.r[i.rc & 31][lane], depth);
+                        const uint64_t df = scaled_deriv(
+                            w.r[(i.rc + 1) & 31][lane], depth);
+                        rho = std::max(rho, std::max(de, df));
+                    }
                     lq = lod_from_rho(rho);
                     magnify = rho <= (1ull << 16);
                     eff_uv_taps = 1;

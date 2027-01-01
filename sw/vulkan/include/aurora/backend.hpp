@@ -363,9 +363,12 @@ inline bool texture_swizzle_valid(uint32_t word) {
 // table covers log2(1 + i/128) for normalized rho in [65536, 131072); linear
 // interpolation over the 9-bit remainder matches the RTL ROM and the Python
 // emulator bit-for-bit (max error 2 Q16 LSB, exact at powers of two).  rho is
-// a Q16.16 derivative magnitude scaled to texel units (0 for rho < 1).
+// a Q16.16 derivative magnitude scaled to texel units.
 inline int64_t texture_lod_from_rho_q16(uint64_t rho) {
-    if (rho < (1ull << 16)) return 0;
+    // Signed Q16.16 log2(rho/65536) so a negative implicit LOD can cancel a
+    // positive shader/descriptor LOD bias before the [minLod,maxLod] clamp.
+    // rho == 0 saturates to -128 levels (matching the bounded log2 clamp).
+    if (rho == 0) return -(int64_t(128) << 16);
     static constexpr uint32_t kLog2Q16[129] = {
         0u, 736u, 1466u, 2190u, 2909u, 3623u, 4331u, 5034u, 5732u, 6425u, 7112u, 7795u, 8473u, 9146u, 9814u, 10477u,
         11136u, 11791u, 12440u, 13086u, 13727u, 14363u, 14996u, 15624u, 16248u, 16868u, 17484u, 18096u, 18704u, 19308u, 19909u, 20505u,
@@ -379,7 +382,10 @@ inline int64_t texture_lod_from_rho_q16(uint64_t rho) {
     };
     int msb = 63;
     while (((rho >> msb) & 1ull) == 0) --msb;
-    const uint64_t norm = rho >> (msb - 16);  // 17-bit [0x10000,0x1ffff]
+    // Normalize rho/65536 to [1,2) by shifting left or right as needed.
+    const int shift = msb - 16;
+    const uint64_t norm = shift >= 0 ? (rho >> shift)
+                                     : ((rho << -shift) & 0x1ffffull);
     const uint64_t x = norm - (1ull << 16);
     const uint32_t idx = static_cast<uint32_t>(x >> 9);
     const uint32_t rem = static_cast<uint32_t>(x & 0x1ffu);
@@ -387,8 +393,8 @@ inline int64_t texture_lod_from_rho_q16(uint64_t rho) {
     const uint32_t diff = kLog2Q16[idx + 1] - base;
     uint64_t frac = base + ((static_cast<uint64_t>(diff) * rem + 256u) >> 9);
     if (frac > 65535u) frac = 65535u;
-    return (static_cast<int64_t>(msb - 16) << 16) |
-           static_cast<int64_t>(frac);
+    // Use arithmetic instead of left-shifting a negative signed value.
+    return static_cast<int64_t>(shift) * 65536 + static_cast<int64_t>(frac);
 }
 constexpr uint32_t TEXTURE_FORMAT = 0x20;       // u32 0 UNORM, 1 sRGB
 // u32: low 16 bits = mip count (0/1 = one level, <=13); high 16 bits =

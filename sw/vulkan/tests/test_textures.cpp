@@ -106,6 +106,12 @@ struct Ctx {
         const bool use_v12 = sampler_filter_minmax || sampler_mirror_clamp ||
                              v12_struct_always;
         const char* ext_name = "VK_KHR_sampler_mirror_clamp_to_edge";
+        VkPhysicalDeviceFeatures core{};
+        core.imageCubeArray = VK_TRUE;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.features = core;
+        f2.pNext = use_v12 ? &v12 : nullptr;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
@@ -114,7 +120,10 @@ struct Ctx {
             dci.enabledExtensionCount = 1;
             dci.ppEnabledExtensionNames = &ext_name;
         }
-        if (use_v12) dci.pNext = &v12;
+        if (use_v12)
+            dci.pNext = &f2;
+        else
+            dci.pEnabledFeatures = &core;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
         VkCommandPoolCreateInfo pci{};
@@ -8861,6 +8870,15 @@ bool test_cube(Ctx& ctx, const char* out_path) {
     vkGetPhysicalDeviceProperties(ctx.phys, &props);
     EXPECT(props.limits.maxImageDimensionCube == 4096,
            "maxImageDimensionCube advertises the 4096 cube limit");
+    {
+        VkPhysicalDeviceFeatures2 qf2{};
+        qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &qf2);
+        EXPECT(qf2.features.imageCubeArray == VK_TRUE,
+               "imageCubeArray feature advertised");
+        if (qf2.features.imageCubeArray == VK_TRUE)
+            std::printf("ok   imageCubeArray feature advertised\n");
+    }
     EXPECT(props.limits.maxImageArrayLayers == 256,
            "maxImageArrayLayers remains the 256-layer limit");
     VkImageFormatProperties ifp{};
@@ -9105,6 +9123,7 @@ bool test_cube(Ctx& ctx, const char* out_path) {
     VkFramebuffer fb = VK_NULL_HANDLE;
     ok = ok && create_framebuffer(ctx, rp, target, &fb, kSize);
     Pipeline p_cube{}, p_array{}, p_lod{}, p_shadow{}, p_shadow_imp{}, p_2d{};
+    Pipeline p_shadow_iso{}, p_cube_grad{};
     ok = ok && create_texture_pipeline(ctx, rp, "cube_sample", &p_cube, kSize);
     ok = ok && create_texture_pipeline(ctx, rp, "cube_array_sample",
                                        &p_array, kSize);
@@ -9113,6 +9132,10 @@ bool test_cube(Ctx& ctx, const char* out_path) {
                                        kSize);
     ok = ok && create_texture_pipeline(ctx, rp, "cube_shadow_implicit",
                                        &p_shadow_imp, kSize);
+    ok = ok && create_texture_pipeline(ctx, rp, "cube_shadow_aniso",
+                                       &p_shadow_iso, kSize);
+    ok = ok && create_texture_pipeline(ctx, rp, "cube_grad", &p_cube_grad,
+                                       kSize);
     ok = ok && create_texture_pipeline(ctx, rp, "texture_sample", &p_2d,
                                        kSize);
     VkDeviceMemory vb_mem = VK_NULL_HANDLE;
@@ -9289,6 +9312,70 @@ bool test_cube(Ctx& ctx, const char* out_path) {
                     "+Z=%u -Z=%u pixels\n", face_counts[0], face_counts[1],
                     face_counts[2], face_counts[3], face_counts[4],
                     face_counts[5]);
+
+    // ---- cube explicit Grad: face-projected derivative selects mip 1 -----
+    {
+        VkSampler grad_s = VK_NULL_HANDLE;
+        VkSamplerCreateInfo gsi{};
+        gsi.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        gsi.magFilter = gsi.minFilter = VK_FILTER_NEAREST;
+        gsi.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        gsi.addressModeU = gsi.addressModeV = gsi.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        gsi.minLod = 0.0f;
+        gsi.maxLod = 3.0f;
+        bool gok = vkCreateSampler(ctx.device, &gsi, nullptr, &grad_s) ==
+                   VK_SUCCESS;
+        std::vector<uint8_t> grad_got;
+        if (gok)
+            gok = draw_textured(ctx, &p_cube_grad, rp, fb, target, cube,
+                                grad_s, vb, rb, rb_mem, &grad_got, nullptr,
+                                kSize);
+        std::vector<uint8_t> grad_want(kSize * kSize * 4, 0);
+        for (uint32_t py = 0; py < kSize; ++py) {
+            for (uint32_t px = 0; px < kSize; ++px) {
+                const UV uv = interp_uv(px, py, kSize, 1.0f, 1.0f);
+                const float dx = uv.u * 2.0f - 1.0f;
+                const float dy = uv.v * 2.0f - 1.0f;
+                uint32_t xb = 0, yb = 0, zb = 0;
+                std::memcpy(&xb, &dx, 4);
+                std::memcpy(&yb, &dy, 4);
+                const float dz = 1.01f;
+                std::memcpy(&zb, &dz, 4);
+                aurora::abi::TextureCubeCoord cc{};
+                uint8_t rgba[4] = {0, 0, 0, 0};
+                if (aurora::abi::texture_cube_map(xb, yb, zb, &cc)) {
+                    const uint32_t mw = mip_dim(1);
+                    const uint32_t x = std::min<uint32_t>(
+                        static_cast<uint32_t>(
+                            (static_cast<int64_t>(cc.s_q16) * mw) >> 16),
+                        mw - 1);
+                    const uint32_t y = std::min<uint32_t>(
+                        static_cast<uint32_t>(
+                            (static_cast<int64_t>(cc.t_q16) * mw) >> 16),
+                        mw - 1);
+                    for (uint32_t c = 0; c < 4; ++c)
+                        rgba[c] = cube_pixel(cc.face, 1, x, y, c);
+                }
+                std::memcpy(grad_want.data() +
+                                (static_cast<size_t>(py) * kSize + px) * 4,
+                            rgba, 4);
+            }
+        }
+        uint32_t gmm = 0;
+        if (gok)
+            gok = compare_images(grad_got, grad_want, 0,
+                                 "cube projected Grad mip", &gmm) &&
+                  gmm == 0;
+        EXPECT(gok && gmm == 0,
+               "cube explicit Grad face projection selects mip 1");
+        if (gok && gmm == 0)
+            std::printf("ok   cube explicit Grad face projection selects "
+                        "mip 1: %u/%u pixels\n", kSize * kSize,
+                        kSize * kSize);
+        ok = ok && gok && gmm == 0;
+        if (grad_s) vkDestroySampler(ctx.device, grad_s, nullptr);
+    }
 
     // ---- cube shadow (explicit Lod 0, samplerCubeShadow + R8 faces) ------
     {
@@ -9495,35 +9582,50 @@ bool test_cube(Ctx& ctx, const char* out_path) {
                 out_all.insert(out_all.end(), lin_got.begin(), lin_got.end());
             }
             ok = ok && lok && lmm == 0;
-            // G6.6p: cube compare anisotropy is accepted; isotropic cube
-            // direction derivatives select one ellipse tap, matching the
-            // non-anisotropic linear compare image exactly.
+            // G6.6p: cube compare anisotropy is accepted; an isotropic
+            // face-local direction selects one ellipse tap and matches the
+            // non-anisotropic linear compare image (seamless coverage stays
+            // exercised by the old shader's linear render above).
+            VkSampler ssamp_iso_lin = VK_NULL_HANDLE;
             VkSampler ssamp_aniso = VK_NULL_HANDLE;
-            bool aok = sok && create_sampler(
-                ctx, VK_FILTER_LINEAR,
-                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &ssamp_aniso,
-                VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, true,
-                VK_COMPARE_OP_LESS_OR_EQUAL, true, 4.0f);
-            std::vector<uint8_t> aniso_got;
+            bool aok = sok &&
+                       create_sampler(
+                           ctx, VK_FILTER_LINEAR,
+                           VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                           &ssamp_iso_lin,
+                           VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, true,
+                           VK_COMPARE_OP_LESS_OR_EQUAL) &&
+                       create_sampler(
+                           ctx, VK_FILTER_LINEAR,
+                           VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                           &ssamp_aniso,
+                           VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, true,
+                           VK_COMPARE_OP_LESS_OR_EQUAL, true, 4.0f);
+            std::vector<uint8_t> iso_lin_got, aniso_got;
             if (aok)
-                aok = draw_textured(ctx, &p_shadow_imp, rp, fb, target,
+                aok = draw_textured(ctx, &p_shadow_iso, rp, fb, target,
+                                    shadow, ssamp_iso_lin, vb, rb, rb_mem,
+                                    &iso_lin_got, nullptr, kSize) &&
+                      draw_textured(ctx, &p_shadow_iso, rp, fb, target,
                                     shadow, ssamp_aniso, vb, rb, rb_mem,
                                     &aniso_got, nullptr, kSize);
             uint32_t amm = 0;
             if (aok)
-                aok = compare_images(aniso_got, lin_want, 0,
+                aok = compare_images(aniso_got, iso_lin_got, 0,
                                      "cube implicit shadow compare aniso",
                                      &amm) && amm == 0;
             EXPECT(aok && amm == 0,
                    "cube implicit-LOD shadow compare aniso linear");
             if (aok && amm == 0) {
                 std::printf("ok   cube implicit-LOD shadow compare aniso "
-                            "linear: %u/%u pixels match the CPU reference\n",
+                            "linear: %u/%u pixels match one-tap linear\n",
                             kSize * kSize, kSize * kSize);
                 out_all.insert(out_all.end(), aniso_got.begin(),
                                aniso_got.end());
             }
             ok = ok && aok && amm == 0;
+            if (ssamp_iso_lin)
+                vkDestroySampler(ctx.device, ssamp_iso_lin, nullptr);
             if (ssamp_aniso)
                 vkDestroySampler(ctx.device, ssamp_aniso, nullptr);
             if (ssamp_lin) vkDestroySampler(ctx.device, ssamp_lin, nullptr);
@@ -9710,6 +9812,59 @@ bool test_cube(Ctx& ctx, const char* out_path) {
             VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 0, kMips);
         ok = ok && expect_view_fail(
             "3D view unsupported", cube, VK_IMAGE_VIEW_TYPE_3D, 0, 1, 1);
+        // Core imageCubeArray feature gating: a device created without the
+        // feature rejects CUBE_ARRAY views loudly.
+        {
+            float nprio = 1.0f;
+            VkDeviceQueueCreateInfo nqci{};
+            nqci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            nqci.queueFamilyIndex = 0;
+            nqci.queueCount = 1;
+            nqci.pQueuePriorities = &nprio;
+            VkDeviceCreateInfo ndci{};
+            ndci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            ndci.queueCreateInfoCount = 1;
+            ndci.pQueueCreateInfos = &nqci;
+            VkDevice nofeat = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(ctx.phys, &ndci, nullptr, &nofeat) ==
+                       VK_SUCCESS,
+                   "device without imageCubeArray created");
+            if (nofeat) {
+                Ctx nf;
+                nf.instance = ctx.instance;
+                nf.phys = ctx.phys;
+                nf.device = nofeat;
+                Image nimg{};
+                const bool nmade = create_image_array(
+                    nf, &nimg, kTexDim, kTexDim, kMips, kCubeLayers,
+                    VK_FORMAT_R8G8B8A8_UNORM, cube_usage,
+                    VK_IMAGE_VIEW_TYPE_2D, 0, 1,
+                    VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT);
+                ok = ok && nmade;
+                if (nmade) {
+                    VkImageViewCreateInfo nvi{};
+                    nvi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                    nvi.image = nimg.image;
+                    nvi.viewType = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+                    nvi.format = VK_FORMAT_R8G8B8A8_UNORM;
+                    nvi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                            kMips, 0, kCubeLayers};
+                    VkImageView nview = VK_NULL_HANDLE;
+                    const VkResult nr = vkCreateImageView(
+                        nofeat, &nvi, nullptr, &nview);
+                    if (nview) vkDestroyImageView(nofeat, nview, nullptr);
+                    EXPECT(nr == VK_ERROR_FEATURE_NOT_PRESENT,
+                           "CUBE_ARRAY view rejected without "
+                           "imageCubeArray");
+                    if (nr == VK_ERROR_FEATURE_NOT_PRESENT)
+                        std::printf("ok   CUBE_ARRAY view rejected without "
+                                    "imageCubeArray (VkResult %d)\n",
+                                    static_cast<int>(nr));
+                    destroy_image(nf, &nimg);
+                }
+                vkDestroyDevice(nofeat, nullptr);
+            }
+        }
         // Missing CUBE_COMPATIBLE image flag rejects cube views.
         Image noncube{};
         bool made = create_image_array(ctx, &noncube, kTexDim, kTexDim, 1,
@@ -9779,6 +9934,8 @@ bool test_cube(Ctx& ctx, const char* out_path) {
     destroy_pipeline(ctx, &p_lod);
     destroy_pipeline(ctx, &p_shadow);
     destroy_pipeline(ctx, &p_shadow_imp);
+    destroy_pipeline(ctx, &p_shadow_iso);
+    destroy_pipeline(ctx, &p_cube_grad);
     destroy_pipeline(ctx, &p_2d);
     destroy_buffer(ctx, vb, vb_mem);
     destroy_buffer(ctx, rb, rb_mem);
@@ -10158,7 +10315,7 @@ bool test_volume(Ctx& ctx, const char* out_path) {
     VkFramebuffer fb = VK_NULL_HANDLE;
     ok = ok && create_framebuffer(ctx, rp, target, &fb, kSize);
     Pipeline p_sample{}, p_lod{}, p_2d{}, p_aniso{}, p_grad{}, p_lodnz{};
-    Pipeline p_volshadow{}, p_volshadow_lod{};
+    Pipeline p_volshadow{}, p_volshadow_lod{}, p_volgradw{};
     ok = ok && create_texture_pipeline(ctx, rp, "volume_sample", &p_sample,
                                        kSize);
     ok = ok && create_texture_pipeline(ctx, rp, "volume_lod", &p_lod, kSize);
@@ -10168,6 +10325,8 @@ bool test_volume(Ctx& ctx, const char* out_path) {
                                        kSize);
     ok = ok && create_texture_pipeline(ctx, rp, "volume_grad", &p_grad,
                                        kSize);
+    ok = ok && create_texture_pipeline(ctx, rp, "volume_grad_w",
+                                       &p_volgradw, kSize);
     ok = ok && create_texture_pipeline(ctx, rp, "volume_lod_nz", &p_lodnz,
                                        kSize);
     const std::vector<uint8_t> vol_shadow_src_blob = patch_shadow_2d_to_3d(
@@ -10394,6 +10553,49 @@ bool test_volume(Ctx& ctx, const char* out_path) {
                         a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3],
                         c[0], c[1], c[2], c[3], d[0], d[1], d[2], d[3]);
         ok = ok && distinct;
+    }
+
+    // ---- W-only explicit Grad selects mip 1 through the depth footprint ---
+    {
+        VkSampler wg_s = VK_NULL_HANDLE;
+        VkSamplerCreateInfo wsi{};
+        wsi.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        wsi.magFilter = wsi.minFilter = VK_FILTER_NEAREST;
+        wsi.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        wsi.addressModeU = wsi.addressModeV = wsi.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        wsi.minLod = 0.0f;
+        wsi.maxLod = 3.0f;
+        bool wgok = vkCreateSampler(ctx.device, &wsi, nullptr, &wg_s) ==
+                    VK_SUCCESS;
+        std::vector<uint8_t> wg_got;
+        if (wgok)
+            wgok = draw_textured(ctx, &p_volgradw, rp, fb, target, tex,
+                                 wg_s, vb, rb, rb_mem, &wg_got, nullptr,
+                                 kSize);
+        std::vector<uint8_t> wg_want(kSize * kSize * 4, 0);
+        for (uint32_t py = 0; py < kSize; ++py) {
+            for (uint32_t px = 0; px < kSize; ++px) {
+                const UV uv = interp_uv(px, py, kSize, 1.0f, 1.0f);
+                uint8_t rgba[4] = {0, 0, 0, 0};
+                cpu_vol_sample(1, uv.u, uv.v, 0.5f, false, rgba);
+                std::memcpy(wg_want.data() +
+                                (static_cast<size_t>(py) * kSize + px) * 4,
+                            rgba, 4);
+            }
+        }
+        uint32_t wgmm = 0;
+        if (wgok)
+            wgok = compare_images(wg_got, wg_want, 0, "volume W-grad mip",
+                                  &wgmm) && wgmm == 0;
+        EXPECT(wgok && wgmm == 0,
+               "volume explicit Grad W footprint selects mip 1");
+        if (wgok && wgmm == 0)
+            std::printf("ok   volume explicit Grad W footprint selects "
+                        "mip 1: %u/%u pixels\n", kSize * kSize,
+                        kSize * kSize);
+        ok = ok && wgok && wgmm == 0;
+        if (wg_s) vkDestroySampler(ctx.device, wg_s, nullptr);
     }
 
     // ---- G6.6r: 3D shadow compare through patched SPIR-V (implicit/explicit) -
@@ -11881,6 +12083,7 @@ bool test_volume(Ctx& ctx, const char* out_path) {
     destroy_pipeline(ctx, &p_lodnz);
     destroy_pipeline(ctx, &p_volshadow);
     destroy_pipeline(ctx, &p_volshadow_lod);
+    destroy_pipeline(ctx, &p_volgradw);
     destroy_buffer(ctx, vb, vb_mem);
     destroy_buffer(ctx, rb, rb_mem);
     if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
@@ -12661,10 +12864,13 @@ int main() {
                 destroy_image(ctx, &mip_tex);
                 destroy_image(ctx, &mip_target);
             };
-            run_mip(VK_FORMAT_R8G8B8A8_UNORM, 1.0f, 1, false,
-                    "mips: LOD bias 1 selects mip 1");
-            run_mip(VK_FORMAT_R8G8B8A8_SRGB, 2.0f, 2, true,
-                    "sRGB mip decode: bias 2 selects mip 2");
+            // The 8x8 texture sampled over the 64x64 quad has implicit
+            // lambda = -3, so bias 4/5 selects mip 1/2 after the bounded
+            // signed-log2 + bias + minLod clamp contract.
+            run_mip(VK_FORMAT_R8G8B8A8_UNORM, 4.0f, 1, false,
+                    "mips: LOD bias 4 selects mip 1");
+            run_mip(VK_FORMAT_R8G8B8A8_SRGB, 5.0f, 2, true,
+                    "sRGB mip decode: bias 5 selects mip 2");
 
             // G6.8: sRGB is a valid ROP v2 render target (the ROP encodes on
             // write); invalid mip counts still fail loudly.

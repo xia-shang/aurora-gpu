@@ -2114,13 +2114,16 @@ class TextureUnit(c: AuroraConfig) extends Module {
       62534, 62915, 63294, 63671, 64047, 64421, 64794, 65166, 65536
   ).map(_.U(17.W)))
 
-  /** Accurate Q16.16 log2 of a Q16.16 value, as Q16.16 (0 for rho < 1). */
-  def lodFromRho(rho: UInt): UInt = {
+  /** Signed Q16.16 log2 of a Q16.16 value, as Q16.16.  Negative implicit
+    * LODs stay signed so positive shader/descriptor bias can cancel them
+    * before the [minLod,maxLod] clamp.  rho == 0 saturates to -128 levels. */
+  def lodFromRho(rho: UInt): SInt = {
     val rhoW = rho.pad(32)
     val msb: UInt = 31.U - PriorityEncoder(VecInit(rhoW.asBools.reverse))
-    val shift = Mux(msb >= 16.U, msb - 16.U, 0.U)
-    val norm = Mux(msb >= 16.U && rhoW =/= 0.U,
-      (rhoW >> shift)(16, 0), 0.U(17.W))
+    val geOne = msb >= 16.U
+    val shR = Mux(geOne, (msb - 16.U)(4, 0), 0.U(5.W))
+    val shL = Mux(!geOne, (16.U - msb)(4, 0), 0.U(5.W))
+    val norm = Mux(geOne, (rhoW >> shR)(16, 0), (rhoW << shL)(16, 0))
     val x = norm - 65536.U
     val idx = x(15, 9)
     val rem = x(8, 0)
@@ -2130,15 +2133,24 @@ class TextureUnit(c: AuroraConfig) extends Module {
     val prod = diff.pad(27) * rem.pad(27)
     val fracRaw = base.pad(18) + ((prod + 256.U) >> 9)
     val frac = Mux(fracRaw > 65535.U, 65535.U, fracRaw)(15, 0)
-    val intPart: UInt = Cat((msb - 16.U)(3, 0), frac)
-    Mux(rhoW === 0.U || msb < 16.U, 0.U(20.W), intPart)
+    val exp: SInt = msb.pad(6).asSInt - 16.S(6.W)
+    val expShifted: SInt = (exp.pad(38) << 16)(37, 0).asSInt
+    val res: SInt = (expShifted + frac.pad(38).asSInt)(37, 0).asSInt
+    val negInf: SInt = (-128.S(38.W) << 16)(37, 0).asSInt
+    Mux(rhoW === 0.U, negInf, res)
   }
 
   val gradA: UInt = scaledDeriv(reqReg.dxu(nextLane(4, 0)), texWidth)
   val gradB: UInt = scaledDeriv(reqReg.dxv(nextLane(4, 0)), texHeight)
   val gradC: UInt = scaledDeriv(reqReg.dyu(nextLane(4, 0)), texWidth)
   val gradD: UInt = scaledDeriv(reqReg.dyv(nextLane(4, 0)), texHeight)
-  val gradRhoOld: UInt = Seq(gradA, gradB, gradC, gradD)
+  // G6.6p: the non-anisotropic 3D LOD also includes the W derivative
+  // footprint (scaled by depth) on volume descriptors.
+  val gradE: UInt = Mux(texVolume, scaledDeriv(reqReg.dxw(nextLane(4, 0)),
+    texDepth), 0.U)
+  val gradF: UInt = Mux(texVolume, scaledDeriv(reqReg.dyw(nextLane(4, 0)),
+    texDepth), 0.U)
+  val gradRhoOld: UInt = Seq(gradA, gradB, gradC, gradD, gradE, gradF)
     .reduce((a: UInt, b: UInt) => Mux(a > b, a, b))
   val signedA: SInt = scaledDerivS(reqReg.dxu(nextLane(4, 0)), texWidth)
   val signedB: SInt = scaledDerivS(reqReg.dxv(nextLane(4, 0)), texHeight)
@@ -2214,12 +2226,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val ellipseOnFinal: Bool = ellipseOn && !laneMagnify
   val effCosFinal: SInt = Mux(ellipseOnFinal, ellCos, 65536.S(18.W))
   val effSinFinal: SInt = Mux(ellipseOnFinal, ellSin, 0.S(18.W))
-  val lodRaw: UInt = Mux(reqReg.grad, lodFromRho(gradRho).pad(32),
-    FloatToQ16.lod(lodBitsN))
+  val lodRaw: SInt = Mux(reqReg.grad, lodFromRho(gradRho),
+    FloatToQ16.lod(lodBitsN).pad(38).asSInt)
   val shaderBiasQ16: SInt = FloatToQ16.biasQ16(
     reqReg.bias(nextLane(4, 0)))
   val lodBiasQ16: SInt = (texLodBias.pad(38).asSInt << 12).asSInt
-  val lodSum: SInt = lodRaw.pad(38).asSInt + shaderBiasQ16.pad(38) +
+  val lodSum: SInt = lodRaw.pad(38) + shaderBiasQ16.pad(38) +
     lodBiasQ16
   val maxLodU: UInt = (texMips - 1.U) << 16
   val maxMipU: UInt = texMips - 1.U

@@ -68,6 +68,122 @@ namespace spirv_detail {
         return y;
     }
 
+    // Project raw cube direction derivatives (d/dx, d/dy) onto the selected
+    // face's normalized (s,t) coordinates.  This matches the public cube
+    // table and major-axis tie rule used by the TMU while keeping the
+    // TEX.GRAD/TEX.CUBE derivative slots in face-coordinate units.
+    void Frontend::cube_face_gradients(
+        const Emitted& coord,
+        const std::string& gxx, const std::string& gxy,
+        const std::string& gxz, const std::string& gyx,
+        const std::string& gyy, const std::string& gyz,
+        std::string* dsdx, std::string* dtdx,
+        std::string* dsdy, std::string* dtdy) {
+        auto flit = [&](float v) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return float_literal_bits(b);
+        };
+        const std::string x = coord.comp(0).text;
+        const std::string y = coord.comp(1).text;
+        const std::string z = coord.comp(2).text;
+        auto fabsv = [&](const std::string& v) {
+            return tmp_expr("call float @aurora.fabs(float " + v + ")");
+        };
+        auto fnegv = [&](const std::string& v) {
+            return tmp_expr("fneg float " + v);
+        };
+        const std::string ax = fabsv(x);
+        const std::string ay = fabsv(y);
+        const std::string az = fabsv(z);
+        const std::string ge_xy = tmp_expr("fcmp oge float " + ax + ", " + ay);
+        const std::string ge_xz = tmp_expr("fcmp oge float " + ax + ", " + az);
+        const std::string ge_yz = tmp_expr("fcmp oge float " + ay + ", " + az);
+        const std::string major_x =
+            tmp_expr("and i1 " + ge_xy + ", " + ge_xz);
+        const std::string major_y = tmp_expr(
+            "and i1 " + tmp_expr("xor i1 " + major_x + ", true") + ", " +
+            ge_yz);
+        const std::string nx =
+            tmp_expr("fcmp olt float " + x + ", 0.000000e+00");
+        const std::string ny =
+            tmp_expr("fcmp olt float " + y + ", 0.000000e+00");
+        const std::string nz =
+            tmp_expr("fcmp olt float " + z + ", 0.000000e+00");
+        const std::string ma = tmp_expr(
+            "select i1 " + major_x + ", float " + ax + ", float " +
+            tmp_expr("select i1 " + major_y + ", float " + ay +
+                     ", float " + az));
+        const std::string inv = emit_soft_recip(ma, 2);
+        const std::string half_inv = tmp_expr(
+            "fmul float " + inv + ", " + flit(0.5f));
+        auto sel = [&](const std::string& cond, const std::string& a,
+                       const std::string& b) {
+            return tmp_expr("select i1 " + cond + ", float " + a +
+                            ", float " + b);
+        };
+        const std::string negx = fnegv(x);
+        const std::string negy = fnegv(y);
+        const std::string negz = fnegv(z);
+        // Faces: +X: sc=-z tc=-y; -X: sc=+z tc=-y; +Y: sc=x tc=+z;
+        // -Y: sc=x tc=-z; +Z: sc=+x tc=-y; -Z: sc=-x tc=-y.
+        const std::string sc_x = sel(nx, z, negz);
+        const std::string sc_z = sel(nz, negx, x);
+        const std::string sc = sel(
+            major_x, sc_x,
+            tmp_expr("select i1 " + major_y + ", float " + x + ", float " +
+                     sc_z));
+        const std::string tc_y = sel(ny, negz, z);
+        const std::string tc = sel(
+            major_y, tc_y,
+            tmp_expr("select i1 " + major_x + ", float " + negy +
+                     ", float " + negy));
+        auto axis = [&](const std::string& gx, const std::string& gy,
+                        const std::string& gz)
+            -> std::pair<std::string, std::string> {
+            const std::string ngx = fnegv(gx);
+            const std::string ngy = fnegv(gy);
+            const std::string ngz = fnegv(gz);
+            const std::string dma_x = sel(nx, ngx, gx);
+            const std::string dma_y = sel(ny, ngy, gy);
+            const std::string dma_z = sel(nz, ngz, gz);
+            const std::string dma = sel(
+                major_x, dma_x,
+                tmp_expr("select i1 " + major_y + ", float " + dma_y +
+                         ", float " + dma_z));
+            const std::string dsc_x = sel(nx, gz, ngz);
+            const std::string dsc_z = sel(nz, ngx, gx);
+            const std::string dsc = sel(
+                major_x, dsc_x,
+                tmp_expr("select i1 " + major_y + ", float " + gx +
+                         ", float " + dsc_z));
+            const std::string dtc_y = sel(ny, ngz, gz);
+            const std::string dtc = sel(
+                major_y, dtc_y,
+                tmp_expr("select i1 " + major_x + ", float " + ngy +
+                         ", float " + ngy));
+            const std::string dma_ma =
+                tmp_expr("fmul float " + dma + ", " + inv);
+            const std::string du = tmp_expr(
+                "fmul float " +
+                tmp_expr("fsub float " + dsc + ", " +
+                         tmp_expr("fmul float " + sc + ", " + dma_ma)) +
+                ", " + half_inv);
+            const std::string dv = tmp_expr(
+                "fmul float " +
+                tmp_expr("fsub float " + dtc + ", " +
+                         tmp_expr("fmul float " + tc + ", " + dma_ma)) +
+                ", " + half_inv);
+            return {du, dv};
+        };
+        const auto dxp = axis(gxx, gxy, gxz);
+        const auto dyp = axis(gyx, gyy, gyz);
+        *dsdx = dxp.first;
+        *dtdx = dxp.second;
+        *dsdy = dyp.first;
+        *dtdy = dyp.second;
+    }
+
     // Parse the SPIR-V Image Operands mask and its operands in bit order.
     // ConstOffsets/Sample and the memory-model texel qualifiers stay loud
     // rejections; Bias/Lod/Grad/ConstOffset/Offset/MinLod are accepted.
@@ -691,6 +807,7 @@ namespace spirv_detail {
         // Projected implicit sampling additionally applies the quotient rule
         // for values involving q.
         std::string gxu, gxv, gyu, gyv;
+        std::string gxz = "0.000000e+00", gyz = "0.000000e+00";
         std::string gxw = "0.000000e+00", gyw = "0.000000e+00";
         if (use_explicit_grad) {
             gxu = gradx.comp(0).text;
@@ -701,6 +818,10 @@ namespace spirv_detail {
             } else {
                 gxv = gradx.comp(1).text;
                 gyv = grady.comp(1).text;
+            }
+            if (volume || cube) {
+                gxz = gradx.comp(2).text;
+                gyz = grady.comp(2).text;
             }
             if (volume) {
                 gxw = gradx.comp(2).text;
@@ -743,15 +864,6 @@ namespace spirv_detail {
                 gxv = "0.000000e+00";
                 gyv = "0.000000e+00";
             }
-            if (!ok_grad)
-                return fail(error,
-                            std::string(what) +
-                                " needs the fragment UV derivatives, but the "
-                                "sampled coordinate is not a direct "
-                                "smooth/noperspective fragment input (or a "
-                                "linear expression of one); rewrite it as "
-                                "textureGrad/textureLod or sample the varying "
-                                "itself");
             if (volume) {
                 std::string ex, ey, derr;
                 if (projected) {
@@ -770,6 +882,34 @@ namespace spirv_detail {
                     gyw = ey;
                 }
             }
+            if (cube) {
+                std::string ex, ey;
+                if (value_derivative(coord.comp(2), false, &ex, error) &&
+                    value_derivative(coord.comp(2), true, &ey, error)) {
+                    gxz = ex;
+                    gyz = ey;
+                } else if (!(coord.comp(2).uniform ||
+                             coord.comp(2).float_constant)) {
+                    ok_grad = false;
+                }
+            }
+            if (!ok_grad)
+                return fail(error,
+                            std::string(what) +
+                                " needs the fragment UV derivatives, but the "
+                                "sampled coordinate is not a direct "
+                                "smooth/noperspective fragment input (or a "
+                                "linear expression of one)");
+        }
+        if (cube && (use_explicit_grad ||
+                     (!explicit_lod && !image.sampled_int))) {
+            std::string sx, tx, sy, ty;
+            cube_face_gradients(coord, gxu, gxv, gxz, gyu, gyv, gyz,
+                                &sx, &tx, &sy, &ty);
+            gxu = sx;
+            gxv = tx;
+            gyu = sy;
+            gyv = ty;
         }
         std::string bias_arg = "0.000000e+00";
         if (opinfo.has_bias) {
@@ -1419,6 +1559,7 @@ namespace spirv_detail {
         }
 
         std::string gxu, gxv, gyu, gyv;
+        std::string gxz = "0.000000e+00", gyz = "0.000000e+00";
         std::string gxw = "0.000000e+00", gyw = "0.000000e+00";
         if (use_explicit_grad) {
             gxu = gradx.comp(0).text;
@@ -1429,6 +1570,10 @@ namespace spirv_detail {
             } else {
                 gxv = gradx.comp(1).text;
                 gyv = grady.comp(1).text;
+            }
+            if (volume || cube) {
+                gxz = gradx.comp(2).text;
+                gyz = grady.comp(2).text;
             }
             if (volume) {
                 gxw = gradx.comp(2).text;
@@ -1471,13 +1616,6 @@ namespace spirv_detail {
                 gxv = "0.000000e+00";
                 gyv = "0.000000e+00";
             }
-            if (!ok_grad)
-                return fail(error,
-                            std::string(what) +
-                                " needs the fragment UV derivatives, but the "
-                                "sampled coordinate is not a direct "
-                                "smooth/noperspective fragment input (or a "
-                                "linear expression of one)");
             if (volume) {
                 std::string ex, ey, derr;
                 if (projected) {
@@ -1496,6 +1634,33 @@ namespace spirv_detail {
                     gyw = ey;
                 }
             }
+            if (cube) {
+                std::string ex, ey;
+                if (value_derivative(coord.comp(2), false, &ex, error) &&
+                    value_derivative(coord.comp(2), true, &ey, error)) {
+                    gxz = ex;
+                    gyz = ey;
+                } else if (!(coord.comp(2).uniform ||
+                             coord.comp(2).float_constant)) {
+                    ok_grad = false;
+                }
+            }
+            if (!ok_grad)
+                return fail(error,
+                            std::string(what) +
+                                " needs the fragment UV derivatives, but the "
+                                "sampled coordinate is not a direct "
+                                "smooth/noperspective fragment input (or a "
+                                "linear expression of one)");
+        }
+        if (cube && (use_explicit_grad || !explicit_lod)) {
+            std::string sx, tx, sy, ty;
+            cube_face_gradients(coord, gxu, gxv, gxz, gyu, gyv, gyz,
+                                &sx, &tx, &sy, &ty);
+            gxu = sx;
+            gxv = tx;
+            gyu = sy;
+            gyv = ty;
         }
         std::string bias_arg = "0.000000e+00";
         if (opinfo.has_bias) {

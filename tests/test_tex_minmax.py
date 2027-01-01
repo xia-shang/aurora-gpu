@@ -323,7 +323,7 @@ class EmulatorMinMaxTests(unittest.TestCase):
                 d = rts._ref_scaled_signed(dyv, 8)
                 taps, cos_q, sin_q, minor_len = rts._ref_ellipse(
                     a, b, c, d, 8)
-                lq = min(rts._ref_lod_from_rho(minor_len), 3 << 16)
+                lq = min(max(rts._ref_lod_from_rho(minor_len), 0), 3 << 16)
                 mip = min((lq + 0x8000) >> 16, 3)
                 # Magnification (all derivatives <= 1 texel) uses a single
                 # mag-filtered lookup; anisotropic taps apply only to

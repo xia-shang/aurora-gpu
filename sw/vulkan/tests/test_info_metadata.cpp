@@ -287,6 +287,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
                f2.features.shaderResourceMinLod ==
                    core_f.shaderResourceMinLod,
            "core features2 shaderResourceMinLod matches standalone");
+    EXPECT(core_f.imageCubeArray == VK_TRUE &&
+               f2.features.imageCubeArray == core_f.imageCubeArray,
+           "core features2 imageCubeArray matches standalone");
 
     EXPECT(v11.storageBuffer16BitAccess == s16.storageBuffer16BitAccess &&
                v11.uniformAndStorageBuffer16BitAccess ==

@@ -563,6 +563,9 @@ struct CompileResult {
     // Core shaderResourceMinLod feature gating: the shader uses the SPIR-V
     // MinLod image operand on a sampled-image instruction.
     bool uses_min_lod = false;
+    // Core imageCubeArray feature gating: the module declares SPIR-V
+    // ImageCubeArray/SampledCubeArray or samples a cube-array image.
+    bool uses_image_cube_array = false;
     std::string listing;          // address / word / disassembly
 };
 

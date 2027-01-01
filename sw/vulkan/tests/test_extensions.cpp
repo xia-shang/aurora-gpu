@@ -384,6 +384,8 @@ int main(int argc, char** argv) {
                "shaderImageGatherExtended advertised");
         EXPECT(f2.features.shaderResourceMinLod == VK_TRUE,
                "shaderResourceMinLod advertised");
+        EXPECT(f2.features.imageCubeArray == VK_TRUE,
+               "imageCubeArray advertised");
         EXPECT(coop.cooperativeMatrix == VK_FALSE,
                "cooperativeMatrix is not advertised");
         EXPECT(coop.cooperativeMatrixRobustBufferAccess == VK_FALSE,
@@ -465,6 +467,8 @@ int main(int argc, char** argv) {
         EXPECT(core.shaderFloat64 == VK_FALSE &&
                    core.shaderInt16 == VK_TRUE,
                "Float64 remains unadvertised; shaderInt16 is advertised");
+        EXPECT(core.imageCubeArray == VK_TRUE,
+               "imageCubeArray advertised");
         EXPECT(core.fragmentStoresAndAtomics == VK_TRUE &&
                    core.vertexPipelineStoresAndAtomics == VK_TRUE,
                "fragmentStoresAndAtomics and vertexPipelineStoresAndAtomics "
@@ -785,6 +789,7 @@ int main(int argc, char** argv) {
     base.features.shaderInt16 = VK_TRUE;
     base.features.shaderImageGatherExtended = VK_TRUE;
     base.features.shaderResourceMinLod = VK_TRUE;
+    base.features.imageCubeArray = VK_TRUE;
     base.features.fragmentStoresAndAtomics = VK_TRUE;
     VkPhysicalDeviceScalarBlockLayoutFeatures sbl{};
     sbl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES;
@@ -1182,6 +1187,12 @@ int main(int argc, char** argv) {
             EXPECT(rr == VK_SUCCESS && p_cube != VK_NULL_HANDLE,
                    "cube gather accepted without shaderImageGatherExtended");
             if (p_cube) vkDestroyPipeline(no_feature, p_cube, nullptr);
+            VkPipeline p_cube_arr = VK_NULL_HANDLE;
+            rr = create_gather_compute_pipeline(no_feature, cube_arr, true,
+                                                &p_cube_arr);
+            EXPECT(rr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p_cube_arr == VK_NULL_HANDLE,
+                   "cube-array pipeline rejected without imageCubeArray");
             VkPipeline p_bad = VK_NULL_HANDLE;
             rr = create_gather_compute_pipeline(no_feature, gather, true,
                                                 &p_bad);
@@ -1196,6 +1207,7 @@ int main(int argc, char** argv) {
         // advertised feature bit and enables extended gather.
         VkPhysicalDeviceFeatures legacy{};
         legacy.shaderImageGatherExtended = VK_TRUE;
+        legacy.imageCubeArray = VK_TRUE;
         VkDeviceCreateInfo d_legacy = dci;
         d_legacy.pNext = nullptr;
         d_legacy.pEnabledFeatures = &legacy;
@@ -1212,6 +1224,13 @@ int main(int argc, char** argv) {
             EXPECT(rr == VK_SUCCESS && p_legacy != VK_NULL_HANDLE,
                    "extended gather accepted with legacy feature enable");
             if (p_legacy) vkDestroyPipeline(legacy_dev, p_legacy, nullptr);
+            VkPipeline p_legacy_ca = VK_NULL_HANDLE;
+            rr = create_gather_compute_pipeline(legacy_dev, cube_arr, true,
+                                                &p_legacy_ca);
+            EXPECT(rr == VK_SUCCESS && p_legacy_ca != VK_NULL_HANDLE,
+                   "cube-array gather accepted with legacy imageCubeArray");
+            if (p_legacy_ca)
+                vkDestroyPipeline(legacy_dev, p_legacy_ca, nullptr);
             vkDestroyDevice(legacy_dev, nullptr);
         }
     }

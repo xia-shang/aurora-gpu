@@ -242,6 +242,10 @@ VkPhysicalDevice_T* physical_device() {
         // in shader arithmetic and reuses the existing TEX/TXL/TEX.GRAD/TEX.CUBE
         // instructions, so no new ABI/RTL contract is required.
         f.shaderResourceMinLod = VK_TRUE;
+        // Bounded cube-array image views/sampling: samplerCubeArray and
+        // imageCubeArray views are implemented on RefBackend and the RTL TMU
+        // (cube/cube-array face layers 6..60 with full mip ladders).
+        f.imageCubeArray = VK_TRUE;
         // Graphics-stage storage writes/atomics execute through the same AISA
         // global STG/ATOM path as compute on RefBackend and the RTL SIMT
         // core, with descriptors populated for both vertex and fragment

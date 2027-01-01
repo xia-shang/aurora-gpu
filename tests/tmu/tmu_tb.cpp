@@ -748,6 +748,11 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
       uv_taps = 1;
       w_taps = 1;
       aniso_rho = std::max(std::max(da, db), std::max(dc, dd));
+      if (volume) {
+        const uint64_t de = scaled(dxwBits, d.layerCount);
+        const uint64_t df = scaled(dywBits, d.layerCount);
+        aniso_rho = std::max(aniso_rho, std::max(de, df));
+      }
     } else {
       const int32_t sa = aurora::abi::texture_scaled_deriv_signed(
           dxuBits, d.width);
@@ -3948,6 +3953,16 @@ int main(int argc, char **argv) {
     runModelCase("volume TEX.GRAD implicit LOD mip halving", dvt, false,
                  true, kMask, u, v, false, nullptr, nullptr, true, gdxu,
                  nullptr, nullptr, gdyv, wF);
+    // W-only derivatives must contribute to the non-anisotropic 3D LOD
+    // footprint (previously only the U/V derivatives selected the mip).
+    uint32_t gdxw[32]{}, gdyw[32]{};
+    for (int l = 0; l < 8; l++) {
+      gdxw[l] = f2b(gm[l] * 8.0f);   // scaled by depth 4-8 -> >= mip 2
+      gdyw[l] = 0;
+    }
+    runModelCase("volume TEX.GRAD W-gradient implicit LOD", dvt, false,
+                 true, kMask, u, v, false, nullptr, nullptr, true, nullptr,
+                 nullptr, nullptr, nullptr, wF, nullptr, false, gdxw, gdyw);
 
     // W repeat/mirror/border address modes.
     Desc dvr = dvl;
