@@ -2237,7 +2237,13 @@ The same G5.4 shader kernels execute on RefBackend and the RTL model:
 - **Storage-image descriptor arrays** select base/width/height/row-pitch
   fields per lane with bounded `LDC`+`SETP.EQ`+predicated `MOV` and issue the
   ordinary predicated `LDG`/`STG` sequence; zero-extent null descriptors
-  return `imageSize=(0,0)`, load zero and discard stores.  Per-lane
+  return `imageSize=(0,0)`, load zero and discard stores. Bounded 3D storage
+  images (`image3D`/`uimage3D`/`iimage3D`) reuse the same 32-byte descriptor
+  with depth in the upper 32 bits of the flags word (`0x1c`) and the guarded
+  `LDG`/`STG` path with `z*(rowPitch*height)` addressing and Z clamp/OOB
+  guards; `VK_EXT_image_sliced_view_of_3d` adjusts base/depth only for
+  `STORAGE_IMAGE` descriptors. 3D storage arrays and 3D image atomics reject
+  loudly; no new RTL/ISA/MMIO word is added.  Per-lane
   non-uniform storage-image indexing executes because no TMU descriptor is
   involved.
 - **Null sampled images** use a lazily allocated 4 KiB zero-filled device
@@ -2265,8 +2271,9 @@ uses the identical 4-byte address stride and signed result typing.  RGBA16F
 uses two predicated 32-bit `LDG`/`STG` at +0/+4 with an 8-byte texel stride
 and emits the exact f16↔f32 conversion as integer ALU (`CLZ`/shifts/masks/
 selects) because the RTL has no `F2F.F16`/`F2F.F32` unit; the RTL SimBackend
-relocates the descriptor base through the same `pitch * height` scan (the
-row pitch is bytes, so 8-byte texels are covered unchanged).  The bounded
+relocates the descriptor base through the same `pitch * height * max(depth,1)`
+scan (the row pitch is bytes, so 8-byte texels and bounded 3D storage images
+are covered unchanged).  The bounded
 G5.xa/G5.xc/S6.1 differential is driven by
 `sw/vulkan/tests/run_storage_images_rtl.py`: on RefBackend and RTL it
 validates the 64×1 RGBA8 baseline (3,049 cycles) and six 32×1 kernels —
@@ -2447,7 +2454,7 @@ Useful environment knobs:
 | Concurrency | Every dispatch is a synchronous `fork`/`exec` of `aurora_sim`; no queue overlap, no async compute. |
 | Memory scale | 254 MiB usable (2 MiB reserved); every dispatch moves the full 256 MiB image. |
 | Relocation / BDA | Default relocated-image addresses are unchanged for non-BDA devices; with `bufferDeviceAddress` enabled, image-address allocation makes device addresses directly valid in the simulator image, with compiler range/alignment guards and no generic pointer-graph rewrite. |
-| Descriptor indexing/robustness | Fixed/runtime 1..32 storage-buffer and 2..32 sampled/storage image descriptor arrays, partial binding, variable count, update-after-bind, conservative `robustBufferAccess`/`nullDescriptor`, per-component `robustBufferAccess2`, storage-image `robustImageAccess`/`robustImageAccess2`, `VK_EXT_pipeline_robustness` per-pipeline storage/uniform overrides and bounded core dynamic state (viewport/scissor/count forms, line width, cull/front face, depth test/write/compare/bounds/bias, stencil test/op/masks/reference, primitive topology/restart, vertex binding stride, blend/logic constants, colour write mask/enable and `VK_EXT_vertex_input_dynamic_state` snapshots) execute on both backends; unserialized/unmatched descriptor forms, blend/extended-dynamic-state3 states, transform feedback and geometry/tessellation remain loudly rejected. |
+| Descriptor indexing/robustness | Fixed/runtime 1..32 storage-buffer and 2..32 sampled/storage image descriptor arrays, partial binding, variable count, update-after-bind, conservative `robustBufferAccess`/`nullDescriptor`, per-component `robustBufferAccess2`, storage-image `robustImageAccess`/`robustImageAccess2`, `VK_EXT_pipeline_robustness` per-pipeline storage/uniform overrides, bounded `VK_EXT_image_sliced_view_of_3d` 3D storage slicing and bounded core dynamic state (viewport/scissor/count forms, line width, cull/front face, depth test/write/compare/bounds/bias, stencil test/op/masks/reference, primitive topology/restart, vertex binding stride, blend/logic constants, colour write mask/enable and `VK_EXT_vertex_input_dynamic_state` snapshots) execute on both backends; unserialized/unmatched descriptor forms, blend/extended-dynamic-state3 states, transform feedback and geometry/tessellation remain loudly rejected. |
 | Compiler subset | The compiler accepts combined 2D sampled images (`sampler2D`, `usampler2D`, `isampler2D`) with `texelFetch`, explicit Lod 0, explicit Grad/nonzero TXL and implicit LOD, and the same TEX/TLD/TEX.GRAD ops execute on the RTL TMU; non-cube explicit-Lod Dref lowers to native compare TXL (explicit Lod `ra+2`, reference `ra+3`), while cube/cube-array and Offset/MinLod keep synthesized compare `TEX.CUBE`/`TEX.GRAD` and raw cube compare+TXL rejects loudly; 1D/1D-array/2D/2D-array/3D `OpImageFetch` accepts constant/dynamic Lod through TLD mip selection (`imm18=0x20|GPR`, signed per-lane i32 Lod). `imageCubeArray` is advertised/gated and cube/cube-array/3D gradient LOD uses face-local projected derivatives, W-gradient depth scaling and signed Q16.16 LOD (RefBackend and RTL TMU). `OpImageQueryLod` lowers to existing ALU/FPU shader math for bounded spatial 1D/1DArray/2D/2DArray/3D/Cube/CubeArray and shadow forms (`flat`/multisampled/anisotropic forms reject loudly). Integer formats require `uvec4`/`ivec4` results and reject linear filtering/trilinear/anisotropy/compare; legacy RGBA8 UINT/SINT/A8B8G8R8 encodings support multi-mip nearest TEX/TXL/TEX.GRAD/TLD selection while non-legacy integer formats stay single-mip; cube/texel-buffer/multisampled fetch Lod rejects loudly. The bounded 64-bit integer ALU/control-flow lowering, scalar 64-bit global/shared memory loads/stores (`int64_t`/`uint64_t`, `int64_mem.spv`, `int64_shared.spv`), all-selector 64-bit global/shared atomics (`atomic64.spv` ADD/EXCH/CAS, `atomic64_breadth.spv` all selectors with `.S64`/`.U64` MIN/MAX and shared contention) and bounded 128-bit vector global memory (`vec128_mem.spv`: whole `<4 x i32>`/`<4 x float>` storage-buffer `LDG.128`/`STG.128` lowering with dynamic/constant 16-byte indices) run on the RTL `SimBackend`; 16-byte atomics, shared/constant 128-bit memory, saturating/128-bit ALU forms, function calls (outside the bounded helper path) and unstructured divergent control flow remain unsupported (the latter enforced by the LLVM front-end). The RTL's 32-bit atomics are reachable from hand-written AISA kernels and `tests/run_atomics_sim.py`. |
 
 ## 10. Files

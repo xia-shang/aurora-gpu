@@ -436,11 +436,16 @@ Executed and tested (all through the LLVM path):
   `[-32, 31]`, non-constant `Component`/offsets, cube offsets, 1D/3D/Rect/MS
   images, depth-mismatch gather, short Cube/CubeArray coordinates and dynamic
   sampled-image-array descriptors reject loudly;
-- storage images (`OpTypeImage` sampled=2, 2D, non-array, non-MS, texel format
-  `Rgba8`/`Rgba8ui`/`Rgba8i`/`R32ui`/`R32i`/`Rgba16f`; SPIR-V `Unknown` maps
-  to RGBA8): `OpImageRead`, `OpImageWrite`, `OpImageQuerySize`.  The handle is
-  the constant-bank offset of the 32-byte storage-image descriptor
-  (base/width/height/row pitch/format).  The front end emits
+- storage images (`OpTypeImage` sampled=2, 2D/1D/1D-array or bounded single-mip
+  3D `image3D`/`uimage3D`/`iimage3D`, non-MS, texel formats
+  `Rgba8`/`Rgba8ui`/`Rgba8i`/`R32ui`/`R32i`/`Rgba16f` and the bounded narrow
+  formats; SPIR-V `Unknown` maps to RGBA8): `OpImageRead`, `OpImageWrite`,
+  `OpImageQuerySize` (3 components for 3D), `OpImageQueryLevels`.  The handle
+  is the constant-bank offset of the 32-byte storage-image descriptor
+  (base/width/height/row pitch/format, 3D depth in the upper 32 bits of the
+  flags word at `0x1c`); 3D coordinates use `ivec3`, add
+  `z*(rowPitch*height)` with Z clamp/OOB guards, and 3D
+  `OpImageTexelPointer`/atomics and descriptor arrays reject loudly.  The front end emits
   `@aurora.storage_image_load/store/dim` for RGBA8_UNORM/R32,
   `@aurora.storage_image_load/store_rgba8u32`/`_rgba8s32` for integer RGBA8
   (byte unpack/sign-extend and saturating pack), and
