@@ -701,3 +701,103 @@ class CubeShadowLodEmulatorTests(unittest.TestCase):
             bad = [(1.0, 0.0, 0.0, bad_layer, 0, 0.5)] + [lanes[0]] * 31
             self.assertEqual(fault_code(darr, bad, img12), 3,
                              f"cube array layer {bad_layer}")
+
+
+RAW_DEPTH_SRC = ROOT / "tests/programs/tex_tld_rawdepth.s"
+RAW_DESC_IMAGE = 0x1000
+RAW_DESC_BANK = 0x900
+RAW_XY_ADDR = 0x1200
+RAW_OUT_ADDR = 0x2000
+RAW_TEX_ADDR = 0x5000
+
+
+class ShadowRawDepthTldEmulatorTests(unittest.TestCase):
+    """Bounded B1 raw-depth TLD for R8/R16/D16/D32 shadow descriptors.
+
+    The compiler's OpImageDrefGather lowering issues four TLD raw-depth taps
+    and compares the descriptor's reference in the shader.  The emulator
+    returns the unswizzled raw depth word in channel 0 (zero-extended for
+    narrow UNORM formats, F32 bits for D32), zero G/B and alpha 1.0.  Volume
+    compare+TLD remains a loud code-1 fault.
+    """
+
+    BPP = {12: 1, 13: 2, 14: 2, 15: 4}
+    MAXV = {12: 255, 13: 65535, 14: 65535, 15: None}
+
+    def _run_raw(self, fmt, bpp, swizzle=0, flags=None, layer_count=0,
+                 width=4, height=4, base=RAW_TEX_ADDR):
+        prog = assembler.assemble_file(RAW_DEPTH_SRC)
+        mem = bytearray(0x8000)
+        prog.write_image(mem)
+        pitch = width * bpp
+        raw = {}
+        for y in range(height):
+            for x in range(width):
+                if fmt == 15:
+                    val = f32_bits(0.05 + 0.1 * x + 0.2 * y)
+                elif fmt == 12:
+                    val = (7 + x * 37 + y * 53) & 0xFF
+                else:
+                    val = (1000 + x * 4000 + y * 8000) & 0xFFFF
+                raw[(x, y)] = val
+                off = base + y * pitch + x * bpp
+                mem[off:off + bpp] = val.to_bytes(bpp, "little")
+        for lane in range(32):
+            struct.pack_into("<ii", mem, RAW_XY_ADDR + lane * 8,
+                             lane % width, (lane // width) % height)
+        if flags is None:
+            flags = (1 << 6) | (3 << 16)
+        desc = bytearray(48)
+        struct.pack_into("<QIIIIIIIIII", desc, 0, base, width, height,
+                         pitch, 0, 0 | (swizzle << 16), 0, fmt,
+                         1 | (layer_count << 16), 0, flags)
+        mem[RAW_DESC_IMAGE:RAW_DESC_IMAGE + 48] = desc
+        bank = bytearray(0x10000)
+        struct.pack_into("<III", bank, 0x00, 1, 1, 1)
+        struct.pack_into("<III", bank, 0x0C, 32, 1, 1)
+        struct.pack_into("<I", bank, 0x20, 32 * 1024)
+        bank[RAW_DESC_BANK:RAW_DESC_BANK + 48] = desc
+        res = emu.run(prog, grid=(1, 1, 1), block=(32, 1, 1),
+                      memory=mem, const=bytes(bank), load_image=False)
+        return res, raw
+
+    def test_narrow_raw_depth_tld_exact(self):
+        for fmt in (12, 13, 14, 15):
+            with self.subTest(fmt=fmt):
+                bpp = self.BPP[fmt]
+                res, raw = self._run_raw(fmt, bpp)
+                self.assertTrue(res.ok, str(res.fault) if res.fault else "")
+                for lane in range(32):
+                    x, y = lane % 4, (lane // 4) % 4
+                    got = struct.unpack_from(
+                        "<IIII", res.memory, RAW_OUT_ADDR + lane * 16)
+                    self.assertEqual(
+                        got, (raw[(x, y)], 0, 0, f32_bits(1.0)),
+                        f"fmt {fmt} lane {lane}")
+
+    def test_raw_depth_tld_bypasses_view_swizzle(self):
+        # Non-identity depth view swizzle (R=B, G=R, B=G, A=ONE) must not
+        # move the raw depth word out of channel 0; the compiler applies the
+        # view swizzle to the compare result instead.
+        swz = 5 | (3 << 3) | (4 << 6) | (2 << 9)
+        for fmt in (12, 13, 14):
+            with self.subTest(fmt=fmt):
+                bpp = self.BPP[fmt]
+                res, raw = self._run_raw(fmt, bpp, swizzle=swz)
+                self.assertTrue(res.ok, str(res.fault) if res.fault else "")
+                for lane in range(32):
+                    x, y = lane % 4, (lane // 4) % 4
+                    got = struct.unpack_from(
+                        "<IIII", res.memory, RAW_OUT_ADDR + lane * 16)
+                    self.assertEqual(
+                        got, (raw[(x, y)], 0, 0, f32_bits(1.0)),
+                        f"fmt {fmt} lane {lane}")
+
+    def test_volume_compare_tld_faults_code_1(self):
+        # Volume descriptors still reject compare+TLD loudly (no 3D
+        # DrefGather slice).
+        res, _ = self._run_raw(
+            14, 2, flags=(1 << 6) | (1 << 28) | (3 << 16),
+            layer_count=4)
+        self.assertFalse(res.ok, "volume compare+TLD should fault")
+        self.assertEqual(res.fault.code, 1)

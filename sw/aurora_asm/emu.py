@@ -2491,12 +2491,12 @@ class _Sim:
         if aniso_code != 0 and tld:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX anisotropy does not apply to TLD fetches")
-        raw_depth_tld = (compare and tld and fmt == 15 and
+        raw_depth_tld = (compare and tld and 12 <= fmt <= 15 and
                          not volume)
         if compare and (txl or (tld and not raw_depth_tld)):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX depth compare supports TEX only (no TLD/TXL "
-                         "except bounded D32 raw-depth TLD)")
+                         "except bounded R8/R16/D16/D32 raw-depth TLD)")
         if compare and any_linear:
             pass  # 2x2 PCF is the documented linear-compare contract
         mips = 1 if mip_count <= 1 else mip_count
@@ -3683,8 +3683,11 @@ class _Sim:
                     else:
                         out = [encode(v) for v in c]
             # Apply the VkImageView component mapping to the final sample.
+            # Raw-depth TLD bypasses the swizzle so the compiler can compare
+            # the unswizzled depth word and apply the view mapping to the
+            # DrefGather compare result.
             swz = [(swizzle_word >> (3 * i)) & 7 for i in range(4)]
-            if swz != [0, 0, 0, 0]:
+            if swz != [0, 0, 0, 0] and not raw_depth_tld:
                 src = list(out)
                 for ch, code in enumerate(swz):
                     if code == 1:

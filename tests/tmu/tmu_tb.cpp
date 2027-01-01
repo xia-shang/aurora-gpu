@@ -719,8 +719,9 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
       x = static_cast<uint32_t>(static_cast<int32_t>(uBits));
       y = static_cast<uint32_t>(static_cast<int32_t>(vBits));
     }
-    if (cmp && d.format == 15) {
-      // Bounded B1 raw-depth TLD: channel 0 is the raw D32 word.
+    if (cmp && d.format >= 12 && d.format <= 15) {
+      // Bounded B1 raw-depth TLD: channel 0 is the unswizzled raw word
+      // (R8/R16/D16 zero-extended, D32 F32 bits), zero G/B, alpha 1.0.
       const uint32_t raw = fetch_raw(tldMip, x, y, layer, z);
       return {raw, 0, 0, f2b(1.0f)};
     }
@@ -1119,11 +1120,24 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     c = anisoMip(mip);
   }
   (void)depth;
+  std::array<uint32_t, 4> res;
   if (cmp) {
     const uint32_t e = encode(c[0]);
-    return {e, e, e, e};
+    res = {e, e, e, e};
+  } else {
+    res = {encode(c[0]), encode(c[1]), encode(c[2]), encode(c[3])};
   }
-  return {encode(c[0]), encode(c[1]), encode(c[2]), encode(c[3])};
+  if (d.swizzle != 0) {
+    const bool raw_int = integer_fmt && !cmp;
+    const std::array<uint32_t, 4> src = res;
+    for (int ch = 0; ch < 4; ch++) {
+      const uint32_t code = (d.swizzle >> (3 * ch)) & 7u;
+      if (code == 1) res[ch] = 0;
+      else if (code == 2) res[ch] = raw_int ? 1u : f2b(1.0f);
+      else if (code >= 3 && code <= 6) res[ch] = src[code - 3];
+    }
+  }
+  return res;
 }
 
 // ------------------------------------------------------------- memory pipeline
@@ -3538,6 +3552,31 @@ int main(int argc, char **argv) {
       runModelCase("D32 array compare raw-depth TLD", dtlda, true, false,
                    0xff, tx, ty, false, nullptr, refs, false, nullptr,
                    nullptr, nullptr, nullptr, layers);
+      // Narrow shadow formats return their zero-extended raw integer words in
+      // channel 0 through the same bounded B1 raw-depth TLD path.
+      struct RawCase { Desc d; const char *name; };
+      RawCase rawcases[] = {
+          {dr8, "R8 compare raw-depth TLD"},
+          {dr16, "R16 compare raw-depth TLD"},
+          {dd16, "D16 compare raw-depth TLD"},
+      };
+      for (const RawCase &rc : rawcases) {
+        Desc drd = rc.d;
+        drd.flags = (1u << 6) | (3u << 16);
+        writeDesc(0x900, drd);
+        pulseInvalidate();
+        runModelCase(rc.name, drd, true, false, 0xff, tx, ty, false,
+                     nullptr, refs);
+      }
+      // Non-identity view swizzle is bypassed by raw-depth TLD (the compiler
+      // applies the swizzle to the DrefGather compare result).
+      Desc drswz = dd16;
+      drswz.flags = (1u << 6) | (3u << 16);
+      drswz.swizzle = 4u | (5u << 3) | (3u << 6) | (6u << 9);
+      writeDesc(0x900, drswz);
+      pulseInvalidate();
+      runModelCase("D16 compare raw-depth TLD ignores view swizzle",
+                   drswz, true, false, 0xff, tx, ty, false, nullptr, refs);
     }
 
     // Bounded RTL depth/stencil input-attachment TLD decode (additive format
@@ -4038,7 +4077,11 @@ int main(int argc, char **argv) {
     Desc dac = d; dac.flags = (1u << 6) | (1u << 4);  // compare + aniso
     Desc dint = d; dint.format = 2; dint.flags = 1u << 4;  // integer + aniso
     Desc daniso = d; daniso.flags = 1u << 4;               // aniso + TLD
-    Desc dctld = dnc; dctld.flags = 1u << 6;  // D16 compare + TLD/TXL
+    // D16 compare + TLD is supported on 2D/array/cube; volume compare + TLD
+    // remains a loud reject.
+    Desc dctld = dnc; dctld.flags = 1u << 6;
+    Desc dctldv = dnc; dctldv.mipCount = 1; dctldv.layerCount = 4;
+    dctldv.flags = (1u << 6) | (1u << 28);
     Desc dctld32 = dnc; dctld32.format = 15; dctld32.pitch = 16;
     dctld32.flags = 1u << 6;  // D32 compare + TXL
     struct Bad2 { Desc d; bool tld; bool txl; const char *what; };
@@ -4047,7 +4090,7 @@ int main(int argc, char **argv) {
                     {dlc, false, false, "linear depth without compare faults"},
                     {dint, false, false, "anisotropy on integer format faults"},
                     {daniso, true, false, "anisotropy with TLD faults"},
-                    {dctld, true, false, "compare with TLD faults"},
+                    {dctldv, true, false, "volume compare with TLD faults"},
                     {dctld, false, true, "compare with TXL faults"},
                     {dctld32, false, true, "D32 compare with TXL faults"}};
     for (const Bad2 &b : bads2) {
@@ -4774,6 +4817,26 @@ int main(int argc, char **argv) {
       uint32_t tapBits[32]{};
       for (int l = 0; l < 32; ++l) tapBits[l] = static_cast<uint32_t>(l & 3);
       runModelCase("cube D32 raw-depth TLD gather taps", dd32, true, false,
+                   kMask, u, v, false, tapBits, nullptr, false, nullptr,
+                   nullptr, nullptr, nullptr, layerC, zF);
+      // Narrow cube shadow (D16) uses the same raw-depth TLD path and returns
+      // the zero-extended halfword in channel 0.
+      Desc du16;
+      du16.base = 0x7f000; du16.width = 4; du16.height = 4; du16.pitch = 8;
+      du16.mipCount = 1; du16.layerCount = 6; du16.format = 14;
+      du16.flags = (1u << 27) | (1u << 6) | (3u << 16);
+      for (uint32_t layerI = 0; layerI < 6; layerI++)
+        for (uint32_t yy = 0; yy < 4; yy++)
+          for (uint32_t xx = 0; xx < 4; xx++) {
+            const uint16_t raw = static_cast<uint16_t>(
+                1000 + layerI * 2000 + xx * 500 + yy * 300);
+            const uint64_t p = du16.base + layerI * 32 +
+                               yy * du16.pitch + 2 * xx;
+            mem[p] = raw & 0xff; mem[p + 1] = raw >> 8;
+          }
+      writeDesc(0x900, du16);
+      pulseInvalidate();
+      runModelCase("cube D16 raw-depth TLD gather taps", du16, true, false,
                    kMask, u, v, false, tapBits, nullptr, false, nullptr,
                    nullptr, nullptr, nullptr, layerC, zF);
       // Invalid tap selector (5; 4 is the bounded integer fetch) faults
@@ -6363,8 +6426,9 @@ int main(int argc, char **argv) {
       bads.push_back({"anisotropy on ASTC format", d, false, false});
       d = badBase(); d.flags = 1u << 4;
       bads.push_back({"anisotropy with TLD", d, true, false});
-      d = badBase(); d.format = 12; d.flags = 1u << 6;
-      bads.push_back({"compare with TLD", d, true, false});
+      d = badBase(); d.format = 12; d.flags = (1u << 6) | (1u << 28);
+      d.mipCount = 1; d.layerCount = 4;
+      bads.push_back({"volume compare with TLD", d, true, false});
       d = badBase(); d.format = 12; d.flags = 1u << 6;
       bads.push_back({"compare with TXL", d, false, true});
       d = badBase(); d.width = 8; d.height = 4; d.pitch = 32;

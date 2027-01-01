@@ -772,6 +772,7 @@ namespace spirv_detail {
                  "declare i32 @aurora.texture_layers(i32)",
                  "declare i32 @aurora.texture_depth(i32)",
                  "declare i32 @aurora.texture_flags(i32)",
+                 "declare i32 @aurora.texture_format(i32)",
                  "declare i32 @aurora.texture_address_u(i32)",
                  "declare i32 @aurora.texture_address_v(i32)",
                  "declare i32 @aurora.texture_sample_count(i32)",

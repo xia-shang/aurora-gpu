@@ -12379,6 +12379,9 @@ void test_image_gather() {
             CHECK(lr.spirv_ir.find("@aurora.texture_fetch") !=
                       std::string::npos,
                   "dref gather lowers to raw-depth TLD fetches");
+            CHECK(lr.spirv_ir.find("@aurora.texture_format") !=
+                      std::string::npos,
+                  "dref gather queries the descriptor format via LDC");
             CHECK(lr.result.listing.find("TLD") != std::string::npos,
                   "dref gather listing contains TLD");
         }
@@ -12810,7 +12813,251 @@ void test_image_gather() {
                             ok = false;
                 CHECK(ok, "dref gather border exact compare results");
             }
-            // Non-D32 compare+TLD stays a loud RefBackend fault (D16 here).
+            // Narrow shadow formats: R8_UNORM / R16_UNORM / D16_UNORM
+            // DrefGather executes the raw-depth TLD path and compares the
+            // quantised UNORM reference in the stored integer domain.
+            const uint32_t raw8[16] = {0, 200, 100, 50, 25, 1, 127, 255,
+                                       254, 2, 254, 128, 64, 32, 16, 8};
+            const uint32_t raw16[16] = {0, 40000, 20000, 10000, 1000, 1,
+                                        32767, 65535, 65534, 2, 65535,
+                                        32768, 16384, 8192, 4096, 2048};
+            auto raw_at = [&](uint32_t fmt, int x, int y) -> uint32_t {
+                const int idx = (y & 3) * 4 + (x & 3);
+                return fmt == 12 ? raw8[idx] : raw16[idx];
+            };
+            auto q16_clamped = [](float x) -> uint32_t {
+                if (std::isnan(x) || x <= 0.0f) return 0;
+                if (x >= 1.0f) return 65536u;
+                return static_cast<uint32_t>(
+                    std::floor(static_cast<double>(x) * 65536.0));
+            };
+            auto cmp_int_op = [](uint32_t op, uint32_t a, uint32_t b) {
+                switch (op) {
+                    case 1: return a < b;
+                    case 2: return a == b;
+                    case 3: return a <= b;
+                    case 4: return a > b;
+                    case 5: return a != b;
+                    case 6: return a >= b;
+                    case 7: return true;
+                    default: return false;
+                }
+            };
+            auto run_narrow = [&](uint32_t fmt, uint32_t bpp,
+                                  uint32_t maxv, uint32_t wrap,
+                                  uint32_t border_mode, uint32_t cmp_op,
+                                  uint32_t swz, float u, float v,
+                                  float ref, int32_t ox, int32_t oy,
+                                  float got[2][4]) -> bool {
+                const size_t nbytes = 16 * bpp;
+                std::vector<uint8_t> data(nbytes, 0);
+                for (uint32_t y = 0; y < 4; ++y)
+                    for (uint32_t x = 0; x < 4; ++x) {
+                        const uint32_t raw =
+                            raw_at(fmt, static_cast<int>(x),
+                                   static_cast<int>(y));
+                        if (bpp == 1) {
+                            data[y * 4 + x] =
+                                static_cast<uint8_t>(raw & 0xffu);
+                        } else {
+                            const uint32_t p = y * 8 + x * 2;
+                            data[p] = static_cast<uint8_t>(raw & 0xffu);
+                            data[p + 1] =
+                                static_cast<uint8_t>((raw >> 8) & 0xffu);
+                        }
+                    }
+                if (!mem.write(depth, data.data(), data.size(), &err))
+                    return false;
+                aurora::Kernel k;
+                k.code = lr.result.code;
+                k.entry_pc = lr.result.entry_pc[0];
+                k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                k.smem_bytes = lr.result.smem_bytes;
+                k.num_gprs = lr.result.num_gprs;
+                k.launch.grid[0] = 1;
+                k.launch.grid[1] = 1;
+                k.launch.grid[2] = 1;
+                k.launch.block[0] = 1;
+                k.launch.block[1] = 1;
+                k.launch.block[2] = 1;
+                for (const auto& b : lr.result.bindings) {
+                    if (b.binding == 0) {
+                        const uint32_t td =
+                            aurora::abi::texture_descriptor_offset(
+                                b.const_bank_offset);
+                        put_u64(k.constants, b.const_bank_offset, depth);
+                        put_u64(k.constants, b.const_bank_offset + 8,
+                                nbytes);
+                        put_u64(k.constants,
+                                td + aurora::abi::TEXTURE_TEXEL_BASE, depth);
+                        put_u32(k.constants, td + aurora::abi::TEXTURE_WIDTH,
+                                4);
+                        put_u32(k.constants, td + aurora::abi::TEXTURE_HEIGHT,
+                                4);
+                        put_u32(k.constants,
+                                td + aurora::abi::TEXTURE_ROW_PITCH,
+                                4u * bpp);
+                        put_u32(k.constants, td + aurora::abi::TEXTURE_FILTER,
+                                1);
+                        put_u32(k.constants,
+                                td + aurora::abi::TEXTURE_ADDRESS_U,
+                                wrap | (swz << aurora::abi::
+                                             TEXTURE_SWIZZLE_SHIFT));
+                        put_u32(k.constants,
+                                td + aurora::abi::TEXTURE_ADDRESS_V, wrap);
+                        put_u32(k.constants, td + aurora::abi::TEXTURE_FORMAT,
+                                fmt);
+                        put_u32(k.constants,
+                                td + aurora::abi::TEXTURE_MIP_COUNT, 1);
+                        put_u32(k.constants,
+                                td + aurora::abi::TEXTURE_MIP_STRIDE, 0);
+                        const uint32_t flags =
+                            aurora::abi::TEXTURE_FLAG_COMPARE |
+                            (border_mode
+                             << aurora::abi::TEXTURE_BORDER_SHIFT) |
+                            (cmp_op
+                             << aurora::abi::TEXTURE_COMPARE_OP_SHIFT);
+                        put_u32(k.constants, td + aurora::abi::TEXTURE_FLAGS,
+                                flags);
+                    } else if (b.binding == 1) {
+                        put_u64(k.constants, b.const_bank_offset, out);
+                        put_u64(k.constants, b.const_bank_offset + 8, 256);
+                    }
+                }
+                put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 0, u);
+                put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 4, v);
+                put_f32(k.constants, aurora::abi::PUSH_CONSTANT + 8, ref);
+                put_u32(k.constants, aurora::abi::PUSH_CONSTANT + 16,
+                        static_cast<uint32_t>(ox));
+                put_u32(k.constants, aurora::abi::PUSH_CONSTANT + 20,
+                        static_cast<uint32_t>(oy));
+                auto backend = aurora::make_ref_backend();
+                const aurora::DispatchResult r = backend->dispatch(k, mem);
+                if (!r.ok) {
+                    std::fprintf(stderr, "narrow dref dispatch: %s\n",
+                                 r.fault.message.c_str());
+                    return false;
+                }
+                std::vector<uint8_t> buf(256, 0);
+                if (!mem.read(out, buf.data(), buf.size(), &err))
+                    return false;
+                for (int i = 0; i < 2; ++i)
+                    for (int c = 0; c < 4; ++c)
+                        std::memcpy(&got[i][c],
+                                    buf.data() + i * 16 + c * 4, 4);
+                return true;
+            };
+            auto expect_narrow = [&](uint32_t fmt, uint32_t maxv,
+                                     uint32_t wrap, uint32_t border_mode,
+                                     uint32_t cmp_op, uint32_t swz,
+                                     float u, float v, float ref,
+                                     int32_t ox, int32_t oy,
+                                     float want[2][4]) {
+                const uint32_t refi =
+                    (q16_clamped(ref) * maxv + 32768u) >> 16;
+                const int i0 =
+                    static_cast<int>(std::floor(u * 4.0f - 0.5f));
+                const int j0 =
+                    static_cast<int>(std::floor(v * 4.0f - 0.5f));
+                const int dx[4] = {0, 1, 1, 0};
+                const int dy[4] = {1, 1, 0, 0};
+                const int cox[4] = {1, 0, 0, 1};
+                const int coy[4] = {0, 1, 0, 1};
+                const uint32_t code0 = swz & 7u;
+                for (int rec = 0; rec < 2; ++rec) {
+                    for (int t = 0; t < 4; ++t) {
+                        int x, y;
+                        if (rec == 0) {
+                            x = i0 + ox + dx[t];
+                            y = j0 + oy + dy[t];
+                        } else {
+                            x = i0 + cox[t];
+                            y = j0 + coy[t];
+                        }
+                        const bool border =
+                            wrap == 3u &&
+                            (x < 0 || x >= 4 || y < 0 || y >= 4);
+                        uint32_t raw;
+                        if (border) {
+                            raw = border_mode == 2u ? maxv : 0u;
+                        } else {
+                            x = std::max(0, std::min(3, x));
+                            y = std::max(0, std::min(3, y));
+                            raw = raw_at(fmt, x, y);
+                        }
+                        bool pass = cmp_int_op(cmp_op, refi, raw);
+                        float val = pass ? 1.0f : 0.0f;
+                        if (code0 == 1u) val = 0.0f;
+                        else if (code0 == 2u) val = 1.0f;
+                        want[rec][t] = val;
+                    }
+                }
+            };
+            auto check_narrow = [&](const char* name, uint32_t fmt,
+                                    uint32_t bpp, uint32_t maxv,
+                                    uint32_t wrap, uint32_t border_mode,
+                                    uint32_t cmp_op, uint32_t swz,
+                                    float u, float v, float ref,
+                                    int32_t ox, int32_t oy) {
+                float ngot[2][4]{}, nwant[2][4]{};
+                const bool ran = run_narrow(fmt, bpp, maxv, wrap, border_mode,
+                                            cmp_op, swz, u, v, ref, ox, oy,
+                                            ngot);
+                expect_narrow(fmt, maxv, wrap, border_mode, cmp_op, swz, u,
+                              v, ref, ox, oy, nwant);
+                bool ok = ran;
+                for (int i = 0; i < 2 && ok; ++i)
+                    for (int c = 0; c < 4; ++c)
+                        if (std::fabs(ngot[i][c] - nwant[i][c]) > 1e-6f)
+                            ok = false;
+                if (!ok) {
+                    std::fprintf(stderr,
+                                 "FAIL %s: got {%f,%f,%f,%f}/{%f,%f,%f,%f} "
+                                 "want {%f,%f,%f,%f}/{%f,%f,%f,%f}\n",
+                                 name, ngot[0][0], ngot[0][1], ngot[0][2],
+                                 ngot[0][3], ngot[1][0], ngot[1][1],
+                                 ngot[1][2], ngot[1][3], nwant[0][0],
+                                 nwant[0][1], nwant[0][2], nwant[0][3],
+                                 nwant[1][0], nwant[1][1], nwant[1][2],
+                                 nwant[1][3]);
+                }
+                CHECK(ok, name);
+            };
+            struct NarrowFmt {
+                uint32_t fmt, bpp, maxv;
+                const char* name;
+            } narrow[3] = {{12, 1, 255, "R8"},
+                           {13, 2, 65535, "R16"},
+                           {14, 2, 65535, "D16"}};
+            for (const auto& nf : narrow) {
+                for (uint32_t op = 0; op < 8; ++op) {
+                    char label[128];
+                    std::snprintf(label, sizeof label,
+                                  "%s DrefGather compare op %u exact",
+                                  nf.name, op);
+                    check_narrow(label, nf.fmt, nf.bpp, nf.maxv, 0, 0, op, 0,
+                                 0.5f, 0.5f, 0.5f, 0, 0);
+                }
+                char label[128];
+                std::snprintf(label, sizeof label,
+                              "%s DrefGather UNORM reference quantisation exact",
+                              nf.name);
+                check_narrow(label, nf.fmt, nf.bpp, nf.maxv, 0, 0, 2, 0,
+                             0.5f, 0.5f, 0.003f, 0, 0);
+                std::snprintf(label, sizeof label,
+                              "%s DrefGather border white quantised compare",
+                              nf.name);
+                check_narrow(label, nf.fmt, nf.bpp, nf.maxv, 3, 2, 1, 0,
+                             0.0f, 0.0f, 0.99999f, 0, 0);
+                std::snprintf(label, sizeof label,
+                              "%s DrefGather non-identity view swizzle exact",
+                              nf.name);
+                const uint32_t bgr_one =
+                    aurora::abi::texture_swizzle_pack(4, 5, 3, 6);
+                check_narrow(label, nf.fmt, nf.bpp, nf.maxv, 0, 0, 3,
+                             bgr_one, 0.5f, 0.5f, 0.5f, 1, -1);
+            }
+            // Volume compare+TLD stays a loud RefBackend fault.
             {
                 aurora::Kernel k;
                 k.code = lr.result.code;
@@ -12844,9 +13091,11 @@ void test_image_gather() {
                         put_u32(k.constants, td + aurora::abi::TEXTURE_FORMAT,
                                 aurora::abi::TEXTURE_FORMAT_D16_UNORM);
                         put_u32(k.constants,
-                                td + aurora::abi::TEXTURE_MIP_COUNT, 1);
+                                td + aurora::abi::TEXTURE_MIP_COUNT,
+                                1u | (4u << 16));
                         put_u32(k.constants, td + aurora::abi::TEXTURE_FLAGS,
                                 aurora::abi::TEXTURE_FLAG_COMPARE |
+                                    aurora::abi::TEXTURE_FLAG_VOLUME |
                                     (3u << aurora::abi::
                                                TEXTURE_COMPARE_OP_SHIFT));
                     } else if (b.binding == 1) {
@@ -12859,7 +13108,7 @@ void test_image_gather() {
                 CHECK(!r.ok &&
                           r.fault.code ==
                               aurora::FaultCode::IllegalInstruction,
-                      "RefBackend D16 compare+TLD rejected loudly");
+                      "RefBackend volume compare+TLD rejected loudly");
             }
         }
     }

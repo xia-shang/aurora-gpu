@@ -2191,7 +2191,8 @@ namespace spirv_detail {
     // border synthesis, view component swizzle and (for DrefGather) the
     // descriptor compare op.  The 48-byte TEX descriptor and AISA TEX/TLD
     // encoding are unchanged; DrefGather relies on the bounded B1 raw-depth
-    // TLD path for compare-enabled D32_SFLOAT descriptors.
+    // TLD path for compare-enabled R8/R16/D16/D32 descriptors and evaluates
+    // the D32 IEEE or UNORM quantised reference compare in shader arithmetic.
     bool Frontend::image_gather(const Insn& ins, bool dref, std::string* error) {
         const char* what = dref ? "OpImageDrefGather" : "OpImageGather";
         if (ins.args.size() < 5)
@@ -2496,18 +2497,101 @@ namespace spirv_detail {
         const std::string one_lit = int_result ? "1" : "1.000000e+00";
         const std::string zero_lit = int_result ? "0" : "0.000000e+00";
 
-        auto dref_compare = [&](const std::string& ref,
-                                const std::string& depth,
+        std::string dref_maxv, dref_ref_cmp;
+        if (dref) {
+            const std::string ref = dref_val.text;
+            const std::string dref_format = tmp_expr(
+                "call i32 @aurora.texture_format(i32 " + desc + ")");
+            const std::string is_f32 = tmp_expr(
+                "icmp eq i32 " + dref_format + ", 15");
+            const std::string is_r8 = tmp_expr(
+                "icmp eq i32 " + dref_format + ", 12");
+            dref_maxv = tmp_expr(
+                "select i1 " + is_r8 + ", i32 255, i32 65535");
+            // Exact clamp01(ref) * 65536 floor in shader arithmetic, then the
+            // shared round-half-up UNORM reference quantisation
+            // (q * maxv + 32768) >> 16 used by the backends and RTL TMU.
+            // NaN and negative values clamp to 0; +inf and >=1 clamp to 1.
+            const std::string pos = tmp_expr(
+                "fcmp ogt float " + ref + ", 0.000000e+00");
+            const std::string ge1 = tmp_expr(
+                "fcmp oge float " + ref + ", 1.000000e+00");
+            const std::string ref_le1 = tmp_expr(
+                "select i1 " + ge1 + ", float 1.000000e+00, float " + ref);
+            const std::string ref_clamped = tmp_expr(
+                "select i1 " + pos + ", float " + ref_le1 +
+                ", float 0.000000e+00");
+            const std::string ref_scaled = tmp_expr(
+                "fmul float " + ref_clamped + ", " +
+                float_literal_bits(0x47800000u));
+            const std::string ref_floor = tmp_expr(
+                "call float @aurora.ffloor(float " + ref_scaled + ")");
+            const std::string ref_q16 = tmp_expr(
+                "fptosi float " + ref_floor + " to i32");
+            const std::string prod = tmp_expr(
+                "mul i32 " + ref_q16 + ", " + dref_maxv);
+            const std::string rounded = tmp_expr(
+                "add i32 " + prod + ", 32768");
+            const std::string refi = tmp_expr(
+                "lshr i32 " + rounded + ", 16");
+            const std::string ref_unorm = tmp_expr(
+                "sitofp i32 " + refi + " to float");
+            // D32 compares the float reference against the raw depth float;
+            // UNORM compares exact small integers (<=65535, exact in F32)
+            // after reference quantisation.  Keeping both paths in the F32
+            // compare domain halves the per-tap SSA liveness.
+            dref_ref_cmp = tmp_expr(
+                "select i1 " + is_f32 + ", float " + ref +
+                ", float " + ref_unorm);
+        }
+        auto apply_dref_result_swizzle = [&](Emitted& out) {
+            if (!dref) return;
+            // Non-identity depth view swizzle: the raw-depth TLD path bypasses
+            // the descriptor swizzle, so apply the scalar shadow-result
+            // contract after the four tap compares (R=ZERO -> 0, R=ONE -> 1;
+            // channel selects and IDENTITY preserve the compare result).
+            const std::string addr_u = tmp_expr(
+                "call i32 @aurora.texture_address_u(i32 " + desc + ")");
+            const std::string swz = tmp_expr(
+                "and i32 " + tmp_expr("lshr i32 " + addr_u + ", 16") +
+                ", 4095");
+            const std::string code0 = tmp_expr(
+                "and i32 " + swz + ", 7");
+            const std::string zero = tmp_expr(
+                "icmp eq i32 " + code0 + ", 1");
+            const std::string one = tmp_expr(
+                "icmp eq i32 " + code0 + ", 2");
+            for (uint32_t c = 0; c < out.comps.size(); ++c) {
+                const std::string v1 = tmp_expr(
+                    "select i1 " + one +
+                    ", float 1.000000e+00, float " + out.comps[c].text);
+                out.comps[c].text = tmp_expr(
+                    "select i1 " + zero +
+                    ", float 0.000000e+00, float " + v1);
+            }
+        };
+        auto dref_compare = [&](const std::string& depth,
+                                const std::string& depth_word,
                                 const std::string& op) -> std::string {
             // IEEE ordered comparisons match the RefBackend/RTL cmp_float
             // contract with ref = left operand (NOTEQUAL is unordered-or-
-            // unequal via !ordered_eq).
+            // unequal via !ordered_eq).  UNORM values are exact integers in
+            // F32, so the same ordered comparisons reproduce cmp_int.
+            const std::string fmt = tmp_expr(
+                "call i32 @aurora.texture_format(i32 " + desc + ")");
+            const std::string is_f32 = tmp_expr(
+                "icmp eq i32 " + fmt + ", 15");
+            const std::string depth_unorm = tmp_expr(
+                "uitofp i32 " + depth_word + " to float");
+            const std::string d = tmp_expr(
+                "select i1 " + is_f32 + ", float " + depth +
+                ", float " + depth_unorm);
             const std::string lt =
-                tmp_expr("fcmp olt float " + ref + ", " + depth);
+                tmp_expr("fcmp olt float " + dref_ref_cmp + ", " + d);
             const std::string eq =
-                tmp_expr("fcmp oeq float " + ref + ", " + depth);
+                tmp_expr("fcmp oeq float " + dref_ref_cmp + ", " + d);
             const std::string gt =
-                tmp_expr("fcmp ogt float " + ref + ", " + depth);
+                tmp_expr("fcmp ogt float " + dref_ref_cmp + ", " + d);
             auto pick = [&](const std::string& cur, int k,
                             const std::string& cond) {
                 const std::string is = tmp_expr(
@@ -2604,14 +2688,21 @@ namespace spirv_detail {
                 call += ", i32 " + std::to_string(tap) + ", i32 " +
                         std::to_string(tld_comp) + ")";
                 const std::string tld = tmp_expr(call);
-                const std::string val =
-                    dref ? dref_compare(dref_val.text, tld, cmp_op) : tld;
+                std::string val;
+                if (dref) {
+                    const std::string tld_word = tmp_expr(
+                        "bitcast float " + tld + " to i32");
+                    val = dref_compare(tld, tld_word, cmp_op);
+                } else {
+                    val = tld;
+                }
                 Emitted ce;
                 ce.ty = ty;
                 ce.uniform = false;
                 ce.text = val;
                 out.comps.push_back(ce);
             }
+            apply_dref_result_swizzle(out);
             values_[result_id] = out;
             return true;
         }
@@ -2680,11 +2771,20 @@ namespace spirv_detail {
                 "and i32 " + tmp_expr("lshr i32 " + flags + ", 16") + ", 7");
 
         std::string border_val;
-        std::string border_depth;
+        std::string border_raw;
         if (dref) {
-            border_depth = tmp_expr(
-                "select i1 " + tmp_expr("icmp eq i32 " + border_mode + ", 2") +
-                ", float 1.000000e+00, float 0.000000e+00");
+            const std::string is_white = tmp_expr(
+                "icmp eq i32 " + border_mode + ", 2");
+            const std::string fmt = tmp_expr(
+                "call i32 @aurora.texture_format(i32 " + desc + ")");
+            const std::string is_f32 = tmp_expr(
+                "icmp eq i32 " + fmt + ", 15");
+            const std::string white_raw = tmp_expr(
+                "select i1 " + is_f32 +
+                ", i32 1065353216, i32 " + dref_maxv);
+            border_raw = tmp_expr(
+                "select i1 " + is_white + ", i32 " + white_raw +
+                ", i32 0");
         } else {
             // Synthesize the border texel in the sampled type, apply the
             // VkImageView component swizzle for the requested Component, then
@@ -2862,10 +2962,14 @@ namespace spirv_detail {
                                  std::to_string(tld_comp) + ")"));
             std::string val;
             if (dref) {
+                const std::string tld_word = tmp_expr(
+                    "bitcast float " + tld + " to i32");
+                const std::string raw_word = tmp_expr(
+                    "select i1 " + tap_border + ", i32 " + border_raw +
+                    ", i32 " + tld_word);
                 const std::string depth = tmp_expr(
-                    "select i1 " + tap_border + ", float " + border_depth +
-                    ", float " + tld);
-                val = dref_compare(dref_val.text, depth, cmp_op);
+                    "bitcast i32 " + raw_word + " to float");
+                val = dref_compare(depth, raw_word, cmp_op);
             } else {
                 val = tmp_expr(
                     "select i1 " + tap_border + ", " + ty + " " + border_val +
@@ -2877,6 +2981,7 @@ namespace spirv_detail {
             ce.text = val;
             out.comps.push_back(ce);
         }
+        apply_dref_result_swizzle(out);
         values_[result_id] = out;
         return true;
     }

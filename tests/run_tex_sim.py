@@ -2060,16 +2060,29 @@ def main() -> int:
               f"cycles={cycles} status=0x{status:x} fault={code}")
         faults += 1
 
-    # Non-D32 compare+TLD stays a loud decode fault (TEX-only compare).
-    image = bytearray(base_image)
-    bank = bytearray(base_bank)
+    # Compare+TLD on a volume descriptor stays a loud decode fault (TEX-only
+    # compare for 3D); 2D/array/cube R8/R16/D16/D32 use raw-depth TLD.
+    image = bytearray(tld_raw_prog.image())
+    need_vol = max(OUT_TEX + DUMP_SIZE, DEPTH_BASES[14] + 0x100)
+    if len(image) < need_vol:
+        image.extend(b"\0" * (need_vol - len(image)))
+    fill_depth(image)
+    for i in range(32):
+        struct.pack_into("<ii", image, XY_ADDR + i * 8, i % 4, (i // 4) % 4)
+    bank = bytearray(0x10000)
+    struct.pack_into("<III", bank, 0x00, 1, 1, 1)
+    struct.pack_into("<III", bank, 0x0C, 32, 1, 1)
+    struct.pack_into("<I", bank, 0x20, 32 * 1024)
     put_desc(image, bank, filt=0, wu=0, wv=0, fmt=14, width=4, height=4,
-             base=DEPTH_BASES[14], pitch=8, flags=1 << 6)
-    run_emulator(prog, bytes(image), bank, expect_fault=True, tld_oob=False)
+             base=DEPTH_BASES[14], pitch=8, mip_count=1, layer_count=4,
+             flags=(1 << 6) | (1 << 28))
+    run_emulator(tld_raw_prog, bytes(image), bank, expect_fault=True,
+                 tld_oob=False)
     dump = os.path.join(build, "tex_cmp_tld.dump")
     cycles, status, code, out = run_rtl(args.sim, bytes(image), dump, build)
     total_cycles += cycles
-    check("D16 compare with TLD faults", status & 0x4 != 0 and code == 1,
+    check("volume D16 compare with TLD faults",
+          status & 0x4 != 0 and code == 1,
           f"cycles={cycles} status=0x{status:x} fault={code}")
     faults += 1
 

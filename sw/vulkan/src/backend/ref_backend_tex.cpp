@@ -1482,19 +1482,20 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX anisotropy does not apply to TLD fetches");
     }
-    // Bounded B1 raw-depth fetch: TLD on a compare-enabled D32_SFLOAT
+    // Bounded B1 raw-depth fetch: TLD on a compare-enabled R8/R16/D16/D32
     // 2D/2D-array/cube descriptor returns the raw depth value in channel 0
     // (the compiler lowers OpImageDrefGather to four such fetches).  Every
-    // other compare+TLD/TXL combination stays a loud rejection.
+    // other compare+TLD/TXL/volume combination stays a loud rejection.
     const bool raw_depth_tld =
-        compare && op == aisa::tex::TLD &&
-        format == abi::TEXTURE_FORMAT_D32_SFLOAT && !volume;
+        compare && op == aisa::tex::TLD && format >= abi::TEXTURE_FORMAT_R8_UNORM &&
+        format <= abi::TEXTURE_FORMAT_D32_SFLOAT && !volume;
     if (compare && op != aisa::tex::TEX &&
         op != aisa::tex::TEX_GRAD && op != aisa::tex::TEX_CUBE &&
         !raw_depth_tld) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX depth compare supports TEX, TEX.GRAD and TEX.CUBE "
-                     "only (no TLD/TXL except bounded D32 raw-depth TLD)");
+                     "only (no TLD/TXL except bounded R8/R16/D16/D32 "
+                     "raw-depth TLD)");
     }
     if (cube && compare && grad_op && !cube_grad_op) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
@@ -2937,7 +2938,10 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             }
             for (int n = 0; n < 4; ++n) r[n] = encode(c[n]);
         }
-        apply_swizzle_words(r, integer_fmt);
+        // Raw-depth TLD exposes the unswizzled depth word in channel 0 so the
+        // compiler evaluates DrefGather's compare before applying the view
+        // component swizzle to the compare result.
+        if (!raw_depth_tld) apply_swizzle_words(r, integer_fmt);
         for (int n = 0; n < 4; ++n) w.r[(i.rd + n) & 31][lane] = r[n];
     }
     return true;

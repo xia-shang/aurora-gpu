@@ -3349,11 +3349,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
         (depth && !flags(6) && format =/= 12.U) ||
         (compressed && flags(6)) ||
         (flags(6) && !depth) ||
-        // Bounded B1 raw-depth TLD: compare-enabled D32_SFLOAT 2D/2D-array
-        // descriptors may use TLD to fetch raw depth in channel 0 (compiler
-        // OpImageDrefGather); other compare+TLD/TXL combinations reject.
+        // Bounded B1 raw-depth TLD: compare-enabled R8/R16/D16/D32
+        // 2D/2D-array/cube descriptors may use TLD to fetch raw depth in
+        // channel 0 (compiler OpImageDrefGather); other compare+TLD/TXL and
+        // volume combinations reject.
         (flags(6) && (reqReg.txl ||
-          (reqReg.tld && (format =/= 15.U || volume)))) ||
+          (reqReg.tld && (!depth || volume)))) ||
         (anisoCode =/= 0.U && (integer || compressed)) ||
         (anisoCode =/= 0.U && reqReg.tld) ||
         (reqReg.cubeGrad && !(cube && compare)) ||
@@ -3685,7 +3686,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
           cHG(tapIdx) := decG16
           cHB(tapIdx) := decB16
           cHA(tapIdx) := decA16
-          when(reqReg.tld && texCompare && texFormat === 15.U) {
+          when(reqReg.tld && texCompare && texFormat >= 12.U &&
+              texFormat <= 15.U) {
             tldRawDepth := depthRawLine(cacheHitLine)
           }
           when(texDepthInput) {
@@ -3724,7 +3726,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
           cHG(tapIdx) := decG16
           cHB(tapIdx) := decB16
           cHA(tapIdx) := decA16
-          when(reqReg.tld && texCompare && texFormat === 15.U) {
+          when(reqReg.tld && texCompare && texFormat >= 12.U &&
+              texFormat <= 15.U) {
             tldRawDepth := depthRawLine(rline)
           }
           when(texDepthInput) {
@@ -3923,17 +3926,25 @@ class TextureUnit(c: AuroraConfig) extends Module {
             Mux(texIsInt, intEnc(c),
               Mux(texSrgb, srgbToF32(c), u8ToF32(c))))
         val rawDepthTld =
-          reqReg.tld && texCompare && texFormat === 15.U
-        val outR0 = Mux(rawDepthTld, tldRawDepth,
-          Mux(texAstcF16, AstcDecode.halfToF32(cHR(0)), encode(fr)))
-        val outG0 = Mux(rawDepthTld, 0.U(32.W),
-          Mux(texAstcF16, AstcDecode.halfToF32(cHG(0)), encode(fg)))
-        val outB0 = Mux(rawDepthTld, 0.U(32.W),
-          Mux(texAstcF16, AstcDecode.halfToF32(cHB(0)), encode(fb)))
-        val outA0 = Mux(rawDepthTld, "h3f800000".U(32.W),
-          Mux(texAstcF16, AstcDecode.halfToF32(cHA(0)), encode(fa)))
-        val (outR1, outG1, outB1, outA1) =
+          reqReg.tld && texCompare && texFormat >= 12.U &&
+            texFormat <= 15.U
+        val outR0 =
+          Mux(texAstcF16, AstcDecode.halfToF32(cHR(0)), encode(fr))
+        val outG0 =
+          Mux(texAstcF16, AstcDecode.halfToF32(cHG(0)), encode(fg))
+        val outB0 =
+          Mux(texAstcF16, AstcDecode.halfToF32(cHB(0)), encode(fb))
+        val outA0 =
+          Mux(texAstcF16, AstcDecode.halfToF32(cHA(0)), encode(fa))
+        val (swR, swG, swB, swA) =
           swizzleOut(outR0, outG0, outB0, outA0)
+        // Raw-depth TLD bypasses the view swizzle so the compiler compares
+        // the unswizzled channel-0 depth word and applies the swizzle to the
+        // DrefGather compare result.
+        val outR1 = Mux(rawDepthTld, tldRawDepth, swR)
+        val outG1 = Mux(rawDepthTld, 0.U(32.W), swG)
+        val outB1 = Mux(rawDepthTld, 0.U(32.W), swB)
+        val outA1 = Mux(rawDepthTld, "h3f800000".U(32.W), swA)
         outR(laneCur(4, 0)) := Mux(texDepthInput, tldInputR, outR1)
         outG(laneCur(4, 0)) := Mux(texDepthInput, tldInputG, outG1)
         outB(laneCur(4, 0)) := Mux(texDepthInput, tldInputB, outB1)
@@ -4008,7 +4019,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
           cHG(tapIdx) := decG16
           cHB(tapIdx) := decB16
           cHA(tapIdx) := decA16
-          when(reqReg.tld && texCompare && texFormat === 15.U) {
+          when(reqReg.tld && texCompare && texFormat >= 12.U &&
+              texFormat <= 15.U) {
             tldRawDepth := depthRawLine(cacheHitLine)
           }
           when(texDepthInput) {

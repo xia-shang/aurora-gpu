@@ -3614,6 +3614,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         name == "@aurora.texture_layers" ||
         name == "@aurora.texture_depth" ||
         name == "@aurora.texture_flags" ||
+        name == "@aurora.texture_format" ||
         name == "@aurora.texture_address_u" ||
         name == "@aurora.texture_address_v") {
         int64_t desc = 0;
@@ -3630,7 +3631,9 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                       ? abi::TEXTURE_HEIGHT
                       : name == "@aurora.texture_flags"
                             ? abi::TEXTURE_FLAGS
-                            : name == "@aurora.texture_address_u"
+                            : name == "@aurora.texture_format"
+                                  ? abi::TEXTURE_FORMAT
+                                  : name == "@aurora.texture_address_u"
                                   ? abi::TEXTURE_ADDRESS_U
                                   : name == "@aurora.texture_address_v"
                                         ? abi::TEXTURE_ADDRESS_V
