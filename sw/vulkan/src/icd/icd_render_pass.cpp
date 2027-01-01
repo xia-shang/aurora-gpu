@@ -962,9 +962,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
     std::vector<int32_t> view_offsets;
     const VkRenderPassMultiviewCreateInfo* mv = nullptr;
     const VkRenderPassInputAttachmentAspectCreateInfo* ia_aspects = nullptr;
+    int rp_chain_count = 0;
     for (const VkBaseInStructure* b =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
          b; b = b->pNext) {
+        if (++rp_chain_count > 64) {
+            ICD_ERROR("vkCreateRenderPass: malformed or cyclic pNext chain");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         if (b->sType ==
             VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO) {
             if (mv) {
@@ -1145,11 +1150,21 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
         ICD_ERROR("vkCreateRenderPass2: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
     const VkRenderPassInputAttachmentAspectCreateInfo* rp2_ia_aspects =
         nullptr;
+    bool rp2_creation_control_seen = false;
+    bool rp2_disallow_merging = false;
+    VkRenderPassCreationFeedbackInfoEXT* rp2_feedback = nullptr;
+    bool rp2_feedback_seen = false;
+    int rp2_chain_count = 0;
     for (const VkBaseInStructure* b =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
          b; b = b->pNext) {
+        if (++rp2_chain_count > 64) {
+            ICD_ERROR("vkCreateRenderPass2: malformed or cyclic pNext chain");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         if (b->sType ==
             VK_STRUCTURE_TYPE_RENDER_PASS_INPUT_ATTACHMENT_ASPECT_CREATE_INFO) {
             if (rp2_ia_aspects) {
@@ -1161,6 +1176,57 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
             rp2_ia_aspects =
                 reinterpret_cast<const VkRenderPassInputAttachmentAspectCreateInfo*>(
                     b);
+        } else if (b->sType ==
+                   VK_STRUCTURE_TYPE_RENDER_PASS_CREATION_CONTROL_EXT) {
+            if (!dev->subpass_merge_feedback) {
+                ICD_ERROR("vkCreateRenderPass2: "
+                          "VkRenderPassCreationControlEXT requires the "
+                          "VK_EXT_subpass_merge_feedback extension and "
+                          "subpassMergeFeedback feature to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (rp2_creation_control_seen) {
+                ICD_ERROR("vkCreateRenderPass2: duplicate "
+                          "VkRenderPassCreationControlEXT in pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* control =
+                reinterpret_cast<const VkRenderPassCreationControlEXT*>(b);
+            if (control->disallowMerging != VK_FALSE &&
+                control->disallowMerging != VK_TRUE) {
+                ICD_ERROR("vkCreateRenderPass2: "
+                          "VkRenderPassCreationControlEXT disallowMerging "
+                          "must be a boolean value");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            rp2_creation_control_seen = true;
+            rp2_disallow_merging = control->disallowMerging == VK_TRUE;
+        } else if (b->sType ==
+                   VK_STRUCTURE_TYPE_RENDER_PASS_CREATION_FEEDBACK_CREATE_INFO_EXT) {
+            if (!dev->subpass_merge_feedback) {
+                ICD_ERROR("vkCreateRenderPass2: "
+                          "VkRenderPassCreationFeedbackCreateInfoEXT requires "
+                          "the VK_EXT_subpass_merge_feedback extension and "
+                          "subpassMergeFeedback feature to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (rp2_feedback_seen) {
+                ICD_ERROR("vkCreateRenderPass2: duplicate "
+                          "VkRenderPassCreationFeedbackCreateInfoEXT in "
+                          "pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* feedback =
+                reinterpret_cast<
+                    const VkRenderPassCreationFeedbackCreateInfoEXT*>(b);
+            if (!feedback->pRenderPassFeedback) {
+                ICD_ERROR("vkCreateRenderPass2: "
+                          "VkRenderPassCreationFeedbackCreateInfoEXT has a "
+                          "null pRenderPassFeedback");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            rp2_feedback_seen = true;
+            rp2_feedback = feedback->pRenderPassFeedback;
         } else {
             ICD_ERROR("vkCreateRenderPass2: unsupported pNext structure sType "
                       "%u", static_cast<unsigned>(b->sType));
@@ -1335,6 +1401,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
     std::vector<VkAttachmentReference> depth_storage(subpass_count);
     std::vector<const VkSubpassDescriptionDepthStencilResolve*> ds_resolves(
         subpass_count, nullptr);
+    std::vector<uint8_t> subpass_disallow_merging(subpass_count, 0);
+    std::vector<VkRenderPassSubpassFeedbackInfoEXT*> subpass_feedback_ptrs(
+        subpass_count, nullptr);
     for (uint32_t s = 0; s < subpass_count; ++s) {
         const VkSubpassDescription2& sp2 = pCreateInfo->pSubpasses[s];
         if (sp2.sType != VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2) {
@@ -1347,9 +1416,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
                       "supported", s, static_cast<unsigned>(sp2.flags));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
+        bool subpass_creation_control_seen = false;
+        bool subpass_feedback_seen = false;
+        int subpass_chain_count = 0;
         for (const VkBaseInStructure* b =
                  reinterpret_cast<const VkBaseInStructure*>(sp2.pNext);
              b; b = b->pNext) {
+            if (++subpass_chain_count > 64) {
+                ICD_ERROR("vkCreateRenderPass2: subpass %u has a malformed "
+                          "or cyclic pNext chain", s);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             if (b->sType ==
                 VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE) {
                 if (ds_resolves[s]) {
@@ -1360,6 +1437,60 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
                 }
                 ds_resolves[s] = reinterpret_cast<
                     const VkSubpassDescriptionDepthStencilResolve*>(b);
+            } else if (b->sType ==
+                       VK_STRUCTURE_TYPE_RENDER_PASS_CREATION_CONTROL_EXT) {
+                if (!dev->subpass_merge_feedback) {
+                    ICD_ERROR("vkCreateRenderPass2: subpass %u "
+                              "VkRenderPassCreationControlEXT requires the "
+                              "VK_EXT_subpass_merge_feedback extension and "
+                              "subpassMergeFeedback feature to be enabled", s);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (subpass_creation_control_seen) {
+                    ICD_ERROR("vkCreateRenderPass2: subpass %u has a "
+                              "duplicate VkRenderPassCreationControlEXT in "
+                              "pNext", s);
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const auto* control =
+                    reinterpret_cast<const VkRenderPassCreationControlEXT*>(b);
+                if (control->disallowMerging != VK_FALSE &&
+                    control->disallowMerging != VK_TRUE) {
+                    ICD_ERROR("vkCreateRenderPass2: subpass %u "
+                              "VkRenderPassCreationControlEXT disallowMerging "
+                              "must be a boolean value", s);
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                subpass_creation_control_seen = true;
+                if (control->disallowMerging == VK_TRUE)
+                    subpass_disallow_merging[s] = 1;
+            } else if (b->sType ==
+                       VK_STRUCTURE_TYPE_RENDER_PASS_SUBPASS_FEEDBACK_CREATE_INFO_EXT) {
+                if (!dev->subpass_merge_feedback) {
+                    ICD_ERROR("vkCreateRenderPass2: subpass %u "
+                              "VkRenderPassSubpassFeedbackCreateInfoEXT "
+                              "requires the VK_EXT_subpass_merge_feedback "
+                              "extension and subpassMergeFeedback feature to "
+                              "be enabled", s);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (subpass_feedback_seen) {
+                    ICD_ERROR("vkCreateRenderPass2: subpass %u has a "
+                              "duplicate "
+                              "VkRenderPassSubpassFeedbackCreateInfoEXT in "
+                              "pNext", s);
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const auto* feedback = reinterpret_cast<
+                    const VkRenderPassSubpassFeedbackCreateInfoEXT*>(b);
+                if (!feedback->pSubpassFeedback) {
+                    ICD_ERROR("vkCreateRenderPass2: subpass %u "
+                              "VkRenderPassSubpassFeedbackCreateInfoEXT has "
+                              "a null pSubpassFeedback", s);
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                subpass_feedback_seen = true;
+                subpass_feedback_ptrs[s] = feedback->pSubpassFeedback;
             } else {
                 ICD_ERROR("vkCreateRenderPass2: unsupported subpass pNext "
                           "structure type %u",
@@ -1521,9 +1652,47 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
     rpi.pDependencies = deps.empty() ? nullptr : deps.data();
     // VUID-VkRenderPassCreateInfo2-viewMask-03059: all-zero view masks may
     // not carry VK_DEPENDENCY_VIEW_LOCAL_BIT on render pass 2.
-    return create_render_pass_impl(device, &rpi, pAllocator, ds_resolves,
-                                   view_masks, view_offsets, false, pRenderPass,
-                                   rp2_ia_aspects);
+    VkResult rp_result =
+        create_render_pass_impl(device, &rpi, pAllocator, ds_resolves,
+                                view_masks, view_offsets, false, pRenderPass,
+                                rp2_ia_aspects);
+    if (rp_result == VK_SUCCESS) {
+        // The bounded synchronous implementation executes every subpass
+        // separately and never merges subpasses.  Report the actual subpass
+        // count and truthful unmerged subpass statuses; never claim MERGED.
+        if (rp2_feedback)
+            rp2_feedback->postMergeSubpassCount = subpass_count;
+        for (uint32_t s = 0; s < subpass_count; ++s) {
+            VkRenderPassSubpassFeedbackInfoEXT* fb =
+                subpass_feedback_ptrs[s];
+            if (!fb) continue;
+            VkSubpassMergeStatusEXT status;
+            const char* description;
+            if (rp2_disallow_merging) {
+                status = VK_SUBPASS_MERGE_STATUS_DISALLOWED_EXT;
+                description =
+                    "subpass merging disallowed for the render pass";
+            } else if (subpass_disallow_merging[s]) {
+                status = VK_SUBPASS_MERGE_STATUS_DISALLOWED_EXT;
+                description =
+                    "subpass merging disallowed for the subpass";
+            } else if (subpass_count == 1) {
+                status =
+                    VK_SUBPASS_MERGE_STATUS_NOT_MERGED_SINGLE_SUBPASS_EXT;
+                description = "render pass has a single subpass";
+            } else {
+                status = VK_SUBPASS_MERGE_STATUS_NOT_MERGED_UNSPECIFIED_EXT;
+                description =
+                    "implementation does not merge subpasses";
+            }
+            fb->subpassMergeStatus = status;
+            std::memset(fb->description, 0, sizeof fb->description);
+            std::strncpy(fb->description, description,
+                         sizeof fb->description - 1);
+            fb->postMergeIndex = s;
+        }
+    }
+    return rp_result;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyRenderPass(

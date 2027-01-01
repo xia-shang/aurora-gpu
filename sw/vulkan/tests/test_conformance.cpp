@@ -145,6 +145,10 @@ struct Ctx {
         maxreconv.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
         maxreconv.shaderMaximalReconvergence = VK_TRUE;
+        VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT smf{};
+        smf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT;
+        smf.subpassMergeFeedback = VK_TRUE;
         di.pNext = &m4;
         m4.pNext = &pd;
         pd.pNext = &pccc;
@@ -156,6 +160,7 @@ struct Ctx {
         sliced_feat.pNext = &image_2d_view;
         image_2d_view.pNext = &smi;
         smi.pNext = &maxreconv;
+        maxreconv.pNext = &smf;
         f2.pNext = &di;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -171,8 +176,9 @@ struct Ctx {
                               "VK_EXT_image_2d_view_of_3d",
                               "VK_EXT_load_store_op_none",
                               "VK_EXT_shader_module_identifier",
-                              "VK_KHR_shader_maximal_reconvergence"};
-        dci.enabledExtensionCount = 10;
+                              "VK_KHR_shader_maximal_reconvergence",
+                              "VK_EXT_subpass_merge_feedback"};
+        dci.enabledExtensionCount = 11;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -259,6 +265,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_robustness2",
         "VK_EXT_image_robustness",
         "VK_EXT_shader_module_identifier",
+        "VK_EXT_subpass_merge_feedback",
         "VK_KHR_buffer_device_address",
         "VK_KHR_shader_subgroup_extended_types",
         "VK_KHR_shader_subgroup_rotate",
@@ -337,6 +344,9 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT smi_feat{};
     smi_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
+    VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT smf_feat{};
+    smf_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT;
     f16i8.pNext = &s16;
     s16.pNext = &s8;
     s8.pNext = &subsg;
@@ -353,6 +363,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     image_2d_view_feat.pNext = &mutf;
     mutf.pNext = &image_rob;
     image_rob.pNext = &smi_feat;
+    smi_feat.pNext = &smf_feat;
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext = &f16i8;
@@ -395,6 +406,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         mutf.mutableDescriptorType,
         image_rob.robustImageAccess,
         smi_feat.shaderModuleIdentifier,
+        smf_feat.subpassMergeFeedback,
     };
     for (uint32_t v : feat_checks) dump_word(dump, v ? 1u : 0u);
     EXPECT(f2.features.shaderInt16 == VK_TRUE,
@@ -443,6 +455,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
            "VK_EXT_image_robustness robustImageAccess feature true");
     EXPECT(smi_feat.shaderModuleIdentifier == VK_TRUE,
            "VK_EXT_shader_module_identifier feature true");
+    EXPECT(smf_feat.subpassMergeFeedback == VK_TRUE,
+           "VK_EXT_subpass_merge_feedback feature true");
 
     VkPhysicalDeviceSubgroupProperties sg{};
     sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
@@ -4511,6 +4525,251 @@ bool test_shader_module_identifier(Ctx& ctx) {
     return true;
 }
 
+bool test_subpass_merge_feedback(Ctx& ctx, std::vector<uint32_t>* dump) {
+    // VK_EXT_subpass_merge_feedback shared RefBackend/RTL contract: spec
+    // version 2 advertisement and feature query, truthful unmerged feedback
+    // and creation control statuses, preserve-attachment acceptance, and
+    // loud negative validation for malformed pNext/output inputs.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    uint32_t matches = 0;
+    bool spec2 = false;
+    for (const VkExtensionProperties& e : exts) {
+        if (std::strcmp(e.extensionName,
+                        "VK_EXT_subpass_merge_feedback") == 0) {
+            ++matches;
+            spec2 = e.specVersion == 2;
+        }
+    }
+    EXPECT(matches == 1 && spec2,
+           "VK_EXT_subpass_merge_feedback advertised once at spec version 2");
+    VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT feat{};
+    feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 qf2{};
+    qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    qf2.pNext = &feat;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &qf2);
+    EXPECT(feat.subpassMergeFeedback == VK_TRUE,
+           "VK_EXT_subpass_merge_feedback feature queried true");
+
+    VkAttachmentDescription2 att{};
+    att.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
+    att.format = VK_FORMAT_R8G8B8A8_UNORM;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    uint32_t preserve_id = 0;
+
+    auto make = [&](uint32_t nsub, bool rp_ctl, VkBool32 rp_dis,
+                    bool sub0_ctl, VkBool32 sub0_dis, bool sub1_ctl,
+                    VkBool32 sub1_dis, bool preserve,
+                    VkRenderPassCreationFeedbackInfoEXT* rp_out,
+                    VkRenderPassSubpassFeedbackInfoEXT* sub_out) -> VkResult {
+        VkRenderPassCreationControlEXT rpc{};
+        VkRenderPassCreationFeedbackCreateInfoEXT rpfb{};
+        VkRenderPassCreationControlEXT sc[2]{};
+        VkRenderPassSubpassFeedbackCreateInfoEXT sfb[2]{};
+        VkSubpassDescription2 subs[2]{};
+        for (uint32_t s = 0; s < nsub; ++s) {
+            subs[s].sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
+            subs[s].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            if (preserve) {
+                subs[s].preserveAttachmentCount = 1;
+                subs[s].pPreserveAttachments = &preserve_id;
+            }
+            const bool have_ctl =
+                (s == 0 && sub0_ctl) || (s == 1 && sub1_ctl);
+            const bool have_fb = sub_out != nullptr;
+            const void* head = nullptr;
+            if (have_fb) {
+                sfb[s].sType =
+                    VK_STRUCTURE_TYPE_RENDER_PASS_SUBPASS_FEEDBACK_CREATE_INFO_EXT;
+                sfb[s].pSubpassFeedback = &sub_out[s];
+                head = &sfb[s];
+            }
+            if (have_ctl) {
+                sc[s].sType =
+                    VK_STRUCTURE_TYPE_RENDER_PASS_CREATION_CONTROL_EXT;
+                sc[s].disallowMerging = (s == 0) ? sub0_dis : sub1_dis;
+                sc[s].pNext = head;
+                head = &sc[s];
+            }
+            subs[s].pNext = head;
+        }
+        const void* rp_head = nullptr;
+        if (rp_out) {
+            rpfb.sType =
+                VK_STRUCTURE_TYPE_RENDER_PASS_CREATION_FEEDBACK_CREATE_INFO_EXT;
+            rpfb.pRenderPassFeedback = rp_out;
+            rp_head = &rpfb;
+        }
+        if (rp_ctl) {
+            rpc.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATION_CONTROL_EXT;
+            rpc.disallowMerging = rp_dis;
+            rpc.pNext = rp_head;
+            rp_head = &rpc;
+        }
+        VkRenderPassCreateInfo2 rpi{};
+        rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2;
+        rpi.pNext = rp_head;
+        rpi.attachmentCount = 1;
+        rpi.pAttachments = &att;
+        rpi.subpassCount = nsub;
+        rpi.pSubpasses = subs;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkResult r = vkCreateRenderPass2(ctx.device, &rpi, nullptr, &rp);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        return r;
+    };
+
+    VkRenderPassCreationFeedbackInfoEXT rp_out{};
+    VkRenderPassSubpassFeedbackInfoEXT sub_out[2]{};
+    EXPECT(make(1, false, VK_FALSE, false, VK_FALSE, false, VK_FALSE,
+                false, &rp_out, sub_out) == VK_SUCCESS,
+           "single-subpass feedback render pass created");
+    EXPECT(rp_out.postMergeSubpassCount == 1 &&
+               sub_out[0].subpassMergeStatus ==
+                   VK_SUBPASS_MERGE_STATUS_NOT_MERGED_SINGLE_SUBPASS_EXT &&
+               sub_out[0].postMergeIndex == 0,
+           "single-subpass feedback reports count 1 and SINGLE_SUBPASS");
+    if (dump) {
+        dump->push_back(rp_out.postMergeSubpassCount);
+        dump->push_back(static_cast<uint32_t>(sub_out[0].subpassMergeStatus));
+        dump->push_back(sub_out[0].postMergeIndex);
+    }
+
+    rp_out = {};
+    sub_out[0] = {};
+    sub_out[1] = {};
+    EXPECT(make(2, false, VK_FALSE, false, VK_FALSE, false, VK_FALSE, true,
+                &rp_out, sub_out) == VK_SUCCESS,
+           "two-subpass preserve-attachment feedback render pass created");
+    EXPECT(rp_out.postMergeSubpassCount == 2 &&
+               sub_out[0].subpassMergeStatus ==
+                   VK_SUBPASS_MERGE_STATUS_NOT_MERGED_UNSPECIFIED_EXT &&
+               sub_out[1].subpassMergeStatus ==
+                   VK_SUBPASS_MERGE_STATUS_NOT_MERGED_UNSPECIFIED_EXT &&
+               sub_out[0].postMergeIndex == 0 &&
+               sub_out[1].postMergeIndex == 1,
+           "unmerged two-subpass feedback reports actual count and indices");
+    if (dump) {
+        dump->push_back(rp_out.postMergeSubpassCount);
+        dump->push_back(static_cast<uint32_t>(sub_out[0].subpassMergeStatus));
+        dump->push_back(static_cast<uint32_t>(sub_out[1].subpassMergeStatus));
+        dump->push_back(sub_out[1].postMergeIndex);
+    }
+
+    rp_out = {};
+    sub_out[0] = {};
+    sub_out[1] = {};
+    EXPECT(make(2, true, VK_TRUE, false, VK_FALSE, false, VK_FALSE, false,
+                &rp_out, sub_out) == VK_SUCCESS,
+           "render-pass disallowMerging feedback render pass created");
+    EXPECT(rp_out.postMergeSubpassCount == 2 &&
+               sub_out[0].subpassMergeStatus ==
+                   VK_SUBPASS_MERGE_STATUS_DISALLOWED_EXT &&
+               sub_out[1].subpassMergeStatus ==
+                   VK_SUBPASS_MERGE_STATUS_DISALLOWED_EXT,
+           "render-pass disallowMerging reports DISALLOWED for all subpasses");
+    if (dump) {
+        dump->push_back(static_cast<uint32_t>(sub_out[0].subpassMergeStatus));
+        dump->push_back(static_cast<uint32_t>(sub_out[1].subpassMergeStatus));
+    }
+
+    rp_out = {};
+    sub_out[0] = {};
+    sub_out[1] = {};
+    EXPECT(make(2, false, VK_FALSE, false, VK_FALSE, true, VK_TRUE, false,
+                &rp_out, sub_out) == VK_SUCCESS,
+           "subpass disallowMerging feedback render pass created");
+    EXPECT(sub_out[0].subpassMergeStatus ==
+                   VK_SUBPASS_MERGE_STATUS_NOT_MERGED_UNSPECIFIED_EXT &&
+               sub_out[1].subpassMergeStatus ==
+                   VK_SUBPASS_MERGE_STATUS_DISALLOWED_EXT,
+           "subpass disallowMerging marks only that subpass DISALLOWED");
+    if (dump) {
+        dump->push_back(static_cast<uint32_t>(sub_out[0].subpassMergeStatus));
+        dump->push_back(static_cast<uint32_t>(sub_out[1].subpassMergeStatus));
+    }
+
+    // Negative validation: null feedback pointers, non-boolean control, and
+    // unknown/duplicate pNext structures reject without leaking handles.
+    {
+        VkSubpassDescription2 sub{};
+        sub.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        VkRenderPassCreateInfo2 rpi{};
+        rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2;
+        rpi.subpassCount = 1;
+        rpi.pSubpasses = &sub;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkRenderPassCreationFeedbackCreateInfoEXT rpfb{};
+        rpfb.sType =
+            VK_STRUCTURE_TYPE_RENDER_PASS_CREATION_FEEDBACK_CREATE_INFO_EXT;
+        rpfb.pRenderPassFeedback = nullptr;
+        rpi.pNext = &rpfb;
+        EXPECT(vkCreateRenderPass2(ctx.device, &rpi, nullptr, &rp) ==
+                       VK_ERROR_INITIALIZATION_FAILED &&
+                   rp == VK_NULL_HANDLE,
+               "null pRenderPassFeedback rejected");
+        rpi.pNext = nullptr;
+        VkRenderPassSubpassFeedbackCreateInfoEXT sfb{};
+        sfb.sType =
+            VK_STRUCTURE_TYPE_RENDER_PASS_SUBPASS_FEEDBACK_CREATE_INFO_EXT;
+        sfb.pSubpassFeedback = nullptr;
+        sub.pNext = &sfb;
+        EXPECT(vkCreateRenderPass2(ctx.device, &rpi, nullptr, &rp) ==
+                       VK_ERROR_INITIALIZATION_FAILED &&
+                   rp == VK_NULL_HANDLE,
+               "null pSubpassFeedback rejected");
+        sub.pNext = nullptr;
+        VkRenderPassCreationControlEXT ctl{};
+        ctl.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATION_CONTROL_EXT;
+        ctl.disallowMerging = static_cast<VkBool32>(2);
+        rpi.pNext = &ctl;
+        EXPECT(vkCreateRenderPass2(ctx.device, &rpi, nullptr, &rp) ==
+                       VK_ERROR_INITIALIZATION_FAILED &&
+                   rp == VK_NULL_HANDLE,
+               "non-boolean disallowMerging rejected");
+        ctl.disallowMerging = VK_FALSE;
+        VkRenderPassCreationControlEXT ctl2 = ctl;
+        ctl.pNext = &ctl2;
+        EXPECT(vkCreateRenderPass2(ctx.device, &rpi, nullptr, &rp) ==
+                       VK_ERROR_INITIALIZATION_FAILED &&
+                   rp == VK_NULL_HANDLE,
+               "duplicate CreationControl rejected");
+        ctl.pNext = nullptr;
+        VkBaseInStructure unknown{};
+        unknown.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        rpi.pNext = &unknown;
+        EXPECT(vkCreateRenderPass2(ctx.device, &rpi, nullptr, &rp) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   rp == VK_NULL_HANDLE,
+               "unknown render-pass pNext rejected");
+        rpi.pNext = nullptr;
+        sub.pNext = &rpfb;
+        VkRenderPassCreationFeedbackInfoEXT out_fb{};
+        rpfb.pRenderPassFeedback = &out_fb;
+        EXPECT(vkCreateRenderPass2(ctx.device, &rpi, nullptr, &rp) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   rp == VK_NULL_HANDLE,
+               "render-pass feedback misplaced on subpass rejected");
+    }
+
+    std::printf("conformance: VK_EXT_subpass_merge_feedback contract "
+                "verified\n");
+    return true;
+}
+
 bool test_format_matrix(Ctx& ctx) {
     const VkFormatFeatureFlags kUniformTexel =
         VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
@@ -5552,6 +5811,7 @@ int main() {
     if (!test_memory_budget(ctx)) ++g_failures;
     if (!query_matrix(ctx, &dump)) ++g_failures;
     if (!test_shader_module_identifier(ctx)) ++g_failures;
+    if (!test_subpass_merge_feedback(ctx, &dump)) ++g_failures;
     bool ok = test_limits_and_features(ctx) && test_format_matrix(ctx) &&
               test_image_query_matrix(ctx) && test_create_negative_matrix(ctx) &&
               test_sampler_limits(ctx) && test_query_consistency_breadth(ctx) &&

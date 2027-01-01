@@ -777,6 +777,7 @@ void test_default_api13() {
              "VK_EXT_pipeline_protected_access",
              "VK_EXT_image_robustness",
              "VK_EXT_shader_module_identifier",
+             "VK_EXT_subpass_merge_feedback",
              "VK_EXT_pipeline_robustness",
              "VK_EXT_pipeline_creation_feedback",
              "VK_KHR_shader_subgroup_rotate",
@@ -834,6 +835,11 @@ void test_default_api13() {
                    &shader_identifier_ver) &&
                shader_identifier_ver == 1,
            "VK_EXT_shader_module_identifier advertised at spec version 1");
+    uint32_t subpass_feedback_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_subpass_merge_feedback",
+                   &subpass_feedback_ver) &&
+               subpass_feedback_ver == 2,
+           "VK_EXT_subpass_merge_feedback advertised at spec version 2");
     uint32_t sliced_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_image_sliced_view_of_3d", &sliced_ver) &&
                sliced_ver == 1,
@@ -892,6 +898,18 @@ void test_default_api13() {
         vkGetPhysicalDeviceFeatures2(phys, &smif2);
         EXPECT(smi.shaderModuleIdentifier == VK_TRUE,
                "VK_EXT_shader_module_identifier feature queried true on 1.3");
+    }
+    {
+        VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT smf{};
+        smf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT;
+        smf.subpassMergeFeedback = VK_FALSE;
+        VkPhysicalDeviceFeatures2 smff2{};
+        smff2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        smff2.pNext = &smf;
+        vkGetPhysicalDeviceFeatures2(phys, &smff2);
+        EXPECT(smf.subpassMergeFeedback == VK_TRUE,
+               "VK_EXT_subpass_merge_feedback feature queried true on 1.3");
     }
     {
         VkImageFormatProperties ifp{};
@@ -1401,6 +1419,62 @@ void test_default_api13() {
             EXPECT_RESULT(create_device(p10, both, &smi, &dbad),
                           VK_ERROR_FEATURE_NOT_PRESENT,
                           "non-boolean shaderModuleIdentifier rejected");
+            if (dbad) vkDestroyDevice(dbad, nullptr);
+            vkDestroyInstance(i10p, nullptr);
+        }
+    }
+    // VK_EXT_subpass_merge_feedback dependency:
+    // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1).
+    // A 1.0 instance without properties2 rejects the extension; with
+    // properties2 both extension-only and extension+feature devices are
+    // accepted, while the feature without the extension is refused.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(
+                    p10, {"VK_EXT_subpass_merge_feedback"}, nullptr, &dmiss),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "1.0 subpass-merge-feedback extension requires properties2 or "
+                "Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10p));
+        if (i10p) {
+            VkPhysicalDevice p10 = get_single_phys(i10p);
+            VkDevice dextonly = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_EXT_subpass_merge_feedback"}, nullptr,
+                &dextonly));
+            if (dextonly) vkDestroyDevice(dextonly, nullptr);
+            VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT smf{};
+            smf.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT;
+            smf.subpassMergeFeedback = VK_TRUE;
+            VkDevice dfull = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_EXT_subpass_merge_feedback"}, &smf, &dfull));
+            if (dfull) vkDestroyDevice(dfull, nullptr);
+            VkDevice dnoext = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(p10, {}, &smf, &dnoext),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "subpassMergeFeedback feature without extension refused");
+            if (dnoext) vkDestroyDevice(dnoext, nullptr);
+            smf.subpassMergeFeedback = static_cast<VkBool32>(2);
+            VkDevice dbad = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(
+                    p10, {"VK_EXT_subpass_merge_feedback"}, &smf, &dbad),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "non-boolean subpassMergeFeedback rejected");
             if (dbad) vkDestroyDevice(dbad, nullptr);
             vkDestroyInstance(i10p, nullptr);
         }
@@ -1984,6 +2058,7 @@ void test_profile11() {
                has_ext(dexts, "VK_EXT_texel_buffer_alignment") &&
                has_ext(dexts, "VK_EXT_image_robustness") &&
                has_ext(dexts, "VK_EXT_shader_module_identifier") &&
+               has_ext(dexts, "VK_EXT_subpass_merge_feedback") &&
                has_ext(dexts, "VK_EXT_pipeline_robustness") &&
                has_ext(dexts, "VK_EXT_pipeline_creation_feedback") &&
                has_ext(dexts, "VK_EXT_image_sliced_view_of_3d") &&
@@ -2043,6 +2118,40 @@ void test_profile11() {
                shader_identifier11_ver == 1,
            "1.1 profile advertises VK_EXT_shader_module_identifier at spec "
            "version 1");
+    uint32_t subpass_feedback11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_subpass_merge_feedback",
+                   &subpass_feedback11_ver) &&
+               subpass_feedback11_ver == 2,
+           "1.1 profile advertises VK_EXT_subpass_merge_feedback at spec "
+           "version 2");
+    {
+        VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT smf{};
+        smf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 sf2{};
+        sf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        sf2.pNext = &smf;
+        vkGetPhysicalDeviceFeatures2(phys, &sf2);
+        EXPECT(smf.subpassMergeFeedback == VK_TRUE,
+               "1.1 profile reports subpassMergeFeedback feature true");
+        VkDevice d_ext = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_EXT_subpass_merge_feedback"}, nullptr, &d_ext));
+        if (d_ext) vkDestroyDevice(d_ext, nullptr);
+        smf.subpassMergeFeedback = VK_TRUE;
+        VkDevice d_feat = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_EXT_subpass_merge_feedback"}, &smf, &d_feat));
+        if (d_feat) vkDestroyDevice(d_feat, nullptr);
+        smf.subpassMergeFeedback = static_cast<VkBool32>(2);
+        VkDevice d_bad = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(
+                          phys, {"VK_EXT_subpass_merge_feedback"}, &smf,
+                          &d_bad),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "1.1 non-boolean subpassMergeFeedback rejected");
+        if (d_bad) vkDestroyDevice(d_bad, nullptr);
+    }
     {
         VkDevice fd = VK_NULL_HANDLE;
         VK_CHECK(create_device(

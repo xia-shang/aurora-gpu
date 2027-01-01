@@ -139,6 +139,7 @@ struct Ctx {
             "VK_KHR_maintenance1", "VK_KHR_maintenance2",
             "VK_KHR_maintenance3", "VK_EXT_mutable_descriptor_type",
             "VK_EXT_load_store_op_none",
+            "VK_EXT_subpass_merge_feedback",
         };
         if (enable_image_2d_view)
             exts.push_back("VK_EXT_image_2d_view_of_3d");
@@ -161,7 +162,12 @@ struct Ctx {
             image_2d_view_feature ? VK_TRUE : VK_FALSE;
         view2d.sampler2DViewOf3D =
             sampler_2d_view_feature ? VK_TRUE : VK_FALSE;
+        VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT smf{};
+        smf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT;
+        smf.subpassMergeFeedback = VK_TRUE;
         mdt.pNext = &view2d;
+        view2d.pNext = &smf;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.pNext = &mdt;
@@ -3162,6 +3168,450 @@ void test_image_2d_view_of_3d(Ctx& c) {
     std::printf("image2dview3d contract PASS\n");
 }
 
+// VK_EXT_subpass_merge_feedback: bounded synchronous render-pass feedback.
+//
+// The implementation executes subpasses separately and never merges them, so
+// the truthful feedback is the actual subpass count, DISALLOWED_EXT when a
+// render-pass or subpass creation control disallows merging, SINGLE_SUBPASS
+// for an unmerged one-subpass render pass, and UNSPECIFIED otherwise.
+void test_subpass_merge_feedback(Ctx& c) {
+    // Spec version 2, advertised exactly once.
+    {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(c.phys, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> exts(n);
+        vkEnumerateDeviceExtensionProperties(c.phys, nullptr, &n,
+                                             exts.data());
+        uint32_t matches = 0;
+        bool spec2 = false;
+        for (const auto& e : exts)
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_subpass_merge_feedback") == 0) {
+                ++matches;
+                spec2 = e.specVersion == 2;
+            }
+        EXPECT(matches == 1 && spec2,
+               "VK_EXT_subpass_merge_feedback advertised once at spec "
+               "version 2");
+    }
+
+    struct CaseCfg {
+        uint32_t nsub = 1;
+        uint32_t preserve = 0;
+        bool rp_ctl = false;
+        VkBool32 rp_disallow = VK_FALSE;
+        bool rp_fb = false;
+        bool sub_ctl[3] = {false, false, false};
+        VkBool32 sub_disallow[3] = {VK_FALSE, VK_FALSE, VK_FALSE};
+        bool sub_fb[3] = {false, false, false};
+    };
+    struct CaseOut {
+        VkResult result = VK_ERROR_UNKNOWN;
+        VkRenderPassCreationFeedbackInfoEXT rp_fb{};
+        VkRenderPassSubpassFeedbackInfoEXT sub_fb[3]{};
+    };
+    auto run_case = [&](const CaseCfg& cfg) -> CaseOut {
+        CaseOut out{};
+        for (auto& f : out.sub_fb) {
+            f.subpassMergeStatus = VK_SUBPASS_MERGE_STATUS_MERGED_EXT;
+            f.postMergeIndex = 0xFFFFFFFFu;
+            f.description[0] = '\0';
+        }
+        VkAttachmentDescription2 atts[2]{};
+        for (auto& a : atts) {
+            a.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
+            a.format = VK_FORMAT_R8G8B8A8_UNORM;
+            a.samples = VK_SAMPLE_COUNT_1_BIT;
+            a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            a.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            a.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        }
+        VkAttachmentReference2 ref{};
+        ref.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+        ref.attachment = 0;
+        ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        uint32_t preserve_ids[2] = {1, 1};
+        VkSubpassDescription2 subs[3]{};
+        VkRenderPassCreationControlEXT sub_ctl[3]{};
+        VkRenderPassSubpassFeedbackCreateInfoEXT sub_fb[3]{};
+        VkRenderPassSubpassFeedbackInfoEXT sub_out[3]{};
+        for (uint32_t s = 0; s < cfg.nsub; ++s) {
+            subs[s].sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
+            subs[s].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            subs[s].colorAttachmentCount = 1;
+            subs[s].pColorAttachments = &ref;
+            if (cfg.preserve > 0) {
+                subs[s].preserveAttachmentCount = cfg.preserve;
+                subs[s].pPreserveAttachments = preserve_ids;
+            }
+            const void* head = nullptr;
+            if (cfg.sub_fb[s]) {
+                sub_fb[s].sType =
+                    VK_STRUCTURE_TYPE_RENDER_PASS_SUBPASS_FEEDBACK_CREATE_INFO_EXT;
+                sub_fb[s].pNext = head;
+                sub_fb[s].pSubpassFeedback = &sub_out[s];
+                head = &sub_fb[s];
+            }
+            if (cfg.sub_ctl[s]) {
+                sub_ctl[s].sType =
+                    VK_STRUCTURE_TYPE_RENDER_PASS_CREATION_CONTROL_EXT;
+                sub_ctl[s].pNext = head;
+                sub_ctl[s].disallowMerging = cfg.sub_disallow[s];
+                head = &sub_ctl[s];
+            }
+            subs[s].pNext = head;
+        }
+        VkRenderPassCreationControlEXT rp_ctl{};
+        VkRenderPassCreationFeedbackCreateInfoEXT rp_fb{};
+        VkRenderPassCreationFeedbackInfoEXT rp_out{};
+        rp_out.postMergeSubpassCount = 0xFFFFFFFFu;
+        const void* rp_head = nullptr;
+        if (cfg.rp_fb) {
+            rp_fb.sType =
+                VK_STRUCTURE_TYPE_RENDER_PASS_CREATION_FEEDBACK_CREATE_INFO_EXT;
+            rp_fb.pNext = rp_head;
+            rp_fb.pRenderPassFeedback = &rp_out;
+            rp_head = &rp_fb;
+        }
+        if (cfg.rp_ctl) {
+            rp_ctl.sType =
+                VK_STRUCTURE_TYPE_RENDER_PASS_CREATION_CONTROL_EXT;
+            rp_ctl.pNext = rp_head;
+            rp_ctl.disallowMerging = cfg.rp_disallow;
+            rp_head = &rp_ctl;
+        }
+        VkRenderPassCreateInfo2 rpi{};
+        rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2;
+        rpi.pNext = rp_head;
+        rpi.attachmentCount = 2;
+        rpi.pAttachments = atts;
+        rpi.subpassCount = cfg.nsub;
+        rpi.pSubpasses = subs;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        out.result = vkCreateRenderPass2(c.device, &rpi, nullptr, &rp);
+        if (rp) vkDestroyRenderPass(c.device, rp, nullptr);
+        out.rp_fb = rp_out;
+        for (uint32_t s = 0; s < cfg.nsub; ++s) out.sub_fb[s] = sub_out[s];
+        return out;
+    };
+    auto expect_reason_str = [&](const VkRenderPassSubpassFeedbackInfoEXT& fb,
+                                 const char* what) {
+        const void* nul = std::memchr(fb.description, '\0', sizeof fb.description);
+        EXPECT(nul != nullptr && fb.description[0] != '\0',
+               what);
+    };
+
+    // Single subpass: truthful count 1, SINGLE_SUBPASS, unchanged index.
+    {
+        CaseCfg cfg;
+        cfg.nsub = 1;
+        cfg.rp_fb = true;
+        cfg.sub_fb[0] = true;
+        CaseOut out = run_case(cfg);
+        EXPECT_RESULT(out.result, VK_SUCCESS,
+                      "single-subpass feedback render pass created");
+        EXPECT(out.rp_fb.postMergeSubpassCount == 1,
+               "single subpass postMergeSubpassCount is 1");
+        EXPECT(out.sub_fb[0].subpassMergeStatus ==
+                   VK_SUBPASS_MERGE_STATUS_NOT_MERGED_SINGLE_SUBPASS_EXT,
+               "single subpass reports NOT_MERGED_SINGLE_SUBPASS_EXT");
+        EXPECT(out.sub_fb[0].postMergeIndex == 0,
+               "single subpass postMergeIndex is 0");
+        expect_reason_str(out.sub_fb[0],
+                          "single subpass description is null-terminated "
+                          "non-empty UTF-8 text");
+    }
+    // Multi-subpass without controls: never merged, actual count, distinct
+    // indices, UNSPECIFIED reason.
+    {
+        CaseCfg cfg;
+        cfg.nsub = 3;
+        cfg.rp_fb = true;
+        for (uint32_t s = 0; s < cfg.nsub; ++s) cfg.sub_fb[s] = true;
+        CaseOut out = run_case(cfg);
+        EXPECT_RESULT(out.result, VK_SUCCESS,
+                      "three-subpass feedback render pass created");
+        EXPECT(out.rp_fb.postMergeSubpassCount == 3,
+               "unmerged render pass reports actual three-subpass count");
+        for (uint32_t s = 0; s < cfg.nsub; ++s) {
+            EXPECT(out.sub_fb[s].subpassMergeStatus ==
+                       VK_SUBPASS_MERGE_STATUS_NOT_MERGED_UNSPECIFIED_EXT,
+                   "unmerged multi-subpass reports NOT_MERGED_UNSPECIFIED");
+            EXPECT(out.sub_fb[s].postMergeIndex == s,
+                   "unmerged subpass postMergeIndex equals original index");
+            expect_reason_str(out.sub_fb[s],
+                              "unmerged subpass description is terminated");
+        }
+    }
+    // Render-pass-level disallowMerging sets every subpass to DISALLOWED_EXT
+    // (including single-subpass and subpass-level control cases).
+    {
+        CaseCfg cfg;
+        cfg.nsub = 3;
+        cfg.rp_ctl = true;
+        cfg.rp_disallow = VK_TRUE;
+        cfg.rp_fb = true;
+        for (uint32_t s = 0; s < cfg.nsub; ++s) cfg.sub_fb[s] = true;
+        CaseOut out = run_case(cfg);
+        EXPECT_RESULT(out.result, VK_SUCCESS,
+                      "render-pass disallowMerging render pass created");
+        EXPECT(out.rp_fb.postMergeSubpassCount == 3,
+               "disallowed render pass still reports actual subpass count");
+        for (uint32_t s = 0; s < cfg.nsub; ++s) {
+            EXPECT(out.sub_fb[s].subpassMergeStatus ==
+                       VK_SUBPASS_MERGE_STATUS_DISALLOWED_EXT,
+                   "render-pass disallowMerging marks every subpass "
+                   "DISALLOWED_EXT");
+            EXPECT(out.sub_fb[s].postMergeIndex == s,
+                   "disallowed subpass keeps original index");
+        }
+        cfg.nsub = 1;
+        cfg.sub_fb[0] = true;
+        out = run_case(cfg);
+        EXPECT_RESULT(out.result, VK_SUCCESS,
+                      "single-subpass disallowed render pass created");
+        EXPECT(out.sub_fb[0].subpassMergeStatus ==
+                   VK_SUBPASS_MERGE_STATUS_DISALLOWED_EXT,
+               "render-pass disallowMerging overrides single-subpass status");
+    }
+    // Subpass-level disallowMerging affects only that subpass.  A FALSE
+    // boolean is accepted and has no effect.
+    {
+        CaseCfg cfg;
+        cfg.nsub = 3;
+        cfg.rp_ctl = true;
+        cfg.rp_disallow = VK_FALSE;
+        cfg.rp_fb = true;
+        cfg.sub_ctl[0] = true;
+        cfg.sub_ctl[1] = true;
+        cfg.sub_disallow[0] = VK_TRUE;
+        cfg.sub_disallow[1] = VK_FALSE;
+        cfg.sub_ctl[2] = true;
+        cfg.sub_disallow[2] = VK_FALSE;
+        for (uint32_t s = 0; s < cfg.nsub; ++s) cfg.sub_fb[s] = true;
+        CaseOut out = run_case(cfg);
+        EXPECT_RESULT(out.result, VK_SUCCESS,
+                      "subpass disallowMerging render pass created");
+        EXPECT(out.sub_fb[0].subpassMergeStatus ==
+                   VK_SUBPASS_MERGE_STATUS_DISALLOWED_EXT,
+               "disallowed subpass 0 reports DISALLOWED_EXT");
+        EXPECT(out.sub_fb[1].subpassMergeStatus ==
+                   VK_SUBPASS_MERGE_STATUS_NOT_MERGED_UNSPECIFIED_EXT &&
+                   out.sub_fb[2].subpassMergeStatus ==
+                       VK_SUBPASS_MERGE_STATUS_NOT_MERGED_UNSPECIFIED_EXT,
+               "other subpasses remain UNSPECIFIED when only subpass 0 "
+               "disallows merging");
+        EXPECT(out.sub_fb[0].postMergeIndex == 0 &&
+                   out.sub_fb[1].postMergeIndex == 1 &&
+                   out.sub_fb[2].postMergeIndex == 2,
+               "subpass-level control preserves all postMergeIndex values");
+        // Single subpass with subpass-level DISALLOWED takes precedence over
+        // NOT_MERGED_SINGLE_SUBPASS.
+        CaseCfg one;
+        one.nsub = 1;
+        one.sub_ctl[0] = true;
+        one.sub_disallow[0] = VK_TRUE;
+        one.sub_fb[0] = true;
+        out = run_case(one);
+        EXPECT_RESULT(out.result, VK_SUCCESS,
+                      "single-subpass disallowed control render pass created");
+        EXPECT(out.sub_fb[0].subpassMergeStatus ==
+                   VK_SUBPASS_MERGE_STATUS_DISALLOWED_EXT,
+               "subpass disallowMerging overrides single-subpass status");
+    }
+    // Preserve attachment lists remain accepted and feedback stays truthful.
+    // (VK_EXT_subpass_merge_feedback has no separate preserve-count feedback
+    // field in spec version 2; preserve attachments belong to
+    // VkSubpassDescription2.)
+    {
+        CaseCfg cfg;
+        cfg.nsub = 2;
+        cfg.preserve = 1;
+        cfg.rp_fb = true;
+        cfg.sub_fb[0] = true;
+        cfg.sub_fb[1] = true;
+        CaseOut out = run_case(cfg);
+        EXPECT_RESULT(out.result, VK_SUCCESS,
+                      "feedback render pass with preserve attachments "
+                      "created");
+        EXPECT(out.rp_fb.postMergeSubpassCount == 2 &&
+                   out.sub_fb[0].postMergeIndex == 0 &&
+                   out.sub_fb[1].postMergeIndex == 1 &&
+                   out.sub_fb[0].subpassMergeStatus ==
+                       VK_SUBPASS_MERGE_STATUS_NOT_MERGED_UNSPECIFIED_EXT &&
+                   out.sub_fb[1].subpassMergeStatus ==
+                       VK_SUBPASS_MERGE_STATUS_NOT_MERGED_UNSPECIFIED_EXT,
+               "preserve attachment counts do not disturb subpass feedback");
+    }
+
+    // ---- Negative pNext validation --------------------------------------
+    {
+        VkAttachmentDescription2 att{};
+        att.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
+        att.format = VK_FORMAT_R8G8B8A8_UNORM;
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference2 ref{};
+        ref.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+        ref.attachment = 0;
+        ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkSubpassDescription2 sub{};
+        sub.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &ref;
+        VkRenderPassCreateInfo2 rpi{};
+        rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2;
+        rpi.attachmentCount = 1;
+        rpi.pAttachments = &att;
+        rpi.subpassCount = 1;
+        rpi.pSubpasses = &sub;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        auto try_rp2 = [&](const void* pnext, VkResult want,
+                           const char* msg) {
+            rpi.pNext = pnext;
+            rp = VK_NULL_HANDLE;
+            VkResult r = vkCreateRenderPass2(c.device, &rpi, nullptr, &rp);
+            if (r != want || rp != VK_NULL_HANDLE) {
+                std::fprintf(stderr, "FAIL: %s -> %d (want %d) (%s:%d)\n",
+                             msg, static_cast<int>(r),
+                             static_cast<int>(want), __FILE__, __LINE__);
+                ++g_failures;
+            }
+            if (rp) vkDestroyRenderPass(c.device, rp, nullptr);
+        };
+
+        // Null feedback pointers.
+        VkRenderPassCreationFeedbackCreateInfoEXT rp_fb{};
+        rp_fb.sType =
+            VK_STRUCTURE_TYPE_RENDER_PASS_CREATION_FEEDBACK_CREATE_INFO_EXT;
+        rp_fb.pRenderPassFeedback = nullptr;
+        try_rp2(&rp_fb, VK_ERROR_INITIALIZATION_FAILED,
+                "null pRenderPassFeedback rejected");
+        VkRenderPassSubpassFeedbackCreateInfoEXT sub_fb{};
+        sub_fb.sType =
+            VK_STRUCTURE_TYPE_RENDER_PASS_SUBPASS_FEEDBACK_CREATE_INFO_EXT;
+        sub_fb.pSubpassFeedback = nullptr;
+        sub.pNext = &sub_fb;
+        try_rp2(nullptr, VK_ERROR_INITIALIZATION_FAILED,
+                "null pSubpassFeedback rejected");
+        sub.pNext = nullptr;
+
+        // Non-boolean disallowMerging values.
+        VkRenderPassCreationControlEXT rp_ctl{};
+        rp_ctl.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATION_CONTROL_EXT;
+        rp_ctl.disallowMerging = static_cast<VkBool32>(2);
+        try_rp2(&rp_ctl, VK_ERROR_INITIALIZATION_FAILED,
+                "non-boolean render-pass disallowMerging rejected");
+        VkRenderPassCreationControlEXT sub_ctl{};
+        sub_ctl.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATION_CONTROL_EXT;
+        sub_ctl.disallowMerging = static_cast<VkBool32>(2);
+        sub.pNext = &sub_ctl;
+        try_rp2(nullptr, VK_ERROR_INITIALIZATION_FAILED,
+                "non-boolean subpass disallowMerging rejected");
+        sub.pNext = nullptr;
+
+        // Duplicate structures in render-pass and subpass chains.
+        VkRenderPassCreationControlEXT rp_ctl2 = rp_ctl;
+        rp_ctl.disallowMerging = VK_FALSE;
+        rp_ctl.pNext = &rp_ctl2;
+        rp_ctl2.pNext = nullptr;
+        try_rp2(&rp_ctl, VK_ERROR_INITIALIZATION_FAILED,
+                "duplicate render-pass CreationControl rejected");
+        rp_ctl.pNext = nullptr;
+        VkRenderPassCreationFeedbackInfoEXT rp_out{};
+        rp_fb.pRenderPassFeedback = &rp_out;
+        VkRenderPassCreationFeedbackCreateInfoEXT rp_fb2 = rp_fb;
+        rp_fb.pNext = &rp_fb2;
+        rp_fb2.pNext = nullptr;
+        try_rp2(&rp_fb, VK_ERROR_INITIALIZATION_FAILED,
+                "duplicate render-pass CreationFeedbackCreateInfo rejected");
+        rp_fb.pNext = nullptr;
+
+        sub_ctl.disallowMerging = VK_FALSE;
+        VkRenderPassCreationControlEXT sub_ctl2 = sub_ctl;
+        sub_ctl.pNext = &sub_ctl2;
+        sub_ctl2.pNext = nullptr;
+        sub.pNext = &sub_ctl;
+        try_rp2(nullptr, VK_ERROR_INITIALIZATION_FAILED,
+                "duplicate subpass CreationControl rejected");
+        sub.pNext = nullptr;
+        VkRenderPassSubpassFeedbackInfoEXT sub_out{};
+        sub_fb.pSubpassFeedback = &sub_out;
+        VkRenderPassSubpassFeedbackCreateInfoEXT sub_fb2 = sub_fb;
+        sub_fb.pNext = &sub_fb2;
+        sub_fb2.pNext = nullptr;
+        sub.pNext = &sub_fb;
+        try_rp2(nullptr, VK_ERROR_INITIALIZATION_FAILED,
+                "duplicate subpass FeedbackCreateInfo rejected");
+        sub.pNext = nullptr;
+
+        // Unknown and wrongly placed pNext structures.
+        VkBaseInStructure unknown{};
+        unknown.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        unknown.pNext = nullptr;
+        try_rp2(&unknown, VK_ERROR_FEATURE_NOT_PRESENT,
+                "unknown render-pass pNext rejected");
+        try_rp2(&sub_fb, VK_ERROR_FEATURE_NOT_PRESENT,
+                "subpass feedback structure misplaced on render pass "
+                "rejected");
+        sub_fb.pNext = nullptr;
+        sub.pNext = &rp_fb;  // rp_fb has non-NULL output pointer
+        try_rp2(nullptr, VK_ERROR_FEATURE_NOT_PRESENT,
+                "render-pass feedback structure misplaced on subpass "
+                "rejected");
+        sub.pNext = nullptr;
+
+        // VkRenderPassCreationControlEXT / feedback belong only to
+        // VkRenderPassCreateInfo2; the legacy vkCreateRenderPass path
+        // rejects them.
+        VkSubpassDescription legacy_sub{};
+        legacy_sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        legacy_sub.colorAttachmentCount = 1;
+        VkAttachmentReference legacy_ref{0,
+                                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        legacy_sub.pColorAttachments = &legacy_ref;
+        VkAttachmentDescription legacy_att{};
+        legacy_att.format = VK_FORMAT_R8G8B8A8_UNORM;
+        legacy_att.samples = VK_SAMPLE_COUNT_1_BIT;
+        legacy_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        legacy_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        legacy_att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        legacy_att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        legacy_att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        legacy_att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkRenderPassCreateInfo rp1{};
+        rp1.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rp1.attachmentCount = 1;
+        rp1.pAttachments = &legacy_att;
+        rp1.subpassCount = 1;
+        rp1.pSubpasses = &legacy_sub;
+        rp1.pNext = &rp_ctl;
+        rp = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateRenderPass(c.device, &rp1, nullptr, &rp),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "vkCreateRenderPass rejects CreationControl pNext");
+        if (rp) vkDestroyRenderPass(c.device, rp, nullptr);
+        rp1.pNext = &rp_fb;
+        rp = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateRenderPass(c.device, &rp1, nullptr, &rp),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "vkCreateRenderPass rejects feedback create info "
+                      "pNext");
+        if (rp) vkDestroyRenderPass(c.device, rp, nullptr);
+    }
+
+    std::printf("subpass_merge_feedback contract PASS\n");
+}
+
 // VK_EXT_load_store_op_none: render-pass validation and direct-write contract
 // ---------------------------------------------------------------------------
 void test_load_store_op_none(Ctx& c) {
@@ -3886,6 +4336,7 @@ int main() {
     test_mutable_descriptor_graphics(c);
     test_image_2d_view_of_3d(c);
     test_load_store_op_none(c);
+    test_subpass_merge_feedback(c);
     c.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD leaves no live objects");
     if (g_failures) {

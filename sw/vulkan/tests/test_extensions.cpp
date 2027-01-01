@@ -284,6 +284,7 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_robustness2",
     "VK_EXT_image_robustness",
     "VK_EXT_shader_module_identifier",
+    "VK_EXT_subpass_merge_feedback",
     "VK_EXT_pipeline_robustness",
     "VK_EXT_pipeline_creation_feedback",
     "VK_EXT_mutable_descriptor_type",
@@ -487,6 +488,8 @@ int main(int argc, char** argv) {
         uint32_t image_robustness_count = 0;
         bool shader_identifier_v1 = false;
         uint32_t shader_identifier_count = 0;
+        bool subpass_feedback_v2 = false;
+        uint32_t subpass_feedback_count = 0;
         bool sliced_v1 = false;
         bool image_2d_view_v1 = false;
         bool mutable_descriptor_v1 = false;
@@ -529,6 +532,11 @@ int main(int argc, char** argv) {
                 ++shader_identifier_count;
             }
             if (std::strcmp(e.extensionName,
+                            "VK_EXT_subpass_merge_feedback") == 0) {
+                subpass_feedback_v2 = e.specVersion == 2;
+                ++subpass_feedback_count;
+            }
+            if (std::strcmp(e.extensionName,
                             "VK_EXT_image_sliced_view_of_3d") == 0)
                 sliced_v1 = e.specVersion == 1;
             if (std::strcmp(e.extensionName,
@@ -568,6 +576,9 @@ int main(int argc, char** argv) {
         EXPECT(shader_identifier_v1 && shader_identifier_count == 1,
                "VK_EXT_shader_module_identifier advertised once at spec "
                "version 1");
+        EXPECT(subpass_feedback_v2 && subpass_feedback_count == 1,
+               "VK_EXT_subpass_merge_feedback advertised once at spec "
+               "version 2");
         EXPECT(sliced_v1,
                "VK_EXT_image_sliced_view_of_3d advertised at spec version 1");
         EXPECT(image_2d_view_v1,
@@ -643,6 +654,9 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT smi{};
         smi.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
+        VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT smf_feat{};
+        smf_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT;
         f16i8.pNext = &s16;
         s16.pNext = &s8;
         s8.pNext = &dot;
@@ -661,6 +675,7 @@ int main(int argc, char** argv) {
         maxreconv_q.pNext = &mdt;
         mdt.pNext = &ir;
         ir.pNext = &smi;
+        smi.pNext = &smf_feat;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &f16i8;
@@ -747,6 +762,8 @@ int main(int argc, char** argv) {
                "VK_EXT_shader_module_identifier feature advertised true");
         EXPECT(maxreconv_q.shaderMaximalReconvergence == VK_TRUE,
                "shaderMaximalReconvergence feature advertised");
+        EXPECT(smf_feat.subpassMergeFeedback == VK_TRUE,
+               "VK_EXT_subpass_merge_feedback feature advertised true");
     }
     {
         VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{};
@@ -3403,6 +3420,142 @@ int main(int argc, char** argv) {
                    "shader module identifier commands do not resolve without "
                    "the extension");
             vkDestroyDevice(plain, nullptr);
+        }
+    }
+
+    // VK_EXT_subpass_merge_feedback feature/extension gating.  The feature
+    // requires the extension (no core promotion), extension-only devices are
+    // valid, non-boolean values are refused, and direct or nested
+    // VkPhysicalDeviceFeatures2 chains behave identically.
+    {
+        VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT;
+        f.subpassMergeFeedback = VK_TRUE;
+        const char* smf_ext[] = {"VK_EXT_subpass_merge_feedback"};
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested subpassMergeFeedback requires its "
+                            "extension"
+                          : "direct subpassMergeFeedback requires its "
+                            "extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = smf_ext;
+            VkDevice d = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &d) == VK_SUCCESS &&
+                       d != VK_NULL_HANDLE,
+                   nested ? "nested extension+subpassMergeFeedback device "
+                            "created"
+                          : "direct extension+subpassMergeFeedback device "
+                            "created");
+            if (d) vkDestroyDevice(d, nullptr);
+        }
+        f.subpassMergeFeedback = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = smf_ext;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean subpassMergeFeedback refused"
+                          : "direct non-boolean subpassMergeFeedback "
+                            "refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        VkDeviceCreateInfo probe = dci;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = smf_ext;
+        probe.pNext = nullptr;
+        VkDevice ext_only = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &ext_only) == VK_SUCCESS &&
+                   ext_only != VK_NULL_HANDLE,
+               "VK_EXT_subpass_merge_feedback extension-only device created");
+        if (ext_only) {
+            // Feedback/control structures require the feature and extension.
+            VkSubpassDescription2 sub{};
+            sub.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
+            sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            VkRenderPassCreateInfo2 rpi{};
+            rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2;
+            rpi.subpassCount = 1;
+            rpi.pSubpasses = &sub;
+            VkRenderPassCreationControlEXT ctl{};
+            ctl.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATION_CONTROL_EXT;
+            ctl.disallowMerging = VK_FALSE;
+            VkRenderPassCreationFeedbackInfoEXT fb{};
+            VkRenderPassCreationFeedbackCreateInfoEXT fbci{};
+            fbci.sType =
+                VK_STRUCTURE_TYPE_RENDER_PASS_CREATION_FEEDBACK_CREATE_INFO_EXT;
+            fbci.pRenderPassFeedback = &fb;
+            VkRenderPassSubpassFeedbackInfoEXT sfb{};
+            VkRenderPassSubpassFeedbackCreateInfoEXT sfbi{};
+            sfbi.sType =
+                VK_STRUCTURE_TYPE_RENDER_PASS_SUBPASS_FEEDBACK_CREATE_INFO_EXT;
+            sfbi.pSubpassFeedback = &sfb;
+            for (int which = 0; which < 4; ++which) {
+                rpi.pNext = nullptr;
+                sub.pNext = nullptr;
+                if (which == 0) rpi.pNext = &ctl;
+                if (which == 1) rpi.pNext = &fbci;
+                if (which == 2) sub.pNext = &ctl;
+                if (which == 3) sub.pNext = &sfbi;
+                VkRenderPass rp = VK_NULL_HANDLE;
+                EXPECT(vkCreateRenderPass2(ext_only, &rpi, nullptr, &rp) ==
+                               VK_ERROR_FEATURE_NOT_PRESENT &&
+                           rp == VK_NULL_HANDLE,
+                       "extension-only device rejects subpass-merge-feedback "
+                       "render-pass pNext structures without the feature");
+                if (rp) vkDestroyRenderPass(ext_only, rp, nullptr);
+            }
+            vkDestroyDevice(ext_only, nullptr);
+        }
+        // Without the extension enabled the structures are also rejected.
+        VkDeviceCreateInfo noext_probe = dci;
+        noext_probe.enabledExtensionCount = 0;
+        noext_probe.ppEnabledExtensionNames = nullptr;
+        noext_probe.pNext = nullptr;
+        VkDevice noext_dev = VK_NULL_HANDLE;
+        if (vkCreateDevice(phys, &noext_probe, nullptr, &noext_dev) ==
+                VK_SUCCESS &&
+            noext_dev != VK_NULL_HANDLE) {
+            VkSubpassDescription2 sub{};
+            sub.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
+            sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            VkRenderPassCreateInfo2 rpi{};
+            rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2;
+            rpi.subpassCount = 1;
+            rpi.pSubpasses = &sub;
+            VkRenderPassCreationControlEXT ctl{};
+            ctl.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATION_CONTROL_EXT;
+            ctl.disallowMerging = VK_FALSE;
+            rpi.pNext = &ctl;
+            VkRenderPass rp = VK_NULL_HANDLE;
+            EXPECT(vkCreateRenderPass2(noext_dev, &rpi, nullptr, &rp) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       rp == VK_NULL_HANDLE,
+                   "device without subpass-merge-feedback extension rejects "
+                   "render-pass control pNext");
+            if (rp) vkDestroyRenderPass(noext_dev, rp, nullptr);
+            vkDestroyDevice(noext_dev, nullptr);
         }
     }
 

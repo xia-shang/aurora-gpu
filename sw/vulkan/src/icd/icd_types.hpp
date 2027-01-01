@@ -2282,6 +2282,11 @@ struct VkDevice_T {
     // Gates identifier queries and identifier-only pipeline stages; the
     // command entry points also require the extension to be enabled.
     bool shader_module_identifier = false;
+    // VK_EXT_subpass_merge_feedback: extension enabled and the
+    // subpassMergeFeedback feature enabled at device creation.  Gate for
+    // VkRenderPassCreationControlEXT and the render-pass/subpass feedback
+    // structures accepted by vkCreateRenderPass2.
+    bool subpass_merge_feedback = false;
     // VkPrivateDataSlot bookkeeping: map keyed by (object id, slot id).
     std::mutex private_data_mutex;
     std::map<std::pair<uint64_t, uint64_t>, uint64_t> private_data_values;

@@ -1170,6 +1170,22 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                         : VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT;
+                // The extension is advertised on the default 1.3 and forced
+                // 1.1 profiles; its single feature is always available when
+                // the extension is visible.
+                f->subpassMergeFeedback =
+                    find_device_extension(
+                        "VK_EXT_subpass_merge_feedback") != nullptr
+                        ? VK_TRUE
+                        : VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT: {
                 auto* f = reinterpret_cast<
                     VkPhysicalDeviceMultiDrawFeaturesEXT*>(s);
