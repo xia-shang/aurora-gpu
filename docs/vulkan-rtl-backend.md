@@ -1220,8 +1220,11 @@ have a 3600 s timeout.
   multi-subpass path with multi-edge dependency chains and validated
   `VK_SUBPASS_EXTERNAL` source/destination semantics (bounded graphics
   stage/access masks, `NONE`/`BY_REGION`, self-dependency rules, loud rejection
-  of unsupported flags/stages/accesses), LOAD/CLEAR/DONT_CARE and STORE
-  combinations, multi-subpass preserve lists and loud rejection of aliased
+  of unsupported flags/stages/accesses), LOAD/CLEAR/DONT_CARE/NONE_EXT and STORE
+  DONT_CARE/NONE_EXT combinations (direct-write NONE contract: NONE load performs
+  no clear/load access, untouched NONE-store attachments stay byte-identical and
+  written attachments retain direct-rendered values as a permitted DONT_CARE
+  outcome), multi-subpass preserve lists and loud rejection of aliased
   framebuffer attachment storage; a three-subpass, four-colour-attachment chain
   runs the same RTL draw/FS/TLD/ROP path with inline==secondary and
   RefBackend-vs-RTL byte-exact colour dumps (`multi_subpass_rtl`: 875.11 s,
