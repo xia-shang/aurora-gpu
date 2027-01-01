@@ -56,10 +56,10 @@ class ReleaseGateV7Test(unittest.TestCase):
         self.assertEqual(
             specs["soc-portable-matrix"].expect["rows"], 5)
         # The Python denominator matches the non-legacy suite inventory
-        # (full discover 1380 - 29 legacy test_mma_model methods = 1351).
+        # (full discover 1389 - 29 legacy test_mma_model methods = 1360).
         specs_py = specs["python-suite"]
-        self.assertEqual(specs_py.expect["tests"], 1351)
-        self.assertEqual(specs_py.expect["tests"], 1380 - 29)
+        self.assertEqual(specs_py.expect["tests"], 1360)
+        self.assertEqual(specs_py.expect["tests"], 1389 - 29)
 
     def test_skip_categories_cover_meta_legacy_and_reason_forms(self) -> None:
         specs = _specs()
