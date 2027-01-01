@@ -803,6 +803,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val texBpp = RegInit(4.U(3.W))
   val texMips = Reg(UInt(4.W))
   val texMipStride = Reg(UInt(32.W))
+  val texLayerStrideMode = RegInit(false.B)
   val texSrgb = Reg(Bool())
   val texTrilinear = Reg(Bool())
   val texLodBias = Reg(SInt(8.W))
@@ -1695,23 +1696,31 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val mipOffAll = VecInit(mipOffAcc.toSeq)
   val mipOffV = VecInit(mipOffAcc.take(13).toSeq)
   // G6.6j array layout: each layer holds a complete mip ladder starting at
-  // base + layer * layerStride.  A strided ladder (mipStride != 0) advances
-  // layerStride by mipStride * mips; the packed layout uses the total bytes
-  // of all levels (0..mips-1).  Level i is then at layerBase plus either
-  // i*mipStride or mipOffV(i).  Non-arrayed descriptors always use layer 0.
+  // base + layer * layerStride.  A strided ladder (mipStride != 0 in legacy
+  // mode) advances layerStride by mipStride * mips; the packed layout uses
+  // the total bytes of all levels (0..mips-1).  In layer-stride mode
+  // (MIP_COUNT bit 15) mipStride carries the absolute full-image per-layer
+  // byte stride and the view levels remain packed relative to its base mip.
+  // Level i is then at layerBase plus either i*mipStride or mipOffV(i); a
+  // view's first level is its descriptor base (baseMipLevel).  Non-arrayed
+  // descriptors always use layer 0.
   val packedLayerBytes = mipOffAll(texMips)
   val stridedLayerBytes = texMipStride.pad(64) * texMips.pad(64)
-  val layerStride = Mux(texMipStride =/= 0.U, stridedLayerBytes,
-    packedLayerBytes)
+  val layerStride = Mux(texLayerStrideMode, texMipStride.pad(64),
+    Mux(texMipStride =/= 0.U, stridedLayerBytes, packedLayerBytes))
+  def mipLevelOffset(level: UInt): UInt = {
+    val packed = mipOffV(level).pad(64)
+    val strided = level.pad(64) * texMipStride.pad(64)
+    Mux(texLayerStrideMode, packed,
+      Mux(texMipStride =/= 0.U, strided, packed))
+  }
   def mipBaseFor(level: UInt, layer: UInt): UInt = {
-    val inLayer = Mux(texMipStride =/= 0.U,
-      level.pad(64) * texMipStride.pad(64), mipOffV(level).pad(64))
+    val inLayer = mipLevelOffset(level)
     val addr = texBase.pad(64) + layer.pad(64) * layerStride + inLayer
     addr(addrBits - 1, 0)
   }
   def mipBaseFor64(level: UInt, layer: UInt): UInt = {
-    val inLayer = Mux(texMipStride =/= 0.U,
-      level.pad(64) * texMipStride.pad(64), mipOffV(level).pad(64))
+    val inLayer = mipLevelOffset(level)
     val addr = texBase64.get + layer.pad(64) * layerStride + inLayer
     addr(63, 0)
   }
@@ -2662,7 +2671,9 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val maxLodFrac = filter(31, 24)
       val wrapV = desc(255, 224)
       val format = desc(287, 256)
-      val mipCountRaw = desc(303, 288)
+      val mipCountWord = desc(303, 288)
+      val layerStrideMode = mipCountWord(15)
+      val mipCountRaw = mipCountWord(14, 0)
       val layerCountRaw = desc(319, 304)
       val mipStride = desc(351, 320)
       val flags = desc(383, 352)
@@ -2794,7 +2805,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
         height > 4096.U || (ycbcrXSub && (width(0) =/= 0.U)) ||
         (ycbcrYSub && (height(0) =/= 0.U)) || rowPitch =/= width ||
         filterBad || wrapU =/= 0.U || wrapV =/= 0.U ||
-        flags =/= 0.U || mipCountRaw =/= 1.U || layerCountRaw =/= 0.U ||
+        flags =/= 0.U || layerStrideMode || mipCountRaw =/= 1.U ||
+        layerCountRaw =/= 0.U ||
         (mipStride & ~"h000fffff".U(32.W)) =/= 0.U ||
         !ycbcrModelOk || !ycbcrSwzOk ||
         (base(5, 0) =/= 0.U) || reqReg.tld || reqReg.cubeGrad ||
@@ -2880,8 +2892,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
         (reqReg.cubeGrad && !(cube && compare)) ||
         (cube && flags(6) && reqReg.grad && !reqReg.cubeGrad) ||
         mipCountRaw > 13.U || !layerCountOk ||
-        (!ycbcrFormat && mipStride =/= 0.U &&
+        (!ycbcrFormat && !layerStrideMode && mipStride =/= 0.U &&
           mipStride(1, 0) =/= 0.U) ||
+        (layerStrideMode &&
+          (!(arrayed || cube) || volume || mipStride === 0.U)) ||
         // Reserved flags: bits 28..30 on non-volume descriptors; bit 7 is
         // the arrayed flag, bit 31 the bounded ASTC HDR-profile selector
         // (validated above), bits 2..3 select the border colour and bits
@@ -2916,6 +2930,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
       texBpp := bpp
       texMips := mips
       texMipStride := mipStride
+      texLayerStrideMode := layerStrideMode
       texSrgb := format === 1.U || format === 5.U || format === 7.U ||
         format === 9.U || (astcFmt && format(0) && !astcHdr) || flags(0)
       // Keep the raw mipmapSize-linear flag here; isTri below gates the

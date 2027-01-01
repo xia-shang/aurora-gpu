@@ -3517,6 +3517,37 @@ bool test_1d(Ctx& ctx, const char* out_path) {
                                          q16m(u, 1), true, out);
                         });
 
+    // 5b. 1D_ARRAY baseMipLevel=1 levelCount=2 relative-LOD sampling.
+    {
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = array_img.image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+        vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 2, 0, kLayers};
+        VkImageView base_view = VK_NULL_HANDLE;
+        const VkResult br =
+            vkCreateImageView(ctx.device, &vi, nullptr, &base_view);
+        EXPECT(br == VK_SUCCESS,
+               "1D_ARRAY baseMip=1 levelCount=2 sample view accepted");
+        if (br == VK_SUCCESS) {
+            Image base_img = array_img;
+            base_img.view = base_view;
+            ok = ok && run_draw(
+                "1d array baseMip1 levelCount2", p_array, base_img,
+                smp_array_nearest, false,
+                [&](uint32_t px, uint32_t py, uint8_t out[4]) {
+                    const UV uv = interp_uv(px, py, kSize);
+                    const uint32_t layer = py / 4u;
+                    sample_exact(array_pixel, layer, 1,
+                                 mip_width(kWidth, 1), q16c(uv.u), false, out);
+                });
+            vkDestroyImageView(ctx.device, base_view, nullptr);
+        } else {
+            ok = false;
+        }
+    }
+
     // 6. 1D shadow compare (sampler1DShadow, compare LESS, ref 0.5).
     ok = ok && run_draw("1d shadow compare", p_shadow, shadow_img,
                         smp_shadow, false,
@@ -3779,13 +3810,14 @@ bool test_1d(Ctx& ctx, const char* out_path) {
     auto make_view_fail = [&](const char* what, const Image& img,
                               VkImageViewType vt, VkFormat fmt,
                               VkImageAspectFlags aspect, uint32_t levels,
-                              uint32_t base, uint32_t count) -> bool {
+                              uint32_t base, uint32_t count,
+                              uint32_t mip_base = 0) -> bool {
         VkImageViewCreateInfo vi{};
         vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         vi.image = img.image;
         vi.viewType = vt;
         vi.format = fmt;
-        vi.subresourceRange = {aspect, 0, levels, base, count};
+        vi.subresourceRange = {aspect, mip_base, levels, base, count};
         VkImageView v = VK_NULL_HANDLE;
         const VkResult r = vkCreateImageView(ctx.device, &vi, nullptr, &v);
         if (v) vkDestroyImageView(ctx.device, v, nullptr);
@@ -3819,9 +3851,31 @@ bool test_1d(Ctx& ctx, const char* out_path) {
     ok = ok && make_view_fail("1D view layer overrun", array_img,
                               VK_IMAGE_VIEW_TYPE_1D,
                               VK_FORMAT_R8G8B8A8_UNORM, ca, kMips, 4, 1);
-    ok = ok && make_view_fail("1D_ARRAY partial mip range", array_img,
+    {
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = array_img.image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+        vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vi.subresourceRange = {ca, 1, 2, 0, kLayers};
+        VkImageView good = VK_NULL_HANDLE;
+        const VkResult r =
+            vkCreateImageView(ctx.device, &vi, nullptr, &good);
+        EXPECT(r == VK_SUCCESS,
+               "1D_ARRAY baseMip=1 levelCount=2 view accepted");
+        if (r == VK_SUCCESS)
+            std::printf("ok   1D_ARRAY baseMip=1 levelCount=2 view accepted\n");
+        if (good) vkDestroyImageView(ctx.device, good, nullptr);
+        ok = ok && r == VK_SUCCESS;
+    }
+    ok = ok && make_view_fail("1D_ARRAY base mip out of range", array_img,
                               VK_IMAGE_VIEW_TYPE_1D_ARRAY,
-                              VK_FORMAT_R8G8B8A8_UNORM, ca, 2, 0, kLayers);
+                              VK_FORMAT_R8G8B8A8_UNORM, ca, 1, 0, kLayers,
+                              kMips);
+    ok = ok && make_view_fail("1D_ARRAY mip range overrun", array_img,
+                              VK_IMAGE_VIEW_TYPE_1D_ARRAY,
+                              VK_FORMAT_R8G8B8A8_UNORM, ca, kMips, 0,
+                              kLayers, 1);
     ok = ok && make_view_fail("1D_ARRAY layer range overrun", array_img,
                               VK_IMAGE_VIEW_TYPE_1D_ARRAY,
                               VK_FORMAT_R8G8B8A8_UNORM, ca, kMips, 3, 2);
@@ -8910,6 +8964,186 @@ bool test_array(Ctx& ctx, const char* out_path) {
                         c[0], c[1], c[2], c[3]);
     }
 
+    // ---- sampled 2D_ARRAY views with baseMipLevel > 0 / levelCount subset --
+    {
+        auto make_sub_view = [&](uint32_t mip_base, uint32_t mip_levels,
+                                 uint32_t layer_base, uint32_t layer_count,
+                                 VkImageView* out) -> VkResult {
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = tex.image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+            vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mip_base,
+                                   mip_levels, layer_base, layer_count};
+            return vkCreateImageView(ctx.device, &vi, nullptr, out);
+        };
+        VkImageView sub_view = VK_NULL_HANDLE;
+        VkImageView sub_single = VK_NULL_HANDLE;
+        const VkResult vr1 = make_sub_view(1, 2, 1, 2, &sub_view);
+        const VkResult vr2 = make_sub_view(1, 1, 2, 1, &sub_single);
+        EXPECT(vr1 == VK_SUCCESS && vr2 == VK_SUCCESS,
+               "sampled 2D_ARRAY baseMip=1 mip/layer subsets accepted");
+        if (vr1 == VK_SUCCESS && vr2 == VK_SUCCESS)
+            std::printf("ok   sampled 2D_ARRAY views: baseMip=1 "
+                        "levelCount=2/baseLayer=1/layerCount=2 and "
+                        "baseMip=1 levelCount=1/baseLayer=2 accepted\n");
+        ok = ok && vr1 == VK_SUCCESS && vr2 == VK_SUCCESS;
+
+        auto run_base_draw = [&](const char* name, VkImageView view,
+                                 uint32_t layer_base,
+                                 uint32_t layer_span) -> bool {
+            VkSamplerCreateInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+            si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+            si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            si.addressModeU = si.addressModeV = si.addressModeW =
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            si.minLod = 0.0f;
+            si.maxLod = 15.0f;
+            VkSampler smp = VK_NULL_HANDLE;
+            bool g = vkCreateSampler(ctx.device, &si, nullptr, &smp) ==
+                     VK_SUCCESS;
+            Image wrapped = tex;
+            wrapped.view = view;
+            VkDeviceMemory bvb_mem = VK_NULL_HANDLE;
+            VkBuffer bvb = make_buffer(ctx, sizeof kQuad,
+                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                       &bvb_mem);
+            g = g && bvb != VK_NULL_HANDLE;
+            if (g) {
+                void* map = nullptr;
+                VK_CHECK(vkMapMemory(ctx.device, bvb_mem, 0, VK_WHOLE_SIZE,
+                                     0, &map));
+                std::memcpy(map, kQuad, sizeof kQuad);
+                vkUnmapMemory(ctx.device, bvb_mem);
+            }
+            std::vector<uint8_t> got;
+            if (g)
+                g = draw_textured(ctx, &pipe, rp, fb, target, wrapped, smp,
+                                  bvb, rb16, rbmem, &got, nullptr, kSize);
+            std::vector<uint8_t> want(kSize * kSize * 4, 0);
+            for (uint32_t py = 0; py < kSize; ++py) {
+                const uint32_t raw_layer = static_cast<uint32_t>(
+                    std::floor((static_cast<float>(py) + 0.5f) * 0.1875f));
+                const uint32_t view_layer = std::min(raw_layer, layer_span - 1);
+                const uint32_t layer = layer_base + view_layer;
+                for (uint32_t px = 0; px < kSize; ++px) {
+                    const UV uv = interp_uv(px, py, kSize, 1.0f, 1.0f);
+                    float c0[4] = {0, 0, 0, 0};
+                    cpu_sample(layer, 1, uv.u, uv.v, false, c0);
+                    for (int c = 0; c < 4; ++c)
+                        want[(py * kSize + px) * 4 + c] =
+                            static_cast<uint8_t>(std::min(
+                                255.0f, std::max(0.0f,
+                                                 std::floor(c0[c] + 0.5f))));
+                }
+            }
+            uint32_t mismatches = 0;
+            if (g)
+                g = compare_images(got, want, 0, name, &mismatches) &&
+                    mismatches == 0;
+            EXPECT(g && mismatches == 0, name);
+            if (g && mismatches == 0) {
+                std::printf("ok   %s: %u/%u pixels match underlying mip 1\n",
+                            name, kSize * kSize, kSize * kSize);
+                out_all.insert(out_all.end(), got.begin(), got.end());
+            }
+            ok = ok && g && mismatches == 0;
+            if (smp) vkDestroySampler(ctx.device, smp, nullptr);
+            destroy_buffer(ctx, bvb, bvb_mem);
+            return g && mismatches == 0;
+        };
+        if (vr1 == VK_SUCCESS)
+            run_base_draw("2D_ARRAY baseMip=1 levelCount=2 nearest",
+                          sub_view, 1, 2);
+        if (vr2 == VK_SUCCESS)
+            run_base_draw("2D_ARRAY baseMip=1 levelCount=1 nearest",
+                          sub_single, 2, 1);
+
+        // Query / explicit-LOD / texelFetch relative semantics on the same
+        // baseMip=1 levelCount=2 baseLayer=1 layerCount=2 view.
+        if (vr1 == VK_SUCCESS) {
+            IntPipeline qp{};
+            bool qok = create_int_pipeline(ctx, "view_base_mip_array.spv", &qp);
+            VkSampler qs = VK_NULL_HANDLE;
+            if (qok) {
+                VkSamplerCreateInfo si{};
+                si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+                si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+                si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+                si.addressModeU = si.addressModeV = si.addressModeW =
+                    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                si.minLod = 0.0f;
+                si.maxLod = 15.0f;
+                qok = vkCreateSampler(ctx.device, &si, nullptr, &qs) ==
+                      VK_SUCCESS;
+            }
+            VkDeviceMemory qm = VK_NULL_HANDLE;
+            VkBuffer qb = make_buffer(ctx, kCompOutBytes,
+                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &qm);
+            qok = qok && qb != VK_NULL_HANDLE;
+            if (qok) {
+                update_int_desc(ctx, qp, sub_view, qs, qb, kCompOutBytes);
+                VkResult sr = VK_SUCCESS;
+                qok = dispatch_int(ctx, qp, &sr) && sr == VK_SUCCESS;
+            }
+            if (qok) {
+                std::vector<uint8_t> got(kCompOutBytes, 0);
+                void* map = nullptr;
+                VK_CHECK(vkMapMemory(ctx.device, qm, 0, VK_WHOLE_SIZE, 0,
+                                     &map));
+                std::memcpy(got.data(), map, kCompOutBytes);
+                vkUnmapMemory(ctx.device, qm);
+                auto word = [&](uint32_t lane, uint32_t c) -> uint32_t {
+                    uint32_t w = 0;
+                    std::memcpy(&w, got.data() + lane * 16 + c * 4, 4);
+                    return w;
+                };
+                auto fword = [&](uint32_t lane, uint32_t c) -> float {
+                    const uint32_t w = word(lane, c);
+                    float f = 0.0f;
+                    std::memcpy(&f, &w, 4);
+                    return f;
+                };
+                bool exact = word(0, 0) == 2u && word(0, 1) == 0u &&
+                             word(0, 2) == 0u && word(0, 3) == 0u;
+                exact = exact && word(1, 0) == 4u && word(1, 1) == 4u &&
+                        word(1, 2) == 2u && word(1, 3) == 0u;
+                exact = exact && word(2, 0) == 2u && word(2, 1) == 2u &&
+                        word(2, 2) == 2u && word(2, 3) == 0u;
+                auto check_lane = [&](uint32_t lane, uint32_t layer,
+                                      uint32_t mip, uint32_t x, uint32_t y) {
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        const float want =
+                            static_cast<float>(pixel(layer, mip, x, y, c)) /
+                            255.0f;
+                        if (std::fabs(fword(lane, c) - want) > 1e-6f)
+                            exact = false;
+                    }
+                };
+                check_lane(3, 2, 1, 2, 2);  // textureLod lod0 layer1
+                check_lane(4, 2, 2, 1, 1);  // textureLod lod1 layer1
+                check_lane(5, 1, 1, 1, 0);  // texelFetch lod0 layer0
+                check_lane(6, 2, 2, 0, 1);  // texelFetch lod1 layer1
+                check_lane(7, 1, 2, 1, 1);  // lod 5 clamps to view level 1
+                EXPECT(exact,
+                       "baseMip=1 view queries/LOD/fetch relative semantics");
+                if (exact)
+                    std::printf("ok   baseMip=1 view query/LOD/fetch: "
+                                "Levels=2 SizeLod0=4x4x2 SizeLod1=2x2x2 and "
+                                "5 sampled/fetched lanes exact\n");
+                qok = exact;
+            }
+            ok = ok && qok;
+            destroy_int_pipeline(ctx, &qp);
+            destroy_buffer(ctx, qb, qm);
+            if (qs) vkDestroySampler(ctx.device, qs, nullptr);
+        }
+        if (sub_view) vkDestroyImageView(ctx.device, sub_view, nullptr);
+        if (sub_single) vkDestroyImageView(ctx.device, sub_single, nullptr);
+    }
+
     if (ok && out_path && *out_path) {
         std::ofstream out(out_path, std::ios::binary);
         out.write(reinterpret_cast<const char*>(out_all.data()),
@@ -9020,14 +9254,15 @@ bool test_array(Ctx& ctx, const char* out_path) {
 
         auto expect_view_fail = [&](const char* what, VkImageViewType vt,
                                     uint32_t base, uint32_t count,
-                                    uint32_t levels) -> bool {
+                                    uint32_t levels,
+                                    uint32_t mip_base = 0) -> bool {
             VkImageViewCreateInfo vi{};
             vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
             vi.image = tex.image;
             vi.viewType = vt;
             vi.format = VK_FORMAT_R8G8B8A8_UNORM;
-            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, base,
-                                   count};
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mip_base, levels,
+                                   base, count};
             VkImageView v = VK_NULL_HANDLE;
             const VkResult r =
                 vkCreateImageView(ctx.device, &vi, nullptr, &v);
@@ -9048,8 +9283,12 @@ bool test_array(Ctx& ctx, const char* out_path) {
                          VK_IMAGE_VIEW_TYPE_2D_ARRAY, 2, 2, kMips);
         expect_view_fail("2D_ARRAY view layerCount 0",
                          VK_IMAGE_VIEW_TYPE_2D_ARRAY, 0, 0, kMips);
-        expect_view_fail("2D_ARRAY view partial mip range",
-                         VK_IMAGE_VIEW_TYPE_2D_ARRAY, 0, 3, 2);
+        expect_view_fail("2D_ARRAY view base mip out of range",
+                         VK_IMAGE_VIEW_TYPE_2D_ARRAY, 0, 3, 1, kMips);
+        expect_view_fail("2D_ARRAY view mip range overrun",
+                         VK_IMAGE_VIEW_TYPE_2D_ARRAY, 0, 3, kMips, 1);
+        expect_view_fail("2D_ARRAY view zero levelCount at base mip",
+                         VK_IMAGE_VIEW_TYPE_2D_ARRAY, 0, 3, 0, 1);
         expect_view_fail("2D view with layerCount 2", VK_IMAGE_VIEW_TYPE_2D, 0,
                          2, kMips);
         expect_view_fail("2D view with layer base 3", VK_IMAGE_VIEW_TYPE_2D, 3,
@@ -9358,15 +9597,15 @@ bool test_cube(Ctx& ctx, const char* out_path) {
 
     // Positive view matrix: 2D face, 2D_ARRAY, subset CUBE/CUBE_ARRAY.
     auto make_view = [&](Image& img, VkImageViewType vt, uint32_t base,
-                         uint32_t count, uint32_t levels,
-                         VkImageView* out) -> VkResult {
+                         uint32_t count, uint32_t levels, VkImageView* out,
+                         uint32_t mip_base = 0) -> VkResult {
         VkImageViewCreateInfo vi{};
         vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         vi.image = img.image;
         vi.viewType = vt;
         vi.format = VK_FORMAT_R8G8B8A8_UNORM;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, base,
-                               count};
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mip_base, levels,
+                               base, count};
         return vkCreateImageView(ctx.device, &vi, nullptr, out);
     };
     {
@@ -9583,6 +9822,177 @@ bool test_cube(Ctx& ctx, const char* out_path) {
             out_all.insert(out_all.end(), got.begin(), got.end());
         }
         if (sampler) vkDestroySampler(ctx.device, sampler, nullptr);
+    }
+
+    // ---- sampled cube/cube-array views with baseMipLevel > 0 ------------
+    {
+        VkImageView cube_b2 = VK_NULL_HANDLE, cube_b1 = VK_NULL_HANDLE;
+        VkImageView carray_b2 = VK_NULL_HANDLE, carray_b1 = VK_NULL_HANDLE;
+        const VkResult r1 = make_view(cube, VK_IMAGE_VIEW_TYPE_CUBE, 0,
+                                      kCubeLayers, 2, &cube_b2, 1);
+        const VkResult r2 = make_view(cube, VK_IMAGE_VIEW_TYPE_CUBE, 0,
+                                      kCubeLayers, 1, &cube_b1, 1);
+        const VkResult r3 = make_view(carray, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
+                                      0, kArrayLayers, 2, &carray_b2, 1);
+        const VkResult r4 = make_view(carray, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
+                                      6, kCubeLayers, 1, &carray_b1, 1);
+        EXPECT(r1 == VK_SUCCESS && r2 == VK_SUCCESS &&
+                   r3 == VK_SUCCESS && r4 == VK_SUCCESS,
+               "cube/cube-array baseMip=1 levelCount subsets accepted");
+        if (r1 == VK_SUCCESS && r2 == VK_SUCCESS && r3 == VK_SUCCESS &&
+            r4 == VK_SUCCESS)
+            std::printf("ok   cube views: CUBE/CUBE_ARRAY baseMip=1 "
+                        "levelCount=1/2 and baseArrayLayer=6 accepted\n");
+        ok = ok && r1 == VK_SUCCESS && r2 == VK_SUCCESS &&
+             r3 == VK_SUCCESS && r4 == VK_SUCCESS;
+
+        auto run_base = [&](const char* name, Pipeline* pipe, Image& img,
+                            VkImageView view, VkFilter filter, bool array,
+                            bool lod_shader, uint32_t mip,
+                            uint32_t layer_base, uint32_t cube_count) {
+            VkSampler sampler = VK_NULL_HANDLE;
+            bool g = view != VK_NULL_HANDLE &&
+                     create_sampler(ctx, filter,
+                                    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                    &sampler);
+            Image wrapped = img;
+            wrapped.view = view;
+            std::vector<uint8_t> got;
+            if (g)
+                g = draw_textured(ctx, pipe, rp, fb, target, wrapped, sampler,
+                                  vb, rb, rb_mem, &got, nullptr, kSize);
+            std::vector<uint8_t> want(kSize * kSize * 4, 0);
+            const uint32_t mw = mip_dim(mip);
+            for (uint32_t py = 0; py < kSize; ++py) {
+                for (uint32_t px = 0; px < kSize; ++px) {
+                    const UV uv = interp_uv(px, py, kSize, 1.0f, 1.0f);
+                    uint8_t rgba[4] = {0, 0, 0, 0};
+                    if (lod_shader) {
+                        const float dx = 1.0f;
+                        const float dy = uv.v * 2.0f - 1.0f;
+                        const float dz = 1.0f - uv.u * 2.0f;
+                        uint32_t xb = 0, yb = 0, zb = 0;
+                        std::memcpy(&xb, &dx, 4);
+                        std::memcpy(&yb, &dy, 4);
+                        std::memcpy(&zb, &dz, 4);
+                        aurora::abi::TextureCubeCoord cc{};
+                        if (aurora::abi::texture_cube_map(xb, yb, zb, &cc)) {
+                            const uint32_t x = std::min<uint32_t>(
+                                static_cast<uint32_t>(
+                                    (static_cast<int64_t>(cc.s_q16) * mw) >>
+                                    16),
+                                mw - 1);
+                            const uint32_t y = std::min<uint32_t>(
+                                static_cast<uint32_t>(
+                                    (static_cast<int64_t>(cc.t_q16) * mw) >>
+                                    16),
+                                mw - 1);
+                            for (uint32_t c = 0; c < 4; ++c)
+                                rgba[c] = cube_pixel(layer_base + cc.face,
+                                                     mip, x, y, c);
+                        }
+                    } else {
+                        const float dx = uv.u * 8.0f - 4.0f;
+                        const float dy = uv.v * 8.0f - 4.0f;
+                        const float dz = (9.0f - uv.u * 8.0f) - uv.v * 8.0f;
+                        uint32_t xb = 0, yb = 0, zb = 0;
+                        std::memcpy(&xb, &dx, 4);
+                        std::memcpy(&yb, &dy, 4);
+                        std::memcpy(&zb, &dz, 4);
+                        aurora::abi::TextureCubeCoord cc{};
+                        if (aurora::abi::texture_cube_map(xb, yb, zb, &cc)) {
+                            uint32_t cube_idx = array
+                                ? (py >= ((kSize + 1) / 2) ? 1u : 0u)
+                                : 0u;
+                            if (cube_idx >= cube_count) cube_idx = cube_count - 1;
+                            const uint32_t layer =
+                                layer_base + cc.face +
+                                cube_idx * aurora::abi::TEXTURE_CUBE_FACES;
+                            auto clamp_i = [](int64_t i, uint32_t n) {
+                                if (i < 0) i = 0;
+                                if (static_cast<uint64_t>(i) >= n)
+                                    i = static_cast<int64_t>(n) - 1;
+                                return static_cast<uint32_t>(i);
+                            };
+                            const int64_t sx =
+                                static_cast<int64_t>(cc.s_q16) * mw;
+                            const int64_t sy =
+                                static_cast<int64_t>(cc.t_q16) * mw;
+                            if (filter != VK_FILTER_LINEAR) {
+                                const uint32_t x = clamp_i(sx >> 16, mw);
+                                const uint32_t y = clamp_i(sy >> 16, mw);
+                                for (uint32_t c = 0; c < 4; ++c)
+                                    rgba[c] = cube_pixel(layer, mip, x, y, c);
+                            } else {
+                                const int64_t fx = sx - 32768;
+                                const int64_t fy = sy - 32768;
+                                const int64_t x0 = fx >> 16, y0 = fy >> 16;
+                                const uint32_t tx =
+                                    static_cast<uint32_t>(fx) & 0xffffu;
+                                const uint32_t ty =
+                                    static_cast<uint32_t>(fy) & 0xffffu;
+                                const uint32_t cube_base =
+                                    layer - cc.face;
+                                auto tap_pixel = [&](int64_t x, int64_t y,
+                                                     uint32_t c) {
+                                    const auto ct =
+                                        aurora::abi::texture_cube_seamless_tap(
+                                            cc.face, x, y, mw);
+                                    return cube_pixel(cube_base + ct.face, mip,
+                                                      ct.x, ct.y, c);
+                                };
+                                const uint32_t invx = 65536u - tx;
+                                const uint32_t invy = 65536u - ty;
+                                for (uint32_t c = 0; c < 4; ++c) {
+                                    const uint64_t h0 =
+                                        static_cast<uint64_t>(
+                                            tap_pixel(x0, y0, c)) * invx +
+                                        static_cast<uint64_t>(
+                                            tap_pixel(x0 + 1, y0, c)) * tx;
+                                    const uint64_t h1 =
+                                        static_cast<uint64_t>(
+                                            tap_pixel(x0, y0 + 1, c)) * invx +
+                                        static_cast<uint64_t>(
+                                            tap_pixel(x0 + 1, y0 + 1, c)) * tx;
+                                    const uint64_t val = h0 * invy + h1 * ty;
+                                    rgba[c] = static_cast<uint8_t>(
+                                        (val + (1ull << 31)) >> 32);
+                                }
+                            }
+                        }
+                    }
+                    std::memcpy(want.data() +
+                                    (static_cast<size_t>(py) * kSize + px) * 4,
+                                rgba, 4);
+                }
+            }
+            uint32_t mm = 0;
+            if (g)
+                g = compare_images(got, want, 1, name, &mm) && mm == 0;
+            EXPECT(g && mm == 0, name);
+            if (g && mm == 0) {
+                std::printf("ok   %s: %u/%u pixels match underlying mip %u\n",
+                            name, kSize * kSize, kSize * kSize, mip);
+                out_all.insert(out_all.end(), got.begin(), got.end());
+            }
+            ok = ok && g && mm == 0;
+            if (sampler) vkDestroySampler(ctx.device, sampler, nullptr);
+        };
+        run_base("cube baseMip=1 levelCount=1 implicit", &p_cube, cube,
+                 cube_b1, VK_FILTER_NEAREST, false, false, 1, 0, 1);
+        run_base("cube baseMip=1 levelCount=2 explicit Lod0", &p_lod, cube,
+                 cube_b2, VK_FILTER_NEAREST, false, true, 1, 0, 1);
+        run_base("cube array baseMip=1 levelCount=2 nearest", &p_array,
+                 carray, carray_b2, VK_FILTER_NEAREST, true, false, 1, 0, 2);
+        run_base("cube array baseMip=1 levelCount=2 linear", &p_array,
+                 carray, carray_b2, VK_FILTER_LINEAR, true, false, 1, 0, 2);
+        run_base("cube array baseArray=6 baseMip=1 levelCount=1 nearest",
+                 &p_array, carray, carray_b1, VK_FILTER_NEAREST, true, false,
+                 1, 6, 1);
+        if (cube_b2) vkDestroyImageView(ctx.device, cube_b2, nullptr);
+        if (cube_b1) vkDestroyImageView(ctx.device, cube_b1, nullptr);
+        if (carray_b2) vkDestroyImageView(ctx.device, carray_b2, nullptr);
+        if (carray_b1) vkDestroyImageView(ctx.device, carray_b1, nullptr);
     }
     bool all_faces = true;
     for (uint32_t f = 0; f < 6; ++f)
@@ -10055,11 +10465,11 @@ bool test_cube(Ctx& ctx, const char* out_path) {
 
         auto expect_view_fail = [&](const char* what, Image& img,
                                     VkImageViewType vt, uint32_t base,
-                                    uint32_t count,
-                                    uint32_t levels) -> bool {
+                                    uint32_t count, uint32_t levels,
+                                    uint32_t mip_base = 0) -> bool {
             VkImageView v = VK_NULL_HANDLE;
             const VkResult r =
-                make_view(img, vt, base, count, levels, &v);
+                make_view(img, vt, base, count, levels, &v, mip_base);
             if (v) vkDestroyImageView(ctx.device, v, nullptr);
             EXPECT(r != VK_SUCCESS, what);
             if (r != VK_SUCCESS)
@@ -10077,8 +10487,14 @@ bool test_cube(Ctx& ctx, const char* out_path) {
             "CUBE view layerCount 1", cube, VK_IMAGE_VIEW_TYPE_CUBE, 0, 1,
             kMips);
         ok = ok && expect_view_fail(
-            "CUBE view partial mip range", cube, VK_IMAGE_VIEW_TYPE_CUBE, 0,
-            6, kMips - 1);
+            "CUBE view base mip out of range", cube, VK_IMAGE_VIEW_TYPE_CUBE,
+            0, 6, 1, kMips);
+        ok = ok && expect_view_fail(
+            "CUBE view mip range overrun", cube, VK_IMAGE_VIEW_TYPE_CUBE, 0,
+            6, kMips, 1);
+        ok = ok && expect_view_fail(
+            "CUBE view zero levelCount at base mip", cube,
+            VK_IMAGE_VIEW_TYPE_CUBE, 0, 6, 0, 1);
         ok = ok && expect_view_fail(
             "CUBE_ARRAY view layerCount 8", cube,
             VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 8, kMips);
@@ -10086,8 +10502,11 @@ bool test_cube(Ctx& ctx, const char* out_path) {
             "CUBE_ARRAY view base layer not multiple of 6", carray,
             VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 3, 6, kMips);
         ok = ok && expect_view_fail(
-            "CUBE_ARRAY view partial mip range", carray,
-            VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 6, kMips - 1);
+            "CUBE_ARRAY view base mip out of range", carray,
+            VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 6, 1, kMips);
+        ok = ok && expect_view_fail(
+            "CUBE_ARRAY view mip range overrun", carray,
+            VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 6, kMips, 1);
         ok = ok && expect_view_fail(
             "CUBE_ARRAY view layerCount 0", carray,
             VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 0, kMips);
@@ -10814,6 +11233,109 @@ bool test_volume(Ctx& ctx, const char* out_path) {
             nearest_img = got;
         if (sampler) vkDestroySampler(ctx.device, sampler, nullptr);
         destroy_buffer(ctx, vb2, vb2_mem);
+    }
+
+    // ---- sampled 3D view with baseMipLevel > 0 / levelCount subset -------
+    {
+        auto make_vol_view = [&](uint32_t mip_base, uint32_t mip_levels,
+                                 VkImageView* out) -> VkResult {
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = tex.image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_3D;
+            vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mip_base,
+                                   mip_levels, 0, 1};
+            return vkCreateImageView(ctx.device, &vi, nullptr, out);
+        };
+        VkImageView base_view = VK_NULL_HANDLE;
+        const VkResult br = make_vol_view(1, 2, &base_view);
+        EXPECT(br == VK_SUCCESS,
+               "sampled 3D baseMip=1 levelCount=2 view accepted");
+        VkImageView bad_view = VK_NULL_HANDLE;
+        const VkResult bad_base = make_vol_view(kMips, 1, &bad_view);
+        if (bad_view) vkDestroyImageView(ctx.device, bad_view, nullptr);
+        bad_view = VK_NULL_HANDLE;
+        const VkResult bad_over = make_vol_view(1, kMips, &bad_view);
+        if (bad_view) vkDestroyImageView(ctx.device, bad_view, nullptr);
+        EXPECT(bad_base != VK_SUCCESS && bad_over != VK_SUCCESS,
+               "3D view base mip/mip range overrun rejected loudly");
+        ok = ok && br == VK_SUCCESS && bad_base != VK_SUCCESS &&
+             bad_over != VK_SUCCESS;
+        if (br == VK_SUCCESS)
+            std::printf("ok   sampled 3D views: baseMip=1 levelCount=2 "
+                        "accepted, out-of-range/overrun rejected\n");
+        auto run_vol_base = [&](const char* name, Pipeline* pipe,
+                                uint32_t mip, int wrap_w,
+                                float w_shift) -> bool {
+            VkSamplerCreateInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+            si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+            si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            const VkSamplerAddressMode wmode =
+                wrap_w == 1 ? VK_SAMPLER_ADDRESS_MODE_REPEAT
+                            : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            si.addressModeU = si.addressModeV =
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            si.addressModeW = wmode;
+            si.minLod = 0.0f;
+            si.maxLod = 3.0f;
+            VkSampler smp = VK_NULL_HANDLE;
+            bool g = base_view != VK_NULL_HANDLE &&
+                     vkCreateSampler(ctx.device, &si, nullptr, &smp) ==
+                         VK_SUCCESS;
+            Image wrapped = tex;
+            wrapped.view = base_view;
+            VkDeviceMemory vb3_mem = VK_NULL_HANDLE;
+            VkBuffer vb3 = make_buffer(ctx, sizeof kQuad,
+                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                       &vb3_mem);
+            g = g && vb3 != VK_NULL_HANDLE;
+            if (g) {
+                void* map = nullptr;
+                VK_CHECK(vkMapMemory(ctx.device, vb3_mem, 0, VK_WHOLE_SIZE,
+                                     0, &map));
+                std::memcpy(map, kQuad, sizeof kQuad);
+                vkUnmapMemory(ctx.device, vb3_mem);
+            }
+            std::vector<uint8_t> got;
+            if (g)
+                g = draw_textured(ctx, pipe, rp, fb, target, wrapped, smp,
+                                  vb3, rb, rb_mem, &got, nullptr, kSize);
+            std::vector<uint8_t> want(kSize * kSize * 4, 0);
+            for (uint32_t py = 0; py < kSize; ++py) {
+                const uint32_t band = static_cast<uint32_t>(
+                    std::floor((static_cast<float>(py) + 0.5f) * 0.25f));
+                const float wcoord = wrap_coord_mode(
+                    (static_cast<float>(band) + 0.5f) * 0.25f + w_shift,
+                    wrap_w);
+                for (uint32_t px = 0; px < kSize; ++px) {
+                    const UV uv = interp_uv(px, py, kSize, 1.0f, 1.0f);
+                    uint8_t rgba[4] = {0, 0, 0, 0};
+                    cpu_vol_sample(mip, uv.u, uv.v, wcoord, false, rgba);
+                    std::memcpy(want.data() +
+                                    (static_cast<size_t>(py) * kSize + px) * 4,
+                                rgba, 4);
+                }
+            }
+            uint32_t mm = 0;
+            if (g)
+                g = compare_images(got, want, 0, name, &mm) && mm == 0;
+            EXPECT(g && mm == 0, name);
+            if (g && mm == 0) {
+                std::printf("ok   %s: %u/%u pixels match underlying mip %u\n",
+                            name, kSize * kSize, kSize * kSize, mip);
+                out_all.insert(out_all.end(), got.begin(), got.end());
+            }
+            ok = ok && g && mm == 0;
+            if (smp) vkDestroySampler(ctx.device, smp, nullptr);
+            destroy_buffer(ctx, vb3, vb3_mem);
+            return g && mm == 0;
+        };
+        run_vol_base("3D baseMip=1 explicit Lod0", &p_lod, 1, 0, 0.0f);
+        run_vol_base("3D baseMip=1 explicit Lod1 repeatW", &p_lodnz, 2, 1,
+                     -1.0f);
+        if (base_view) vkDestroyImageView(ctx.device, base_view, nullptr);
     }
     if (nearest_img.size() == kSize * kSize * 4) {
         auto sample_at = [&](uint32_t x, uint32_t y) {

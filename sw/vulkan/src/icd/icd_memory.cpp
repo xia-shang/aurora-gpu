@@ -1946,12 +1946,13 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                    ? remaining_view_layers - r.baseArrayLayer
                    : 0u)
             : r.layerCount;
-    // The sampled-image descriptor ABI relies on a packed mip ladder and
-    // derives the array layer stride from the view's mip count, so arrayed
-    // sampled views keep the full mip range.  Non-sampled views (transfers,
-    // clears, attachments) may select any valid mip/layer subresource range.
-    const bool sampled_array_view =
-        array_view && (view_usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
+    // Any valid mip/layer subresource range is accepted for 1D/2D/3D and
+    // array/cube views (including sampled views with baseMipLevel > 0 or a
+    // levelCount subset): the sampled-image descriptor carries the view base
+    // mip geometry/ladder and, for arrayed/cube views whose range is not the
+    // full image mip ladder, the absolute full-layer byte stride.  Bounded
+    // single-level forms (2D/2D_ARRAY views of 3D images and uncompressed
+    // block-texel views) still require exactly one mip level.
     const bool layer_ok =
         view_3d_2d_array
             ? (aurora::vk11::maint::view_3d_layer_range_ok(
@@ -1965,14 +1966,11 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                     : (!array_view ? resolved_layers == 1
                                    : (single_level_view
                                           ? resolved_layers == 1
-                                          : (!sampled_array_view ||
-                                             resolved_levels == image_mips)))));
+                                          : true))));
     const bool level_ok =
         resolved_levels != 0 && base_mip_ok &&
         r.baseMipLevel + resolved_levels <= image_mips &&
-        (single_level_view ? resolved_levels == 1
-                           : (!sampled_array_view ||
-                              resolved_levels == image_mips));
+        (single_level_view ? resolved_levels == 1 : true);
     if (r.aspectMask == 0 || (r.aspectMask & ~allowed_aspect) != 0 ||
         !base_mip_ok || !level_ok || !layer_ok ||
         (view_3d_2d_array &&
@@ -1981,9 +1979,8 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
         ICD_ERROR("vkCreateImageView: unsupported %s subresource (base mip %u, "
                   "levels %u of %u, layers %u+%u of %u; 2D/2D_ARRAY views of "
                   "3D images require levelCount=1 and layers within the mip "
-                  "depth; sampled array views need the full mip range; 3D "
-                  "views select layer 0 only; uncompressed block-texel views "
-                  "require levelCount=1, layerCount=1)",
+                  "depth; 3D views select layer 0 only; uncompressed "
+                  "block-texel views require levelCount=1, layerCount=1)",
                   image_allowed_aspect_mask(img) == VK_IMAGE_ASPECT_COLOR_BIT
                       ? "colour"
                       : "depth/stencil",

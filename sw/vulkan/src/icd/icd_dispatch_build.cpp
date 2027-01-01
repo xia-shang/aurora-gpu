@@ -1382,8 +1382,9 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     break;
             }
             std::memcpy(d + aurora::abi::TEXTURE_FORMAT, &format, 4);
-            // The view's level range bounds sampling; the descriptor layout is
-            // the image's packed ladder starting at mip 0.
+            // The view's level range bounds sampling; descriptor level 0 is
+            // the view's base mip (the geometry/base above already select it),
+            // so shader/descriptor LODs are relative to baseMipLevel.
             const uint32_t mip_count = img.view->mip_levels
                                            ? img.view->mip_levels
                                            : 1u;
@@ -1396,9 +1397,42 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 view_ms ? static_cast<uint32_t>(image->info.samples) : 0u;
             const uint32_t high_word =
                 view_volume ? depth : (view_ms ? ms_samples : layer_count);
-            const uint32_t mip_word =
-                (mip_count & 0xFFFFu) | (high_word << 16);
-            const uint32_t mip_stride = 0;  // packed ladder (ICD layout)
+            // Arrayed/cube views whose mip range is not the full image ladder
+            // (base mip > 0 or a levelCount subset) need the absolute full
+            // per-layer stride; legacy full-range/base-0 descriptors keep
+            // the byte-identical packed encoding.
+            const bool view_3d_2d_array =
+                image->info.imageType == VK_IMAGE_TYPE_3D &&
+                (image->info.flags &
+                 VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0 &&
+                (img.view->view_type == VK_IMAGE_VIEW_TYPE_2D ||
+                 img.view->view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+            const bool array_storage_view =
+                (view_cube || view_arrayed) && !view_3d_2d_array;
+            const uint32_t image_mips =
+                image->info.mipLevels ? image->info.mipLevels : 1u;
+            const bool full_image_mip_range =
+                img.view->base_mip_level == 0 && mip_count == image_mips;
+            const bool layer_stride_mode =
+                array_storage_view && !full_image_mip_range;
+            uint32_t layer_stride = 0;
+            if (layer_stride_mode) {
+                const ViewGeometry layer_vg = image_view_geometry(img.view);
+                if (!layer_vg.ok || layer_vg.layer_stride == 0 ||
+                    layer_vg.layer_stride > 0xffffffffull) {
+                    *error = "sampled array/cube view layer stride is outside "
+                             "the 32-bit descriptor field";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                layer_stride = static_cast<uint32_t>(layer_vg.layer_stride);
+            }
+            const uint32_t mip_word_low =
+                (mip_count & 0xFFFFu) |
+                (layer_stride_mode
+                     ? aurora::abi::TEXTURE_MIP_COUNT_LAYER_STRIDE
+                     : 0u);
+            const uint32_t mip_word = mip_word_low | (high_word << 16);
+            const uint32_t mip_stride = layer_stride;
             std::memcpy(d + aurora::abi::TEXTURE_MIP_COUNT, &mip_word, 4);
             std::memcpy(d + aurora::abi::TEXTURE_MIP_STRIDE, &mip_stride, 4);
             uint32_t flags = 0;

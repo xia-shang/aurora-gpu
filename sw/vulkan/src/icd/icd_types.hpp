@@ -558,12 +558,13 @@ struct VkImageView_T {
     // Component mapping selected at view creation (applied to sampled
     // results; recorded in the TEX descriptor ADDRESS_U high bits).
     VkComponentMapping components{};
-    // Base mip selected by subresourceRange.baseMipLevel (non-zero support is
-    // bounded to single-level views such as 2D-array-compatible 3D views and
-    // block-texel views).
+    // Base mip selected by subresourceRange.baseMipLevel. Sampled views are
+    // expressed relative to this level: descriptor geometry/base select the
+    // view base mip, and array/cube views whose range is not the full image
+    // mip ladder additionally carry the full-layer byte stride.
     uint32_t base_mip_level = 0;
-    // Mip levels visible through this view (base mip is always 0 for the
-    // ordinary multi-level path; levelCount=1 views use base_mip_level).
+    // Mip levels visible through this view (view-relative LODs 0..mip_levels-1
+    // map to underlying mips base_mip_level..base_mip_level+mip_levels-1).
     uint32_t mip_levels = 1;
     // G6.6j: array subresource range selected by the view.
     uint32_t base_array_layer = 0;

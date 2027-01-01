@@ -3600,7 +3600,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         b_.emit(aisa::make_ldc(rd, static_cast<int32_t>(desc + field),
                                aisa::TYP_U32));
         if (name == "@aurora.texture_mip_count") {
-            materialize_int(kScratchC, 0xffff);
+            materialize_int(kScratchC, abi::TEXTURE_MIP_COUNT_VALUE_MASK);
             b_.emit(aisa::make_alu(aisa::alu::AND, rd, rd, kScratchC,
                                    aisa::TYP_U32));
             materialize_int(kScratchC, 1);

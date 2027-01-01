@@ -404,8 +404,17 @@ constexpr uint32_t TEXTURE_FORMAT = 0x20;       // u32 0 UNORM, 1 sRGB
 // the high 16 bits for the 4x/8x sample count with mip count 1, non-arrayed
 // 2D flags and rowPitch == width * bytes-per-texel * samples; the per-lane
 // sample index is supplied in the TLD ra+7 operand slot.
+// Additive view-mip encoding: bit 15 of the low 16 bits selects layer-stride
+// mode for sampled array/cube views whose view mip range is not the full image
+// mip range (baseMipLevel > 0 or a levelCount subset).  In that mode
+// TEXTURE_MIP_STRIDE carries the absolute byte stride between consecutive
+// array/cube layers (the image's full per-layer packed ladder size); mip
+// levels remain tightly packed relative to the view's base mip.  Legacy
+// baseMipLevel=0/full-range descriptors keep bit 15 clear and are byte-exact.
+constexpr uint32_t TEXTURE_MIP_COUNT_LAYER_STRIDE = 1u << 15;
+constexpr uint32_t TEXTURE_MIP_COUNT_VALUE_MASK = 0x7fffu;
 constexpr uint32_t TEXTURE_MIP_COUNT = 0x24;
-constexpr uint32_t TEXTURE_MIP_STRIDE = 0x28;   // u32 bytes/level, 0 = packed
+constexpr uint32_t TEXTURE_MIP_STRIDE = 0x28;   // u32 bytes/level, 0 = packed; layer stride in layer-stride mode
 constexpr uint32_t TEXTURE_FLAGS = 0x2c;        // u32 see TEXTURE_FLAG_*
 // Mutable-format BGRA8/RGBA8 view alias flags, one u32 per sampled-image
 // descriptor slot (0 = identity, bit 0 = swap R/B components of the sampled

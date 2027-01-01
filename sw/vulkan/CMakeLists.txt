@@ -944,6 +944,7 @@ foreach(shader cube_sample cube_array_sample cube_lod cube_grad cube_shadow cube
     DEPENDS "${DEMO_SPV_DIR}/${shader}.frag.spv")
 endforeach()
 foreach(shader array_fetch array_fetch_i array_bad_storage
+               view_base_mip_array
                filter_minmax_2d filter_minmax_mip filter_minmax_aniso
                filter_minmax_array filter_minmax_cube filter_minmax_volume
                mirror_clamp_2d mirror_clamp_mip mirror_clamp_aniso
@@ -2955,6 +2956,7 @@ add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
   shader_integer_sample_i shader_integer_mip_u shader_integer_mip_i
   shader_integer_implicit
   shader_array_sample_frag shader_array_fetch shader_array_fetch_i
+  shader_view_base_mip_array
   shader_filter_minmax_2d shader_filter_minmax_mip
   shader_filter_minmax_aniso shader_filter_minmax_array
   shader_filter_minmax_cube shader_filter_minmax_volume

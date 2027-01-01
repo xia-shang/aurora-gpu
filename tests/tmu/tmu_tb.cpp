@@ -106,6 +106,9 @@ struct Desc {
   uint32_t filter = 0, wrapU = 0, wrapV = 0, format = 0;
   uint32_t mipCount = 0, mipStride = 0, flags = 0;
   uint32_t layerCount = 0;  // high 16 bits of the MIP_COUNT word
+  // Low MIP_COUNT bit 15: mipStride carries the absolute per-layer stride
+  // while the view's mip levels remain packed relative to its base mip.
+  bool layerStrideMode = false;
 };
 static void writeDesc(uint64_t addr, const Desc &d) {
   put64(addr + 0x00, d.base);
@@ -116,7 +119,9 @@ static void writeDesc(uint64_t addr, const Desc &d) {
   put32(addr + 0x18, d.wrapU);
   put32(addr + 0x1c, d.wrapV);
   put32(addr + 0x20, d.format);
-  put32(addr + 0x24, (d.mipCount & 0xffffu) | (d.layerCount << 16));
+  put32(addr + 0x24,
+        (d.mipCount & 0xffffu) | (d.layerStrideMode ? 0x8000u : 0u) |
+            (d.layerCount << 16));
   put32(addr + 0x28, d.mipStride);
   put32(addr + 0x2c, d.flags);
 }
@@ -166,6 +171,7 @@ static void block_dims(uint32_t fmt, uint32_t *bw, uint32_t *bh) {
 }
 static uint64_t layerStrideOf(const Desc &d) {
   const uint32_t mips = d.mipCount <= 1 ? 1 : d.mipCount;
+  if (d.layerStrideMode) return d.mipStride;
   if (d.mipStride) return static_cast<uint64_t>(d.mipStride) * mips;
   const bool comp = is_comp(d.format);
   uint32_t bw = 4, bh = 4;
@@ -200,7 +206,7 @@ static Level levelOf(const Desc &d, uint32_t i, uint32_t layer = 0) {
   l.rows = comp ? (l.h + bh - 1) / bh : l.h;
   l.slice = static_cast<uint64_t>(l.pitch) * l.rows;
   uint64_t off = 0;
-  if (d.mipStride) {
+  if (d.mipStride && !d.layerStrideMode) {
     off = static_cast<uint64_t>(i) * d.mipStride;
   } else {
     for (uint32_t j = 0; j < i; j++) {
@@ -3174,6 +3180,84 @@ int main(int argc, char **argv) {
     runModelCase("array TLD layer fetch", da, true, false, 0xf, u, v, false,
                  nullptr, nullptr, false, nullptr, nullptr, nullptr,
                  nullptr, layerI);
+
+    // View baseMipLevel > 0 / partial mip range on an array: descriptor base
+    // is the view's base mip (layer 0) with view-relative dimensions/mips,
+    // and MIP_COUNT bit 15 makes MIP_STRIDE the absolute full-image layer
+    // stride (0x150 = 256 + 64 + 16 bytes for da's 8x8/4x4/2x2 ladder).
+    Desc dview = da;
+    dview.base = da.base + 256;  // mip 1 of layer 0
+    dview.width = 4; dview.height = 4; dview.pitch = 16;
+    dview.mipCount = 2;
+    dview.layerStrideMode = true;
+    dview.mipStride = 336;
+    writeDesc(0x900, dview);
+    pulseInvalidate();
+    uint32_t vu[32]{}, vv[32]{}, vlayer[32]{}, vlod[32]{};
+    float vuf[8] = {0.11f, 0.37f, 0.63f, 0.89f, 0.23f, 0.51f, 0.77f, 0.41f};
+    float vvf[8] = {0.83f, 0.29f, 0.71f, 0.17f, 0.58f, 0.34f, 0.66f, 0.42f};
+    float vlodf[8] = {0.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.5f, 0.25f, 0.75f};
+    for (int l = 0; l < 32; l++) {
+      std::memcpy(&vu[l], &vuf[l & 7], 4);
+      std::memcpy(&vv[l], &vvf[l & 7], 4);
+      std::memcpy(&vlod[l], &vlodf[l & 7], 4);
+      vlayer[l] = f2b(static_cast<float>(l & 3));
+    }
+    runModelCase("array baseMip=1 levelCount=2 nearest", dview, false, false,
+                 0xff, vu, vv, false, nullptr, nullptr, false, nullptr,
+                 nullptr, nullptr, nullptr, vlayer);
+    Desc dview_lin = dview;
+    dview_lin.filter = 1;
+    dview_lin.flags = (1u << 7) | 2u | (15u << 23);
+    writeDesc(0x900, dview_lin);
+    pulseInvalidate();
+    runModelCase("array baseMip=1 levelCount=2 TXL relative LOD",
+                 dview_lin, false, true, 0xff, vu, vv, true, vlod, nullptr,
+                 false, nullptr, nullptr, nullptr, nullptr, vlayer);
+    // TLD explicit relative LOD: 0 -> underlying mip 1, 1 -> mip 2.
+    writeDesc(0x900, dview);
+    pulseInvalidate();
+    uint32_t tldx[32]{}, tldy[32]{}, tldl[32]{}, tldlayer[32]{};
+    for (int l = 0; l < 32; l++) {
+      tldx[l] = static_cast<uint32_t>(l & 1);
+      tldy[l] = static_cast<uint32_t>((l >> 1) & 1);
+      tldl[l] = static_cast<uint32_t>((l >> 3) & 1);
+      tldlayer[l] = static_cast<uint32_t>(l % 3);
+    }
+    runModelCase("array baseMip=1 TLD relative LOD", dview, true, false,
+                 0xffff, tldx, tldy, false, nullptr, nullptr, false, nullptr,
+                 nullptr, nullptr, nullptr, tldlayer, nullptr, false,
+                 nullptr, nullptr, tldl);
+
+    // Layer-stride mode validation faults loudly (code 1).
+    {
+      Desc bad = da;
+      bad.flags = 0; bad.layerCount = 0;
+      bad.layerStrideMode = true; bad.mipStride = 336;
+      writeDesc(0x900, bad);
+      pulseInvalidate();
+      Sample r = runTmu(false, 0x900, 0x1, vu, vv);
+      check(r.fault && r.code == 1,
+            "layer-stride mode without array/cube faults code 1");
+      bad = da;
+      bad.layerStrideMode = true; bad.mipStride = 0;
+      writeDesc(0x900, bad);
+      pulseInvalidate();
+      r = runTmu(false, 0x900, 0x1, vu, vv);
+      check(r.fault && r.code == 1,
+            "layer-stride mode without stride faults code 1");
+      bad = da;
+      bad.flags = (1u << 28) | (1u << 7);
+      bad.layerCount = 1;
+      bad.layerStrideMode = true; bad.mipStride = 336;
+      writeDesc(0x900, bad);
+      pulseInvalidate();
+      r = runTmu(false, 0x900, 0x1, vu, vv);
+      check(r.fault && r.code == 1,
+            "layer-stride mode on volume faults code 1");
+    }
+    writeDesc(0x900, da);
+    pulseInvalidate();
 
     // Integer RGBA8_UINT/SINT arrays (one mip, nearest/TLD).
     for (uint32_t ifmt = 2; ifmt <= 3; ifmt++) {

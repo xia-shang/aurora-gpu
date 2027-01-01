@@ -10021,7 +10021,8 @@ aurora::LlvmCompileResult llvm_compile_blob(const std::vector<uint8_t>& blob) {
 bool run_image_query_fixture(const aurora::CompileResult& cr,
                              uint32_t width, uint32_t height,
                              uint32_t mips, uint32_t lod1_w, uint32_t lod1_h,
-                             uint32_t lod8_w, uint32_t lod8_h) {
+                             uint32_t lod8_w, uint32_t lod8_h,
+                             uint32_t mip_word_extra = 0) {
     if (!cr.ok || cr.bindings.size() != 2) return false;
     uint32_t out_off = 0, tex_off = 0;
     bool saw_out = false, saw_tex = false;
@@ -10058,7 +10059,7 @@ bool run_image_query_fixture(const aurora::CompileResult& cr,
     const uint32_t tex = aurora::abi::texture_descriptor_offset(tex_off);
     put_u32(k.constants, tex + aurora::abi::TEXTURE_WIDTH, width);
     put_u32(k.constants, tex + aurora::abi::TEXTURE_HEIGHT, height);
-    const uint32_t mip_word = mips & 0xffffu;
+    const uint32_t mip_word = (mips & 0xffffu) | mip_word_extra;
     put_u32(k.constants, tex + aurora::abi::TEXTURE_MIP_COUNT, mip_word);
     put_u32(k.constants, tex + aurora::abi::TEXTURE_FORMAT,
             aurora::abi::TEXTURE_FORMAT_RGBA8_UNORM);
@@ -10150,9 +10151,14 @@ void test_image_queries_and_log2() {
             const bool ok = run_image_query_fixture(
                 lr.result, 256, 128, 4, 128, 64, 1, 1);
             CHECK(ok, "image query fixture values (256x128, mips=4)");
-            if (ok)
+            const bool stride_ok = run_image_query_fixture(
+                lr.result, 256, 128, 4, 128, 64, 1, 1,
+                aurora::abi::TEXTURE_MIP_COUNT_LAYER_STRIDE);
+            CHECK(stride_ok,
+                  "image query fixture ignores MIP_COUNT layer-stride bit");
+            if (ok && stride_ok)
                 std::printf("  image queries/LLVM: SizeLod/Size/Levels/"
-                            "Samples exact\n");
+                            "Samples exact (incl. layer-stride marker)\n");
         }
     }
 

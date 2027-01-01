@@ -127,10 +127,14 @@ def put_desc(image: bytearray, bank: bytearray, *, filt: int, wu: int, wv: int,
              width: int = 8, height: int = 8, pitch: int = 32,
              fmt: int = 0, mip_count: int = 0, mip_stride: int = 0,
              flags: int = 0, base: int = TEX_ADDR, layer_count: int = 0,
-             desc_image: int = DESC_IMAGE, desc_bank: int = DESC_BANK) -> None:
-    # Low 16 bits of MIP_COUNT hold the mip count; high 16 bits hold the
-    # additive array layer count (1..256 when flag bit 7 is set).
-    mip_word = (mip_count & 0xFFFF) | ((layer_count & 0xFFFF) << 16)
+             desc_image: int = DESC_IMAGE, desc_bank: int = DESC_BANK,
+             layer_stride_mode: bool = False) -> None:
+    # Low 16 bits of MIP_COUNT hold the mip count (bit 15 selects the
+    # additive layer-stride mode where MIP_STRIDE is the absolute layer
+    # stride); high 16 bits hold the array layer count (flag bit 7).
+    mip_word = ((mip_count & 0x7FFF) |
+                (0x8000 if layer_stride_mode else 0) |
+                ((layer_count & 0xFFFF) << 16))
     d = bytearray(48)
     struct.pack_into("<QIIIIIIIIII", d, 0, base, width, height, pitch, filt,
                      wu, wv, fmt, mip_word, mip_stride, flags)
@@ -2050,6 +2054,23 @@ def main() -> int:
         array_cycles += diff_array_case(cname, aprog, image, bank)
         positive += 1
 
+    # Sampled array view with baseMipLevel=1 / levelCount=2: descriptor base
+    # is the view's base mip (ARRAY_TEX + mip0 layer size 256) and the marker
+    # makes MIP_STRIDE carry the full-image layer stride (336 bytes).
+    image = bytearray(aimage)
+    bank = bytearray(abank)
+    set_array_layers(image, 4)
+    for i in range(32):
+        struct.pack_into("<ii", image, XY_ADDR + i * 8,
+                         (i * 3) % 4, (i * 5) % 4)
+    put_desc(image, bank, filt=1, wu=0, wv=0, width=4, height=4, pitch=16,
+             mip_count=2, layer_count=4, base=ARRAY_TEX + 256,
+             flags=(1 << 7) | 2 | (15 << 23), layer_stride_mode=True,
+             mip_stride=336)
+    array_cycles += diff_array_case("array baseMip=1 levelCount=2", aprog,
+                                    image, bank)
+    positive += 1
+
     aprog_aniso = assembler.assemble_file(ARRAY_ANISO_SRC)
     image = bytearray(aprog_aniso.image())
     if len(image) < len(aimage):
@@ -2167,6 +2188,12 @@ def main() -> int:
         ("array layer count 257 faults code 1", dict(layer_count=257)),
         ("non-array descriptor with layer count faults code 1",
          dict(layer_count=2, flags=0)),
+        ("layer-stride mode without array faults code 1",
+         dict(layer_stride_mode=True, mip_stride=336, flags=0,
+              layer_count=0)),
+        ("layer-stride mode without stride faults code 1",
+         dict(layer_stride_mode=True, mip_stride=0, flags=1 << 7,
+              layer_count=4)),
     ]
     for label, over in bad_desc_cases:
         image = bytearray(base_img)

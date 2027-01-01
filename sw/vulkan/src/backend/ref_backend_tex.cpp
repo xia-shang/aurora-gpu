@@ -86,7 +86,11 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     }
     const uint32_t mip_count_word =
         bank_u32(desc_off + abi::TEXTURE_MIP_COUNT);
-    const uint32_t mip_count_raw = mip_count_word & 0xffffu;
+    const uint32_t mip_word_low = mip_count_word & 0xffffu;
+    const bool layer_stride_mode =
+        (mip_word_low & abi::TEXTURE_MIP_COUNT_LAYER_STRIDE) != 0;
+    const uint32_t mip_count_raw =
+        mip_word_low & abi::TEXTURE_MIP_COUNT_VALUE_MASK;
     const uint32_t layer_count_raw = mip_count_word >> 16;
     const uint32_t mip_stride = bank_u32(desc_off + abi::TEXTURE_MIP_STRIDE);
     const uint32_t flags = bank_u32(desc_off + abi::TEXTURE_FLAGS);
@@ -104,8 +108,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "depth/stencil input attachment needs TLD texel "
                          "fetch");
-        if (flags != 0 || mip_stride != 0 || mip_count_raw != 1u ||
-            layer_count_raw != 0u ||
+        if (flags != 0 || mip_stride != 0 || layer_stride_mode ||
+            mip_count_raw != 1u || layer_count_raw != 0u ||
             width == 0 || height == 0 || width > 4096 || height > 4096)
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "depth/stencil input attachment descriptor is "
@@ -307,10 +311,14 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         const uint32_t g_bpp = aurora::fmt::bytes_per_texel(vkfmt);
         const uint32_t g_mips = mip_count_raw <= 1 ? 1 : mip_count_raw;
         const uint32_t g_layer_raw = layer_count_raw;
+        const bool g_layer_stride_ok =
+            !layer_stride_mode ||
+            (mip_stride != 0 && (g_arrayed || g_cube) && !g_volume);
         if (g_bpp == 0 || width == 0 || height == 0 || width > 4096 ||
             height > 4096 || row_pitch < width * g_bpp ||
             wrap_u > 4 || wrap_v > 4 || g_mips > abi::TEXTURE_MAX_MIPS ||
-            mip_stride != 0 || (flags & abi::TEXTURE_FLAG_COMPARE) != 0 ||
+            (!layer_stride_mode && mip_stride != 0) || !g_layer_stride_ok ||
+            (flags & abi::TEXTURE_FLAG_COMPARE) != 0 ||
             ((flags & abi::TEXTURE_FLAG_ASTC_HDR) != 0 && !g_w_mirror_clamp) ||
             (flags & abi::TEXTURE_FLAG_SRGB) != 0) {
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
@@ -422,7 +430,9 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             for (uint32_t i = 0; i < l; ++i) off += g_level_size(i);
             return off;
         };
-        const uint64_t g_layer_stride = g_mip_off(g_mips);
+        const uint64_t g_layer_stride =
+            layer_stride_mode ? static_cast<uint64_t>(mip_stride)
+                              : g_mip_off(g_mips);
         const uint32_t g_ms_samples = g_ms ? g_layer_raw : 1u;
         uint32_t g_cur_sample = 0;
         auto g_addr = [&](uint32_t l, uint32_t x, uint32_t y, uint32_t z,
@@ -1582,7 +1592,14 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                          "flags");
         }
     }
-    if (mip_stride != 0 && (mip_stride % 4) != 0) {
+    if (layer_stride_mode &&
+        ((arrayed == false && cube == false) || volume ||
+         mip_stride == 0)) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX layer-stride mode requires an array/cube "
+                     "descriptor and non-zero layer stride");
+    }
+    if (!layer_stride_mode && mip_stride != 0 && (mip_stride % 4) != 0) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX mip stride " + std::to_string(mip_stride) +
                          " must be 0 or a multiple of 4");
@@ -1684,11 +1701,13 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     // depth_i z-slices each (slice = pitch_i * block rows_i).
     const uint64_t packed_layer_bytes = packed_mip_offset(mips);
     const uint64_t layer_stride =
-        mip_stride != 0 ? static_cast<uint64_t>(mip_stride) * mips
-                        : packed_layer_bytes;
+        layer_stride_mode
+            ? static_cast<uint64_t>(mip_stride)
+            : (mip_stride != 0 ? static_cast<uint64_t>(mip_stride) * mips
+                               : packed_layer_bytes);
     auto level_base = [&](uint32_t l, uint32_t layer) -> uint64_t {
         const uint64_t off =
-            mip_stride != 0
+            (mip_stride != 0 && !layer_stride_mode)
                 ? static_cast<uint64_t>(l) * mip_stride
                 : packed_mip_offset(l);
         return base + static_cast<uint64_t>(layer) * layer_stride + off;

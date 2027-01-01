@@ -903,7 +903,14 @@ bool SimBackendImpl::relocate_constant_addresses(
         std::memcpy(&mip_word, constants->data() + off + abi::TEXTURE_MIP_COUNT, 4);
         std::memcpy(&flags, constants->data() + off + abi::TEXTURE_FLAGS, 4);
         if (base == 0) continue;
-        const uint32_t mips_raw = mip_word & 0xffffu;
+        uint32_t mip_stride_word = 0;
+        std::memcpy(&mip_stride_word,
+                    constants->data() + off + abi::TEXTURE_MIP_STRIDE, 4);
+        const uint32_t mip_low = mip_word & 0xffffu;
+        const bool layer_stride_mode =
+            (mip_low & abi::TEXTURE_MIP_COUNT_LAYER_STRIDE) != 0;
+        const uint32_t mips_raw =
+            mip_low & abi::TEXTURE_MIP_COUNT_VALUE_MASK;
         const uint32_t mips = mips_raw <= 1 ? 1u : mips_raw;
         const bool arrayed = (flags & abi::TEXTURE_FLAG_ARRAYED) != 0;
         const bool cube = (flags & abi::TEXTURE_FLAG_CUBE) != 0;
@@ -955,8 +962,20 @@ bool SimBackendImpl::relocate_constant_addresses(
             layer_bytes =
                 ycbcr::texture_ycbcr_image_bytes(format, width, height, pitch);
         }
-        const uint64_t range =
-            layer_bytes * (layers ? static_cast<uint64_t>(layers) : 1ull);
+        uint64_t range;
+        if (layer_stride_mode && mip_stride_word != 0 &&
+            (arrayed || cube) && !volume) {
+            // Layer-stride mode: the view base points at its base mip inside
+            // the first view layer; layers are `mip_stride_word` bytes apart
+            // and the view's packed mips end within the final view layer.
+            const uint64_t span_layers =
+                layers ? static_cast<uint64_t>(layers - 1) : 0ull;
+            range = span_layers * static_cast<uint64_t>(mip_stride_word) +
+                    layer_bytes;
+        } else {
+            range =
+                layer_bytes * (layers ? static_cast<uint64_t>(layers) : 1ull);
+        }
         uint64_t mapped = 0;
         if (!map_address(rel, base, range, &mapped, error)) {
             if (error)

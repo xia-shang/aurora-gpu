@@ -2041,7 +2041,9 @@ class _Sim:
         fmt = int.from_bytes(bank[desc_off + 32:desc_off + 36], "little")
         mip_count_word = int.from_bytes(
             bank[desc_off + 36:desc_off + 40], "little")
-        mip_count = mip_count_word & 0xFFFF
+        mip_word_low = mip_count_word & 0xFFFF
+        layer_stride_mode = bool(mip_word_low & 0x8000)
+        mip_count = mip_word_low & 0x7FFF
         layer_count_raw = (mip_count_word >> 16) & 0xFFFF
         mip_stride = int.from_bytes(bank[desc_off + 40:desc_off + 44], "little")
         flags = int.from_bytes(bank[desc_off + 44:desc_off + 48], "little")
@@ -2192,7 +2194,12 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX mip count {mips} exceeds the 4096-level "
                          "ladder (max 13)")
-        if mip_stride != 0 and mip_stride % 4 != 0:
+        if layer_stride_mode and (
+                volume or not (arrayed or cube) or mip_stride == 0):
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "TEX layer-stride mode requires an array/cube "
+                         "descriptor and non-zero layer stride")
+        if not layer_stride_mode and mip_stride != 0 and mip_stride % 4 != 0:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX mip stride {mip_stride} must be 0 or a "
                          "multiple of 4")
@@ -2403,11 +2410,16 @@ class _Sim:
                 level_depth(i - 1)
         packed_layer_bytes = (level_off[-1] +
                               level_slice(mips - 1) * level_depth(mips - 1))
-        layer_stride = (mip_stride * mips if mip_stride
-                        else packed_layer_bytes)
+        if layer_stride_mode:
+            layer_stride = mip_stride
+        elif mip_stride:
+            layer_stride = mip_stride * mips
+        else:
+            layer_stride = packed_layer_bytes
 
         def level_base(i: int, layer: int = 0) -> int:
-            off = (i * mip_stride) if mip_stride else level_off[i]
+            off = (i * mip_stride
+                   if mip_stride and not layer_stride_mode else level_off[i])
             return base + layer * layer_stride + off
 
         def texel_addr(i: int, x: int, y: int, layer: int = 0,
