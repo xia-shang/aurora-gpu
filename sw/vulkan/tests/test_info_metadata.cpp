@@ -742,7 +742,8 @@ void test_default_api13() {
              "VK_EXT_image_sliced_view_of_3d",
              "VK_EXT_image_2d_view_of_3d",
              "VK_EXT_mutable_descriptor_type",
-             "VK_EXT_rgba10x6_formats"})
+             "VK_EXT_rgba10x6_formats",
+             "VK_EXT_load_store_op_none"})
         EXPECT(has_ext(dexts, name), name);
     uint32_t rotate_ver = 0;
     EXPECT(has_ext(dexts, "VK_KHR_shader_subgroup_rotate", &rotate_ver) &&
@@ -793,6 +794,11 @@ void test_default_api13() {
                    &feedback_ver) &&
                feedback_ver == 1,
            "VK_EXT_pipeline_creation_feedback advertised at spec version 1");
+    uint32_t load_store_none_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_load_store_op_none",
+                   &load_store_none_ver) &&
+               load_store_none_ver == 1,
+           "VK_EXT_load_store_op_none advertised at spec version 1");
     {
         VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mut{};
         mut.sType =
@@ -1367,6 +1373,20 @@ void test_default_api13() {
             vkDestroyInstance(i10, nullptr);
         }
     }
+    // VK_EXT_load_store_op_none has no dependencies and no feature struct;
+    // extension-only enable succeeds even on a Vulkan 1.0 instance.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice d = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_EXT_load_store_op_none"}, nullptr, &d));
+            if (d) vkDestroyDevice(d, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+    }
     // VK_EXT_memory_budget dependency: properties2 or Vulkan 1.1.  The
     // extension adds no feature struct or command; Properties2 and the KHR
     // alias both expose the budget struct on a 1.0+properties2 instance.
@@ -1819,7 +1839,8 @@ void test_profile11() {
                has_ext(dexts, "VK_EXT_pipeline_creation_feedback") &&
                has_ext(dexts, "VK_EXT_image_sliced_view_of_3d") &&
                has_ext(dexts, "VK_EXT_image_2d_view_of_3d") &&
-               has_ext(dexts, "VK_EXT_mutable_descriptor_type"),
+               has_ext(dexts, "VK_EXT_mutable_descriptor_type") &&
+               has_ext(dexts, "VK_EXT_load_store_op_none"),
            "1.1 profile advertises pre-1.2 EXT extensions and promoted KHR "
            "extensions plus subgroup rotate");
     uint32_t image_rob11_ver = 0;
@@ -1849,6 +1870,18 @@ void test_profile11() {
                feedback11_ver == 1,
            "1.1 profile advertises VK_EXT_pipeline_creation_feedback at spec "
            "version 1");
+    uint32_t load_store_none11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_load_store_op_none",
+                   &load_store_none11_ver) &&
+               load_store_none11_ver == 1,
+           "1.1 profile advertises VK_EXT_load_store_op_none at spec "
+           "version 1");
+    {
+        VkDevice lsn = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_EXT_load_store_op_none"}, nullptr, &lsn));
+        if (lsn) vkDestroyDevice(lsn, nullptr);
+    }
     {
         VkDevice fd = VK_NULL_HANDLE;
         VK_CHECK(create_device(

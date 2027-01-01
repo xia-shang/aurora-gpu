@@ -30,7 +30,7 @@ import subprocess
 import sys
 
 TIMEOUT = 7200
-EXPECTED_FILES = 20
+EXPECTED_FILES = 27
 PAIRS = (
     ("dynsec_1x_color_inline.bin", "dynsec_1x_color_secondary.bin"),
     ("dynsec_1x_depth_inline.bin", "dynsec_1x_depth_secondary.bin"),
@@ -42,6 +42,7 @@ PAIRS = (
     ("dynsec_msaa_resolve_inline.bin", "dynsec_msaa_resolve_secondary.bin"),
     ("dyn_g4_color_inline.bin", "dyn_g4_color_secondary.bin"),
     ("dyn_g4_depth_inline.bin", "dyn_g4_depth_secondary.bin"),
+    ("dynsec_none_inline.bin", "dynsec_none_secondary.bin"),
 )
 
 

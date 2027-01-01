@@ -498,30 +498,48 @@ static VkResult create_render_pass_impl(
         // have a bounded descriptor read encoding; unsupported input-read
         // formats stay valid at render-pass creation and reject loudly when
         // a shader actually binds/reads them.
-        if (a.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
-            a.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
-            a.loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+        // VK_EXT_load_store_op_none has no feature struct; its load/store
+        // NONE enum values are gated by the negotiated core version (store
+        // NONE is core 1.3) and the enabled extension for load NONE/below
+        // 1.3.  VK_ATTACHMENT_LOAD_OP_NONE_EXT never requests a clear and is
+        // valid for color, depth/stencil, input-only first use and resolve
+        // attachment descriptions alike; the existing CLEAR/LOAD layout rules
+        // remain unchanged.
+        if (!attachment_load_op_supported(dev, a.loadOp)) {
             ICD_ERROR("vkCreateRenderPass: unsupported loadOp %d on "
-                      "attachment %u", static_cast<int>(a.loadOp), i);
+                      "attachment %u%s", static_cast<int>(a.loadOp), i,
+                      a.loadOp == VK_ATTACHMENT_LOAD_OP_NONE_EXT
+                          ? " (VK_ATTACHMENT_LOAD_OP_NONE_EXT requires "
+                            "VK_EXT_load_store_op_none)"
+                          : "");
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if (a.storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
-            a.storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+        if (!attachment_store_op_supported(dev, a.storeOp)) {
             ICD_ERROR("vkCreateRenderPass: unsupported storeOp %d on "
-                      "attachment %u", static_cast<int>(a.storeOp), i);
+                      "attachment %u%s", static_cast<int>(a.storeOp), i,
+                      a.storeOp == VK_ATTACHMENT_STORE_OP_NONE_EXT
+                          ? " (VK_ATTACHMENT_STORE_OP_NONE requires Vulkan "
+                            "1.3 or VK_EXT_load_store_op_none)"
+                          : "");
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if (a.stencilLoadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
-            a.stencilLoadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
-            a.stencilLoadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+        if (!attachment_load_op_supported(dev, a.stencilLoadOp)) {
             ICD_ERROR("vkCreateRenderPass: unsupported stencilLoadOp %d on "
-                      "attachment %u", static_cast<int>(a.stencilLoadOp), i);
+                      "attachment %u%s", static_cast<int>(a.stencilLoadOp), i,
+                      a.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_NONE_EXT
+                          ? " (VK_ATTACHMENT_LOAD_OP_NONE_EXT requires "
+                            "VK_EXT_load_store_op_none)"
+                          : "");
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if (a.stencilStoreOp != VK_ATTACHMENT_STORE_OP_STORE &&
-            a.stencilStoreOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+        if (!attachment_store_op_supported(dev, a.stencilStoreOp)) {
             ICD_ERROR("vkCreateRenderPass: unsupported stencilStoreOp %d on "
-                      "attachment %u", static_cast<int>(a.stencilStoreOp), i);
+                      "attachment %u%s", static_cast<int>(a.stencilStoreOp),
+                      i, a.stencilStoreOp ==
+                                 VK_ATTACHMENT_STORE_OP_NONE_EXT
+                             ? " (VK_ATTACHMENT_STORE_OP_NONE requires "
+                               "Vulkan 1.3 or VK_EXT_load_store_op_none)"
+                             : "");
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         if (is_depth) {

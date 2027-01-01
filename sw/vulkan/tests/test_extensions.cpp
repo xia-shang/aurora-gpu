@@ -301,6 +301,7 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_texel_buffer_alignment",
     "VK_EXT_image_sliced_view_of_3d",
     "VK_EXT_image_2d_view_of_3d",
+    "VK_EXT_load_store_op_none",
 };
 
 }  // namespace
@@ -406,6 +407,8 @@ int main(int argc, char** argv) {
         bool mutable_descriptor_v1 = false;
         bool pipeline_feedback_v1 = false;
         uint32_t pipeline_feedback_count = 0;
+        bool load_store_none_v1 = false;
+        uint32_t load_store_none_count = 0;
         for (const auto& e : exts) {
             if (std::strcmp(e.extensionName,
                             "VK_EXT_depth_bias_control") == 0)
@@ -449,6 +452,11 @@ int main(int argc, char** argv) {
                 pipeline_feedback_v1 = e.specVersion == 1;
                 ++pipeline_feedback_count;
             }
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_load_store_op_none") == 0) {
+                load_store_none_v1 = e.specVersion == 1;
+                ++load_store_none_count;
+            }
         }
         EXPECT(dbc_v1,
                "VK_EXT_depth_bias_control advertised at spec version 1");
@@ -476,6 +484,8 @@ int main(int argc, char** argv) {
         EXPECT(pipeline_feedback_v1 && pipeline_feedback_count == 1,
                "VK_EXT_pipeline_creation_feedback advertised once at spec "
                "version 1");
+        EXPECT(load_store_none_v1 && load_store_none_count == 1,
+               "VK_EXT_load_store_op_none advertised once at spec version 1");
         EXPECT(n == exts.size(),
                "device extension count matches enumerated entries");
         EXPECT(!has_extension(exts, "VK_EXT_transform_feedback"),
@@ -2675,6 +2685,103 @@ int main(int argc, char** argv) {
                        "1.0 extension device accepts feedback pNext");
                 if (p1) vkDestroyPipeline(d10ext, p1, nullptr);
                 vkDestroyDevice(d10ext, nullptr);
+            }
+            vkDestroyInstance(i10, nullptr);
+        }
+    }
+
+    // VK_EXT_load_store_op_none has no feature struct and no extension
+    // dependencies.  STORE_OP_NONE is core Vulkan 1.3; LOAD_OP_NONE_EXT is
+    // gated on the enabled extension below Vulkan 1.4.  An extension-only
+    // Vulkan 1.0 device accepts both.
+    {
+        auto rp_result = [](VkDevice d, VkAttachmentLoadOp load,
+                            VkAttachmentStoreOp store) -> VkResult {
+            VkAttachmentDescription att{};
+            att.format = VK_FORMAT_R8G8B8A8_UNORM;
+            att.samples = VK_SAMPLE_COUNT_1_BIT;
+            att.loadOp = load;
+            att.storeOp = store;
+            att.stencilLoadOp = load;
+            att.stencilStoreOp = store;
+            att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            VkAttachmentReference ref{
+                0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+            VkSubpassDescription sub{};
+            sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            sub.colorAttachmentCount = 1;
+            sub.pColorAttachments = &ref;
+            VkRenderPassCreateInfo rpi{};
+            rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+            rpi.attachmentCount = 1;
+            rpi.pAttachments = &att;
+            rpi.subpassCount = 1;
+            rpi.pSubpasses = &sub;
+            VkRenderPass rp = VK_NULL_HANDLE;
+            VkResult r = vkCreateRenderPass(d, &rpi, nullptr, &rp);
+            if (rp) vkDestroyRenderPass(d, rp, nullptr);
+            return r;
+        };
+        EXPECT(rp_result(dev, VK_ATTACHMENT_LOAD_OP_NONE_EXT,
+                         VK_ATTACHMENT_STORE_OP_NONE_EXT) == VK_SUCCESS,
+               "extension-enabled 1.3 device accepts load/store NONE_EXT");
+        VkDeviceCreateInfo dno = dci;
+        dno.pNext = nullptr;
+        dno.pEnabledFeatures = nullptr;
+        dno.enabledExtensionCount = 0;
+        dno.ppEnabledExtensionNames = nullptr;
+        VkDevice no_ext = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateDevice(phys, &dno, nullptr, &no_ext));
+        if (no_ext) {
+            EXPECT(rp_result(no_ext, VK_ATTACHMENT_LOAD_OP_NONE_EXT,
+                             VK_ATTACHMENT_STORE_OP_STORE) != VK_SUCCESS,
+                   "Vulkan 1.3 without extension rejects loadOp NONE_EXT");
+            EXPECT(rp_result(no_ext, VK_ATTACHMENT_LOAD_OP_LOAD,
+                             VK_ATTACHMENT_STORE_OP_NONE_EXT) == VK_SUCCESS,
+                   "Vulkan 1.3 core accepts STORE_OP_NONE without extension");
+            vkDestroyDevice(no_ext, nullptr);
+        }
+        VkApplicationInfo a10{};
+        a10.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        a10.apiVersion = VK_API_VERSION_1_0;
+        VkInstanceCreateInfo iici{};
+        iici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        iici.pApplicationInfo = &a10;
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateInstance(&iici, nullptr, &i10));
+        if (i10) {
+            uint32_t pn = 1;
+            VkPhysicalDevice p10 = VK_NULL_HANDLE;
+            VK_CHECK(vkEnumeratePhysicalDevices(i10, &pn, &p10));
+            const char* lsn_ext[] = {"VK_EXT_load_store_op_none"};
+            VkDeviceCreateInfo dext = dci;
+            dext.pNext = nullptr;
+            dext.pEnabledFeatures = nullptr;
+            dext.enabledExtensionCount = 1;
+            dext.ppEnabledExtensionNames = lsn_ext;
+            VkDevice d10ext = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateDevice(p10, &dext, nullptr, &d10ext));
+            if (d10ext) {
+                EXPECT(rp_result(d10ext, VK_ATTACHMENT_LOAD_OP_NONE_EXT,
+                                 VK_ATTACHMENT_STORE_OP_NONE_EXT) ==
+                           VK_SUCCESS,
+                       "1.0 extension-only device accepts load/store NONE_EXT");
+                vkDestroyDevice(d10ext, nullptr);
+            }
+            VkDeviceCreateInfo dno1 = dci;
+            dno1.pNext = nullptr;
+            dno1.pEnabledFeatures = nullptr;
+            dno1.enabledExtensionCount = 0;
+            dno1.ppEnabledExtensionNames = nullptr;
+            VkDevice d10no = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateDevice(p10, &dno1, nullptr, &d10no));
+            if (d10no) {
+                EXPECT(rp_result(d10no, VK_ATTACHMENT_LOAD_OP_LOAD,
+                                 VK_ATTACHMENT_STORE_OP_NONE_EXT) !=
+                           VK_SUCCESS,
+                       "1.0 without extension rejects storeOp NONE_EXT");
+                vkDestroyDevice(d10no, nullptr);
             }
             vkDestroyInstance(i10, nullptr);
         }

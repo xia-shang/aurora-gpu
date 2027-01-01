@@ -2241,6 +2241,10 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
 // load operation applies per view, on the first subpass that uses that view's
 // layer.  pending_* tracks the view bits whose layer still needs clearing and
 // is consumed only for views present in the subpass view mask.
+// VK_ATTACHMENT_LOAD_OP_NONE_EXT records no pending clear/load access, matching
+// LOAD_OP_LOAD/DONT_CARE on this direct-attachment backend; STORE_OP_NONE_EXT
+// performs no store pass (see the bounded direct-write contract in
+// icd_command_execute.cpp).
 VkResult clear_subpass_attachments(
     VkDevice_T* device, VkRenderPass_T* rp,
     const FramebufferViewSet& views, uint32_t fb_layers,

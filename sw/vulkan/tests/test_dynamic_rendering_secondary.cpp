@@ -93,7 +93,8 @@ struct GfxContext {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
         cond.conditionalRendering = VK_TRUE;
         cond.inheritedConditionalRendering = VK_TRUE;
-        const char* exts[] = {VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME};
+        const char* exts[] = {VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME,
+                              VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME};
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -105,7 +106,7 @@ struct GfxContext {
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.pEnabledFeatures = &feat;
-        dci.enabledExtensionCount = 1;
+        dci.enabledExtensionCount = 2;
         dci.ppEnabledExtensionNames = exts;
         dci.pNext = &cond;
         VkResult r = vkCreateDevice(phys, &dci, nullptr, out_device);
@@ -2075,6 +2076,221 @@ bool test_conditional_secondary(GfxContext& ctx) {
     return g_failures == 0;
 }
 
+// VK_EXT_load_store_op_none dynamic-rendering contract: NONE load/store
+// preserve untouched color/depth/combined D24S8 attachments, execute
+// inline and through dynamic-rendering secondary command buffers identically,
+// and work with 4x MSAA + AVERAGE resolve.  Written attachments keep the
+// direct-render values (the permitted DONT_CARE outcome for STORE_OP_NONE).
+bool test_load_store_none_dynamic(GfxContext& ctx) {
+    constexpr VkAttachmentLoadOp kLoadNone =
+        VK_ATTACHMENT_LOAD_OP_NONE_EXT;
+    constexpr VkAttachmentStoreOp kStoreNone =
+        VK_ATTACHMENT_STORE_OP_NONE_EXT;
+    {
+        uint32_t n = 0;
+        if (vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                 nullptr) != VK_SUCCESS)
+            return false;
+        std::vector<VkExtensionProperties> exts(n);
+        if (vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                 exts.data()) != VK_SUCCESS)
+            return false;
+        bool found = false;
+        for (const auto& e : exts)
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_load_store_op_none") == 0 &&
+                e.specVersion == 1)
+                found = true;
+        EXPECT(found,
+               "VK_EXT_load_store_op_none advertised at spec version 1");
+    }
+
+    VertexBuffer vb;
+    if (!create_vertex_buffer(ctx.device, &vb)) return false;
+    const VkViewport full_vp{0.0f, 0.0f, static_cast<float>(kW),
+                             static_cast<float>(kH), 0.0f, 1.0f};
+    const VkRect2D full_sc{{0, 0}, {kW, kH}};
+    Image color, depth, d24s8, color4, resolve;
+    if (!create_image(ctx.device, &color, VK_FORMAT_R8G8B8A8_UNORM, 1,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+        !create_image(ctx.device, &depth, VK_FORMAT_D32_SFLOAT, 1,
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
+        !create_image(ctx.device, &d24s8, VK_FORMAT_D24_UNORM_S8_UINT, 1,
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
+        !create_image(ctx.device, &color4, VK_FORMAT_R8G8B8A8_UNORM, 4,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+        !create_image(ctx.device, &resolve, VK_FORMAT_R8G8B8A8_UNORM, 1,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+        return false;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkPipeline pipe_msaa = VK_NULL_HANDLE;
+    if (create_graphics_pipeline(
+            ctx.device, VK_NULL_HANDLE, true, {VK_FORMAT_R8G8B8A8_UNORM}, 1,
+            VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, "depth_tri.frag.spv",
+            full_vp, full_sc, false, &pipe) != VK_SUCCESS ||
+        create_graphics_pipeline(
+            ctx.device, VK_NULL_HANDLE, true, {VK_FORMAT_R8G8B8A8_UNORM}, 4,
+            VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, "depth_tri.frag.spv",
+            full_vp, full_sc, false, &pipe_msaa) != VK_SUCCESS) {
+        destroy_vertex_buffer(ctx.device, &vb);
+        destroy_image(ctx.device, &color);
+        destroy_image(ctx.device, &depth);
+        destroy_image(ctx.device, &d24s8);
+        destroy_image(ctx.device, &color4);
+        destroy_image(ctx.device, &resolve);
+        return false;
+    }
+
+    auto is_red = [&](const std::vector<uint8_t>& bytes) {
+        if (bytes.empty() || bytes.size() % 4 != 0 ||
+            bytes.size() < static_cast<size_t>(kW) * kH * 4)
+            return false;
+        for (size_t i = 0; i < bytes.size() / 4; ++i) {
+            const uint8_t* p = bytes.data() + i * 4;
+            if (p[0] != 255 || p[1] != 0 || p[2] != 0 || p[3] != 255)
+                return false;
+        }
+        return true;
+    };
+
+    // 1) No-draw color+depth preserve under NONE load/store.
+    {
+        seed_image(ctx.device, color, 0x5A);
+        seed_image(ctx.device, depth, 0x3C);
+        std::vector<uint8_t> color_seed, depth_seed;
+        if (!read_image(ctx.device, color, &color_seed) ||
+            !read_image(ctx.device, depth, &depth_seed))
+            return false;
+        VkRenderingAttachmentInfo ca = make_color_attachment(
+            color, VkClearValue{}, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            kLoadNone, kStoreNone);
+        VkRenderingAttachmentInfo da = make_depth_attachment(
+            depth, 1.0f, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            kLoadNone, kStoreNone);
+        if (!begin_primary(ctx)) return false;
+        begin_rendering(ctx.cb, 0, {ca}, &da, nullptr);
+        vkCmdEndRendering(ctx.cb);
+        if (!submit_primary(ctx)) return false;
+        std::vector<uint8_t> color_got, depth_got;
+        if (!read_image(ctx.device, color, &color_got) ||
+            !read_image(ctx.device, depth, &depth_got))
+            return false;
+        EXPECT(color_got == color_seed,
+               "dynamic rendering color LOAD/STORE NONE preserves untouched "
+               "attachment");
+        EXPECT(depth_got == depth_seed,
+               "dynamic rendering depth LOAD/STORE NONE preserves untouched "
+               "attachment");
+        write_dump("dynsec_none_preserve_color.bin", color_got);
+        write_dump("dynsec_none_preserve_depth.bin", depth_got);
+    }
+
+    // 2) Combined D24S8 depth+stencil NONE load/store preserve.
+    {
+        seed_image(ctx.device, d24s8, 0x77);
+        std::vector<uint8_t> ds_seed;
+        if (!read_image(ctx.device, d24s8, &ds_seed)) return false;
+        VkRenderingAttachmentInfo da = make_depth_attachment(
+            d24s8, 1.0f, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            kLoadNone, kStoreNone);
+        VkRenderingAttachmentInfo sa = make_depth_attachment(
+            d24s8, 1.0f, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            kLoadNone, kStoreNone);
+        if (!begin_primary(ctx)) return false;
+        begin_rendering(ctx.cb, 0, {}, &da, &sa);
+        vkCmdEndRendering(ctx.cb);
+        if (!submit_primary(ctx)) return false;
+        std::vector<uint8_t> got;
+        if (!read_image(ctx.device, d24s8, &got)) return false;
+        EXPECT(got == ds_seed,
+               "dynamic rendering combined depth/stencil NONE load/store "
+               "preserves both aspects");
+        write_dump("dynsec_none_d24s8.bin", got);
+    }
+
+    // 3) Full-screen draw with NONE load/store inline vs dynamic secondary.
+    {
+        VkRenderingAttachmentInfo ca = make_color_attachment(
+            color, VkClearValue{}, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            kLoadNone, kStoreNone);
+        seed_image(ctx.device, color, 0x5A);
+        if (!begin_primary(ctx)) return false;
+        begin_rendering(ctx.cb, 0, {ca}, nullptr, nullptr);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+        vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+        vkCmdEndRendering(ctx.cb);
+        if (!submit_primary(ctx)) return false;
+        std::vector<uint8_t> inline_color;
+        if (!read_image(ctx.device, color, &inline_color)) return false;
+        EXPECT(is_red(inline_color),
+               "dynamic rendering draw with LOAD/STORE NONE writes rendered "
+               "color");
+        write_dump("dynsec_none_inline.bin", inline_color);
+
+        VkCommandBuffer sec = allocate_secondary(ctx.device, ctx.pool);
+        if (!sec) return false;
+        if (!record_dynamic_secondary_draw(
+                ctx.device, sec, {VK_FORMAT_R8G8B8A8_UNORM},
+                VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, 1, pipe, vb.buffer,
+                0, kQuadVerts))
+            return false;
+        seed_image(ctx.device, color, 0x5A);
+        if (!begin_primary(ctx)) return false;
+        begin_rendering(
+            ctx.cb, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT, {ca},
+            nullptr, nullptr);
+        vkCmdExecuteCommands(ctx.cb, 1, &sec);
+        vkCmdEndRendering(ctx.cb);
+        if (!submit_primary(ctx)) return false;
+        std::vector<uint8_t> secondary_color;
+        if (!read_image(ctx.device, color, &secondary_color)) return false;
+        EXPECT(secondary_color == inline_color,
+               "dynamic rendering secondary draw with LOAD/STORE NONE matches "
+               "inline");
+        write_dump("dynsec_none_secondary.bin", secondary_color);
+    }
+
+    // 4) 4x MSAA color + 1x AVERAGE resolve with NONE load/store.
+    {
+        seed_image(ctx.device, color4, 0x5A);
+        seed_image(ctx.device, resolve, 0x66);
+        VkRenderingAttachmentInfo ca = make_color_attachment(
+            color4, VkClearValue{}, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            kLoadNone, kStoreNone, &resolve);
+        if (!begin_primary(ctx)) return false;
+        begin_rendering(ctx.cb, 0, {ca}, nullptr, nullptr);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_msaa);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+        vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+        vkCmdEndRendering(ctx.cb);
+        if (!submit_primary(ctx)) return false;
+        std::vector<uint8_t> msaa_color, msaa_resolve;
+        if (!read_image(ctx.device, color4, &msaa_color) ||
+            !read_image(ctx.device, resolve, &msaa_resolve))
+            return false;
+        EXPECT(is_red(msaa_color),
+               "4x MSAA LOAD/STORE NONE draw writes rendered samples");
+        EXPECT(is_red(msaa_resolve),
+               "4x MSAA LOAD/STORE NONE draw resolves red into resolve "
+               "attachment");
+        write_dump("dynsec_none_msaa_color.bin", msaa_color);
+        write_dump("dynsec_none_msaa_resolve.bin", msaa_resolve);
+    }
+
+    vkDestroyPipeline(ctx.device, pipe, nullptr);
+    vkDestroyPipeline(ctx.device, pipe_msaa, nullptr);
+    destroy_vertex_buffer(ctx.device, &vb);
+    destroy_image(ctx.device, &color);
+    destroy_image(ctx.device, &depth);
+    destroy_image(ctx.device, &d24s8);
+    destroy_image(ctx.device, &color4);
+    destroy_image(ctx.device, &resolve);
+    return g_failures == 0;
+}
+
 int main() {
     const char* out = std::getenv("AURORA_VK_DYNAMIC_SECONDARY_OUT");
     if (out && out[0]) g_outdir = out;
@@ -2083,6 +2299,7 @@ int main() {
     bool ok = test_positive_and_dumps(ctx);
     if (ok) ok = test_conditional_secondary(ctx);
     if (ok) ok = test_inherited_state_and_render_area(ctx);
+    if (ok) ok = test_load_store_none_dynamic(ctx);
     if (ok) ok = test_validation_matrix(ctx);
     if (!ok || g_failures != 0) {
         std::fprintf(stderr,

@@ -78,6 +78,50 @@ inline bool format_rgba10x6_usable(const VkDevice_T* dev, VkFormat format) {
     return dev->format_rgba10x6;
 }
 
+// VK_EXT_load_store_op_none (spec 1, no feature struct, no extension
+// dependencies; promoted to VK_KHR_load_store_op_none and Vulkan 1.4) adds
+// VK_ATTACHMENT_LOAD_OP_NONE_EXT and provides
+// VK_ATTACHMENT_STORE_OP_NONE_EXT below Vulkan 1.3.  The store op is core
+// Vulkan 1.3 (VK_ATTACHMENT_STORE_OP_NONE); the load op has no Vulkan 1.3
+// core equivalent and is only usable when the extension is enabled.  Spec
+// semantics are purely load/store access semantics: NONE load performs no
+// clear/load access (contents inside the pass are undefined), and NONE store
+// performs no store access when nothing was written (otherwise it is
+// DONT_CARE-equivalent).  Both backends render directly into attachment
+// backing storage, so a no-write render pass touches nothing and a written
+// attachment keeps the rendered values as a permitted DONT_CARE outcome.
+inline bool load_store_op_none_load_usable(const VkDevice_T* dev) {
+    return dev &&
+           dev->enabled_extensions.count("VK_EXT_load_store_op_none") != 0;
+}
+
+inline bool load_store_op_none_store_usable(const VkDevice_T* dev) {
+    if (!dev) return false;
+    return dev->instance_api_version >= VK_API_VERSION_1_3 ||
+           dev->enabled_extensions.count("VK_EXT_load_store_op_none") != 0;
+}
+
+inline bool attachment_load_op_supported(const VkDevice_T* dev,
+                                         VkAttachmentLoadOp op) {
+    if (op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+        op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+        op == VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+        return true;
+    if (op == VK_ATTACHMENT_LOAD_OP_NONE_EXT)
+        return load_store_op_none_load_usable(dev);
+    return false;
+}
+
+inline bool attachment_store_op_supported(const VkDevice_T* dev,
+                                          VkAttachmentStoreOp op) {
+    if (op == VK_ATTACHMENT_STORE_OP_STORE ||
+        op == VK_ATTACHMENT_STORE_OP_DONT_CARE)
+        return true;
+    if (op == VK_ATTACHMENT_STORE_OP_NONE_EXT)
+        return load_store_op_none_store_usable(dev);
+    return false;
+}
+
 // VK_EXT_pipeline_creation_feedback has no feature struct and no extension
 // dependencies; it was promoted to core Vulkan 1.3.  The feedback create-info
 // pNext structure is valid as core 1.3 or when the extension is enabled on an

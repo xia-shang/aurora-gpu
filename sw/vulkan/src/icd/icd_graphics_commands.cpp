@@ -1081,19 +1081,26 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                       i, static_cast<int>(ca.imageLayout));
             return;
         }
-        if (ca.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
-            ca.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
-            ca.loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+        if (!attachment_load_op_supported(commandBuffer->device,
+                                          ca.loadOp)) {
             ICD_ERROR("vkCmdBeginRendering: unsupported colour attachment %u "
-                      "loadOp %d",
-                      i, static_cast<int>(ca.loadOp));
+                      "loadOp %d%s",
+                      i, static_cast<int>(ca.loadOp),
+                      ca.loadOp == VK_ATTACHMENT_LOAD_OP_NONE_EXT
+                          ? " (VK_ATTACHMENT_LOAD_OP_NONE_EXT requires "
+                            "VK_EXT_load_store_op_none)"
+                          : "");
             return;
         }
-        if (ca.storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
-            ca.storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+        if (!attachment_store_op_supported(commandBuffer->device,
+                                           ca.storeOp)) {
             ICD_ERROR("vkCmdBeginRendering: unsupported colour attachment %u "
-                      "storeOp %d",
-                      i, static_cast<int>(ca.storeOp));
+                      "storeOp %d%s",
+                      i, static_cast<int>(ca.storeOp),
+                      ca.storeOp == VK_ATTACHMENT_STORE_OP_NONE_EXT
+                          ? " (VK_ATTACHMENT_STORE_OP_NONE requires Vulkan "
+                            "1.3 or VK_EXT_load_store_op_none)"
+                          : "");
             return;
         }
         if (!is_color_attachment_format(color_view->format)) {
@@ -1520,17 +1527,24 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                       "must match colour attachment 0");
             return;
         }
-        if (da.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
-            da.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
-            da.loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
-            ICD_ERROR("vkCmdBeginRendering: unsupported depth loadOp %d",
-                      static_cast<int>(da.loadOp));
+        if (!attachment_load_op_supported(commandBuffer->device,
+                                          da.loadOp)) {
+            ICD_ERROR("vkCmdBeginRendering: unsupported depth loadOp %d%s",
+                      static_cast<int>(da.loadOp),
+                      da.loadOp == VK_ATTACHMENT_LOAD_OP_NONE_EXT
+                          ? " (VK_ATTACHMENT_LOAD_OP_NONE_EXT requires "
+                            "VK_EXT_load_store_op_none)"
+                          : "");
             return;
         }
-        if (da.storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
-            da.storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
-            ICD_ERROR("vkCmdBeginRendering: unsupported depth storeOp %d",
-                      static_cast<int>(da.storeOp));
+        if (!attachment_store_op_supported(commandBuffer->device,
+                                           da.storeOp)) {
+            ICD_ERROR("vkCmdBeginRendering: unsupported depth storeOp %d%s",
+                      static_cast<int>(da.storeOp),
+                      da.storeOp == VK_ATTACHMENT_STORE_OP_NONE_EXT
+                          ? " (VK_ATTACHMENT_STORE_OP_NONE requires Vulkan "
+                            "1.3 or VK_EXT_load_store_op_none)"
+                          : "");
             return;
         }
         depth_load_op = da.loadOp;
@@ -1646,17 +1660,24 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
             return;
         }
         stencil_layout = sa.imageLayout;
-        if (sa.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
-            sa.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
-            sa.loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
-            ICD_ERROR("vkCmdBeginRendering: unsupported stencil loadOp %d",
-                      static_cast<int>(sa.loadOp));
+        if (!attachment_load_op_supported(commandBuffer->device,
+                                          sa.loadOp)) {
+            ICD_ERROR("vkCmdBeginRendering: unsupported stencil loadOp %d%s",
+                      static_cast<int>(sa.loadOp),
+                      sa.loadOp == VK_ATTACHMENT_LOAD_OP_NONE_EXT
+                          ? " (VK_ATTACHMENT_LOAD_OP_NONE_EXT requires "
+                            "VK_EXT_load_store_op_none)"
+                          : "");
             return;
         }
-        if (sa.storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
-            sa.storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
-            ICD_ERROR("vkCmdBeginRendering: unsupported stencil storeOp %d",
-                      static_cast<int>(sa.storeOp));
+        if (!attachment_store_op_supported(commandBuffer->device,
+                                           sa.storeOp)) {
+            ICD_ERROR("vkCmdBeginRendering: unsupported stencil storeOp %d%s",
+                      static_cast<int>(sa.storeOp),
+                      sa.storeOp == VK_ATTACHMENT_STORE_OP_NONE_EXT
+                          ? " (VK_ATTACHMENT_STORE_OP_NONE requires Vulkan "
+                            "1.3 or VK_EXT_load_store_op_none)"
+                          : "");
             return;
         }
         if (!resolve_mode_code(sa.resolveMode, true,

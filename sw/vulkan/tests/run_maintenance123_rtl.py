@@ -43,6 +43,14 @@ CASES = {
     "maint_block_r32g32_fetch.bin": 64 * 16,
     "maint_block_r32g32_sample.bin": 64 * 16,
     "maint_block_rgba32_sample.bin": 64 * 16,
+    "ls_none_color_preserve.bin": 8 * 8 * 4,
+    "ls_none_color_load_preserve.bin": 8 * 8 * 4,
+    "ls_none_color_store_preserve.bin": 8 * 8 * 4,
+    "ls_none_draw.bin": 8 * 8 * 4,
+    "ls_none_store_draw.bin": 8 * 8 * 4,
+    "ls_none_ds_preserve.bin": 8 * 8 * 4,
+    "ls_none_ds_stencil_clear.bin": 8 * 8 * 4,
+    "ls_none_subpass_preserve.bin": 8 * 8 * 4,
 }
 MARKERS = (
     "maintenance1 copy/trim contract PASS",
@@ -51,6 +59,7 @@ MARKERS = (
     "maintenance2 block-texel contract PASS",
     "maintenance2 input-aspect contract PASS",
     "maintenance3 contract PASS",
+    "load_store_op_none contract PASS",
     "test_maintenance123: PASS",
 )
 

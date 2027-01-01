@@ -2244,6 +2244,18 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         rp->attachments[a].desc.initialLayout;
                     const uint32_t roles = rp->attachments[a].roles;
                     if (roles != 0) {
+                        // Attachment load semantics on the synchronous
+                        // RefBackend/RTL SimBackend: only LOAD_OP_CLEAR
+                        // writes attachment contents at load time.  LOAD and
+                        // DONT_CARE use the direct backing store as-is, and
+                        // VK_ATTACHMENT_LOAD_OP_NONE_EXT likewise skips any
+                        // load/clear access (the untreated bytes are the
+                        // permitted poison value inside the render pass).
+                        // Store semantics: no separate store pass is needed
+                        // because draws/clears/resolves write the backing
+                        // store directly.  STORE_OP_NONE_EXT leaves untouched
+                        // attachments unmodified and keeps rendered values
+                        // when values were written (the DONT_CARE outcome).
                         const bool clear_color =
                             (roles & (kAttColor | kAttResolve)) != 0 &&
                             rp->attachments[a].desc.loadOp ==
@@ -2434,6 +2446,12 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::BeginRendering: {
+                // Dynamic rendering shares the render-pass load/store
+                // contract above: only LOAD_OP_CLEAR clears, and
+                // VK_ATTACHMENT_LOAD_OP_NONE_EXT performs no load/clear
+                // access.  STORE_OP_NONE_EXT has no deferred store operation;
+                // untouched attachments stay unchanged and direct renders are
+                // a permitted DONT_CARE result when writes occurred.
                 auto for_each_render_layer = [&](auto&& fn) -> VkResult {
                     if (c.view_mask) {
                         uint32_t bits = c.view_mask;

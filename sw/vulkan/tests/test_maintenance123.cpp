@@ -138,6 +138,7 @@ struct Ctx {
         std::vector<const char*> exts = {
             "VK_KHR_maintenance1", "VK_KHR_maintenance2",
             "VK_KHR_maintenance3", "VK_EXT_mutable_descriptor_type",
+            "VK_EXT_load_store_op_none",
         };
         if (enable_image_2d_view)
             exts.push_back("VK_EXT_image_2d_view_of_3d");
@@ -3161,6 +3162,716 @@ void test_image_2d_view_of_3d(Ctx& c) {
     std::printf("image2dview3d contract PASS\n");
 }
 
+// VK_EXT_load_store_op_none: render-pass validation and direct-write contract
+// ---------------------------------------------------------------------------
+void test_load_store_op_none(Ctx& c) {
+    constexpr VkAttachmentLoadOp kLoadNone =
+        VK_ATTACHMENT_LOAD_OP_NONE_EXT;
+    constexpr VkAttachmentStoreOp kStoreNone =
+        VK_ATTACHMENT_STORE_OP_NONE_EXT;
+
+    // Spec 1, single advertisement, no feature struct (enabled extension-only
+    // in Ctx::init on this Vulkan 1.1 device).
+    {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(c.phys, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> exts(n);
+        vkEnumerateDeviceExtensionProperties(c.phys, nullptr, &n,
+                                             exts.data());
+        uint32_t matches = 0;
+        bool spec1 = false;
+        for (const auto& e : exts)
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_load_store_op_none") == 0) {
+                ++matches;
+                spec1 = e.specVersion == 1;
+            }
+        EXPECT(matches == 1 && spec1,
+               "VK_EXT_load_store_op_none advertised once at spec version 1");
+    }
+
+    auto color_desc = [&](VkAttachmentLoadOp load, VkAttachmentStoreOp store,
+                          VkAttachmentLoadOp sload,
+                          VkAttachmentStoreOp sstore) {
+        VkAttachmentDescription att{};
+        att.format = VK_FORMAT_R8G8B8A8_UNORM;
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = load;
+        att.storeOp = store;
+        att.stencilLoadOp = sload;
+        att.stencilStoreOp = sstore;
+        att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        return att;
+    };
+    auto try_color_rp = [&](VkAttachmentLoadOp load,
+                            VkAttachmentStoreOp store,
+                            VkAttachmentLoadOp sload,
+                            VkAttachmentStoreOp sstore,
+                            VkImageLayout init = VK_IMAGE_LAYOUT_UNDEFINED,
+                            VkImageLayout ref_layout =
+                                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                            VkImageLayout final =
+                                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+        -> VkResult {
+        VkAttachmentDescription att = color_desc(load, store, sload, sstore);
+        att.initialLayout = init;
+        att.finalLayout = final;
+        VkAttachmentReference ref{0, ref_layout};
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &ref;
+        VkRenderPassCreateInfo rpi{};
+        rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpi.attachmentCount = 1;
+        rpi.pAttachments = &att;
+        rpi.subpassCount = 1;
+        rpi.pSubpasses = &sub;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkResult r = vkCreateRenderPass(c.device, &rpi, nullptr, &rp);
+        if (rp) vkDestroyRenderPass(c.device, rp, nullptr);
+        return r;
+    };
+
+    // Positive validation matrix: color, depth/stencil aspects, input-only
+    // first use, resolve attachments, and render-pass 2.
+    EXPECT_RESULT(try_color_rp(kLoadNone, kStoreNone, kLoadNone, kStoreNone),
+                  VK_SUCCESS,
+                  "color attachment LOAD/STORE NONE_EXT accepted");
+    EXPECT_RESULT(try_color_rp(VK_ATTACHMENT_LOAD_OP_CLEAR, kStoreNone,
+                               kLoadNone, kStoreNone),
+                  VK_SUCCESS,
+                  "color attachment LOAD_OP_CLEAR + STORE_OP_NONE_EXT accepted");
+    EXPECT_RESULT(try_color_rp(kLoadNone, VK_ATTACHMENT_STORE_OP_STORE,
+                               kLoadNone, kStoreNone),
+                  VK_SUCCESS,
+                  "color attachment LOAD_OP_NONE_EXT + STORE accepted");
+    EXPECT_RESULT(try_color_rp(kLoadNone, kStoreNone, kLoadNone, kStoreNone,
+                               VK_IMAGE_LAYOUT_UNDEFINED,
+                               VK_IMAGE_LAYOUT_GENERAL,
+                               VK_IMAGE_LAYOUT_GENERAL),
+                  VK_SUCCESS,
+                  "LOAD_OP_NONE_EXT allows initialLayout UNDEFINED with "
+                  "GENERAL first use");
+
+    // Invalid enum values in every load/store field are still rejected.
+    EXPECT_RESULT(try_color_rp(static_cast<VkAttachmentLoadOp>(99),
+                               kStoreNone, kLoadNone, kStoreNone),
+                  VK_ERROR_INITIALIZATION_FAILED,
+                  "invalid loadOp rejected alongside NONE_EXT");
+    EXPECT_RESULT(try_color_rp(kLoadNone, static_cast<VkAttachmentStoreOp>(99),
+                               kLoadNone, kStoreNone),
+                  VK_ERROR_INITIALIZATION_FAILED,
+                  "invalid storeOp rejected alongside NONE_EXT");
+    EXPECT_RESULT(try_color_rp(kLoadNone, kStoreNone,
+                               static_cast<VkAttachmentLoadOp>(99),
+                               kStoreNone),
+                  VK_ERROR_INITIALIZATION_FAILED,
+                  "invalid stencilLoadOp rejected alongside NONE_EXT");
+    EXPECT_RESULT(try_color_rp(kLoadNone, kStoreNone, kLoadNone,
+                               static_cast<VkAttachmentStoreOp>(99)),
+                  VK_ERROR_INITIALIZATION_FAILED,
+                  "invalid stencilStoreOp rejected alongside NONE_EXT");
+
+    // RenderPass2 path.
+    {
+        VkAttachmentDescription2 att{};
+        att.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
+        att.format = VK_FORMAT_R8G8B8A8_UNORM;
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = kLoadNone;
+        att.storeOp = kStoreNone;
+        att.stencilLoadOp = kLoadNone;
+        att.stencilStoreOp = kStoreNone;
+        att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference2 ref{};
+        ref.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+        ref.attachment = 0;
+        ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkSubpassDescription2 sub{};
+        sub.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &ref;
+        VkRenderPassCreateInfo2 rpi{};
+        rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2;
+        rpi.attachmentCount = 1;
+        rpi.pAttachments = &att;
+        rpi.subpassCount = 1;
+        rpi.pSubpasses = &sub;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateRenderPass2(c.device, &rpi, nullptr, &rp),
+                      VK_SUCCESS,
+                      "vkCreateRenderPass2 accepts LOAD/STORE NONE_EXT");
+        if (rp) vkDestroyRenderPass(c.device, rp, nullptr);
+    }
+
+    // Depth/stencil combined and depth-only attachment descriptions.
+    auto try_ds_rp = [&](VkFormat fmt, VkAttachmentLoadOp load,
+                         VkAttachmentStoreOp store,
+                         VkAttachmentLoadOp sload,
+                         VkAttachmentStoreOp sstore,
+                         VkImageLayout init, VkImageLayout fin) -> VkResult {
+        VkAttachmentDescription att{};
+        att.format = fmt;
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = load;
+        att.storeOp = store;
+        att.stencilLoadOp = sload;
+        att.stencilStoreOp = sstore;
+        att.initialLayout = init;
+        att.finalLayout = fin;
+        VkAttachmentReference ref{0,
+                                  VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.pDepthStencilAttachment = &ref;
+        VkRenderPassCreateInfo rpi{};
+        rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpi.attachmentCount = 1;
+        rpi.pAttachments = &att;
+        rpi.subpassCount = 1;
+        rpi.pSubpasses = &sub;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkResult r = vkCreateRenderPass(c.device, &rpi, nullptr, &rp);
+        if (rp) vkDestroyRenderPass(c.device, rp, nullptr);
+        return r;
+    };
+    EXPECT_RESULT(try_ds_rp(VK_FORMAT_D24_UNORM_S8_UINT, kLoadNone, kStoreNone,
+                            kLoadNone, kStoreNone,
+                            VK_IMAGE_LAYOUT_UNDEFINED,
+                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+                  VK_SUCCESS,
+                  "D24S8 load/store and stencil load/store NONE_EXT accepted");
+    EXPECT_RESULT(try_ds_rp(VK_FORMAT_D24_UNORM_S8_UINT, kLoadNone,
+                            VK_ATTACHMENT_STORE_OP_STORE,
+                            VK_ATTACHMENT_LOAD_OP_LOAD, kStoreNone,
+                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+                  VK_SUCCESS,
+                  "D24S8 mixed depth NONE_EXT / stencil LOAD / depth STORE / "
+                  "stencil NONE_EXT accepted");
+    EXPECT_RESULT(try_ds_rp(VK_FORMAT_D32_SFLOAT, kLoadNone, kStoreNone,
+                            kLoadNone, kStoreNone,
+                            VK_IMAGE_LAYOUT_UNDEFINED,
+                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+                  VK_SUCCESS,
+                  "D32 depth-only attachment accepts NONE_EXT with ignored "
+                  "stencil ops");
+
+    // Input attachment first use: LOAD_OP_NONE_EXT is accepted (only CLEAR is
+    // forbidden for input-only first use), while invalid input layouts and
+    // CLEAR input-only first use still reject.
+    {
+        auto try_input_rp = [&](VkAttachmentLoadOp load, VkImageLayout iref_layout,
+                                VkImageLayout final) -> VkResult {
+            VkAttachmentDescription att = color_desc(
+                load, VK_ATTACHMENT_STORE_OP_STORE, kLoadNone, kStoreNone);
+            att.finalLayout = final;
+            VkAttachmentReference iref{0, iref_layout};
+            VkSubpassDescription sub{};
+            sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            sub.inputAttachmentCount = 1;
+            sub.pInputAttachments = &iref;
+            VkRenderPassCreateInfo rpi{};
+            rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+            rpi.attachmentCount = 1;
+            rpi.pAttachments = &att;
+            rpi.subpassCount = 1;
+            rpi.pSubpasses = &sub;
+            VkRenderPass rp = VK_NULL_HANDLE;
+            VkResult r = vkCreateRenderPass(c.device, &rpi, nullptr, &rp);
+            if (rp) vkDestroyRenderPass(c.device, rp, nullptr);
+            return r;
+        };
+        EXPECT_RESULT(try_input_rp(kLoadNone,
+                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                      VK_SUCCESS,
+                      "input-only first use accepts LOAD_OP_NONE_EXT");
+        EXPECT_RESULT(try_input_rp(kLoadNone,
+                                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "input attachment layout rules still reject "
+                      "COLOR_ATTACHMENT_OPTIMAL");
+        EXPECT_RESULT(try_input_rp(VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "input-only first use still rejects LOAD_OP_CLEAR");
+    }
+
+    // Resolve attachment descriptions accept NONE_EXT in all load/store
+    // fields (the spec has no VUID forbidding NONE on resolve attachments),
+    // while invalid enum values on the resolve attachment still reject.
+    {
+        VkAttachmentDescription atts[2] = {
+            color_desc(kLoadNone, kStoreNone, kLoadNone, kStoreNone),
+            color_desc(kLoadNone, kStoreNone, kLoadNone, kStoreNone)};
+        atts[0].samples = VK_SAMPLE_COUNT_4_BIT;
+        atts[1].samples = VK_SAMPLE_COUNT_1_BIT;
+        VkAttachmentReference cref{0,
+                                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkAttachmentReference rref{1,
+                                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &cref;
+        sub.pResolveAttachments = &rref;
+        VkRenderPassCreateInfo rpi{};
+        rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpi.attachmentCount = 2;
+        rpi.pAttachments = atts;
+        rpi.subpassCount = 1;
+        rpi.pSubpasses = &sub;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateRenderPass(c.device, &rpi, nullptr, &rp),
+                      VK_SUCCESS,
+                      "MSAA color + resolve attachments accept NONE_EXT");
+        if (rp) {
+            vkDestroyRenderPass(c.device, rp, nullptr);
+            rp = VK_NULL_HANDLE;
+        }
+        atts[1].storeOp = static_cast<VkAttachmentStoreOp>(99);
+        EXPECT_RESULT(vkCreateRenderPass(c.device, &rpi, nullptr, &rp),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "invalid resolve storeOp still rejected");
+        if (rp) vkDestroyRenderPass(c.device, rp, nullptr);
+    }
+
+    // Multi-subpass render pass accepts NONE_EXT.
+    {
+        VkAttachmentDescription att =
+            color_desc(kLoadNone, kStoreNone, kLoadNone, kStoreNone);
+        VkAttachmentReference ref{0,
+                                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription subs[2]{};
+        for (auto& sub : subs) {
+            sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            sub.colorAttachmentCount = 1;
+            sub.pColorAttachments = &ref;
+        }
+        VkSubpassDependency dep{};
+        dep.srcSubpass = 0;
+        dep.dstSubpass = 1;
+        dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        VkRenderPassCreateInfo rpi{};
+        rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpi.attachmentCount = 1;
+        rpi.pAttachments = &att;
+        rpi.subpassCount = 2;
+        rpi.pSubpasses = subs;
+        rpi.dependencyCount = 1;
+        rpi.pDependencies = &dep;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateRenderPass(c.device, &rpi, nullptr, &rp),
+                      VK_SUCCESS,
+                      "multi-subpass render pass accepts NONE_EXT");
+        if (rp) vkDestroyRenderPass(c.device, rp, nullptr);
+    }
+
+    // ---- Execution: color attachment preserve/draw contract --------------
+    const uint32_t W = 8, H = 8;
+    std::vector<uint8_t> seed(W * H * 4);
+    for (size_t i = 0; i < seed.size(); ++i)
+        seed[i] = static_cast<uint8_t>((i * 37u + 0x11u) & 0xFFu);
+    Image color = c.make_image(
+        VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {W, H, 1}, 1, 1,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0);
+    VkImageView cview = c.make_view(
+        color.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
+
+    auto make_fb = [&](VkRenderPass rp,
+                       const std::vector<VkImageView>& views) -> VkFramebuffer {
+        VkFramebufferCreateInfo fbi{};
+        fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbi.renderPass = rp;
+        fbi.attachmentCount = static_cast<uint32_t>(views.size());
+        fbi.pAttachments = views.data();
+        fbi.width = W;
+        fbi.height = H;
+        fbi.layers = 1;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateFramebuffer(c.device, &fbi, nullptr, &fb));
+        return fb;
+    };
+    auto make_color_rp = [&](VkAttachmentLoadOp load,
+                             VkAttachmentStoreOp store,
+                             VkImageLayout init,
+                             VkImageLayout final) -> VkRenderPass {
+        VkAttachmentDescription att =
+            color_desc(load, store, kLoadNone, kStoreNone);
+        att.initialLayout = init;
+        att.finalLayout = final;
+        VkAttachmentReference ref{0,
+                                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &ref;
+        VkRenderPassCreateInfo rpi{};
+        rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpi.attachmentCount = 1;
+        rpi.pAttachments = &att;
+        rpi.subpassCount = 1;
+        rpi.pSubpasses = &sub;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateRenderPass(c.device, &rpi, nullptr, &rp));
+        return rp;
+    };
+    auto run_no_draw_color = [&](VkAttachmentLoadOp load,
+                                 VkAttachmentStoreOp store,
+                                 VkImageLayout init, uint32_t clear_count,
+                                 const VkClearValue* clear) {
+        c.fill_image(color, seed);
+        VkRenderPass rp = make_color_rp(
+            load, store, init, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkFramebuffer fb = make_fb(rp, {cview});
+        c.begin();
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rp;
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, {W, H}};
+        rbi.clearValueCount = clear_count;
+        rbi.pClearValues = clear;
+        vkCmdBeginRenderPass(c.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdEndRenderPass(c.cb);
+        c.submit();
+        vkDestroyFramebuffer(c.device, fb, nullptr);
+        vkDestroyRenderPass(c.device, rp, nullptr);
+        return c.map_image(color, seed.size());
+    };
+
+    {
+        std::vector<uint8_t> got = run_no_draw_color(
+            kLoadNone, kStoreNone, VK_IMAGE_LAYOUT_UNDEFINED, 0, nullptr);
+        EXPECT(got == seed,
+               "LOAD_OP_NONE_EXT + STORE_OP_NONE_EXT without draws preserves "
+               "attachment bytes");
+        write_dump("ls_none_color_preserve.bin", got);
+    }
+    {
+        VkClearValue clear{};
+        clear.color.float32[0] = 1.0f;
+        clear.color.float32[2] = 1.0f;
+        clear.color.float32[3] = 1.0f;
+        std::vector<uint8_t> got = run_no_draw_color(
+            kLoadNone, VK_ATTACHMENT_STORE_OP_STORE,
+            VK_IMAGE_LAYOUT_UNDEFINED, 1, &clear);
+        EXPECT(got == seed,
+               "LOAD_OP_NONE_EXT does not clear when a clear value is "
+               "supplied");
+        write_dump("ls_none_color_load_preserve.bin", got);
+    }
+    {
+        std::vector<uint8_t> got = run_no_draw_color(
+            VK_ATTACHMENT_LOAD_OP_LOAD, kStoreNone,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, nullptr);
+        EXPECT(got == seed,
+               "STORE_OP_NONE_EXT without draws preserves loaded attachment "
+               "bytes");
+        write_dump("ls_none_color_store_preserve.bin", got);
+    }
+
+    // Full-screen draw with NONE load/store: direct-render contract (written
+    // attachments keep the rendered values, a permitted DONT_CARE outcome for
+    // STORE_OP_NONE_EXT when values were written).
+    {
+        VkRenderPass rp_draw = make_color_rp(
+            kLoadNone, kStoreNone, VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkShaderModule vs = make_module(c.device, "provoking.vert.spv");
+        VkShaderModule fs = make_module(c.device, "provoking.frag.spv");
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0].sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vs;
+        stages[0].pName = "main";
+        stages[1] = stages[0];
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = fs;
+        VkVertexInputBindingDescription bd{0, sizeof(Vertex),
+                                           VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription at[2] = {
+            {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+            {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16}};
+        VkPipelineVertexInputStateCreateInfo vi{};
+        vi.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        vi.vertexBindingDescriptionCount = 1;
+        vi.pVertexBindingDescriptions = &bd;
+        vi.vertexAttributeDescriptionCount = 2;
+        vi.pVertexAttributeDescriptions = at;
+        VkPipelineInputAssemblyStateCreateInfo ia{};
+        ia.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkViewport vp{0, 0, static_cast<float>(W),
+                      static_cast<float>(H), 0, 1};
+        VkRect2D sc{{0, 0}, {W, H}};
+        VkPipelineViewportStateCreateInfo vps{};
+        vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vps.viewportCount = 1;
+        vps.pViewports = &vp;
+        vps.scissorCount = 1;
+        vps.pScissors = &sc;
+        VkPipelineRasterizationStateCreateInfo rs{};
+        rs.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{};
+        ms.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState cba{};
+        cba.colorWriteMask = 0xF;
+        VkPipelineColorBlendStateCreateInfo cbs{};
+        cbs.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cbs.attachmentCount = 1;
+        cbs.pAttachments = &cba;
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        VkPipelineLayout pl = VK_NULL_HANDLE;
+        VK_CHECK(vkCreatePipelineLayout(c.device, &pli, nullptr, &pl));
+        VkGraphicsPipelineCreateInfo gp{};
+        gp.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        gp.stageCount = 2;
+        gp.pStages = stages;
+        gp.pVertexInputState = &vi;
+        gp.pInputAssemblyState = &ia;
+        gp.pViewportState = &vps;
+        gp.pRasterizationState = &rs;
+        gp.pMultisampleState = &ms;
+        gp.pColorBlendState = &cbs;
+        gp.layout = pl;
+        gp.renderPass = rp_draw;
+        gp.subpass = 0;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateGraphicsPipelines(c.device, VK_NULL_HANDLE, 1, &gp,
+                                           nullptr, &pipe));
+        Vertex verts[6] = {
+            {{-1, -1, 0, 1}, {0, 1, 0, 1}}, {{1, -1, 0, 1}, {0, 1, 0, 1}},
+            {{-1, 1, 0, 1}, {0, 1, 0, 1}},  {{-1, 1, 0, 1}, {0, 1, 0, 1}},
+            {{1, -1, 0, 1}, {0, 1, 0, 1}},  {{1, 1, 0, 1}, {0, 1, 0, 1}},
+        };
+        Buffer vb = c.make_buffer(sizeof verts,
+                                  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        c.write_buffer(vb, verts, sizeof verts);
+        auto run_draw = [&](VkRenderPass rp) {
+            std::vector<uint8_t> blue(W * H * 4);
+            for (size_t i = 0; i < W * H; ++i) {
+                blue[i * 4 + 0] = 0x20;
+                blue[i * 4 + 1] = 0x30;
+                blue[i * 4 + 2] = 0x40;
+                blue[i * 4 + 3] = 0xFF;
+            }
+            c.fill_image(color, blue);
+            VkFramebuffer fb = make_fb(rp, {cview});
+            c.begin();
+            VkRenderPassBeginInfo rbi{};
+            rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            rbi.renderPass = rp;
+            rbi.framebuffer = fb;
+            rbi.renderArea = {{0, 0}, {W, H}};
+            vkCmdBeginRenderPass(c.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            VkDeviceSize off = 0;
+            vkCmdBindVertexBuffers(c.cb, 0, 1, &vb.buffer, &off);
+            vkCmdDraw(c.cb, 6, 1, 0, 0);
+            vkCmdEndRenderPass(c.cb);
+            c.submit();
+            vkDestroyFramebuffer(c.device, fb, nullptr);
+            return c.map_image(color, blue.size());
+        };
+        auto is_green = [&](const std::vector<uint8_t>& got) {
+            bool ok = true;
+            for (size_t i = 0; i < W * H; ++i) {
+                const uint8_t* p = got.data() + i * 4;
+                if (p[0] != 0 || p[1] != 255 || p[2] != 0 || p[3] != 255)
+                    ok = false;
+            }
+            return ok;
+        };
+        std::vector<uint8_t> got = run_draw(rp_draw);
+        EXPECT(is_green(got),
+               "full-screen draw with LOAD_OP_NONE_EXT + STORE_OP_NONE_EXT "
+               "writes rendered values");
+        write_dump("ls_none_draw.bin", got);
+        VkRenderPass rp_store = make_color_rp(
+            VK_ATTACHMENT_LOAD_OP_LOAD, kStoreNone,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        got = run_draw(rp_store);
+        EXPECT(is_green(got),
+               "full-screen draw with LOAD + STORE_OP_NONE_EXT keeps direct "
+               "rendered values (DONT_CARE outcome)");
+        write_dump("ls_none_store_draw.bin", got);
+        vkDestroyRenderPass(c.device, rp_store, nullptr);
+        c.destroy_buffer(vb);
+        vkDestroyPipeline(c.device, pipe, nullptr);
+        vkDestroyPipelineLayout(c.device, pl, nullptr);
+        vkDestroyShaderModule(c.device, fs, nullptr);
+        vkDestroyShaderModule(c.device, vs, nullptr);
+        vkDestroyRenderPass(c.device, rp_draw, nullptr);
+    }
+
+    // ---- Execution: D24S8 combined depth/stencil -------------------------
+    {
+        Image ds = c.make_image(
+            VK_IMAGE_TYPE_2D, VK_FORMAT_D24_UNORM_S8_UINT, {W, H, 1}, 1, 1,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0);
+        std::vector<uint8_t> ds_seed(W * H * 4);
+        for (size_t i = 0; i < ds_seed.size(); ++i)
+            ds_seed[i] = static_cast<uint8_t>((i * 29u + 0x5Du) & 0xFFu);
+        VkImageView dview = c.make_view(
+            ds.image, VK_IMAGE_VIEW_TYPE_2D,
+            VK_FORMAT_D24_UNORM_S8_UINT,
+            VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0,
+            1);
+        auto run_ds = [&](VkAttachmentLoadOp load, VkAttachmentStoreOp store,
+                          VkAttachmentLoadOp sload,
+                          VkAttachmentStoreOp sstore, VkImageLayout init,
+                          uint32_t clear_count,
+                          const VkClearValue* clear) {
+            c.fill_image(ds, ds_seed);
+            VkAttachmentDescription att{};
+            att.format = VK_FORMAT_D24_UNORM_S8_UINT;
+            att.samples = VK_SAMPLE_COUNT_1_BIT;
+            att.loadOp = load;
+            att.storeOp = store;
+            att.stencilLoadOp = sload;
+            att.stencilStoreOp = sstore;
+            att.initialLayout = init;
+            att.finalLayout =
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            VkAttachmentReference dref{
+                0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+            VkSubpassDescription sub{};
+            sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            sub.pDepthStencilAttachment = &dref;
+            VkRenderPassCreateInfo rpi{};
+            rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+            rpi.attachmentCount = 1;
+            rpi.pAttachments = &att;
+            rpi.subpassCount = 1;
+            rpi.pSubpasses = &sub;
+            VkRenderPass rp = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateRenderPass(c.device, &rpi, nullptr, &rp));
+            VkFramebuffer fb = make_fb(rp, {dview});
+            c.begin();
+            VkRenderPassBeginInfo rbi{};
+            rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            rbi.renderPass = rp;
+            rbi.framebuffer = fb;
+            rbi.renderArea = {{0, 0}, {W, H}};
+            rbi.clearValueCount = clear_count;
+            rbi.pClearValues = clear;
+            vkCmdBeginRenderPass(c.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdEndRenderPass(c.cb);
+            c.submit();
+            vkDestroyFramebuffer(c.device, fb, nullptr);
+            vkDestroyRenderPass(c.device, rp, nullptr);
+            return c.map_image(ds, ds_seed.size());
+        };
+        std::vector<uint8_t> got = run_ds(
+            kLoadNone, kStoreNone, kLoadNone, kStoreNone,
+            VK_IMAGE_LAYOUT_UNDEFINED, 0, nullptr);
+        EXPECT(got == ds_seed,
+               "D24S8 LOAD/STORE and stencil NONE_EXT without draws preserves "
+               "both aspects");
+        write_dump("ls_none_ds_preserve.bin", got);
+        VkClearValue clear{};
+        clear.depthStencil.depth = 0.25f;
+        clear.depthStencil.stencil = 0x5A;
+        got = run_ds(kLoadNone, kStoreNone, VK_ATTACHMENT_LOAD_OP_CLEAR,
+                     kStoreNone,
+                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 1,
+                     &clear);
+        bool ds_ok = true;
+        for (size_t i = 0; i < W * H; ++i) {
+            const uint8_t* p = got.data() + i * 4;
+            const uint8_t* s = ds_seed.data() + i * 4;
+            if (p[0] != s[0] || p[1] != s[1] || p[2] != s[2] ||
+                p[3] != 0x5A)
+                ds_ok = false;
+        }
+        EXPECT(ds_ok,
+               "stencilLoadOp CLEAR with depth LOAD_OP_NONE_EXT clears only "
+               "the stencil aspect");
+        write_dump("ls_none_ds_stencil_clear.bin", got);
+        vkDestroyImageView(c.device, dview, nullptr);
+        c.destroy_image(ds);
+    }
+
+    // ---- Execution: multi-subpass preservation ---------------------------
+    {
+        c.fill_image(color, seed);
+        VkAttachmentDescription att =
+            color_desc(kLoadNone, kStoreNone, kLoadNone, kStoreNone);
+        VkAttachmentReference ref{0,
+                                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription subs[2]{};
+        for (auto& sub : subs) {
+            sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            sub.colorAttachmentCount = 1;
+            sub.pColorAttachments = &ref;
+        }
+        VkSubpassDependency dep{};
+        dep.srcSubpass = 0;
+        dep.dstSubpass = 1;
+        dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        VkRenderPassCreateInfo rpi{};
+        rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpi.attachmentCount = 1;
+        rpi.pAttachments = &att;
+        rpi.subpassCount = 2;
+        rpi.pSubpasses = subs;
+        rpi.dependencyCount = 1;
+        rpi.pDependencies = &dep;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateRenderPass(c.device, &rpi, nullptr, &rp));
+        VkFramebuffer fb = make_fb(rp, {cview});
+        c.begin();
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rp;
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, {W, H}};
+        vkCmdBeginRenderPass(c.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdNextSubpass(c.cb, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdEndRenderPass(c.cb);
+        c.submit();
+        std::vector<uint8_t> got = c.map_image(color, seed.size());
+        EXPECT(got == seed,
+               "multi-subpass LOAD/STORE NONE_EXT without draws preserves "
+               "attachment bytes");
+        write_dump("ls_none_subpass_preserve.bin", got);
+        vkDestroyFramebuffer(c.device, fb, nullptr);
+        vkDestroyRenderPass(c.device, rp, nullptr);
+    }
+
+    vkDestroyImageView(c.device, cview, nullptr);
+    c.destroy_image(color);
+    std::printf("load_store_op_none contract PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -3174,6 +3885,7 @@ int main() {
     test_maintenance3(c);
     test_mutable_descriptor_graphics(c);
     test_image_2d_view_of_3d(c);
+    test_load_store_op_none(c);
     c.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD leaves no live objects");
     if (g_failures) {

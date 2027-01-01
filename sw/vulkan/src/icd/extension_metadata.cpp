@@ -79,6 +79,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_private_data", 1},
     {"VK_EXT_pipeline_creation_cache_control", 3},
     {"VK_EXT_pipeline_creation_feedback", 1},
+    {"VK_EXT_load_store_op_none", 1},
     {"VK_KHR_maintenance4", 2},
     {"VK_EXT_inline_uniform_block", 1},
     {"VK_EXT_scalar_block_layout", 1},
