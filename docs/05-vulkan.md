@@ -1138,6 +1138,33 @@ DONT_CARE outcome). Existing render-pass/dynamic-rendering/subpass/secondary
 paths and both backends implement the same contract with no new RTL/ISA/
 descriptor/MMIO/ABI change.
 
+**Shader module identifier.** `VK_EXT_shader_module_identifier` (spec version 1;
+dependency metadata `(((VK_KHR_get_physical_device_properties2) OR
+(VK_VERSION_1_1)) AND (VK_EXT_pipeline_creation_cache_control)) OR
+(VK_VERSION_1_3)`) is advertised (`docs/06` §133). The feature
+`VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT::shaderModuleIdentifier`
+is reported true and gated through direct/nested device creation with
+extension/boolean validation (extension-only devices are accepted);
+`VkPhysicalDeviceShaderModuleIdentifierPropertiesEXT` reports a deterministic
+16-byte clean-room algorithm UUID. `vkGetShaderModuleIdentifierEXT` and
+`vkGetShaderModuleCreateInfoIdentifierEXT` resolve through the loader and
+device dispatch tables and return a deterministic 32-byte SHA-256 digest over
+the algorithm UUID, create-info flags, `codeSize` and exact SPIR-V code bytes,
+with unused identifier bytes cleared and module/create-info equivalence; query
+validation rejects null/wrong-device handles, invalid create info, unsupported
+pNext/flags and SPIR-V environment violations and clears the output.
+`VkPipelineShaderStageModuleIdentifierCreateInfoEXT` is validated in compute
+and graphics stage pNext chains (extension/feature gating, size/pointer
+bounds, `module == VK_NULL_HANDLE`, no combined `VkShaderModuleCreateInfo`,
+duplicate/unknown pNext, `FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT` requirement
+and specialization-info compatibility); zero-size identifier structures remain
+a no-op on the normal module path. Because the bounded pipeline cache stores
+no serialized blobs, a valid identifier-only stage with the required flag
+returns `VK_PIPELINE_COMPILE_REQUIRED` with a null pipeline and makes no
+cache-hit claim; without the flag it rejects loudly. Existing shader-module
+and pipeline paths are unchanged on both RefBackend and RTL SimBackend; no
+RTL/ISA/MMIO/ABI change is added.
+
 **Image robustness extension.** `VK_EXT_image_robustness` (spec version 1;
 dependency metadata `(VK_KHR_get_physical_device_properties2) OR
 (VK_VERSION_1_1)`) is advertised on the default Vulkan 1.3 and forced 1.1
@@ -2056,7 +2083,7 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
 `VK_EXT_mesh_shader`,
