@@ -560,6 +560,9 @@ struct CompileResult {
     // vertex shader writes the corresponding builtin output.
     bool uses_shader_clip_distance = false;
     bool uses_shader_cull_distance = false;
+    // Core shaderResourceMinLod feature gating: the shader uses the SPIR-V
+    // MinLod image operand on a sampled-image instruction.
+    bool uses_min_lod = false;
     std::string listing;          // address / word / disassembly
 };
 

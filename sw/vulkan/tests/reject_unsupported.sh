@@ -13,15 +13,14 @@ mkdir -p "$WORKDIR"
 
 fail() { printf 'reject_unsupported: FAIL: %s\n' "$*" >&2; exit 1; }
 
-# 1. Bounded 2D/2D-array/cube gather is supported, but 3D image gather
-#    (OpImageGather on a 3D sampled image) remains outside the subset.
+# 1. Bounded sampled-image sampling/gather is supported, but multisampled
+#    array sampled images remain outside the subset.
 cat > "$WORKDIR/bad_image.frag" <<'GLSL'
 #version 450
-layout(location = 0) in vec3 vDir;
 layout(location = 0) out vec4 oColor;
-layout(binding = 0) uniform sampler3D tex;
+layout(binding = 0) uniform sampler2DMSArray tex;
 void main() {
-    oColor = textureGather(tex, vDir, 0);
+    oColor = texelFetch(tex, ivec3(0), 0);
 }
 GLSL
 "$GLSLANG" -V --target-env vulkan1.1 "$WORKDIR/bad_image.frag" \
@@ -30,7 +29,8 @@ if "$SPIRV2AISA" "$WORKDIR/bad_image.spv" -o "$WORKDIR/bad_image.bin" \
     2>"$WORKDIR/bad_image.err"; then
     fail "unsupported image operand shader was accepted"
 fi
-grep -Eqi "unsupported|not supported" "$WORKDIR/bad_image.err" ||
+grep -Eqi "unsupported|not supported|outside the sampled" \
+    "$WORKDIR/bad_image.err" ||
     fail "image-operand rejection has no clear diagnostic: $(cat "$WORKDIR/bad_image.err")"
 
 # 2. 32-bit integer division/remainder lower through the bounded 64-bit

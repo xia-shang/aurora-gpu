@@ -69,6 +69,8 @@ struct FrontendResult {
     bool uses_image_gather_extended = false;
     bool uses_shader_clip_distance = false;
     bool uses_shader_cull_distance = false;
+    // Module uses the SPIR-V MinLod image operand (shaderResourceMinLod).
+    bool uses_min_lod = false;
 };
 
 // SPIR-V reader + LLVM IR emitter for the documented Aurora shader subset.

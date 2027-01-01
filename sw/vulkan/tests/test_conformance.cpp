@@ -315,6 +315,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
            "core int64/float64 feature consistency");
     EXPECT(f2.features.shaderImageGatherExtended == VK_TRUE,
            "shaderImageGatherExtended advertised");
+    EXPECT(f2.features.shaderResourceMinLod == VK_TRUE,
+           "shaderResourceMinLod advertised");
     EXPECT(f2.features.fragmentStoresAndAtomics == VK_TRUE &&
                f2.features.vertexPipelineStoresAndAtomics == VK_TRUE,
            "graphics-stage storage/atomic features advertised");
@@ -1035,6 +1037,7 @@ bool test_limits_and_features(Ctx& ctx) {
     EXPECT(f.robustBufferAccess == VK_TRUE && f.shaderInt64 == VK_TRUE &&
                f.shaderStorageImageExtendedFormats == VK_TRUE &&
                f.shaderImageGatherExtended == VK_TRUE &&
+               f.shaderResourceMinLod == VK_TRUE &&
                f.occlusionQueryPrecise == VK_TRUE &&
                f.sampleRateShading == VK_TRUE && f.alphaToOne == VK_TRUE &&
                f.wideLines == VK_TRUE &&

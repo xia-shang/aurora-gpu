@@ -1701,15 +1701,18 @@ void test_graphics() {
         CHECK(fragilelod.result.graphics.has_derivatives,
               "gl_FragCoord implicit LOD marks zero derivative metadata");
     }
-    // G6.6r: Dref explicit Lod supports only Lod 0 (compare+TXL is
-    // unsupported and rejected loudly at pipeline creation).
-    aurora::LlvmCompileResult badshadowlod =
+    // G6.6r breadth: nonzero Dref explicit Lod lowers through the bounded
+    // compare TEX.GRAD path (synthesized LOD footprint; compare+TXL is still
+    // not an instruction and cube Dref nonzero Lod stays a loud rejection).
+    aurora::LlvmCompileResult shadowlod =
         llvm_compile(shader("shadow_lod_bad.frag.spv"));
-    CHECK(!badshadowlod.result.ok,
-          "nonzero Dref explicit Lod is rejected loudly");
-    CHECK(badshadowlod.result.error.find("supports only Lod 0") !=
-              std::string::npos,
-          "Dref nonzero-Lod rejection names the bounded Lod 0 contract");
+    CHECK(shadowlod.result.ok,
+          ("nonzero Dref explicit Lod: " + shadowlod.result.error).c_str());
+    if (shadowlod.result.ok) {
+        CHECK(shadowlod.spirv_ir.find(
+                  "@aurora.texture_sample_dref_grad") != std::string::npos,
+              "nonzero Dref explicit Lod emits compare TEX.GRAD");
+    }
     // G6.5 sample-rate shading builtins: the optional 16-byte sample block
     // follows the varying/derivative area; shaders that do not use it keep
     // their existing input stride.
@@ -9277,6 +9280,8 @@ struct ImageFixtureOpts {
     uint32_t coord_comps = 2;
     uint32_t mask = 0;          // 0 omits the Image Operands operand
     uint32_t offset_comps = 2;
+    uint32_t lod_bits = 0;      // float constant for the Lod operand
+    uint32_t minlod_bits = 0x40a00000u;  // float 5.0 for MinLod
 };
 
 // Direct fragment SPIR-V fixture for projection/offset image sample tests.
@@ -9301,6 +9306,8 @@ std::vector<uint8_t> make_image_sample_fixture(const ImageFixtureOpts& o) {
     const uint32_t out_var = nid();
     const uint32_t c_float0 = nid();
     const uint32_t c_float05 = nid();
+    const uint32_t c_lod = nid();
+    const uint32_t c_minlod = nid();
     const uint32_t c_int0 = nid();
     const uint32_t c_int1 = nid();
     const uint32_t offset_t = nid();
@@ -9315,6 +9322,7 @@ std::vector<uint8_t> make_image_sample_fixture(const ImageFixtureOpts& o) {
     const uint32_t res = nid();
 
     m.ins(17, {1});
+    if (o.mask & 0x80u) m.ins(17, {42});  // MinLod capability
     m.ins(14, {0, 1});
     m.entry_point(4, mainf, "main", {out_var, in_var});
     m.ins(16, {mainf, 7});  // OriginUpperLeft
@@ -9345,6 +9353,8 @@ std::vector<uint8_t> make_image_sample_fixture(const ImageFixtureOpts& o) {
     m.ins(32, {ptr_out_t, 3, out_t});
     m.ins(43, {float_t, c_float0, 0u});
     m.ins(43, {float_t, c_float05, 0x3f000000u});
+    m.ins(43, {float_t, c_lod, o.lod_bits});
+    m.ins(43, {float_t, c_minlod, o.minlod_bits});
     m.ins(43, {int_t, c_int0, 0});
     m.ins(43, {int_t, c_int1, 1});
     if (o.mask & (0x8u | 0x10u | 0x20u)) {
@@ -9383,12 +9393,13 @@ std::vector<uint8_t> make_image_sample_fixture(const ImageFixtureOpts& o) {
     if (o.dref) a.push_back(c_float05);
     if (o.mask != 0) {
         a.push_back(o.mask);
-        if (o.mask & 0x2u) a.push_back(c_float0);
+        if (o.mask & 0x2u) a.push_back(c_lod);
         if (o.mask & 0x4u) {
             a.push_back(grad0);
             a.push_back(grad_val);
         }
         if (o.mask & (0x8u | 0x10u | 0x20u)) a.push_back(offset_val);
+        if (o.mask & 0x80u) a.push_back(c_minlod);
     }
     m.ins(o.opcode, a);
     m.ins(62, {out_var, res});
@@ -13072,7 +13083,95 @@ void test_image_offsets_and_projection() {
         }
     }
 
+    // shaderResourceMinLod: the MinLod operand clamps the sampled LOD via the
+    // existing per-level TXL/TEX.GRAD path (no new ISA/RTL word).
+    {
+        ImageFixtureOpts o;
+        o.opcode = 87;  // OpImageSampleImplicitLod
+        o.dim = 1;
+        o.coord_comps = 2;
+        o.mask = 0x80u;  // MinLod
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(lr.result.ok, ("implicit MinLod: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.result.uses_min_lod,
+                  "implicit MinLod records shaderResourceMinLod metadata");
+            CHECK(lr.spirv_ir.find("@aurora.texture_sample_lod") !=
+                      std::string::npos,
+                  "implicit MinLod emits per-level TXL sampling");
+            CHECK(lr.result.listing.find("TXL") != std::string::npos,
+                  "implicit MinLod lowers to TXL");
+        }
+    }
+    {
+        ImageFixtureOpts o;
+        o.opcode = 89;  // OpImageSampleDrefImplicitLod
+        o.dref = true;
+        o.dim = 1;
+        o.coord_comps = 2;
+        o.mask = 0x80u;  // MinLod
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(lr.result.ok, ("dref MinLod: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.result.uses_min_lod,
+                  "dref MinLod records shaderResourceMinLod metadata");
+            CHECK(lr.spirv_ir.find("@aurora.texture_sample_dref_grad") !=
+                      std::string::npos,
+                  "dref MinLod emits per-level compare TEX.GRAD");
+        }
+    }
+    // Nonzero/dynamic explicit Lod Dref sampling lower through the bounded
+    // compare TEX.GRAD path with an LOD-derived footprint.
+    {
+        ImageFixtureOpts o;
+        o.opcode = 90;  // OpImageSampleDrefExplicitLod
+        o.dref = true;
+        o.dim = 1;
+        o.coord_comps = 2;
+        o.mask = 0x2u;  // Lod
+        o.lod_bits = 0x3f800000u;  // 1.0f
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(lr.result.ok, ("dref explicit Lod 1: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok)
+            CHECK(lr.spirv_ir.find("@aurora.texture_sample_dref_grad") !=
+                      std::string::npos,
+                  "dref nonzero Lod lowers to compare TEX.GRAD");
+    }
+    // Arrayed sampling clamps the normalized layer coordinate to [0, N-1]
+    // before calling the TMU (whose raw layer conversion still faults on
+    // out-of-range descriptor coordinates).
+    {
+        ImageFixtureOpts o;
+        o.opcode = 87;
+        o.dim = 1;
+        o.arrayed = true;
+        o.coord_comps = 3;
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(lr.result.ok, ("arrayed layer clamp compile: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok)
+            CHECK(lr.spirv_ir.find("@aurora.texture_layers") !=
+                      std::string::npos,
+                  "arrayed sampling queries and clamps the layer count");
+    }
+
     // Loud negative matrix.
+    {
+        ImageFixtureOpts o;
+        o.opcode = 90;  // explicit Lod Dref on cube
+        o.dref = true;
+        o.dim = 3;
+        o.coord_comps = 3;
+        o.mask = 0x2u;
+        o.lod_bits = 0x3f800000u;
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("cube") != std::string::npos,
+              "cube explicit nonzero Lod Dref rejected loudly");
+    }
     {
         ImageFixtureOpts o;
         o.opcode = 87;

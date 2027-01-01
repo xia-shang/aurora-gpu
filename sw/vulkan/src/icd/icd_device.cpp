@@ -281,6 +281,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool shader_image_gather_extended_requested = false;
     bool shader_clip_distance_requested = false;
     bool shader_cull_distance_requested = false;
+    bool shader_resource_min_lod_requested = false;
     auto capture_raster_features = [&](VkPhysicalDeviceFeatures& f) {
         if (f.multiDrawIndirect == VK_TRUE) multi_draw_indirect_enabled = true;
         if (f.drawIndirectFirstInstance == VK_TRUE)
@@ -317,6 +318,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             f.shaderImageGatherExtended == VK_TRUE;
         shader_clip_distance_requested = f.shaderClipDistance == VK_TRUE;
         shader_cull_distance_requested = f.shaderCullDistance == VK_TRUE;
+        shader_resource_min_lod_requested =
+            f.shaderResourceMinLod == VK_TRUE;
         capture_raster_features(f);
         // The optional core features that are executed: dynamic indexing of
         // buffer/image descriptor arrays, robust buffer access, precise
@@ -335,6 +338,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         f.shaderImageGatherExtended = VK_FALSE;
         f.shaderClipDistance = VK_FALSE;
         f.shaderCullDistance = VK_FALSE;
+        f.shaderResourceMinLod = VK_FALSE;
         f.alphaToOne = VK_FALSE;
         f.wideLines = VK_FALSE;
         f.textureCompressionASTC_LDR = VK_FALSE;
@@ -442,6 +446,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     allowed_features.shaderClipDistance == VK_TRUE;
                 shader_cull_distance_requested =
                     allowed_features.shaderCullDistance == VK_TRUE;
+                shader_resource_min_lod_requested =
+                    allowed_features.shaderResourceMinLod == VK_TRUE;
                 capture_raster_features(allowed_features);
                 allowed_features.robustBufferAccess = VK_FALSE;
                 allowed_features.shaderStorageBufferArrayDynamicIndexing =
@@ -460,6 +466,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed_features.shaderImageGatherExtended = VK_FALSE;
                 allowed_features.shaderClipDistance = VK_FALSE;
                 allowed_features.shaderCullDistance = VK_FALSE;
+                allowed_features.shaderResourceMinLod = VK_FALSE;
                 allowed_features.alphaToOne = VK_FALSE;
                 allowed_features.wideLines = VK_FALSE;
                 allowed_features.textureCompressionASTC_LDR = VK_FALSE;
@@ -1972,6 +1979,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         shader_image_gather_extended_requested;
     dev->shader_clip_distance = shader_clip_distance_requested;
     dev->shader_cull_distance = shader_cull_distance_requested;
+    dev->shader_resource_min_lod = shader_resource_min_lod_requested;
     dev->shader_output_viewport_index =
         shader_output_viewport_index_requested;
     dev->external_memory =

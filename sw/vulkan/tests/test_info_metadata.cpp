@@ -283,6 +283,10 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
                f2.features.shaderImageGatherExtended ==
                    core_f.shaderImageGatherExtended,
            "core features2 shaderImageGatherExtended matches standalone");
+    EXPECT(core_f.shaderResourceMinLod == VK_TRUE &&
+               f2.features.shaderResourceMinLod ==
+                   core_f.shaderResourceMinLod,
+           "core features2 shaderResourceMinLod matches standalone");
 
     EXPECT(v11.storageBuffer16BitAccess == s16.storageBuffer16BitAccess &&
                v11.uniformAndStorageBuffer16BitAccess ==

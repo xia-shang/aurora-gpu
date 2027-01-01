@@ -963,9 +963,9 @@ foreach(shader array_fetch array_fetch_i array_bad_storage
 endforeach()
 
 # Bounded OpImageGather / OpImageDrefGather shaders (2D/2D-array/cube/cube-
-# array color, integer, depth shadow, offsets, dynamic offset; negative
-# dynamic descriptor-array case).
-foreach(shader image_gather image_gather_basic image_gather_array image_gather_dref image_gather_int image_gather_dynarray_bad image_gather_cube image_gather_cube_array image_gather_cube_dref image_gather_cube_array_dref image_gather_cube_int)
+# array color, integer, depth shadow, offsets, dynamic offset; MinLod fixture;
+# negative dynamic descriptor-array case).
+foreach(shader image_gather image_gather_basic image_gather_array image_gather_dref image_gather_int image_gather_dynarray_bad image_gather_cube image_gather_cube_array image_gather_cube_dref image_gather_cube_array_dref image_gather_cube_int image_minlod)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -1982,6 +1982,7 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_image_gather_dynarray_bad shader_image_gather_cube
   shader_image_gather_cube_array shader_image_gather_cube_dref
   shader_image_gather_cube_array_dref shader_image_gather_cube_int
+  shader_image_minlod
   shader_demote_helper shader_terminate_invocation
   shader_gfx_storage_vert shader_gfx_storage_frag
   shader_gfx_early_vert shader_gfx_early_frag
@@ -2033,8 +2034,9 @@ target_compile_definitions(test_extensions PRIVATE
 add_dependencies(test_extensions shader_atomic64 shader_subgroup_rotate
   shader_subgroup_rotate_basic shader_subgroup_rotate_cluster_basic
   shader_image_gather shader_image_gather_basic shader_image_gather_cube
-  shader_image_gather_cube_array
-  shader_atomic_float shader_atomic_float_buffer)
+  shader_image_gather_cube_array shader_image_gather_cube_dref
+  shader_image_gather_cube_array_dref shader_image_gather_cube_int
+  shader_atomic_float shader_atomic_float_buffer shader_image_minlod)
 add_test(NAME llm_extensions COMMAND test_extensions)
 
 add_executable(test_timeline tests/test_timeline.cpp)
@@ -3546,6 +3548,7 @@ add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_image_gather_dynarray_bad shader_image_gather_cube
   shader_image_gather_cube_array shader_image_gather_cube_dref
   shader_image_gather_cube_array_dref shader_image_gather_cube_int
+  shader_image_minlod
   shader_demote_helper shader_terminate_invocation
   shader_frag_out_scalar.frag shader_frag_out_vec2.frag
   shader_frag_out_vec3.frag shader_frag_out_pack.frag

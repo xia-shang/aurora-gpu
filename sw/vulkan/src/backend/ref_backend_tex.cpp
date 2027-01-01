@@ -302,7 +302,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             height > 4096 || row_pitch < width * g_bpp ||
             wrap_u > 4 || wrap_v > 4 || g_mips > abi::TEXTURE_MAX_MIPS ||
             mip_stride != 0 || (flags & abi::TEXTURE_FLAG_COMPARE) != 0 ||
-            (flags & abi::TEXTURE_FLAG_ASTC_HDR) != 0 ||
+            ((flags & abi::TEXTURE_FLAG_ASTC_HDR) != 0 && !g_w_mirror_clamp) ||
             (flags & abi::TEXTURE_FLAG_SRGB) != 0) {
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "TEX generic format descriptor is invalid");
@@ -2561,6 +2561,9 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             const bool exact = compare || aniso > 1 || arrayed || cube ||
                                volume || grad_op || integer_fmt ||
                                reduction != 0 ||
+                               wrap_u == abi::TEXTURE_ADDRESS_BORDER ||
+                               wrap_v == abi::TEXTURE_ADDRESS_BORDER ||
+                               wrap_w == abi::TEXTURE_ADDRESS_BORDER ||
                                wrap_u ==
                                    abi::TEXTURE_ADDRESS_MIRROR_CLAMP_TO_EDGE ||
                                wrap_v ==

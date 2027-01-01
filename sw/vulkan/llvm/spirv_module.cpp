@@ -158,6 +158,7 @@ bool capability_supported(uint32_t cap) {
         case 35:  // SampleRateShading
         case 39:  // Int8
         case 40:  // InputAttachment
+        case 42:  // MinLod
         case 43:  // Sampled1D
         case 44:  // Image1D
         case 45:  // SampledCubeArray

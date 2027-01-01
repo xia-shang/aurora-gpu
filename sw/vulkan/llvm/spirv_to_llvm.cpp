@@ -71,6 +71,7 @@ namespace spirv_detail {
             uses_clip_distance_ || has_clip_distance_;
         r.uses_shader_cull_distance =
             uses_cull_distance_ || has_cull_distance_;
+        r.uses_min_lod = uses_min_lod_;
         if (graphics_) {
             r.graphics.stage = exec_model_ == ExecutionModelVertex
                                    ? GraphicsInfo::Vertex
@@ -422,6 +423,7 @@ namespace spirv_detail {
                     uses_clip_distance_ = true;
                 if (a[0] == CapCullDistance)
                     uses_cull_distance_ = true;
+                if (a[0] == kCapMinLod) uses_min_lod_ = true;
                 if (a[0] == kCapVariablePointersStorageBuffer) {
                     has_vp_sb_cap_ = true;
                     return true;

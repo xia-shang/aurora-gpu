@@ -69,8 +69,8 @@ namespace spirv_detail {
     }
 
     // Parse the SPIR-V Image Operands mask and its operands in bit order.
-    // ConstOffsets/Sample/MinLod and the memory-model texel qualifiers stay
-    // loud rejections; Bias/Lod/Grad/ConstOffset/Offset are accepted.
+    // ConstOffsets/Sample and the memory-model texel qualifiers stay loud
+    // rejections; Bias/Lod/Grad/ConstOffset/Offset/MinLod are accepted.
     bool Frontend::parse_image_sample_operands(const Insn& ins, size_t mask_pos,
                                      bool explicit_lod, const char* what,
                                      ImageOperandInfo* info,
@@ -106,8 +106,8 @@ namespace spirv_detail {
                                                      mask & ~kKnown);
                                        return std::string(buf);
                                    }() +
-                                   " (only Bias/Lod/Grad/ConstOffset/Offset "
-                                   "are supported)");
+                                   " (only Bias/Lod/Grad/ConstOffset/Offset/"
+                                   "MinLod are supported)");
         auto need_one = [&](const char* name, uint32_t* out) -> bool {
             if (idx >= ins.args.size()) {
                 fail(error, prefix + name + " operand is missing");
@@ -164,9 +164,11 @@ namespace spirv_detail {
             return fail(error, prefix +
                                    "Sample image operand is not valid for "
                                    "sampling instructions");
-        if (mask & 0x80u)
-            return fail(error, prefix +
-                                   "MinLod image operand is not supported");
+        if (mask & 0x80u) {
+            if (!need_one("MinLod", &info->minlod_id)) return false;
+            info->has_min_lod = true;
+            uses_min_lod_ = true;
+        }
         if (idx != ins.args.size())
             return fail(error, prefix + "has trailing operands after image "
                                           "operands");
@@ -432,6 +434,35 @@ namespace spirv_detail {
             tmp_expr("fmul float " + numf + ", " + invq);
         *out = tmp_expr("fmul float " + t2 + ", " + invq);
         return true;
+    }
+
+    // Vulkan clamps a normalized array layer/cube-array index coordinate to the
+    // valid layer range before rounding (the RefBackend/RTL TMU instead fault
+    // on out-of-range layer coordinates).  Clamping in the shader keeps the
+    // existing TMU contract unchanged on both backends.
+    std::string Frontend::clamp_sampled_layer(const std::string& layer,
+                                              const std::string& desc,
+                                              bool cube) {
+        const std::string layers = tmp_expr(
+            "call i32 @aurora.texture_layers(i32 " + desc + ")");
+        std::string max_i;
+        if (cube)
+            max_i = tmp_expr("sub i32 " +
+                             tmp_expr("sdiv i32 " + layers + ", 6") + ", 1");
+        else
+            max_i = tmp_expr("sub i32 " + layers + ", 1");
+        const std::string max_ok = tmp_expr(
+            "select i1 " +
+            tmp_expr("icmp sgt i32 " + max_i + ", 0") + ", i32 " + max_i +
+            ", i32 0");
+        const std::string max_f =
+            tmp_expr("sitofp i32 " + max_ok + " to float");
+        std::string c = tmp_expr(
+            "call float @aurora.fmax(float " + layer +
+            ", float 0.000000e+00)");
+        c = tmp_expr("call float @aurora.fmin(float " + c + ", float " +
+                     max_f + ")");
+        return c;
     }
 
     bool Frontend::image_result_type(uint32_t type_id, const char* what,
@@ -750,6 +781,18 @@ namespace spirv_detail {
                                 " Bias operand must be a 32-bit float scalar");
             bias_arg = bias_val.text;
         }
+        std::string min_lod_arg = "0.000000e+00";
+        if (opinfo.has_min_lod) {
+            Emitted min_lod_val;
+            if (!operand(opinfo.minlod_id, &min_lod_val, error)) return false;
+            if (min_lod_val.is_vector() || min_lod_val.ty != "float")
+                return fail(error,
+                            std::string(what) +
+                                " MinLod operand must be a 32-bit float "
+                                "scalar");
+            min_lod_arg = min_lod_val.text;
+        }
+        const bool has_min_lod = opinfo.has_min_lod;
 
         Emitted out;
         const bool int_result = image.sampled_int;
@@ -762,8 +805,11 @@ namespace spirv_detail {
         std::string cz =
             (cube || volume) ? coord.comp(2).text : std::string();
         const std::string layer =
-            arrayed ? coord.comp(one_d ? 1u : (cube ? 3u : 2u)).text
-                    : std::string();
+            arrayed
+                ? clamp_sampled_layer(
+                      coord.comp(one_d ? 1u : (cube ? 3u : 2u)).text, desc,
+                      cube)
+                : std::string();
         const std::string lod = use_txl ? lod_val.text : std::string();
         const bool lod0_form = explicit_lod && !use_explicit_grad;
 
@@ -781,11 +827,13 @@ namespace spirv_detail {
 
         // Level-0 sampling (constant Lod 0 / integer implicit samples) uses
         // the base mip dimensions, which are exactly the selected-level
-        // dimensions, so a normalized texel offset is exact.
+        // dimensions, so a normalized texel offset is exact.  Single-mip
+        // integer sampled images ignore MinLod (all levels clamp to 0).
         const bool simple_level0 =
             has_offset &&
             ((!explicit_lod && int_result) ||
-             (!use_explicit_grad && explicit_lod && !use_txl));
+             (!use_explicit_grad && explicit_lod && !use_txl &&
+              (!has_min_lod || int_result)));
         if (has_offset && simple_level0) {
             const std::string width_i = tmp_expr(
                 "call i32 @aurora.texture_width(i32 " + desc + ")");
@@ -808,12 +856,13 @@ namespace spirv_detail {
             }
         }
 
-        // Mip-dependent sampling with a texel offset: compute the selected
-        // mip level(s) and normalize the offset in each selected level's
-        // dimensions, then issue one existing TEX/TEX.GRAD/TXL sample per
-        // selected level and blend in the shader.  This keeps offsets exact
-        // across mipmapped/trilinear lookups on both RefBackend and RTL.
-        if (has_offset && !simple_level0) {
+        // Mip-dependent sampling with a texel offset or shaderResourceMinLod:
+        // compute the selected mip level(s) and normalize any offset in each
+        // selected level's dimensions, then issue one existing
+        // TEX/TEX.GRAD/TXL sample per selected level and blend in the shader.
+        // This keeps offsets and MinLod exact across mipmapped/trilinear
+        // lookups on both RefBackend and RTL.
+        if ((has_offset || (has_min_lod && !int_result)) && !simple_level0) {
             ImageOffsetDescInfo di;
             if (!image_offset_desc_info(desc, &di, error)) return false;
             const std::string width_i = tmp_expr(
@@ -846,8 +895,13 @@ namespace spirv_detail {
                     ", float 0.000000e+00");
                 orig_mag = tmp_expr(
                     "fcmp ole float " + lfix + ", 0.000000e+00");
-                std::string lcl = tmp_expr(
-                    "call float @aurora.fmax(float " + lfix +
+                std::string lcl = lfix;
+                if (has_min_lod)
+                    lcl = tmp_expr(
+                        "call float @aurora.fmax(float " + lcl +
+                        ", float " + min_lod_arg + ")");
+                lcl = tmp_expr(
+                    "call float @aurora.fmax(float " + lcl +
                     ", float 0.000000e+00)");
                 lcl = tmp_expr(
                     "call float @aurora.fmin(float " + lcl +
@@ -882,15 +936,59 @@ namespace spirv_detail {
                 } else {
                     const std::string rvx = fmul(fabs(gxv), height_f);
                     const std::string rvy = fmul(fabs(gyv), height_f);
-                    rho = fmax2(fmax2(rux, rvx), fmax2(ruy, rvy));
+                    if (has_min_lod) {
+                        // Match the explicit-LOD reference contract: Euclidean
+                        // derivative magnitude per screen axis (2D, plus W on
+                        // volume descriptors) instead of the TMU L-infinity
+                        // approximation, because this path selects the mip in
+                        // shader arithmetic.
+                        const std::string dx2 =
+                            fadd(fmul(rux, rux), fmul(rvx, rvx));
+                        const std::string dy2 =
+                            fadd(fmul(ruy, ruy), fmul(rvy, rvy));
+                        std::string dx2f = dx2;
+                        std::string dy2f = dy2;
+                        if (volume) {
+                            const std::string depth_f = tmp_expr(
+                                "uitofp i32 " + depth_i + " to float");
+                            const std::string rwx =
+                                fmul(fabs(gxw), depth_f);
+                            const std::string rwy =
+                                fmul(fabs(gyw), depth_f);
+                            dx2f = fadd(dx2f, fmul(rwx, rwx));
+                            dy2f = fadd(dy2f, fmul(rwy, rwy));
+                        }
+                        const std::string dxm = tmp_expr(
+                            "call float @aurora.fsqrt(float " + dx2f +
+                            ")");
+                        const std::string dym = tmp_expr(
+                            "call float @aurora.fsqrt(float " + dy2f +
+                            ")");
+                        rho = fmax2(dxm, dym);
+                    } else {
+                        rho = fmax2(fmax2(rux, rvx), fmax2(ruy, rvy));
+                        if (volume) {
+                            const std::string depth_f = tmp_expr(
+                                "uitofp i32 " + depth_i + " to float");
+                            const std::string rwx =
+                                fmul(fabs(gxw), depth_f);
+                            const std::string rwy =
+                                fmul(fabs(gyw), depth_f);
+                            rho = fmax2(rho, fmax2(rwx, rwy));
+                        }
+                    }
                 }
                 orig_mag = tmp_expr(
                     "fcmp ole float " + rho + ", " + flit(1.0f));
                 std::string lod_raw = tmp_expr(
                     "call float @aurora.fmax(float " +
-                    emit_float_log2(rho) + ", float 0.000000e+00)");
+                    emit_float_log2(rho) + ", float -128.000000e+00)");
                 std::string lod_f = fadd(lod_raw, di.bias_level);
                 lod_f = fadd(lod_f, bias_arg);
+                if (has_min_lod)
+                    lod_f = tmp_expr(
+                        "call float @aurora.fmax(float " + lod_f +
+                        ", float " + min_lod_arg + ")");
                 const std::string lmul = fmul(lod_f, flit(65536.0f));
                 const std::string lfl =
                     tmp_expr("call float @aurora.ffloor(float " + lmul + ")");
@@ -900,6 +998,10 @@ namespace spirv_detail {
             }
             auto level_coord = [&](const std::string& k_i, std::string* xo,
                                    std::string* yo, std::string* zo) {
+                *xo = cx;
+                *yo = cy;
+                *zo = cz;
+                if (!has_offset) return;
                 const std::string lw_i =
                     offset_level_dim(width_i, k_i);
                 const std::string offx = offset_normalized_component(
@@ -946,6 +1048,18 @@ namespace spirv_detail {
                         desc + ", float " + x + ", float " + y +
                         ", float " + z + ", float " + lod_use +
                         ", i32 " + ci + ")");
+                if (cube)
+                    return tmp_expr(
+                        arrayed
+                            ? "call float "
+                              "@aurora.texture_sample_lod_cube_array(i32 " +
+                                  desc + ", float " + x + ", float " + y +
+                                  ", float " + z + ", float " + layer +
+                                  ", float " + lod_use + ", i32 " + ci + ")"
+                            : "call float @aurora.texture_sample_lod_cube("
+                              "i32 " + desc + ", float " + x + ", float " +
+                                  y + ", float " + z + ", float " + lod_use +
+                                  ", i32 " + ci + ")");
                 if (arrayed)
                     return tmp_expr(
                         "call float @aurora.texture_sample_lod_array(i32 " +
@@ -1238,13 +1352,25 @@ namespace spirv_detail {
         }
 
         Emitted gradx, grady;
+        Emitted lod_val;
+        bool use_txl_dref = false;
         if (explicit_lod && !use_explicit_grad) {
-            uint32_t bits = 0;
-            if (!constant_u32(opinfo.lod_id, &bits) || bits != 0u)
+            if (!operand(opinfo.lod_id, &lod_val, error)) return false;
+            if (lod_val.is_vector() || lod_val.ty != "float")
                 return fail(error,
-                            "explicit-LOD Dref sampling supports only Lod 0 "
-                            "(use textureGrad or implicit LOD for depth "
-                            "compare; compare+TXL is rejected loudly)");
+                            std::string(what) +
+                                " Lod operand must be a 32-bit float scalar");
+            uint32_t bits = 0;
+            if (!constant_u32(opinfo.lod_id, &bits) || bits != 0u) {
+                use_txl_dref = true;
+                if (cube)
+                    return fail(error,
+                                "explicit nonzero/dynamic Lod Dref sampling "
+                                "on cube/cube-array images is not supported "
+                                "by the bounded subset (compare+TXL is "
+                                "rejected loudly; use textureGrad or "
+                                "implicit LOD)");
+            }
         }
         if (use_explicit_grad) {
             if (!operand(opinfo.gradx_id, &gradx, error) ||
@@ -1381,6 +1507,18 @@ namespace spirv_detail {
                                 " Bias operand must be a 32-bit float scalar");
             bias_arg = bias_val.text;
         }
+        std::string min_lod_arg = "0.000000e+00";
+        if (opinfo.has_min_lod) {
+            Emitted min_lod_val;
+            if (!operand(opinfo.minlod_id, &min_lod_val, error)) return false;
+            if (min_lod_val.is_vector() || min_lod_val.ty != "float")
+                return fail(error,
+                            std::string(what) +
+                                " MinLod operand must be a 32-bit float "
+                                "scalar");
+            min_lod_arg = min_lod_val.text;
+        }
+        const bool has_min_lod = opinfo.has_min_lod;
         Emitted out;
         out.ty = "float";
         out.uniform = false;
@@ -1391,8 +1529,11 @@ namespace spirv_detail {
         std::string cz =
             (cube || volume) ? coord.comp(2).text : std::string();
         const std::string layer =
-            arrayed ? coord.comp(one_d ? 1u : (cube ? 3u : 2u)).text
-                    : std::string();
+            arrayed
+                ? clamp_sampled_layer(
+                      coord.comp(one_d ? 1u : (cube ? 3u : 2u)).text, desc,
+                      cube)
+                : std::string();
 
         auto flit = [&](float v) {
             uint32_t b = 0;
@@ -1407,7 +1548,8 @@ namespace spirv_detail {
         };
 
         const bool simple_level0 =
-            has_offset && explicit_lod && !use_explicit_grad;
+            has_offset && explicit_lod && !use_explicit_grad &&
+            !use_txl_dref && !has_min_lod;
         if (has_offset && simple_level0) {
             const std::string width_i = tmp_expr(
                 "call i32 @aurora.texture_width(i32 " + desc + ")");
@@ -1430,7 +1572,7 @@ namespace spirv_detail {
             }
         }
 
-        if (has_offset && !simple_level0) {
+        if ((has_offset || has_min_lod || use_txl_dref) && !simple_level0) {
             ImageOffsetDescInfo di;
             if (!image_offset_desc_info(desc, &di, error)) return false;
             const std::string width_i = tmp_expr(
@@ -1446,41 +1588,129 @@ namespace spirv_detail {
                 "uitofp i32 " + width_i + " to float");
             const std::string height_f = tmp_expr(
                 "uitofp i32 " + height_i + " to float");
-            auto fabs = [&](const std::string& x) {
-                const std::string ax =
-                    tmp_expr("call float @aurora.fabs(float " + x + ")");
-                return tmp_expr(
-                    "call float @aurora.fmin(float " + ax +
-                    ", float 64.000000e+00)");
-            };
-            auto fmax2 = [&](const std::string& a, const std::string& b) {
-                return tmp_expr("call float @aurora.fmax(float " + a +
-                                ", float " + b + ")");
-            };
-            const std::string rux = fmul(fabs(gxu), width_f);
-            const std::string ruy = fmul(fabs(gyu), width_f);
-            std::string rho;
-            if (one_d) {
-                rho = fmax2(rux, ruy);
-            } else {
-                const std::string rvx = fmul(fabs(gxv), height_f);
-                const std::string rvy = fmul(fabs(gyv), height_f);
-                rho = fmax2(fmax2(rux, rvx), fmax2(ruy, rvy));
-            }
-            std::string lod_raw = tmp_expr(
-                "call float @aurora.fmax(float " + emit_float_log2(rho) +
-                ", float 0.000000e+00)");
-            std::string lod_f = fadd(lod_raw, di.bias_level);
-            lod_f = fadd(lod_f, bias_arg);
-            const std::string lmul = fmul(lod_f, flit(65536.0f));
-            const std::string lfl =
-                tmp_expr("call float @aurora.ffloor(float " + lmul + ")");
-            const std::string lq0 =
-                tmp_expr("fptosi float " + lfl + " to i32");
+            std::string rho = "0.000000e+00";
+            std::string orig_mag;
+            const bool grad_path = !explicit_lod || use_explicit_grad;
             ImageOffsetLevels lv;
-            if (!image_offset_levels(di, lq0, &lv, error)) return false;
+            if (!grad_path) {
+                const std::string lraw = lod_val.text;
+                const std::string lbits =
+                    tmp_expr("bitcast float " + lraw + " to i32");
+                const std::string labs =
+                    tmp_expr("and i32 " + lbits + ", 2147483647");
+                const std::string lfinite =
+                    tmp_expr("icmp ult i32 " + labs + ", 2139095040");
+                const std::string lfix = tmp_expr(
+                    "select i1 " + lfinite + ", float " + lraw +
+                    ", float 0.000000e+00");
+                orig_mag = tmp_expr(
+                    "fcmp ole float " + lfix + ", 0.000000e+00");
+                std::string lcl = lfix;
+                if (has_min_lod)
+                    lcl = tmp_expr(
+                        "call float @aurora.fmax(float " + lcl +
+                        ", float " + min_lod_arg + ")");
+                lcl = tmp_expr(
+                    "call float @aurora.fmax(float " + lcl +
+                    ", float 0.000000e+00)");
+                lcl = tmp_expr(
+                    "call float @aurora.fmin(float " + lcl +
+                    ", float 32.000000e+00)");
+                const std::string lmul = fmul(lcl, flit(65536.0f));
+                const std::string lfl =
+                    tmp_expr("call float @aurora.ffloor(float " + lmul + ")");
+                const std::string lq0 =
+                    tmp_expr("fptosi float " + lfl + " to i32");
+                const std::string bias_q16 =
+                    tmp_expr("shl i32 " + di.bias_q44 + ", 12");
+                const std::string lq_i =
+                    tmp_expr("add i32 " + lq0 + ", " + bias_q16);
+                if (!image_offset_levels(di, lq_i, &lv, error)) return false;
+            } else {
+                auto fabs = [&](const std::string& x) {
+                    const std::string ax =
+                        tmp_expr("call float @aurora.fabs(float " + x + ")");
+                    return tmp_expr(
+                        "call float @aurora.fmin(float " + ax +
+                        ", float 64.000000e+00)");
+                };
+                auto fmax2 = [&](const std::string& a, const std::string& b) {
+                    return tmp_expr("call float @aurora.fmax(float " + a +
+                                    ", float " + b + ")");
+                };
+                const std::string rux = fmul(fabs(gxu), width_f);
+                const std::string ruy = fmul(fabs(gyu), width_f);
+                if (one_d) {
+                    rho = fmax2(rux, ruy);
+                } else {
+                    const std::string rvx = fmul(fabs(gxv), height_f);
+                    const std::string rvy = fmul(fabs(gyv), height_f);
+                    if (has_min_lod) {
+                        // Match the explicit-LOD reference contract: Euclidean
+                        // derivative magnitude per screen axis (2D, plus W on
+                        // volume descriptors) instead of the TMU L-infinity
+                        // approximation, because this path selects the mip in
+                        // shader arithmetic.
+                        const std::string dx2 =
+                            fadd(fmul(rux, rux), fmul(rvx, rvx));
+                        const std::string dy2 =
+                            fadd(fmul(ruy, ruy), fmul(rvy, rvy));
+                        std::string dx2f = dx2;
+                        std::string dy2f = dy2;
+                        if (volume) {
+                            const std::string depth_f = tmp_expr(
+                                "uitofp i32 " + depth_i + " to float");
+                            const std::string rwx =
+                                fmul(fabs(gxw), depth_f);
+                            const std::string rwy =
+                                fmul(fabs(gyw), depth_f);
+                            dx2f = fadd(dx2f, fmul(rwx, rwx));
+                            dy2f = fadd(dy2f, fmul(rwy, rwy));
+                        }
+                        const std::string dxm = tmp_expr(
+                            "call float @aurora.fsqrt(float " + dx2f +
+                            ")");
+                        const std::string dym = tmp_expr(
+                            "call float @aurora.fsqrt(float " + dy2f +
+                            ")");
+                        rho = fmax2(dxm, dym);
+                    } else {
+                        rho = fmax2(fmax2(rux, rvx), fmax2(ruy, rvy));
+                        if (volume) {
+                            const std::string depth_f = tmp_expr(
+                                "uitofp i32 " + depth_i + " to float");
+                            const std::string rwx =
+                                fmul(fabs(gxw), depth_f);
+                            const std::string rwy =
+                                fmul(fabs(gyw), depth_f);
+                            rho = fmax2(rho, fmax2(rwx, rwy));
+                        }
+                    }
+                }
+                orig_mag = tmp_expr(
+                    "fcmp ole float " + rho + ", " + flit(1.0f));
+                std::string lod_raw = tmp_expr(
+                    "call float @aurora.fmax(float " +
+                    emit_float_log2(rho) + ", float -128.000000e+00)");
+                std::string lod_f = fadd(lod_raw, di.bias_level);
+                lod_f = fadd(lod_f, bias_arg);
+                if (has_min_lod)
+                    lod_f = tmp_expr(
+                        "call float @aurora.fmax(float " + lod_f +
+                        ", float " + min_lod_arg + ")");
+                const std::string lmul = fmul(lod_f, flit(65536.0f));
+                const std::string lfl =
+                    tmp_expr("call float @aurora.ffloor(float " + lmul + ")");
+                const std::string lq0 =
+                    tmp_expr("fptosi float " + lfl + " to i32");
+                if (!image_offset_levels(di, lq0, &lv, error)) return false;
+            }
             auto level_coord = [&](const std::string& k_i, std::string* xo,
                                    std::string* yo, std::string* zo) {
+                *xo = cx;
+                *yo = cy;
+                *zo = cz;
+                if (!has_offset) return;
                 const std::string lw_i = offset_level_dim(width_i, k_i);
                 const std::string offx = offset_normalized_component(
                     off_comps[0], off_signed, lw_i);
@@ -1502,44 +1732,59 @@ namespace spirv_detail {
                     *zo = fadd(cz, offz);
                 }
             };
-            auto make_scale = [&](const std::string& k_i) {
+            auto target_lod = [&](const std::string& k_i) {
                 const std::string kf =
                     tmp_expr("sitofp i32 " + k_i + " to float");
                 const std::string base = tmp_expr(
                     "fsub float " + kf + ", " + di.bias_level);
                 const std::string k_is0 =
                     tmp_expr("icmp eq i32 " + k_i + ", 0");
-                const std::string rho_le1 = tmp_expr(
-                    "fcmp ole float " + rho + ", " + flit(1.0f));
                 const std::string mag0 =
-                    tmp_expr("and i1 " + k_is0 + ", " + rho_le1);
+                    tmp_expr("and i1 " + k_is0 + ", " + orig_mag);
                 const std::string tuned = tmp_expr(
                     "select i1 " + mag0 + ", float " + flit(-0.0005f) +
                     ", float " + flit(0.0002f));
-                const std::string target_lod =
-                    tmp_expr("fadd float " + base + ", " + tuned);
-                const std::string target_rho = exp2_expr(target_lod);
-                const std::string inv_rho = emit_soft_recip(rho, 2);
-                const std::string raw_scale = fmul(target_rho, inv_rho);
-                const std::string rho_zero = tmp_expr(
-                    "fcmp oeq float " + rho + ", " + flit(0.0f));
-                return tmp_expr(
-                    "select i1 " + rho_zero + ", float " + flit(1.0f) +
-                    ", float " + raw_scale);
+                return tmp_expr("fadd float " + base + ", " + tuned);
             };
-            auto emit_dref_grad = [&](const std::string& scale,
-                                      const std::string& x,
-                                      const std::string& y,
-                                      const std::string& z) {
-                const std::string sx = fmul(gxu, scale);
-                const std::string sy = one_d ? "0.000000e+00"
-                                             : fmul(gxv, scale);
-                const std::string tx = fmul(gyu, scale);
-                const std::string ty = one_d ? "0.000000e+00"
-                                             : fmul(gyv, scale);
-                if (volume) {
-                    const std::string sw = fmul(gxw, scale);
-                    const std::string tw = fmul(gyw, scale);
+            auto emit_dref_level = [&](const std::string& k_i,
+                                       const std::string& x,
+                                       const std::string& y,
+                                       const std::string& z) {
+                const std::string tlod = target_lod(k_i);
+                const std::string target_rho = exp2_expr(tlod);
+                std::string sx, sy, tx, ty;
+                std::string sw = "0.000000e+00";
+                std::string tw = "0.000000e+00";
+                if (grad_path) {
+                    const std::string inv_rho = emit_soft_recip(rho, 2);
+                    const std::string raw_scale = fmul(target_rho, inv_rho);
+                    const std::string rho_zero = tmp_expr(
+                        "fcmp oeq float " + rho + ", " + flit(0.0f));
+                    const std::string scale = tmp_expr(
+                        "select i1 " + rho_zero + ", float " + flit(1.0f) +
+                        ", float " + raw_scale);
+                    sx = fmul(gxu, scale);
+                    sy = one_d ? std::string("0.000000e+00")
+                               : fmul(gxv, scale);
+                    tx = fmul(gyu, scale);
+                    ty = one_d ? std::string("0.000000e+00")
+                               : fmul(gyv, scale);
+                    if (volume) {
+                        sw = fmul(gxw, scale);
+                        tw = fmul(gyw, scale);
+                    }
+                } else {
+                    const std::string inv_width =
+                        emit_soft_recip(width_f, 2);
+                    const std::string inv_height =
+                        emit_soft_recip(height_f, 2);
+                    sx = fmul(target_rho, inv_width);
+                    sy = "0.000000e+00";
+                    tx = "0.000000e+00";
+                    ty = one_d ? std::string("0.000000e+00")
+                               : fmul(target_rho, inv_height);
+                }
+                if (volume)
                     return tmp_expr(
                         "call float @aurora.texture_sample_dref_grad_3d(i32 " +
                         desc + ", float " + x + ", float " + y +
@@ -1547,7 +1792,24 @@ namespace spirv_detail {
                         ", float " + tx + ", float " + ty + ", float " + sw +
                         ", float " + tw + ", float " + dref_text +
                         ", float 0.000000e+00)");
-                }
+                if (cube)
+                    return tmp_expr(
+                        arrayed
+                            ? "call float "
+                              "@aurora.texture_sample_dref_grad_cube_array("
+                              "i32 " + desc + ", float " + x + ", float " +
+                                  y + ", float " + z + ", float " + layer +
+                                  ", float " + sx + ", float " + sy +
+                                  ", float " + tx + ", float " + ty +
+                                  ", float " + dref_text +
+                                  ", float 0.000000e+00)"
+                            : "call float "
+                              "@aurora.texture_sample_dref_grad_cube(i32 " +
+                                  desc + ", float " + x + ", float " + y +
+                                  ", float " + z + ", float " + sx +
+                                  ", float " + sy + ", float " + tx +
+                                  ", float " + ty + ", float " + dref_text +
+                                  ", float 0.000000e+00)");
                 if (arrayed)
                     return tmp_expr(
                         "call float @aurora.texture_sample_dref_grad_array("
@@ -1563,12 +1825,10 @@ namespace spirv_detail {
             };
             std::string xa, ya, za;
             level_coord(lv.a_i, &xa, &ya, &za);
-            const std::string scale_a = make_scale(lv.a_i);
-            const std::string va = emit_dref_grad(scale_a, xa, ya, za);
+            const std::string va = emit_dref_level(lv.a_i, xa, ya, za);
             std::string xb, yb, zb;
             level_coord(lv.b_i, &xb, &yb, &zb);
-            const std::string scale_b = make_scale(lv.b_i);
-            const std::string vb = emit_dref_grad(scale_b, xb, yb, zb);
+            const std::string vb = emit_dref_level(lv.b_i, xb, yb, zb);
             const std::string diff =
                 tmp_expr("fsub float " + vb + ", " + va);
             const std::string scal = fmul(lv.weight_f, diff);

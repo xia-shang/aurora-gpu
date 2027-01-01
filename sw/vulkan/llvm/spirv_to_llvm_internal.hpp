@@ -521,6 +521,7 @@ enum ExecutionModel : uint32_t {
 constexpr uint32_t kCapVariablePointersStorageBuffer = 4441;
 constexpr uint32_t kCapVariablePointers = 4442;
 constexpr uint32_t kCapImageGatherExtended = 25;
+constexpr uint32_t kCapMinLod = 42;
 
 struct Type {
     enum Kind {
@@ -648,6 +649,8 @@ struct ImageOperandInfo {
     bool has_offset = false;
     bool offset_const = false;
     uint32_t offset_id = 0;
+    bool has_min_lod = false;
+    uint32_t minlod_id = 0;
 };
 
 struct ImageOffsetDescInfo {
@@ -1815,6 +1818,8 @@ private:
                               const std::string& invq, bool ddy,
                               const char* what, std::string* out,
                               std::string* error);
+    std::string clamp_sampled_layer(const std::string& layer,
+                                    const std::string& desc, bool cube);
 
     bool image_fetch(const Insn& ins, std::string* error);
 
@@ -2161,6 +2166,7 @@ private:
     bool uses_float32_image_atomic_minmax_ = false;
     uint32_t float_atomic_counter_ = 0;
     std::string deferred_functions_;
+    bool uses_min_lod_ = false;
     bool declared_vertex_index_ = false;
     bool declared_instance_index_ = false;
     bool declared_base_vertex_ = false;

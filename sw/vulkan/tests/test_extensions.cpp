@@ -382,6 +382,8 @@ int main(int argc, char** argv) {
                "shaderInt64 advertised");
         EXPECT(f2.features.shaderImageGatherExtended == VK_TRUE,
                "shaderImageGatherExtended advertised");
+        EXPECT(f2.features.shaderResourceMinLod == VK_TRUE,
+               "shaderResourceMinLod advertised");
         EXPECT(coop.cooperativeMatrix == VK_FALSE,
                "cooperativeMatrix is not advertised");
         EXPECT(coop.cooperativeMatrixRobustBufferAccess == VK_FALSE,
@@ -782,6 +784,7 @@ int main(int argc, char** argv) {
     base.features.shaderInt64 = VK_TRUE;
     base.features.shaderInt16 = VK_TRUE;
     base.features.shaderImageGatherExtended = VK_TRUE;
+    base.features.shaderResourceMinLod = VK_TRUE;
     base.features.fragmentStoresAndAtomics = VK_TRUE;
     VkPhysicalDeviceScalarBlockLayoutFeatures sbl{};
     sbl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES;
@@ -1209,6 +1212,61 @@ int main(int argc, char** argv) {
             EXPECT(rr == VK_SUCCESS && p_legacy != VK_NULL_HANDLE,
                    "extended gather accepted with legacy feature enable");
             if (p_legacy) vkDestroyPipeline(legacy_dev, p_legacy, nullptr);
+            vkDestroyDevice(legacy_dev, nullptr);
+        }
+    }
+
+    // Core shaderResourceMinLod feature gating: the enabled device accepts a
+    // compute shader using the SPIR-V MinLod image operand; a device without
+    // the feature rejects it loudly.
+    {
+        const std::vector<uint32_t> minlod =
+            read_spv("image_minlod.spv");
+        EXPECT(!minlod.empty(), "image minlod SPIR-V module available");
+        VkPipeline p_ok = VK_NULL_HANDLE;
+        VkResult rr =
+            create_gather_compute_pipeline(dev, minlod, false, &p_ok);
+        EXPECT(rr == VK_SUCCESS && p_ok != VK_NULL_HANDLE,
+               "MinLod compute pipeline accepted with shaderResourceMinLod");
+        if (p_ok) vkDestroyPipeline(dev, p_ok, nullptr);
+
+        VkDevice no_feature = VK_NULL_HANDLE;
+        VkDeviceCreateInfo d_no = dci;
+        d_no.pNext = nullptr;
+        d_no.enabledExtensionCount = 0;
+        d_no.ppEnabledExtensionNames = nullptr;
+        EXPECT(vkCreateDevice(phys, &d_no, nullptr, &no_feature) ==
+                   VK_SUCCESS,
+               "device with shaderResourceMinLod disabled created");
+        if (no_feature) {
+            VkPipeline p_bad = VK_NULL_HANDLE;
+            rr = create_gather_compute_pipeline(no_feature, minlod, false,
+                                                &p_bad);
+            EXPECT(rr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p_bad == VK_NULL_HANDLE,
+                   "MinLod pipeline rejected without shaderResourceMinLod");
+            vkDestroyDevice(no_feature, nullptr);
+        }
+
+        VkPhysicalDeviceFeatures legacy{};
+        legacy.shaderResourceMinLod = VK_TRUE;
+        VkDeviceCreateInfo d_legacy = dci;
+        d_legacy.pNext = nullptr;
+        d_legacy.pEnabledFeatures = &legacy;
+        d_legacy.enabledExtensionCount = 0;
+        d_legacy.ppEnabledExtensionNames = nullptr;
+        VkDevice legacy_dev = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &d_legacy, nullptr, &legacy_dev) ==
+                   VK_SUCCESS,
+               "legacy pEnabledFeatures shaderResourceMinLod accepted");
+        if (legacy_dev) {
+            VkPipeline p_legacy = VK_NULL_HANDLE;
+            rr = create_gather_compute_pipeline(legacy_dev, minlod, false,
+                                                &p_legacy);
+            EXPECT(rr == VK_SUCCESS && p_legacy != VK_NULL_HANDLE,
+                   "MinLod accepted with legacy feature enable");
+            if (p_legacy)
+                vkDestroyPipeline(legacy_dev, p_legacy, nullptr);
             vkDestroyDevice(legacy_dev, nullptr);
         }
     }

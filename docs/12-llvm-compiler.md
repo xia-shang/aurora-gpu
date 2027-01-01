@@ -39,7 +39,7 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | 128-bit vector global memory (bounded, G2.10) | **Working** | Whole `<4 x i32>`/`<4 x float>` storage-buffer (`uvec4`/`ivec4` use i32 lanes) loads and stores lower to one naturally 16-byte-aligned `LDG.128`/`STG.128` (four contiguous little-endian words in an even-base four-register GPR window) with extract/insert component handling, dynamic/constant 16-byte indices, predication and divergence; `vec128_mem.spv` (float + u32 copy/arithmetic) runs on RefBackend and the narrow-address RTL `SimBackend`; statically misaligned 128-bit constant offsets, shared/constant 128-bit accesses and 16-byte atomics reject/fault loudly; 64-bit/shared/other malformed forms unchanged |
 | Subgroup operations (wave32 compute) | **Working (bounded + S6.5 8/16-bit + Batch-15 R4 advertisement)** | SPIR-V `OpGroupNonUniform*` vote/ballot/ballot-bit/shuffle/quad/reduction/scan ops lower to AISA `VOTE.*`, `SHFL.*`, `MATCH.ANY`, `REDUX.*`, `POPC`/`CLZ`/`BREV` and bounded active-mask shuffle walks; subgroup builtins (`SubgroupSize`, `SubgroupMaxSize`, `NumSubgroups`, `SubgroupId`, `SubgroupLocalInvocationId`, `SubgroupMask` Eq/Ge/Gt/Le/Lt); S6.5 lowers signed/unsigned 8-bit and 16-bit result types for the same operations by truncating or sign/zero-extending the 32-bit lane result (`subgroup_ext16.comp`, 248 AISA words exact on RefBackend + RTL); `subgroup_*.spv` kernels run word-exact on RefBackend and the RTL `SimBackend`; Batch-15 R4 advertises `VK_KHR_shader_subgroup_extended_types` with flat/Vulkan1.2 `shaderSubgroupExtendedTypes = TRUE` for this bounded 8/16-bit result-type subset; clustered/partitioned and 64-bit forms remain loud rejections (`g5_residual_host`/`g5_residual_rtl`) |
 | Bounded image gather (`OpImageGather` / `OpImageDrefGather`) | **Working (bounded 2D/2D-array/Cube/CubeArray slice)** | Four class-5 `TLD` fetches per gather: 2D/2D-array use compiler-side linear-footprint coordinates, wrap (clamp/repeat/mirror/clamp-to-border/mirror-clamp), border synthesis, component swizzle, constant `0..3` component selection and `ConstOffset`/`Offset`/`ConstOffsets` (constant range `[-32,31]`); Cube/CubeArray use the bounded cube TLD encoding (direction x/y/z, tap selector 0..3 in `ra+2`, signed cube index in `ra+7`, descriptor in `ra+3`) with TMU face mapping and seamless cross-face taps, no offsets allowed; `OpImageDrefGather` lowers over the bounded raw-depth D32 `TLD` path and descriptor compare-op bits using IEEE ordered/unordered compares matching the backends; new LDC-only `@aurora.texture_address_u`/`_v` descriptor queries; `ImageGatherExtended` capability metadata gates pipeline creation on `shaderImageGatherExtended`; 1D/3D/Rect/MS/Buffer/SubpassData, cube offsets, depth-mismatch gather, dynamic sampled-image arrays, non-constant component/offsets and unsupported operands reject loudly | D16/R16/R8 shadow DrefGather and non-identity depth swizzle remain unsupported; synthesized border ignores mutable-format RB alias swap; sparse/AMD gather extensions are not supported; cube arrays clamp the layer/cube-index in shader arithmetic (bounded finite coordinates) |
-| Explicit-LOD / gradient sampling, offsets/projection, 3D volume surface and ASTC breadth | **Working (G6.6r + bounded offset/projection slice)** | `textureGrad` -> `TEX.GRAD` (including volume W gradients in `rc`), nonzero/dynamic float `textureLod` -> `TXL` (`ra+2` Lod, `ra+7` W/layer; compare+TXL rejected), constant Lod 0 preserved as `TEX`/`TLD`; bounded `ConstOffset`/`Offset` on sampling/fetch/storage (integer adds for fetch/storage, per-selected-mip normalized offsets and two-level `TXL`/`TEX.GRAD` blend for normalized sampling), `OpImageSampleProj*` with RTL-compatible software reciprocal and quotient-rule implicit derivatives; 3D Dref implicit/explicit lowering tested via patched SPIR-V; all 14 ASTC LDR 2D footprints + HDR loud rejection; other storage-image formats/image atomics, Bias/ConstOffsets/MinLod/unsupported projection shapes and lane-varying `OpSwitch` remain rejected |
+| Explicit-LOD / gradient sampling, offsets/projection, MinLod, 3D volume surface and ASTC breadth | **Working (G6.6r + bounded offset/projection + MinLod slices)** | `textureGrad` -> `TEX.GRAD` (including volume W gradients in `rc`), nonzero/dynamic float `textureLod` -> `TXL` (`ra+2` Lod, `ra+7` W/layer; compare+TXL hardware opcode rejected), constant Lod 0 preserved as `TEX`/`TLD`; bounded `ConstOffset`/`Offset` on sampling/fetch/storage (integer adds for fetch/storage, per-selected-mip normalized offsets and two-level `TXL`/`TEX.GRAD` blend for normalized sampling), `OpImageSampleProj*` with RTL-compatible software reciprocal and quotient-rule implicit derivatives; `MinLod` (0x80) with constant/dynamic float operand accepted on sampling forms and gated on `shaderResourceMinLod` (`CompileResult::uses_min_lod`), folded into the same per-selected-mip `TXL`/compare-`TEX.GRAD`/`TEX.CUBE` shader arithmetic (Euclidean per-axis derivative footprint including volume W; no new ISA/RTL; integer one-mip clamps to level 0); nonzero/dynamic Dref explicit Lod lowers via compare `TEX.GRAD` with a synthesized LOD footprint for 1D/2D/array/3D (cube/cube-array explicit nonzero Dref Lod stays a loud reject); normalized array layer / cube-array index clamped in shader to valid layer range (raw TMU out-of-range still faults); 3D Dref implicit/explicit lowering tested via patched SPIR-V; all 14 ASTC LDR 2D footprints + HDR loud rejection; other storage-image formats/image atomics, ConstOffsets/Sample operands, cube/cube-array explicit nonzero Dref Lod, dynamic/nonzero Lod on `OpImageFetch`, unsupported projection shapes and lane-varying `OpSwitch` remain rejected |
 
 CTest: **224 entries / 138 `SKIP_RETURN_CODE` properties** when configured with
 `-DAURORA_SIM=<path>` (`ctest --test-dir build/vulkan --output-on-failure`); the RTL-simulator rows
@@ -401,13 +401,18 @@ Executed and tested (all through the LLVM path):
   samplers), `UniformConstant` loads, `OpImageSampleImplicitLod`,
   `OpImageSampleExplicitLod` (constant +0 Lod -> `TEX`; nonzero/dynamic float
   Lod -> `TXL` in `ra+2`; Grad -> `TEX.GRAD`), `OpImageSampleDref*` (Lod 0 ->
-  `TEX`, Grad/implicit -> `TEX.GRAD`/`TEX.CUBE`; nonzero/dynamic Dref Lod
-  is rejected loudly because compare+TXL is unsupported), `OpImageFetch`/`OpImage`,
-  `OpVectorTimesScalar`; the combined-image handle is the constant-bank offset
+  `TEX`, Grad/implicit -> `TEX.GRAD`/`TEX.CUBE`; nonzero/dynamic Dref Lod ->
+  compare `TEX.GRAD` with a synthesized LOD footprint for 1D/2D/array/3D,
+  cube/cube-array explicit nonzero Dref Lod rejected loudly), `OpImageFetch`/`OpImage`,
+  `OpVectorTimesScalar`; `MinLod` (0x80) clamps the selected LOD through the
+  same per-selected-mip `TXL`/compare-`TEX.GRAD`/`TEX.CUBE` path and sets
+  `CompileResult::uses_min_lod` for `shaderResourceMinLod` gating (constant or
+  dynamic float operand); normalized array/cube-array layer coordinates are
+  clamped in shader arithmetic before the TMU operand; the combined-image handle is the constant-bank offset
   of the 48-byte TEX descriptor the ICD fills. Arrayed layer and 3D W
   coordinates use the additive `ra+7` slot, cube direction z `ra+6`, and
   volume W derivatives the optional `rc` pair of `TEX.GRAD`; integer sampled
-  images stay nearest/fetch with constant Lod 0 only;
+  images stay nearest/fetch with constant Lod 0 only (single-mip MinLod clamps to level 0);
 - image gather: `OpImageGather` (96) and `OpImageDrefGather` (97) for 2D,
   2D-array, Cube and CubeArray sampled images (float, single-mip integer, and
   D32 shadow DrefGather) lower to four TLD calls.  2D/2D-array use
@@ -497,9 +502,10 @@ Executed and tested (all through the LLVM path):
   constant offsets, unattached/non-Physical pointer conversions and BDA
   graphics pipelines remain rejected loudly;
 - `InstanceIndex`, fragment-stage clip/cull distance reads, image
-  ConstOffsets/MinLod and
-  unsupported offset/projection shapes, dynamic/nonzero Lod on `OpImageFetch`, nonzero/dynamic explicit Lod on integer
-  sampled images, the remaining
+  ConstOffsets/Sample operands, cube/cube-array explicit nonzero Dref Lod,
+  dynamic/nonzero Lod on `OpImageFetch` (`TLD` is mip-0 only), nonzero/dynamic
+  explicit Lod on integer sampled images, unsupported offset/projection
+  shapes, the remaining
   deferred 64-bit forms (saturating and 128-bit results, unstructured i64 CFG,
   16-byte atomics and vector 64-bit memory), shared/constant 128-bit memory,
   64-bit vector ops and lane-varying `OpSwitch` remain **rejected** with a

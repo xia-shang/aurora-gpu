@@ -1,0 +1,11 @@
+#version 450
+// Bounded shaderResourceMinLod / MinLod image operands: textureGradClampARB
+// lowers to existing TEX.GRAD/TXL instructions with per-selected-mip shader
+// coordination; no new AISA/RTL contract.
+#extension GL_ARB_sparse_texture_clamp : require
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(set = 0, binding = 1) buffer Out { vec4 v; } o;
+void main() {
+    o.v = textureGradClampARB(uTex, vec2(0.5), vec2(0.1), vec2(0.0), 5.0);
+}

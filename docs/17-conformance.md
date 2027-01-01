@@ -129,6 +129,18 @@ semantics. Candidate families:
   out until their exact contract is checked against a pinned dEQP build).
   These are candidate cases only until a pinned dEQP run records results and
   are not added to the checked-in tracked list; no CTS pass is claimed.
+- `dEQP-VK.glsl.texture_functions.*` — bounded offset/projection plus
+  `shaderResourceMinLod` breadth (non-sparse `textureoffset`,
+  `texelFetchOffset`, `textureLodOffset`, `textureGradOffset`, `textureProj*`,
+  `textureOffsetClamp`, `textureClamp*`, `textureGradClamp*`) on the host
+  RefBackend and existing RTL-compatible TEX/TXL/TLD/TEX.GRAD/TEX.CUBE
+  lowering; candidate cases only until a pinned dEQP run records results.
+  Excluded/deferred: integer sampled multi-mip `vkCreateImage` cases (existing
+  one-mip integer contract), dynamic/nonzero Lod `texelFetch` (`TLD` mip-0;
+  requires TMU/RTL mip support), cube/cube-array sampling cases
+  (`imageCubeArray` remains unadvertised; existing cube/3D-grad image
+  mismatch not claimed), sparse cases, and `shaderResourceMinLod` feature
+  forms outside the bounded sampled-image subset;
 - `dEQP-VK.synchronization.*` — only the timeline/synchronization2 cases that
   match the advertised feature set.
 
@@ -409,6 +421,7 @@ errors.
 | Clip/cull distances | `shaderClipDistance`/`shaderCullDistance` advertised with limits 8/8/8; vertex-only `gl_ClipDistance`/`gl_CullDistance` staged, clipped/interpolated and culled on host RefBackend and RTL PrimitiveAssembler (`clip_distance_host`/`clip_distance_rtl`, `test_primitive_assembler_model`); fragment reads and >8/combined>8 reject loudly; bounded local `clipping.user_defined` leaf proposal (32 host leaves: `clip_distance.vert.1..8`, `clip_cull_distance.vert.*`, and the matching `*_dynamic_index.vert.*` groups without `_fragmentshader_read`) is not yet in the pinned tracked list and has no CTS result |
 | Layered framebuffers | Non-multiview 2D/2D_ARRAY layered render-pass and inline dynamic rendering with `maxFramebufferLayers = 256` (per-layer clear/load/store and colour/depth-stencil resolve loops, base-layer offsets, default relative layer-0 draws). Host tests plus 9-dump RefBackend-vs-RTL differential pass (`docs/06-verification.md` §82). `shaderOutputLayer`/`VK_EXT_shader_viewport_index_layer` and layered dynamic secondaries remain unadvertised/loudly rejected; no CTS result |
 | Texture integer formats | RGBA8 UINT/SINT (`R8G8B8A8_UINT/SINT`) sampled through `usampler2D`/`isampler2D` with raw `uvec4`/`ivec4` results; `texture_integer_rtl` compares RefBackend vs RTL words exactly, and the ICD rejects linear/mipmap/implicit-LOD/mismatched-format/wrong-view cases loudly. R8/RG8 integer formats, integer render targets and integer storage images are out of scope |
+| Texture offset/projection/MinLod breadth | Compiler/ICD additions lower `ConstOffset`/`Offset`, `OpImageSampleProj*`, `MinLod` (advertised `shaderResourceMinLod`, gated, constant/dynamic operand via per-selected-mip shader `TXL`/compare `TEX.GRAD`/`TEX.CUBE`), nonzero/dynamic Dref explicit Lod (compare `TEX.GRAD` synthetic footprint for 1D/2D/array/3D), and shader-side normalized array/cube-array layer clamping onto existing AISA/TEX instructions with no new ISA/TMU/ABI/RTL contract; RefBackend also accepts volume W `MIRROR_CLAMP_TO_EDGE` and exact CLAMP_TO_BORDER on legacy RGBA8/BC. Remaining loud rejects/deferred gaps: dynamic/nonzero Lod `OpImageFetch` (`TLD` mip-0 only; would need TMU/RTL mip support), cube/cube-array explicit nonzero Dref Lod, integer sampled multi-mip images (existing one-mip contract), ConstOffsets/Sample operands, and cube/3D-gradient sampling image mismatches; `imageCubeArray` stays unadvertised. Bounded host probes are diagnostic only, not a full CTS claim |
 | Tensor/cooperative matrix | legacy, out of scope and not advertised; excluded from the tracked list, and the harness rejects such case names |
 
 V5 exit still needs: a pinned (unpatched upstream) dEQP build, full
