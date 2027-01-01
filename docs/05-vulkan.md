@@ -1120,6 +1120,25 @@ still substitute `(0,0,0,1)`) without a host fallback. Core
 device; in-range storage-image behavior keeps the existing defined
 clamp/zero/discard contract.
 
+**Image robustness extension.** `VK_EXT_image_robustness` (spec version 1;
+dependency metadata `(VK_KHR_get_physical_device_properties2) OR
+(VK_VERSION_1_1)`) is advertised on the default Vulkan 1.3 and forced 1.1
+profiles (`docs/06` §131), exposing the alias
+`VkPhysicalDeviceImageRobustnessFeaturesEXT` / `robustImageAccess`.
+`vkGetPhysicalDeviceFeatures2` reports `robustImageAccess = TRUE` through the
+standalone/EXT feature struct on both core-1.3 and extension paths (under the
+forced-1.1 profile the core Vulkan-1.3 aggregate stays false while the
+extension-backed feature is true). Device creation accepts the feature via
+direct pNext and `VkPhysicalDeviceFeatures2` nesting when Vulkan 1.3 core or
+the enabled extension is available, rejects feature requests without the
+extension on <1.3 and non-boolean values, and accepts extension-only devices
+with the feature off. The existing always-guarded storage-image OOB path
+(out-of-range reads zero, writes/atomics discarded) satisfies enabled
+semantics on both RefBackend and RTL SimBackend; feature-off behavior is
+spec-undefined, so retaining guards is valid. Existing core-1.3,
+`VK_EXT_robustness2` and `VK_EXT_pipeline_robustness` paths are unchanged;
+no RTL/ISA/TMU/MMIO/ABI change is added.
+
 **Pipeline creation feedback.** `VK_EXT_pipeline_creation_feedback` (spec
 version 1; no feature struct or dependency metadata) is advertised on the
 default Vulkan 1.3 and forced 1.1/1.0 profiles. `VkPipelineCreationFeedbackCreateInfo`
@@ -1223,7 +1242,7 @@ remain rejected loudly at layout creation/compilation.
 | SPIR-V | `OpConvertUToPtr`, `OpConvertPtrToU`, `OpBitcast` pointer forms, scalar/vector `OpLoad`/`OpStore` through `PhysicalStorageBuffer`, constant/dynamic `buffer_reference` access chains, `OpPtrAccessChain`/`OpInBoundsPtrAccessChain`, pointer compare/diff/phi and pointer graphs/loops, `PhysicalStorageBuffer` scalar/vector loads/stores and bounded 32/64-bit atomics, natural alignment + bounded window guard (fault on null/out-of-range/misaligned) on both backends | misaligned constant offsets, non-Physical pointer conversion, 32-bit host-pointer truncation, BDA atomics with null/misaligned address, BDA graphics pipelines |
 | Descriptor arrays | fixed 1..32 storage/uniform buffers and runtime `OpTypeRuntimeArray` buffers bounded by layout; fixed/runtime 2..32 sampled/storage images; dynamic uniform sampled and uniform/non-uniform storage-buffer/storage-image indices; variable count, partial binding, update-after-bind, `dstArrayElement` | separate-sampler arrays, 1-element image arrays, runtime/bounded counts >32 or image <2, missing layout bound, >32 elements, non-uniform sampled images |
 | Dynamic offsets | fixed-count `STORAGE_BUFFER_DYNAMIC`/`UNIFORM_BUFFER_DYNAMIC` scalar and array bindings, 16-byte alignment, submit-time base/offset/range bounds check, update-after-bind composition | wrong offset count, misaligned offsets, out-of-range dynamic offset, variable-count dynamic bindings |
-| Robust/null access | core `robustBufferAccess`/`robustImageAccess`, `VK_EXT_robustness2::nullDescriptor`/`robustBufferAccess2`/`robustImageAccess2` (requires the extension), per-component 128-bit robustBufferAccess2 scalarisation with partial-vector semantics, OOB storage-image zero/discard, null buffer/storage-image/sampled-image zero/discard semantics, `VK_EXT_pipeline_robustness` per-pipeline storage/uniform overrides with truthful defaults and feature/pNext gating | without-extension `*2`/pipeline-robustness enable, `DISABLED`/robust2 vertex-input and `DISABLED`/robust2 image overrides, null/misaligned BDA/descriptor guards outside the bounded window, unsupported format/descriptor combinations |
+| Robust/null access | core `robustBufferAccess`/`robustImageAccess`, `VK_EXT_robustness2::nullDescriptor`/`robustBufferAccess2`/`robustImageAccess2` (requires the extension), `VK_EXT_image_robustness` standalone/EXT feature query and core/extension device gating, per-component 128-bit robustBufferAccess2 scalarisation with partial-vector semantics, OOB storage-image zero/discard, null buffer/storage-image/sampled-image zero/discard semantics, `VK_EXT_pipeline_robustness` per-pipeline storage/uniform overrides with truthful defaults and feature/pNext gating | without-extension `*2`/pipeline-robustness enable, `DISABLED`/robust2 vertex-input and `DISABLED`/robust2 image overrides, null/misaligned BDA/descriptor guards outside the bounded window, unsupported format/descriptor combinations |
 
 ### 5.5 Occlusion queries (G6.9b)
 
@@ -2019,7 +2038,7 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
 `VK_EXT_mesh_shader`,
