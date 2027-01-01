@@ -237,7 +237,7 @@ uint64_t image_mip_offset(const VkImage_T* image, uint32_t mip) {
 // Per-layer packed mip ladder size (level 0 plus all finer levels; each volume
 // mip level packs its depth_i z-slices consecutively).
 uint64_t image_layer_size(const VkImage_T* image) {
-    if (is_ycbcr_planar_format(image->info.format)) {
+    if (is_ycbcr_conversion_format(image->info.format)) {
         return ycbcr_total_bytes(image->info.format,
                                  image->info.extent.width,
                                  image->info.extent.height);

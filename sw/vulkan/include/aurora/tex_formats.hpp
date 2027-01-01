@@ -57,8 +57,9 @@
 //   165 E5B9G9R9_UFLOAT_PACK32             4  UFLOAT shared-exp 9x3
 //   166 R10X6G10X6B10X6A10X6_UNORM_4PACK16 8  UNORM 4x10 @6/22/38/54
 //
-// IDs above 166 and the legacy Vulkan-magic encoding remain RefBackend-only
-// (the RTL TMU and emulator reject them loudly with code 1).  The bounded RTL
+// IDs above 166 outside the separate YCbCr space (167..174 live in
+// aurora/ycbcr.hpp) and the legacy Vulkan-magic encoding remain
+// RefBackend-only (the RTL TMU and emulator reject them loudly with code 1).  The bounded RTL
 // TMU path supports unfiltered 2D sampling/fetch and multisampled TLD fetches
 // for these IDs; the ICD rejects unsupported descriptor forms (linear/aniso/
 // trilinear/multi-mip/array/cube/volume/min-max reduction) on the RTL backend

@@ -344,6 +344,7 @@ static VkResult query_image_format_properties_impl(
     }
     if (query_block_texel &&
         (!is_compressed_image_format(format) ||
+         is_ycbcr_packed_422_format(format) ||
          is_astc_hdr_image_format(format) ||
          (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) == 0 ||
          type != VK_IMAGE_TYPE_2D)) {
@@ -422,12 +423,13 @@ static VkResult query_image_format_properties_impl(
                  static_cast<unsigned>(usage));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
-    if (is_ycbcr_planar_format(format)) {
+    if (is_ycbcr_conversion_format(format)) {
         if (type != VK_IMAGE_TYPE_2D ||
-            (flags & ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0) {
+            (flags & ~(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                       VK_IMAGE_CREATE_ALIAS_BIT)) != 0) {
             ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: YCbCr "
-                     "format %d requires a 2D non-cube image with flags 0 or "
-                     "MUTABLE_FORMAT", static_cast<int>(format));
+                     "format %d requires a 2D non-cube image with flags 0, "
+                     "MUTABLE_FORMAT or ALIAS", static_cast<int>(format));
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
         out.maxExtent = {4096, 4096, 1};

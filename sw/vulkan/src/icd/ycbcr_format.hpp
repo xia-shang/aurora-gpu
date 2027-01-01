@@ -51,8 +51,8 @@ inline bool ycbcr_config_equal(const YcbcrConfig& a, const YcbcrConfig& b) {
 // Vulkan 1.3 plus the optional 10/12/16-bit formats) are supported with the
 // extension advertised; pre-1.3 devices gate their use on the
 // ycbcr2plane444Formats feature, while Vulkan 1.3 devices expose the formats
-// as core optional formats.  Single-plane packed 422/4PACK16 formats stay
-// unadvertised and loudly rejected.
+// as core optional formats.  Single-plane packed 4:2:2 formats are also
+// supported with 2x1 texel-block layout and the same conversion contract.
 inline bool is_ycbcr_planar_format(VkFormat format) {
     switch (format) {
         case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:
@@ -83,6 +83,25 @@ inline bool is_ycbcr_planar_format(VkFormat format) {
         default:
             return false;
     }
+}
+inline bool is_ycbcr_packed_422_format(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_G8B8G8R8_422_UNORM:
+        case VK_FORMAT_B8G8R8G8_422_UNORM:
+        case VK_FORMAT_G10X6B10X6G10X6R10X6_422_UNORM_4PACK16:
+        case VK_FORMAT_B10X6G10X6R10X6G10X6_422_UNORM_4PACK16:
+        case VK_FORMAT_G12X4B12X4G12X4R12X4_422_UNORM_4PACK16:
+        case VK_FORMAT_B12X4G12X4R12X4G12X4_422_UNORM_4PACK16:
+        case VK_FORMAT_G16B16G16R16_422_UNORM:
+        case VK_FORMAT_B16G16R16G16_422_UNORM:
+            return true;
+        default:
+            return false;
+    }
+}
+inline bool is_ycbcr_conversion_format(VkFormat format) {
+    return is_ycbcr_planar_format(format) ||
+           is_ycbcr_packed_422_format(format);
 }
 inline bool is_ycbcr_3plane_format(VkFormat format) {
     switch (format) {
@@ -121,7 +140,8 @@ inline bool is_ycbcr_422_format(VkFormat format) {
            format == VK_FORMAT_G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16 ||
            format == VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_422_UNORM_3PACK16 ||
            format == VK_FORMAT_G16_B16R16_2PLANE_422_UNORM ||
-           format == VK_FORMAT_G16_B16_R16_3PLANE_422_UNORM;
+           format == VK_FORMAT_G16_B16_R16_3PLANE_422_UNORM ||
+           is_ycbcr_packed_422_format(format);
 }
 inline bool is_highbit_ycbcr_2plane_444_format(VkFormat format) {
     return format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16 ||
@@ -154,6 +174,11 @@ inline bool ycbcr_y_subsampled(VkFormat format) {
 }
 inline uint32_t ycbcr_bits(VkFormat format) {
     switch (format) {
+        case VK_FORMAT_G8B8G8R8_422_UNORM:
+        case VK_FORMAT_B8G8R8G8_422_UNORM:
+            return 8u;
+        case VK_FORMAT_G10X6B10X6G10X6R10X6_422_UNORM_4PACK16:
+        case VK_FORMAT_B10X6G10X6R10X6G10X6_422_UNORM_4PACK16:
         case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16:
         case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16:
         case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16:
@@ -161,6 +186,8 @@ inline uint32_t ycbcr_bits(VkFormat format) {
         case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_422_UNORM_3PACK16:
         case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16:
             return 10u;
+        case VK_FORMAT_G12X4B12X4G12X4R12X4_422_UNORM_4PACK16:
+        case VK_FORMAT_B12X4G12X4R12X4G12X4_422_UNORM_4PACK16:
         case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16:
         case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16:
         case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16:
@@ -168,6 +195,8 @@ inline uint32_t ycbcr_bits(VkFormat format) {
         case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_422_UNORM_3PACK16:
         case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_444_UNORM_3PACK16:
             return 12u;
+        case VK_FORMAT_G16B16G16R16_422_UNORM:
+        case VK_FORMAT_B16G16R16G16_422_UNORM:
         case VK_FORMAT_G16_B16R16_2PLANE_420_UNORM:
         case VK_FORMAT_G16_B16R16_2PLANE_422_UNORM:
         case VK_FORMAT_G16_B16R16_2PLANE_444_UNORM:
@@ -194,6 +223,7 @@ inline bool is_highbit_ycbcr_companion_format(VkFormat format) {
            format == VK_FORMAT_R16G16_UNORM;
 }
 inline uint32_t ycbcr_plane_count(VkFormat format) {
+    if (is_ycbcr_packed_422_format(format)) return 1u;
     if (is_ycbcr_3plane_format(format)) return 3u;
     return is_ycbcr_planar_format(format) ? 2u : (format ? 1u : 0u);
 }
@@ -262,11 +292,29 @@ inline uint32_t ycbcr_internal_format(VkFormat format) {
             return aurora::ycbcr::TEXTURE_FORMAT_G16_B16_R16_3PLANE_422;
         case VK_FORMAT_G16_B16_R16_3PLANE_444_UNORM:
             return aurora::ycbcr::TEXTURE_FORMAT_G16_B16_R16_3PLANE_444;
+        case VK_FORMAT_G8B8G8R8_422_UNORM:
+            return aurora::ycbcr::TEXTURE_FORMAT_G8B8G8R8_422_UNORM;
+        case VK_FORMAT_B8G8R8G8_422_UNORM:
+            return aurora::ycbcr::TEXTURE_FORMAT_B8G8R8G8_422_UNORM;
+        case VK_FORMAT_G10X6B10X6G10X6R10X6_422_UNORM_4PACK16:
+            return aurora::ycbcr::TEXTURE_FORMAT_G10X6B10X6G10X6R10X6_422_UNORM_4PACK16;
+        case VK_FORMAT_B10X6G10X6R10X6G10X6_422_UNORM_4PACK16:
+            return aurora::ycbcr::TEXTURE_FORMAT_B10X6G10X6R10X6G10X6_422_UNORM_4PACK16;
+        case VK_FORMAT_G12X4B12X4G12X4R12X4_422_UNORM_4PACK16:
+            return aurora::ycbcr::TEXTURE_FORMAT_G12X4B12X4G12X4R12X4_422_UNORM_4PACK16;
+        case VK_FORMAT_B12X4G12X4R12X4G12X4_422_UNORM_4PACK16:
+            return aurora::ycbcr::TEXTURE_FORMAT_B12X4G12X4R12X4G12X4_422_UNORM_4PACK16;
+        case VK_FORMAT_G16B16G16R16_422_UNORM:
+            return aurora::ycbcr::TEXTURE_FORMAT_G16B16G16R16_422_UNORM;
+        case VK_FORMAT_B16G16R16G16_422_UNORM:
+            return aurora::ycbcr::TEXTURE_FORMAT_B16G16R16G16_422_UNORM;
         default:
             return 0;
     }
 }
 inline uint32_t ycbcr_luma_row_pitch(VkFormat format, uint32_t width) {
+    if (is_ycbcr_packed_422_format(format))
+        return (width / 2u) * 4u * ycbcr_bytes_per_sample(format);
     return width * ycbcr_bytes_per_sample(format);
 }
 inline uint64_t ycbcr_plane1_offset(uint32_t width, uint32_t height) {
@@ -280,6 +328,8 @@ inline uint64_t ycbcr_plane1_offset(uint32_t width, uint32_t height,
 inline uint32_t ycbcr_plane_row_pitch(VkFormat format, uint32_t plane,
                                       uint32_t width) {
     const uint32_t bps = ycbcr_bytes_per_sample(format);
+    if (is_ycbcr_packed_422_format(format))
+        return plane == 0 ? ycbcr_luma_row_pitch(format, width) : 0u;
     if (plane == 0 || !is_ycbcr_planar_format(format))
         return width * bps;
     if (is_ycbcr_3plane_format(format))
@@ -297,6 +347,11 @@ inline uint64_t ycbcr_plane_internal_offset(VkFormat format, uint32_t width,
 inline uint64_t ycbcr_plane_bytes(VkFormat format, uint32_t width,
                                   uint32_t height, uint32_t plane) {
     const uint32_t bps = ycbcr_bytes_per_sample(format);
+    if (is_ycbcr_packed_422_format(format)) {
+        if (plane != 0) return 0ull;
+        return static_cast<uint64_t>(ycbcr_luma_row_pitch(format, width)) *
+               height;
+    }
     if (plane == 0)
         return static_cast<uint64_t>(width) * height * bps;
     const uint32_t pw = ycbcr_plane_width(format, plane, width);
@@ -306,6 +361,8 @@ inline uint64_t ycbcr_plane_bytes(VkFormat format, uint32_t width,
 }
 inline uint64_t ycbcr_total_bytes(VkFormat format, uint32_t width,
                                   uint32_t height) {
+    if (is_ycbcr_packed_422_format(format))
+        return ycbcr_plane_bytes(format, width, height, 0);
     const uint32_t last = is_ycbcr_3plane_format(format) ? 2u : 1u;
     return ycbcr_plane_internal_offset(format, width, height, last) +
            ycbcr_plane_bytes(format, width, height, last);

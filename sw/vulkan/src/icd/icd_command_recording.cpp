@@ -2573,6 +2573,7 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
 }
 
 bool blit_format_supported(VkFormat format, VkFilter filter) {
+    if (is_ycbcr_packed_422_format(format)) return false;
     if (is_astc_hdr_image_format(format)) {
         // ASTC HDR SFLOAT is 2D sampled/transfer only (no BLIT_SRC feature).
         return false;
@@ -2652,6 +2653,7 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
         dst->info.format);
     const bool src_compressed_ok =
         is_compressed_image_format(src->info.format) &&
+        !is_ycbcr_packed_422_format(src->info.format) &&
         !is_astc_hdr_image_format(src->info.format);
     if ((!src_table && !src_compressed_ok) || !dst_table) {
         ICD_ERROR("%s: blits require an uncompressed colour-table destination "

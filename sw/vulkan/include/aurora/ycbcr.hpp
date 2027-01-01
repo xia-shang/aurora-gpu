@@ -45,6 +45,17 @@ namespace ycbcr {
 //     117 G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16
 //     118 G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16
 //     119 G16_B16R16_2PLANE_444_UNORM
+//   Single-plane packed 4:2:2 formats (2x1 texel block: Y even/Cb/Y odd/Cr
+//   in G-style byte order or Cb/Y even/Cr/Y odd in B-style order, 4 bytes
+//   for 8-bit and 8 bytes for 10/12/16-bit packed 16-bit words):
+//     167 G8B8G8R8_422_UNORM
+//     168 B8G8R8G8_422_UNORM
+//     169 G10X6B10X6G10X6R10X6_422_UNORM_4PACK16
+//     170 B10X6G10X6R10X6G10X6_422_UNORM_4PACK16
+//     171 G12X4B12X4G12X4R12X4_422_UNORM_4PACK16
+//     172 B12X4G12X4R12X4G12X4_422_UNORM_4PACK16
+//     173 G16B16G16R16_422_UNORM
+//     174 B16G16R16G16_422_UNORM
 // IDs 92..95 remain loud-rejected BC6H/BC7 holes.
 constexpr uint32_t TEXTURE_FORMAT_G8_B8R8_2PLANE_420 = 96;
 constexpr uint32_t TEXTURE_FORMAT_G8_B8R8_2PLANE_422 = 97;
@@ -70,11 +81,23 @@ constexpr uint32_t TEXTURE_FORMAT_G16_B16_R16_3PLANE_444 = 116;
 constexpr uint32_t TEXTURE_FORMAT_G10X6_B10X6R10X6_2PLANE_444 = 117;
 constexpr uint32_t TEXTURE_FORMAT_G12X4_B12X4R12X4_2PLANE_444 = 118;
 constexpr uint32_t TEXTURE_FORMAT_G16_B16R16_2PLANE_444 = 119;
-constexpr uint32_t TEXTURE_FORMAT_MAX = 119;
+constexpr uint32_t TEXTURE_FORMAT_G8B8G8R8_422_UNORM = 167;
+constexpr uint32_t TEXTURE_FORMAT_B8G8R8G8_422_UNORM = 168;
+constexpr uint32_t TEXTURE_FORMAT_G10X6B10X6G10X6R10X6_422_UNORM_4PACK16 = 169;
+constexpr uint32_t TEXTURE_FORMAT_B10X6G10X6R10X6G10X6_422_UNORM_4PACK16 = 170;
+constexpr uint32_t TEXTURE_FORMAT_G12X4B12X4G12X4R12X4_422_UNORM_4PACK16 = 171;
+constexpr uint32_t TEXTURE_FORMAT_B12X4G12X4R12X4G12X4_422_UNORM_4PACK16 = 172;
+constexpr uint32_t TEXTURE_FORMAT_G16B16G16R16_422_UNORM = 173;
+constexpr uint32_t TEXTURE_FORMAT_B16G16R16G16_422_UNORM = 174;
+constexpr uint32_t TEXTURE_FORMAT_MAX = 174;
 
+inline bool texture_ycbcr_is_packed422(uint32_t format) {
+    return format >= TEXTURE_FORMAT_G8B8G8R8_422_UNORM &&
+           format <= TEXTURE_FORMAT_B16G16R16G16_422_UNORM;
+}
 inline bool texture_is_ycbcr_format(uint32_t format) {
-    return format >= TEXTURE_FORMAT_G8_B8R8_2PLANE_420 &&
-           format <= TEXTURE_FORMAT_MAX;
+    return (format >= TEXTURE_FORMAT_G8_B8R8_2PLANE_420 && format <= 119u) ||
+           texture_ycbcr_is_packed422(format);
 }
 inline bool texture_ycbcr_is_3plane(uint32_t format) {
     switch (format) {
@@ -96,6 +119,7 @@ inline bool texture_ycbcr_is_3plane(uint32_t format) {
     }
 }
 inline bool texture_ycbcr_x_subsampled(uint32_t format) {
+    if (texture_ycbcr_is_packed422(format)) return true;
     switch (format) {
         case TEXTURE_FORMAT_G8_B8R8_2PLANE_420:
         case TEXTURE_FORMAT_G8_B8R8_2PLANE_422:
@@ -134,6 +158,18 @@ inline bool texture_ycbcr_y_subsampled(uint32_t format) {
     }
 }
 inline uint32_t texture_ycbcr_bits(uint32_t format) {
+    if (format == TEXTURE_FORMAT_G8B8G8R8_422_UNORM ||
+        format == TEXTURE_FORMAT_B8G8R8G8_422_UNORM)
+        return 8u;
+    if (format == TEXTURE_FORMAT_G10X6B10X6G10X6R10X6_422_UNORM_4PACK16 ||
+        format == TEXTURE_FORMAT_B10X6G10X6R10X6G10X6_422_UNORM_4PACK16)
+        return 10u;
+    if (format == TEXTURE_FORMAT_G12X4B12X4G12X4R12X4_422_UNORM_4PACK16 ||
+        format == TEXTURE_FORMAT_B12X4G12X4R12X4G12X4_422_UNORM_4PACK16)
+        return 12u;
+    if (format == TEXTURE_FORMAT_G16B16G16R16_422_UNORM ||
+        format == TEXTURE_FORMAT_B16G16R16G16_422_UNORM)
+        return 16u;
     if ((format >= TEXTURE_FORMAT_G10X6_B10X6R10X6_2PLANE_420 &&
          format <= TEXTURE_FORMAT_G10X6_B10X6_R10X6_3PLANE_444) ||
         format == TEXTURE_FORMAT_G10X6_B10X6R10X6_2PLANE_444)
@@ -166,8 +202,30 @@ inline uint32_t texture_ycbcr_decode_word(uint32_t format, uint32_t word) {
     return (word >> texture_ycbcr_word_shift(format)) &
            texture_ycbcr_sample_mask(format);
 }
+inline uint32_t texture_ycbcr_packed422_block_bytes(uint32_t format) {
+    return 4u * texture_ycbcr_bytes_per_sample(format);
+}
+inline bool texture_ycbcr_packed422_is_b_layout(uint32_t format) {
+    return format == TEXTURE_FORMAT_B8G8R8G8_422_UNORM ||
+           format == TEXTURE_FORMAT_B10X6G10X6R10X6G10X6_422_UNORM_4PACK16 ||
+           format == TEXTURE_FORMAT_B12X4G12X4R12X4G12X4_422_UNORM_4PACK16 ||
+           format == TEXTURE_FORMAT_B16G16R16G16_422_UNORM;
+}
+inline uint32_t texture_ycbcr_packed422_y_word_offset(uint32_t format,
+                                                       uint32_t x_parity) {
+    return (x_parity ? 2u : 0u) +
+           (texture_ycbcr_packed422_is_b_layout(format) ? 1u : 0u);
+}
+inline uint32_t texture_ycbcr_packed422_cb_word_offset(uint32_t format) {
+    return texture_ycbcr_packed422_is_b_layout(format) ? 0u : 1u;
+}
+inline uint32_t texture_ycbcr_packed422_cr_word_offset(uint32_t format) {
+    return texture_ycbcr_packed422_is_b_layout(format) ? 2u : 3u;
+}
 inline uint32_t texture_ycbcr_luma_row_pitch(uint32_t format,
                                              uint32_t width) {
+    if (texture_ycbcr_is_packed422(format))
+        return (width / 2u) * texture_ycbcr_packed422_block_bytes(format);
     return width * texture_ycbcr_bytes_per_sample(format);
 }
 
@@ -245,6 +303,8 @@ inline uint64_t texture_ycbcr_plane2_offset(uint32_t format, uint32_t width,
 }
 inline uint32_t texture_ycbcr_chroma_row_pitch(uint32_t format,
                                                 uint32_t width) {
+    if (texture_ycbcr_is_packed422(format))
+        return texture_ycbcr_luma_row_pitch(format, width);
     const uint32_t bps = texture_ycbcr_bytes_per_sample(format);
     const uint32_t cw = texture_ycbcr_chroma_width(format, width);
     if (texture_ycbcr_is_3plane(format)) return cw * bps;
@@ -255,6 +315,12 @@ inline uint32_t texture_ycbcr_chroma_row_pitch(uint32_t format,
 }
 inline uint64_t texture_ycbcr_plane_bytes(uint32_t format, uint32_t width,
                                           uint32_t height, uint32_t plane) {
+    if (texture_ycbcr_is_packed422(format)) {
+        if (plane != 0) return 0ull;
+        return static_cast<uint64_t>(
+                   texture_ycbcr_luma_row_pitch(format, width)) *
+               height;
+    }
     const uint32_t bps = texture_ycbcr_bytes_per_sample(format);
     if (plane == 0)
         return static_cast<uint64_t>(width) * height * bps;
@@ -268,13 +334,15 @@ inline uint64_t texture_ycbcr_plane_bytes(uint32_t format, uint32_t width,
 inline uint64_t texture_ycbcr_plane_offset(uint32_t format, uint32_t width,
                                            uint32_t height, uint32_t row_pitch,
                                            uint32_t plane) {
-    if (plane == 0) return 0ull;
+    if (plane == 0 || texture_ycbcr_is_packed422(format)) return 0ull;
     if (plane == 1 || !texture_ycbcr_is_3plane(format))
         return texture_ycbcr_plane1_offset(width, height, row_pitch);
     return texture_ycbcr_plane2_offset(format, width, height, row_pitch);
 }
 inline uint64_t texture_ycbcr_image_bytes(uint32_t format, uint32_t width,
                                           uint32_t height, uint32_t row_pitch) {
+    if (texture_ycbcr_is_packed422(format))
+        return static_cast<uint64_t>(row_pitch) * height;
     const uint32_t last = texture_ycbcr_is_3plane(format) ? 2u : 1u;
     return texture_ycbcr_plane_offset(format, width, height, row_pitch, last) +
            texture_ycbcr_plane_bytes(format, width, height, last);

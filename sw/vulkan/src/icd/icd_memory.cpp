@@ -994,6 +994,7 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     }
     if (block_texel_view_compatible) {
         if (!is_compressed_image_format(pCreateInfo->format) ||
+            is_ycbcr_packed_422_format(pCreateInfo->format) ||
             (pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) == 0) {
             ICD_ERROR("vkCreateImage: "
                       "VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT "
@@ -1035,7 +1036,8 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     }
     const bool one_d_image = pCreateInfo->imageType == VK_IMAGE_TYPE_1D;
     const bool volume_image = pCreateInfo->imageType == VK_IMAGE_TYPE_3D;
-    const bool ycbcr_image = is_ycbcr_planar_format(pCreateInfo->format);
+    const bool ycbcr_image =
+        is_ycbcr_conversion_format(pCreateInfo->format);
     if (ycbcr_image) {
         const bool ycbcr_initial_layout_ok =
             is_supported_color_layout(pCreateInfo->initialLayout) ||
@@ -1659,7 +1661,7 @@ vkDestroyImage(VkDevice device, VkImage image,
 }
 
 static VkDeviceSize image_bind_alignment(const VkImage_T* img) {
-    if (is_ycbcr_planar_format(img->info.format))
+    if (is_ycbcr_conversion_format(img->info.format))
         return 64;
     const uint32_t samples = image_sample_count(img);
     if (samples == 4 || samples == 8) {
@@ -1901,12 +1903,14 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     const VkFormat view_format = pCreateInfo->format;
-    const bool ycbcr_image = is_ycbcr_planar_format(img->info.format);
+    const bool ycbcr_image =
+        is_ycbcr_conversion_format(img->info.format);
+    const bool ycbcr_planar = is_ycbcr_planar_format(img->info.format);
     const VkImageAspectFlags create_aspect =
         pCreateInfo->subresourceRange.aspectMask;
     uint32_t ycbcr_plane_idx = 0;
     bool ycbcr_plane_aspect = false;
-    if (ycbcr_image) {
+    if (ycbcr_planar) {
         if (create_aspect == VK_IMAGE_ASPECT_PLANE_0_BIT) {
             ycbcr_plane_idx = 0;
             ycbcr_plane_aspect = true;
@@ -2215,8 +2219,8 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     uint32_t ycbcr_plane = 0;
     if (ycbcr_image) {
         if (pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_2D) {
-            ICD_ERROR("vkCreateImageView: YCbCr multi-planar views are "
-                      "bounded to VK_IMAGE_VIEW_TYPE_2D");
+            ICD_ERROR("vkCreateImageView: YCbCr views are bounded to "
+                      "VK_IMAGE_VIEW_TYPE_2D");
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (create_aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
@@ -2254,8 +2258,8 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                 view_ycbcr = conv->config;
             } else if (((img->info.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0) ||
                        ((view_usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0)) {
-                ICD_ERROR("vkCreateImageView: multi-planar sampled image "
-                          "COLOR aspect views require "
+                ICD_ERROR("vkCreateImageView: YCbCr sampled image COLOR "
+                          "aspect views require "
                           "VkSamplerYcbcrConversionInfo");
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
@@ -2275,21 +2279,21 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
             if (ycbcr_info) {
                 ICD_ERROR("vkCreateImageView: "
                           "VkSamplerYcbcrConversionInfo is only valid on a "
-                          "COLOR aspect multi-planar view, not a PLANE_%u "
-                          "view", ycbcr_plane_idx);
+                          "COLOR aspect view, not a PLANE_%u view",
+                          ycbcr_plane_idx);
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
             ycbcr_plane_view = true;
             ycbcr_plane = ycbcr_plane_idx;
         } else {
-            ICD_ERROR("vkCreateImageView: multi-planar image view aspect "
-                      "0x%x must be COLOR or exactly one present PLANE_N bit",
+            ICD_ERROR("vkCreateImageView: YCbCr image view aspect 0x%x "
+                      "must be COLOR or exactly one present PLANE_N bit",
                       static_cast<unsigned>(create_aspect));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     } else if (ycbcr_info) {
         ICD_ERROR("vkCreateImageView: VkSamplerYcbcrConversionInfo is only "
-                  "valid on multi-planar image views");
+                  "valid on YCbCr image views");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     VkImageView_T* v = new_obj_alloc<VkImageView_T>(pAllocator);

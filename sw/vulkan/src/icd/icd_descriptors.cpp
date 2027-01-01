@@ -1879,7 +1879,7 @@ bool apply_descriptor_write(
                 continue;
             }
             const bool ycbcr_view =
-                is_ycbcr_planar_format(v->image->info.format) &&
+                is_ycbcr_conversion_format(v->image->info.format) &&
                 !v->ycbcr_plane_view;
             if (ycbcr_view && !combined) {
                 ok = false;

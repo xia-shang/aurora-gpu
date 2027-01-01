@@ -565,6 +565,113 @@ class EmulatorMinMaxTests(unittest.TestCase):
             self.assertEqual(res.fault.code, 1,
                              f"packed UFLOAT fmt {fmt} linear rejected")
 
+        # Single-plane packed 4:2:2 YCbCr additive IDs 167..174: exact
+        # decode/nearest/linear against the shared Python model, plus loud
+        # code-1 descriptor/TLD faults.  Extends this existing method with no
+        # new test method or file.
+        import test_ycbcr_model as ycm
+        mprog, mimage, mbank = rts.build_mip_data()
+        packed_cases = [
+            (167, 3, False, True, True, False, 1, {}),
+            (168, 2, True, False, False, True, 1,
+             {"a": 1}),
+            (169, 4, False, True, False, True, 1, {}),
+            (170, 3, True, False, False, True, 0, {}),
+            (171, 2, True, True, True, True, 1, {"r": 5, "b": 3}),
+            (172, 4, False, False, False, False, 0, {}),
+            (173, 0, False, False, False, False, 0, {"a": 1}),
+            (174, 3, False, True, True, True, 1, {"a": 2}),
+        ]
+        for (fmt, model, narrow, xcos, ycos, clin, filt, swz) in packed_cases:
+            bits, b_style = ycm.PACKED422_FORMATS[fmt]
+            bps = 1 if bits == 8 else 2
+            block = ycm.packed_block_bytes(fmt)
+            pitch = (8 // 2) * block
+            maxv = (1 << bits) - 1
+            shift = 0 if bits >= 16 else 16 - bits
+            buf = bytearray(pitch * 8)
+            for y in range(8):
+                for xb in range(4):
+                    for widx in range(4):
+                        raw = (fmt * 19 + xb * 53 + y * 29 +
+                               widx * 17 + 11) % (maxv + 1)
+                        off = y * pitch + xb * block + widx * bps
+                        if bps == 1:
+                            buf[off] = raw
+                        else:
+                            word = ((raw << shift) |
+                                    ((xb + widx * 3 + y) &
+                                     ((1 << shift) - 1) if shift else 0))
+                            struct.pack_into("<H", buf, off, word & 0xFFFF)
+            config = ycm.make_config(model, narrow=narrow, x_cosited=xcos,
+                                     y_cosited=ycos, chroma_linear=clin,
+                                     swizzle=swz)
+            image = bytearray(mimage)
+            bank = bytearray(mbank)
+            if len(image) < rts.TEX_ADDR + len(buf):
+                image.extend(b"\0" * (rts.TEX_ADDR + len(buf) - len(image)))
+            image[rts.TEX_ADDR:rts.TEX_ADDR + len(buf)] = buf
+            rts.put_desc(image, bank, filt=filt, wu=0, wv=0, width=8,
+                         height=8, pitch=pitch, fmt=fmt, mip_count=1,
+                         mip_stride=config, flags=0, base=rts.TEX_ADDR)
+            ref = self._run(mprog, bytes(image), bank)
+            for lane in range(32):
+                ub, vb = struct.unpack_from("<II", image, 0x1100 + lane * 8)
+                want = ycm.sample_packed_bits(fmt, bytes(buf), 8, 8,
+                                              config, ub, vb,
+                                              filter_linear=bool(filt))
+                got = struct.unpack_from("<IIII", ref.memory,
+                                         rts.OUT_TEX + lane * 16)
+                self.assertEqual(got, want,
+                                 f"packed 422 fmt {fmt} TEX lane {lane}")
+                got_txl = struct.unpack_from("<IIII", ref.memory,
+                                             rts.OUT_TLD + lane * 16)
+                self.assertEqual(got_txl, want,
+                                 f"packed 422 fmt {fmt} TXL lane {lane}")
+
+        # Packed 422 TLD is rejected loudly (code 1); TEX executes first in
+        # tex_sample.s but the warp faults before storing.
+        pprog, pimage, pbank = rts.build_data()
+        pdescbuf = bytearray(pimage)
+        if len(pdescbuf) < rts.TEX_ADDR + 128:
+            pdescbuf.extend(b"\0" * (rts.TEX_ADDR + 128 - len(pdescbuf)))
+        pdescbuf[rts.TEX_ADDR:rts.TEX_ADDR + 128] = bytes(range(128))
+        rts.put_desc(pdescbuf, pbank, filt=0, wu=0, wv=0, width=8, height=8,
+                     pitch=16, fmt=167, mip_count=1, flags=0,
+                     base=rts.TEX_ADDR)
+        res_tld = rts.run_emulator(pprog, bytes(pdescbuf), pbank,
+                                   expect_fault=True, tld_oob=False)
+        self.assertEqual(res_tld.fault.code, 1, "packed 422 TLD faults code 1")
+        # Malformed packed descriptor matrix faults code 1 loudly.
+        base_config = ycm.make_config(ycm.MODEL_YCBCR_601)
+        bad_descs = [
+            dict(fmt=167, pitch=32),
+            dict(fmt=169, pitch=16),
+            dict(fmt=167, width=7, pitch=16),
+            dict(fmt=167, wu=1),
+            dict(fmt=167, flags=1),
+            dict(fmt=167, mip_count=2),
+            dict(fmt=167, mip_stride=base_config | (1 << 20)),
+            dict(fmt=167, mip_stride=base_config | 7),
+            dict(fmt=175, pitch=16),
+        ]
+        for bad in bad_descs:
+            image = bytearray(mimage)
+            bank = bytearray(mbank)
+            if len(image) < rts.TEX_ADDR + 256:
+                image.extend(b"\0" * (rts.TEX_ADDR + 256 - len(image)))
+            image[rts.TEX_ADDR:rts.TEX_ADDR + 256] = bytes(range(256))
+            params = dict(filt=0, wu=0, wv=0, width=8, height=8, pitch=16,
+                          fmt=167, mip_count=1,
+                          mip_stride=base_config, flags=0,
+                          base=rts.TEX_ADDR)
+            params.update(bad)
+            rts.put_desc(image, bank, **params)
+            r = rts.run_emulator(mprog, bytes(image), bank,
+                                 expect_fault=True, tld_oob=False)
+            self.assertEqual(r.fault.code, 1,
+                             f"packed 422 malformed descriptor {bad}")
+
         # Generic IDs 128..166 on 2D-array and cube/cube-array descriptors:
         # full-emulator nearest single-mip TEX/TLD decode parity plus loud
         # code-1 descriptor faults and code-3 index/layer faults.

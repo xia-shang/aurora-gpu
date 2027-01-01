@@ -26,10 +26,10 @@ bool build_ycbcr_config(const VkSamplerYcbcrConversionCreateInfo* ci,
         if (error) *error = "null conversion create info/config";
         return false;
     }
-    if (!is_ycbcr_planar_format(ci->format)) {
+    if (!is_ycbcr_conversion_format(ci->format)) {
         if (error)
             *error = "format " + std::to_string(static_cast<int>(ci->format)) +
-                     " is not a supported multi-planar UNORM format";
+                     " is not a supported YCbCr UNORM format";
         return false;
     }
     const VkSamplerYcbcrModelConversion model = ci->ycbcrModel;

@@ -940,7 +940,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                          "sampling";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            if (is_ycbcr_planar_format(image->info.format) &&
+            if (is_ycbcr_conversion_format(image->info.format) &&
                 !img.view->ycbcr_plane_view) {
                 if (!img.view->has_ycbcr || !img.sampler ||
                     !img.sampler->has_ycbcr ||
@@ -3074,7 +3074,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         VkImage_T* pair_image = image_desc.view->image;
-        if (is_ycbcr_planar_format(pair_image->info.format) ||
+        if (is_ycbcr_conversion_format(pair_image->info.format) ||
             image_desc.view->ycbcr_plane_view) {
             *error = "separate image/sampler YCbCr multi-planar/plane view "
                      "pairings are not supported; use a combined image "

@@ -240,10 +240,16 @@ uint32_t astc_hdr_internal_format(VkFormat format) {
 
 bool is_compressed_image_format(VkFormat format) {
     return is_bc_image_format(format) || is_astc_image_format(format) ||
-           is_astc_hdr_image_format(format);
+           is_astc_hdr_image_format(format) ||
+           is_ycbcr_packed_422_format(format);
 }
 
 void compressed_block_dims(VkFormat format, uint32_t* bw, uint32_t* bh) {
+    if (is_ycbcr_packed_422_format(format)) {
+        *bw = 2;
+        *bh = 1;
+        return;
+    }
     switch (format) {
         case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
         case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
@@ -309,6 +315,8 @@ void compressed_block_dims(VkFormat format, uint32_t* bw, uint32_t* bh) {
 }
 
 uint32_t compressed_block_bytes(VkFormat format) {
+    if (is_ycbcr_packed_422_format(format))
+        return 4u * ycbcr_bytes_per_sample(format);
     return (is_astc_image_format(format) ||
             is_astc_hdr_image_format(format))
                ? 16
@@ -682,6 +690,8 @@ uint32_t format_bytes_per_pixel(VkFormat format) {
     // Multi-planar formats report their plane-0 texel size (1 or 2 bytes for
     // 8-bit vs 10/12/16-bit samples); explicit plane helpers carry the
     // 2-plane interleaved chroma size.
+    if (is_ycbcr_packed_422_format(format))
+        return 2u * ycbcr_bytes_per_sample(format);
     if (is_ycbcr_planar_format(format))
         return ycbcr_plane_bytes_per_pixel(format, 0);
     const uint32_t table_bpp = aurora::fmt::bytes_per_texel(format);
@@ -940,7 +950,7 @@ bool host_depth_format(VkFormat format, uint32_t* out) {
 bool is_supported_image_format(VkFormat format) {
     if (is_table_color_format(format)) return true;
     return is_sampled_color_format(format) ||
-           is_ycbcr_planar_format(format) ||
+           is_ycbcr_conversion_format(format) ||
            is_astc_hdr_image_format(format) ||
            is_integer_sampled_format(format) ||
            is_storage_only_format(format) ||
@@ -1241,11 +1251,11 @@ bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
             return false;
         return true;
     }
-    if (is_ycbcr_planar_format(format)) {
+    if (is_ycbcr_conversion_format(format)) {
         const VkImageUsageFlags ycbcr_allowed =
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        return (usage & ~ycbcr_allowed) == 0;
+        return usage != 0 && (usage & ~ycbcr_allowed) == 0;
     }
     if (format == VK_FORMAT_D16_UNORM) {
         // Preserve the bounded shadow sampled/transfer subset and add the
@@ -1508,8 +1518,9 @@ void compute_format_properties_for_api(VkFormat format, uint32_t api_version,
             out->linearTilingFeatures;
         return;
     }
-    if (is_ycbcr_planar_format(format)) {
-        // Bounded multi-planar support: sampled/transfer plus cosited/midpoint
+    if (is_ycbcr_conversion_format(format)) {
+        // Bounded multi-planar/single-plane packed YCbCr support: sampled/
+        // transfer plus cosited/midpoint
         // chroma location and linear reconstruction/filter features implemented
         // on both host and RTL TMU.  Explicit reconstruction is not advertised
         // (the fixed TMU tap budget implements the implicit chroma contract),

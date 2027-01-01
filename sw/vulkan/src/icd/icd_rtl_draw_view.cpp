@@ -422,6 +422,11 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
     std::vector<uint8_t> decoded_src;
     uint64_t decoded_layer_size = 0;
     if (is_compressed_image_format(sfmt)) {
+        if (is_ycbcr_packed_422_format(sfmt) ||
+            is_ycbcr_packed_422_format(dfmt)) {
+            *error = "packed 422 YCbCr blits are not supported";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
         if (is_3d) {
             *error = "compressed 3D blits are not supported by the bounded "
                      "transfer path";

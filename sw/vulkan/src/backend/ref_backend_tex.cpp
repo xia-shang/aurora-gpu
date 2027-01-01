@@ -1140,10 +1140,10 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return true;
     }
     if (ycbcr::texture_is_ycbcr_format(format)) {
-        // Bounded core Vulkan 1.1 multi-planar Y'CbCr sampling with the
-        // shared fixed-point conversion contract.  Validation is strict and
-        // any deviation faults code 1 loudly instead of falling back to a
-        // single-plane RGBA descriptor interpretation.
+        // Bounded core Vulkan 1.1 multi-planar and single-plane packed 4:2:2
+        // Y'CbCr sampling with the shared fixed-point conversion contract.
+        // Validation is strict and any deviation faults code 1 loudly
+        // instead of falling back to a single-plane RGBA interpretation.
         if ((op != aisa::tex::TEX && op != aisa::tex::TXL &&
              op != aisa::tex::TEX_GRAD)) {
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
@@ -1152,11 +1152,16 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         }
         const bool ycbcr_xsub = ycbcr::texture_ycbcr_x_subsampled(format);
         const bool ycbcr_ysub = ycbcr::texture_ycbcr_y_subsampled(format);
-        const bool ycbcr_3plane = ycbcr::texture_ycbcr_is_3plane(format);
+        const bool ycbcr_packed = ycbcr::texture_ycbcr_is_packed422(format);
+        const bool ycbcr_3plane =
+            !ycbcr_packed && ycbcr::texture_ycbcr_is_3plane(format);
         const uint32_t ybits = ycbcr::texture_ycbcr_bits(format);
         const uint32_t ybps = ycbcr::texture_ycbcr_bytes_per_sample(format);
         const uint32_t yshift = ycbcr::texture_ycbcr_word_shift(format);
         const uint32_t ymask = ycbcr::texture_ycbcr_sample_mask(format);
+        const uint32_t packed_block_bytes =
+            ycbcr_packed ? ycbcr::texture_ycbcr_packed422_block_bytes(format)
+                         : 0u;
         const uint32_t ymodel =
             (mip_stride >> ycbcr::TEXTURE_YCBCR_MODEL_SHIFT) &
             ycbcr::TEXTURE_YCBCR_MODEL_MASK;
@@ -1257,9 +1262,18 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             const uint64_t luma_v = static_cast<uint64_t>(qv) * height;
             auto read_luma = [&](uint32_t x, uint32_t y,
                                  uint32_t* out) -> bool {
-                const uint64_t addr = base +
-                    static_cast<uint64_t>(y) * row_pitch +
-                    static_cast<uint64_t>(x) * ybps;
+                uint64_t addr;
+                if (ycbcr_packed) {
+                    const uint32_t word_off =
+                        ycbcr::texture_ycbcr_packed422_y_word_offset(
+                            format, x & 1u);
+                    addr = base + static_cast<uint64_t>(y) * row_pitch +
+                           static_cast<uint64_t>(x >> 1) * packed_block_bytes +
+                           static_cast<uint64_t>(word_off) * ybps;
+                } else {
+                    addr = base + static_cast<uint64_t>(y) * row_pitch +
+                           static_cast<uint64_t>(x) * ybps;
+                }
                 uint8_t buf[2] = {0, 0};
                 std::string err;
                 if (!ctx.memory->check_protected_access(
@@ -1318,6 +1332,39 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                     : luma_v;
             auto read_chroma = [&](uint32_t x, uint32_t y, uint32_t* cb,
                                    uint32_t* cr) -> bool {
+                if (ycbcr_packed) {
+                    const uint64_t addr = base +
+                        static_cast<uint64_t>(y) * chroma_pitch +
+                        static_cast<uint64_t>(x) * packed_block_bytes;
+                    uint8_t blk[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                    std::string err;
+                    if (!ctx.memory->check_protected_access(
+                            addr, packed_block_bytes, false,
+                            ctx.protected_operation, &err)) {
+                        fault(ctx, w, pc, FaultCode::ProtectedMemory, lane,
+                              err);
+                        return false;
+                    }
+                    if (!ctx.memory->read(addr, blk, packed_block_bytes,
+                                          &err)) {
+                        fault(ctx, w, pc, FaultCode::PageFault, lane,
+                              "YCbCr chroma read: " + err);
+                        return false;
+                    }
+                    auto word_at = [&](uint32_t word_idx) -> uint32_t {
+                        const uint32_t byte_off = word_idx * ybps;
+                        uint32_t raw = blk[byte_off];
+                        if (ybps == 2)
+                            raw |= static_cast<uint32_t>(blk[byte_off + 1])
+                                   << 8;
+                        return (raw >> yshift) & ymask;
+                    };
+                    *cb = word_at(
+                        ycbcr::texture_ycbcr_packed422_cb_word_offset(format));
+                    *cr = word_at(
+                        ycbcr::texture_ycbcr_packed422_cr_word_offset(format));
+                    return true;
+                }
                 if (ycbcr_3plane) {
                     const uint64_t off = static_cast<uint64_t>(y) *
                                              chroma_pitch +

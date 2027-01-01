@@ -415,6 +415,136 @@ def _decode_generic_texel(fmt: int, raw_bytes: bytes) -> tuple[int, int, int, in
                 out.append(raw & MASK32)
     return out[0], out[1], out[2], out[3]
 
+_YC_PACKED_BITS = {
+    167: 8, 168: 8,
+    169: 10, 170: 10,
+    171: 12, 172: 12,
+    173: 16, 174: 16,
+}
+_YC_PACKED_B = {168, 170, 172, 174}
+_YC_MODEL_MASK = 7
+_YC_FLAG_NARROW = 1 << 3
+_YC_FLAG_X_COSITED = 1 << 4
+_YC_FLAG_Y_COSITED = 1 << 5
+_YC_FLAG_CHROMA_LINEAR = 1 << 6
+_YC_FLAG_ALPHA_ZERO = 1 << 7
+_YC_SWZ_SHIFT = (8, 11, 14, 17)
+
+
+def _yc_q16_to_f32_bits(q: int) -> int:
+    sign = 0x80000000 if q < 0 else 0
+    mag = -q if q < 0 else q
+    if mag == 0:
+        return 0
+    msb = mag.bit_length() - 1
+    exp = 127 + msb - 16
+    frac = ((mag << (23 - msb)) if msb <= 23 else
+            (mag >> (msb - 23))) & 0x7FFFFF
+    return sign | (exp << 23) | frac
+
+
+def _yc_unorm_f32_q16(v_q16: int, bits: int) -> int:
+    maxv = 65535 if bits >= 16 else ((1 << bits) - 1)
+    den = maxv << 16
+    if v_q16 <= 0:
+        return 0
+    if v_q16 >= den:
+        return 0x3F800000
+    mv = v_q16.bit_length() - 1
+    md = den.bit_length() - 1
+    k = 23 + md - mv
+    num = v_q16 << k
+    if num < (den << 23):
+        num <<= 1
+        k += 1
+    q, r = divmod(num, den)
+    if 2 * r > den or (2 * r == den and (q & 1)):
+        q += 1
+    exp = 150 - k
+    if q >= (1 << 24):
+        q >>= 1
+        exp += 1
+    return (exp << 23) | (q & 0x7FFFFF)
+
+
+def _yc_convert_q16(config: int, bits: int, yq: int, cbq: int,
+                    crq: int) -> tuple[int, int, int, int]:
+    if bits not in (8, 10, 12, 16):
+        bits = 8
+    maxv = 65535 if bits >= 16 else ((1 << bits) - 1)
+    max_q16 = maxv << 16
+    model = config & _YC_MODEL_MASK
+    narrow = bool(config & _YC_FLAG_NARROW)
+    raw = (crq, yq, cbq, max_q16)
+
+    def swz(code: int, ident: int) -> int:
+        if code == 0:
+            return raw[ident]
+        if code == 1:
+            return 0
+        if code == 2:
+            return max_q16
+        if 3 <= code <= 6:
+            return raw[code - 3]
+        return 0
+
+    codes = [(config >> sh) & 7 for sh in _YC_SWZ_SHIFT]
+    if codes[3] == 0 and (config & _YC_FLAG_ALPHA_ZERO):
+        codes[3] = 1
+    sr = swz(codes[0], 0)
+    sg = swz(codes[1], 1)
+    sb = swz(codes[2], 2)
+    sa = swz(codes[3], 3)
+    if model == 0:
+        return (_yc_unorm_f32_q16(sr, bits),
+                _yc_unorm_f32_q16(sg, bits),
+                _yc_unorm_f32_q16(sb, bits),
+                _yc_unorm_f32_q16(sa, bits))
+
+    def clamp(v: int, lo: int, hi: int) -> int:
+        return lo if v < lo else (hi if v > hi else v)
+
+    scale = 1 << (bits - 8)
+    full_span = (1 << bits) - 1
+    span_y = (219 * scale) if narrow else full_span
+    span_c = (224 * scale) if narrow else full_span
+    k_y = (1 << 32) // span_y
+    k_c = (1 << 32) // span_c
+    off_y = (16 * scale) if narrow else 0
+    off_c = 1 << (bits - 1)
+    yexp = clamp(((sg - (off_y << 16)) * k_y) >> 32, 0, 65536)
+    cbexp = clamp(((sb - (off_c << 16)) * k_c) >> 32, -32768, 32768)
+    crexp = clamp(((sr - (off_c << 16)) * k_c) >> 32, -32768, 32768)
+    if model == 1:
+        return (_yc_q16_to_f32_bits(crexp),
+                _yc_q16_to_f32_bits(yexp),
+                _yc_q16_to_f32_bits(cbexp),
+                _yc_unorm_f32_q16(sa, bits))
+    if model == 3:
+        rcr, gcb, gcr, bcb = 91881, -22553, -46802, 116130
+    elif model == 2:
+        rcr, gcb, gcr, bcb = 103206, -12276, -30679, 121609
+    else:
+        rcr, gcb, gcr, bcb = 96639, -10784, -37444, 123299
+    r = clamp(yexp + ((rcr * crexp) >> 16), 0, 65536)
+    g = clamp(yexp + ((gcb * cbexp) >> 16) +
+              ((gcr * crexp) >> 16), 0, 65536)
+    b = clamp(yexp + ((bcb * cbexp) >> 16), 0, 65536)
+    return (_yc_q16_to_f32_bits(r), _yc_q16_to_f32_bits(g),
+            _yc_q16_to_f32_bits(b), _yc_unorm_f32_q16(sa, bits))
+
+
+def _yc_bilinear_q16(a00: int, a10: int, a01: int, a11: int,
+                     tx: int, ty: int, bits: int) -> int:
+    invx, invy = 65536 - tx, 65536 - ty
+    h0 = a00 * invx + a10 * tx
+    h1 = a01 * invx + a11 * tx
+    v = h0 * invy + h1 * ty
+    if bits == 8:
+        return ((v + (1 << 31)) >> 32) << 16
+    return (v + (1 << 15)) >> 16
+
+
 _LOG2_Q16_TABLE = [
     0, 736, 1466, 2190, 2909, 3623, 4331, 5034, 5732, 6425, 7112, 7795,
     8473, 9146, 9814, 10477, 11136, 11791, 12440, 13086, 13727, 14363, 14996, 15624,
@@ -2281,6 +2411,141 @@ class _Sim:
                          f"width={width} "
                          f"height={height} wrapU={wrap_u} wrapV={wrap_v}; "
                          "1..4096, wrap 0..4)")
+        if 167 <= fmt <= 174:
+            # Single-plane packed 4:2:2 YCbCr descriptor (additive IDs
+            # 167..174).  Mirrors the RTL TMU/RefBackend packed block
+            # decode, shared fixed-point conversion contract and strict
+            # descriptor validation.
+            bits = _YC_PACKED_BITS[fmt]
+            bps = 1 if bits == 8 else 2
+            block_bytes = 4 * bps
+            b_style = fmt in _YC_PACKED_B
+            y_shift = 0 if (bits == 8 or bits >= 16) else 16 - bits
+            y_mask = (1 << bits) - 1
+            model = (mip_stride >> 0) & 7
+            swz_codes = [(swizzle_word >> (3 * i)) & 7 for i in range(4)]
+            if (op not in (0, 1, 6) or arrayed or cube or volume or
+                    flags != 0 or mip_count != 1 or layer_count_raw != 0 or
+                    layer_stride_mode or (mip_stride & ~0xFFFFF) != 0 or
+                    model > 4 or any(c > 6 for c in swz_codes) or
+                    width == 0 or height == 0 or width > 4096 or
+                    height > 4096 or (width & 1) != 0 or
+                    pitch != width * 2 * bps or wrap_u != 0 or wrap_v != 0 or
+                    (base & 63) != 0):
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX packed 422 YCbCr descriptor is invalid")
+            config = mip_stride
+            chroma_linear = bool(config & _YC_FLAG_CHROMA_LINEAR)
+            x_cosited = bool(config & _YC_FLAG_X_COSITED)
+
+            def yc_q16(ubits: int) -> int:
+                x = _f32(ubits)
+                if math.isnan(x) or x <= 0.0:
+                    return 0
+                if x >= 1.0:
+                    return 65536
+                v = x * 65536.0
+                if bits == 8:
+                    return int(math.floor(v))
+                r = math.floor(v + 0.5)
+                return 65536 if r > 65536 else int(r)
+
+            def clamp_idx(i: int, n: int) -> int:
+                if i < 0:
+                    return 0
+                if i >= n:
+                    return n - 1
+                return i
+
+            def read_word(addr: int) -> int:
+                if addr < 0 or addr + bps > len(self.memory):
+                    raise _Fault(FaultCode.PAGE_FAULT,
+                                 "TEX packed 422 YCbCr texel is outside "
+                                 "memory")
+                raw = int(self.memory[addr])
+                if bps == 2:
+                    raw |= int(self.memory[addr + 1]) << 8
+                return (raw >> y_shift) & y_mask
+
+            def read_luma(x: int, y: int) -> int:
+                widx = (2 if (x & 1) else 0) + (1 if b_style else 0)
+                addr = (base + y * pitch + (x >> 1) * block_bytes +
+                        widx * bps)
+                return read_word(addr)
+
+            def read_chroma(x: int, y: int) -> tuple[int, int]:
+                addr = base + y * pitch + x * block_bytes
+                cb_idx = 0 if b_style else 1
+                cr_idx = 2 if b_style else 3
+                return (read_word(addr + cb_idx * bps),
+                        read_word(addr + cr_idx * bps))
+
+            cw = width // 2
+            ch = height
+            for lane in _lanes(mask):
+                ubits = self._read_reg(warp, lane, inst.ra,
+                                       inst.ra_uni) & MASK32
+                vbits = self._read_reg(warp, lane, inst.ra + 1,
+                                       inst.ra_uni) & MASK32
+                qu = yc_q16(ubits)
+                qv = yc_q16(vbits)
+                luma_u = qu * width
+                luma_v = qv * height
+                if not any_linear:
+                    lx = clamp_idx(luma_u >> 16, width)
+                    ly = clamp_idx(luma_v >> 16, height)
+                    yraw = read_luma(lx, ly) << 16
+                else:
+                    fx = luma_u - 32768
+                    fy = luma_v - 32768
+                    x0, y0 = fx >> 16, fy >> 16
+                    tx, ty = fx & 0xFFFF, fy & 0xFFFF
+                    ix0 = clamp_idx(x0, width)
+                    ix1 = clamp_idx(x0 + 1, width)
+                    iy0 = clamp_idx(y0, height)
+                    iy1 = clamp_idx(y0 + 1, height)
+                    yraw = _yc_bilinear_q16(
+                        read_luma(ix0, iy0), read_luma(ix1, iy0),
+                        read_luma(ix0, iy1), read_luma(ix1, iy1),
+                        tx, ty, bits)
+                chroma_u = (luma_u + (32768 if x_cosited else 0)) >> 1
+                chroma_v = luma_v
+                if not chroma_linear:
+                    cx = clamp_idx(chroma_u >> 16, cw)
+                    cy = clamp_idx(chroma_v >> 16, ch)
+                    cbraw, crraw = read_chroma(cx, cy)
+                    cbraw <<= 16
+                    crraw <<= 16
+                else:
+                    fx = chroma_u - 32768
+                    fy = chroma_v - 32768
+                    x0, y0 = fx >> 16, fy >> 16
+                    tx, ty = fx & 0xFFFF, fy & 0xFFFF
+                    ix0 = clamp_idx(x0, cw)
+                    ix1 = clamp_idx(x0 + 1, cw)
+                    iy0 = clamp_idx(y0, ch)
+                    iy1 = clamp_idx(y0 + 1, ch)
+                    cb00, cr00 = read_chroma(ix0, iy0)
+                    cb10, cr10 = read_chroma(ix1, iy0)
+                    cb01, cr01 = read_chroma(ix0, iy1)
+                    cb11, cr11 = read_chroma(ix1, iy1)
+                    cbraw = _yc_bilinear_q16(cb00, cb10, cb01, cb11,
+                                             tx, ty, bits)
+                    crraw = _yc_bilinear_q16(cr00, cr10, cr01, cr11,
+                                             tx, ty, bits)
+                out = list(_yc_convert_q16(config, bits, yraw, cbraw, crraw))
+                if swz_codes != [0, 0, 0, 0]:
+                    src = list(out)
+                    for ch_i, code in enumerate(swz_codes):
+                        if code == 1:
+                            out[ch_i] = 0
+                        elif code == 2:
+                            out[ch_i] = _f32_bits(1.0)
+                        elif 3 <= code <= 6:
+                            out[ch_i] = src[code - 3]
+                for n in range(4):
+                    self._write_reg(warp, lane, inst.rd + n, out[n])
+            return
         if 128 <= fmt <= 166:
             # Bounded additive generic-format path (IDs 128..166): unfiltered
             # single-mip 2D / 2D-array / cube / cube-array nearest TEX/TLD

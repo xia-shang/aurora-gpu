@@ -54,6 +54,13 @@ TEXTURE_FORMATS = {
     118: ("2plane", "444", 12),
     119: ("2plane", "444", 16),
 }
+# Single-plane packed 4:2:2 formats: id -> (bits, b_style)
+PACKED422_FORMATS = {
+    167: (8, False), 168: (8, True),
+    169: (10, False), 170: (10, True),
+    171: (12, False), 172: (12, True),
+    173: (16, False), 174: (16, True),
+}
 MODEL_RGB_IDENTITY = 0
 MODEL_YCBCR_IDENTITY = 1
 MODEL_YCBCR_709 = 2
@@ -288,6 +295,98 @@ def plane1_offset(width: int, height: int, row_pitch: int | None = None) -> int:
     return align64((width if row_pitch is None else row_pitch) * height)
 
 
+def packed_block_bytes(fmt: int) -> int:
+    bits, _b = PACKED422_FORMATS[fmt]
+    return 4 * (1 if bits == 8 else 2)
+
+
+def packed_layout(fmt: int, width: int, height: int
+                  ) -> tuple[int, int, int]:
+    if fmt not in PACKED422_FORMATS:
+        raise ValueError("unsupported packed format")
+    row_pitch = (width // 2) * packed_block_bytes(fmt)
+    return (0, row_pitch, row_pitch * height)
+
+
+def sample_packed_bits(fmt: int, packed: bytes, width: int, height: int,
+                       config: int, u_bits: int, v_bits: int,
+                       filter_linear: bool | None = None
+                       ) -> tuple[int, int, int, int]:
+    """Sample a single-plane packed 4:2:2 image at the shared contract."""
+    if fmt not in PACKED422_FORMATS:
+        raise ValueError("unsupported packed format")
+    bits, b_style = PACKED422_FORMATS[fmt]
+    bps = 1 if bits == 8 else 2
+    shift = 0 if (bits == 8 or bits >= 16) else 16 - bits
+    mask = (1 << bits) - 1
+    block_bytes = packed_block_bytes(fmt)
+    pitch = (width // 2) * block_bytes
+    cw = width // 2
+    ch = height
+
+    def read_word(off: int) -> int:
+        raw = packed[off]
+        if bps == 2:
+            raw |= packed[off + 1] << 8
+        return (raw >> shift) & mask
+
+    def luma_at(x: int, y: int) -> int:
+        widx = (2 if (x & 1) else 0) + (1 if b_style else 0)
+        return read_word(y * pitch + (x >> 1) * block_bytes + widx * bps)
+
+    def chroma_at(x: int, y: int) -> tuple[int, int]:
+        base = y * pitch + x * block_bytes
+        return (read_word(base + (0 if b_style else 1) * bps),
+                read_word(base + (2 if b_style else 3) * bps))
+
+    qu = f32_to_q16_clamp(u_bits, bits != 8)
+    qv = f32_to_q16_clamp(v_bits, bits != 8)
+    luma_u = qu * width
+    luma_v = qv * height
+    chroma_lin = bool(config & FLAG_CHROMA_LINEAR)
+    luma_lin = chroma_lin if filter_linear is None else filter_linear
+
+    def clamp_idx(i, n):
+        if i < 0:
+            i = 0
+        if i >= n:
+            i = n - 1
+        return i
+
+    if not luma_lin:
+        x = clamp_idx(luma_u >> 16, width)
+        y = clamp_idx(luma_v >> 16, height)
+        y_raw = luma_at(x, y) << 16
+    else:
+        fx, fy = luma_u - 32768, luma_v - 32768
+        x0, y0 = floor_shr(fx, 16), floor_shr(fy, 16)
+        tx, ty = fx & 0xFFFF, fy & 0xFFFF
+        ix0, ix1 = clamp_idx(x0, width), clamp_idx(x0 + 1, width)
+        iy0, iy1 = clamp_idx(y0, height), clamp_idx(y0 + 1, height)
+        y_raw = bilin_q16(luma_at(ix0, iy0), luma_at(ix1, iy0),
+                          luma_at(ix0, iy1), luma_at(ix1, iy1), tx, ty, bits)
+    xcos = bool(config & FLAG_X_COSITED)
+    cu = (luma_u + (32768 if xcos else 0)) >> 1
+    cv = luma_v
+    if not chroma_lin:
+        x = clamp_idx(cu >> 16, cw)
+        y = clamp_idx(cv >> 16, ch)
+        cb_raw, cr_raw = chroma_at(x, y)
+        cb_raw <<= 16
+        cr_raw <<= 16
+    else:
+        fx, fy = cu - 32768, cv - 32768
+        x0, y0 = floor_shr(fx, 16), floor_shr(fy, 16)
+        tx, ty = fx & 0xFFFF, fy & 0xFFFF
+        ix0, ix1 = clamp_idx(x0, cw), clamp_idx(x0 + 1, cw)
+        iy0, iy1 = clamp_idx(y0, ch), clamp_idx(y0 + 1, ch)
+        p00, p10 = chroma_at(ix0, iy0), chroma_at(ix1, iy0)
+        p01, p11 = chroma_at(ix0, iy1), chroma_at(ix1, iy1)
+        cb_raw = bilin_q16(p00[0], p10[0], p01[0], p11[0], tx, ty, bits)
+        cr_raw = bilin_q16(p00[1], p10[1], p01[1], p11[1], tx, ty, bits)
+    return convert_q16_bits(config, y_raw, cb_raw, cr_raw, bits)
+
+
 def sample_bits(fmt: int, luma: list[int], chroma: list[tuple[int, int]],
                 width: int, height: int, config: int, u_bits: int,
                 v_bits: int) -> tuple[int, int, int, int]:
@@ -369,6 +468,7 @@ def f32_to_q16_clamp(bits_or_float, round_half=False) -> int:
 class YcbcrModelTests(unittest.TestCase):
     def test_formats_and_plane_layout(self):
         self.assertEqual(set(TEXTURE_FORMATS), set(range(96, 120)))
+        self.assertEqual(set(PACKED422_FORMATS), set(range(167, 175)))
         self.assertEqual(plane_layout(96, 8, 8),
                          [(0, 8, 64), (64, 8, 32)])
         self.assertEqual(plane_layout(97, 8, 8),
@@ -413,6 +513,52 @@ class YcbcrModelTests(unittest.TestCase):
         self.assertEqual(decode_sample_word(107, (0xABC << 4) | 0xF), 0xABC)
         self.assertEqual(decode_sample_word(112, 0xBEEF), 0xBEEF)
         self.assertEqual(decode_sample_word(96, 0xAB), 0xAB)
+        # Single-plane packed 4:2:2 block/row layout: 2x1 texel block, 4 bytes
+        # for 8-bit and 8 bytes for 10/12/16-bit (2 samples per chroma block).
+        self.assertEqual(packed_block_bytes(167), 4)
+        self.assertEqual(packed_block_bytes(168), 4)
+        for fmt in (169, 170):
+            self.assertEqual(packed_block_bytes(fmt), 8)
+        for fmt in (171, 172, 173, 174):
+            self.assertEqual(packed_block_bytes(fmt), 8)
+        self.assertEqual(packed_layout(167, 8, 8), (0, 16, 128))
+        self.assertEqual(packed_layout(168, 8, 8), (0, 16, 128))
+        self.assertEqual(packed_layout(169, 8, 8), (0, 32, 256))
+        self.assertEqual(packed_layout(170, 4, 2), (0, 16, 32))
+        self.assertEqual(packed_layout(171, 8, 4), (0, 32, 128))
+        self.assertEqual(packed_layout(172, 6, 3), (0, 24, 72))
+        self.assertEqual(packed_layout(173, 8, 8), (0, 32, 256))
+        self.assertEqual(packed_layout(174, 2, 5), (0, 8, 40))
+        # G-style blocks are Y0,Cb,Y1,Cr; B-style blocks are Cb,Y0,Cr,Y1.
+        g8 = bytes([10, 20, 30, 40])
+        b8 = bytes([20, 10, 40, 30])
+        cfg = make_config(MODEL_RGB_IDENTITY)
+        u, v = f32_bits(0.125), f32_bits(0.5)
+        self.assertEqual(sample_packed_bits(167, g8, 2, 1, cfg, u, v),
+                         sample_packed_bits(168, b8, 2, 1, cfg, u, v))
+        self.assertEqual(sample_packed_bits(167, g8, 2, 1,
+                                            make_config(MODEL_YCBCR_601),
+                                            u, v),
+                         convert_bits(make_config(MODEL_YCBCR_601),
+                                      10, 20, 40))
+        self.assertEqual(sample_packed_bits(168, b8, 2, 1,
+                                            make_config(MODEL_YCBCR_601),
+                                            u, v),
+                         convert_bits(make_config(MODEL_YCBCR_601),
+                                      10, 20, 40))
+        # 10/12-bit packed words carry valid samples in the high bits and
+        # residual low X bits are ignored.
+        g10 = ((0x155 << 6) | 0x3F).to_bytes(2, "little") + \
+              ((0x2AA << 6) | 0x15).to_bytes(2, "little") + \
+              ((0x3FF << 6) | 0x01).to_bytes(2, "little") + \
+              ((0x001 << 6) | 0x2A).to_bytes(2, "little")
+        self.assertEqual(sample_packed_bits(169, g10, 2, 1,
+                                            make_config(MODEL_RGB_IDENTITY),
+                                            f32_bits(0.125), f32_bits(0.5)),
+                         convert_bits(make_config(MODEL_RGB_IDENTITY),
+                                      0x155, 0x2AA, 0x001, bits=10))
+        with self.assertRaises(ValueError):
+            sample_packed_bits(175, b"", 2, 1, cfg, u, v)
 
     def test_config_bits_and_swizzle(self):
         self.assertEqual((SWZ_IDENTITY, SWZ_ZERO, SWZ_ONE, SWZ_R, SWZ_G,
@@ -633,6 +779,50 @@ class YcbcrModelTests(unittest.TestCase):
         self.assertNotEqual(
             sample_bits(96, luma, chroma, w, h, lin, ub, vb),
             sample_bits(96, luma, chroma, w, h, near, ub, vb))
+        # Packed single-plane 4:2:2 shares the implicit chroma offset/filter
+        # contract and supports all 8/10/12/16-bit G/B block layouts.
+        for fmt in (167, 169, 171, 173):
+            bits, _b = PACKED422_FORMATS[fmt]
+            bps = 1 if bits == 8 else 2
+            shift = 0 if bits >= 16 else 16 - bits
+            maxv = (1 << bits) - 1
+            w2, h2 = 8, 4
+            pitch = (w2 // 2) * packed_block_bytes(fmt)
+            block = packed_block_bytes(fmt)
+            buf = bytearray(pitch * h2)
+            for y in range(h2):
+                for xb in range(w2 // 2):
+                    for k in range(4):
+                        raw = (xb * 37 + y * 53 + k * 17 + 11) % (maxv + 1)
+                        off = y * pitch + xb * block + k * bps
+                        if bps == 1:
+                            buf[off] = raw
+                        else:
+                            word = ((raw << shift) | ((xb + k) & ((1 << shift) - 1))) & 0xFFFF
+                            buf[off] = word & 0xFF
+                            buf[off + 1] = word >> 8
+            pb = bytes(buf)
+            u2, v2 = f32_bits(0.1875), f32_bits(0.3125)
+            ca = make_config(MODEL_YCBCR_601, x_cosited=True)
+            cb = make_config(MODEL_YCBCR_601, x_cosited=False)
+            self.assertNotEqual(
+                sample_packed_bits(fmt, pb, w2, h2, ca, u2, v2),
+                sample_packed_bits(fmt, pb, w2, h2, cb, u2, v2))
+            self.assertNotEqual(
+                sample_packed_bits(fmt, pb, w2, h2,
+                                   make_config(MODEL_YCBCR_601,
+                                               chroma_linear=True), u2, v2),
+                sample_packed_bits(fmt, pb, w2, h2, ca, u2, v2))
+            # yChromaOffset has no effect for 4:2:2.
+            self.assertEqual(
+                sample_packed_bits(fmt, pb, w2, h2,
+                                   make_config(MODEL_YCBCR_601,
+                                               x_cosited=True,
+                                               y_cosited=True), u2, v2),
+                sample_packed_bits(fmt, pb, w2, h2,
+                                   make_config(MODEL_YCBCR_601,
+                                               x_cosited=True,
+                                               y_cosited=False), u2, v2))
         # 4:2:2 chroma is full height and ignores yChromaOffset.
         c422_a = make_config(MODEL_YCBCR_601, x_cosited=True, y_cosited=True)
         c422_b = make_config(MODEL_YCBCR_601, x_cosited=True, y_cosited=False)
@@ -732,6 +922,35 @@ class YcbcrModelTests(unittest.TestCase):
             bits = sample_bits(96, luma, chroma, 8, 8, cw, ub, vb)
             self.assertTrue(all(0.0 <= bits_f32(c) <= 1.0 for c in bits[:3]))
             self.assertEqual(bits_f32(bits[3]), 1.0)
+        # Packed 422 clamp/border coordinates stay in the normalized domain.
+        for fmt in (167, 169, 171, 173):
+            bits, _b = PACKED422_FORMATS[fmt]
+            bps = 1 if bits == 8 else 2
+            maxv = (1 << bits) - 1
+            w2, h2 = 8, 4
+            pitch = (w2 // 2) * packed_block_bytes(fmt)
+            block = packed_block_bytes(fmt)
+            buf = bytearray(pitch * h2)
+            for y in range(h2):
+                for xb in range(w2 // 2):
+                    for k in range(4):
+                        raw = (xb * 71 + y * 19 + k * 43 + 5) % (maxv + 1)
+                        off = y * pitch + xb * block + k * bps
+                        if bps == 1:
+                            buf[off] = raw
+                        else:
+                            buf[off] = raw & 0xFF
+                            buf[off + 1] = raw >> 8
+            pb = bytes(buf)
+            cwp = make_config(MODEL_YCBCR_709, narrow=True,
+                              chroma_linear=True)
+            for ub, vb in [(f32_bits(-0.5), f32_bits(-0.5)),
+                           (f32_bits(1.5), f32_bits(1.5)),
+                           (f32_bits(0.0), f32_bits(1.0))]:
+                outb = sample_packed_bits(fmt, pb, w2, h2, cwp, ub, vb)
+                self.assertTrue(all(0.0 <= bits_f32(c) <= 1.0
+                                    for c in outb[:3]))
+                self.assertEqual(bits_f32(outb[3]), 1.0)
         # High-bit clamp and extreme coordinates stay in the normalized domain.
         luma16 = [(x * 4095 + 17) & 0xFFFF for x in range(8)] * 8
         chroma16 = [((0x8000 + x * 1000) & 0xFFFF,

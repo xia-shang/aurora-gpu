@@ -56,6 +56,27 @@ uint32_t f32_bits(float f) {
     return b;
 }
 
+bool fmt_packed(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_G8B8G8R8_422_UNORM:
+        case VK_FORMAT_B8G8R8G8_422_UNORM:
+        case VK_FORMAT_G10X6B10X6G10X6R10X6_422_UNORM_4PACK16:
+        case VK_FORMAT_B10X6G10X6R10X6G10X6_422_UNORM_4PACK16:
+        case VK_FORMAT_G12X4B12X4G12X4R12X4_422_UNORM_4PACK16:
+        case VK_FORMAT_B12X4G12X4R12X4G12X4_422_UNORM_4PACK16:
+        case VK_FORMAT_G16B16G16R16_422_UNORM:
+        case VK_FORMAT_B16G16R16G16_422_UNORM:
+            return true;
+        default:
+            return false;
+    }
+}
+bool fmt_packed_b(VkFormat f) {
+    return f == VK_FORMAT_B8G8R8G8_422_UNORM ||
+           f == VK_FORMAT_B10X6G10X6R10X6G10X6_422_UNORM_4PACK16 ||
+           f == VK_FORMAT_B12X4G12X4R12X4G12X4_422_UNORM_4PACK16 ||
+           f == VK_FORMAT_B16G16R16G16_422_UNORM;
+}
 bool fmt_is_3plane(VkFormat f) {
     switch (f) {
         case VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM:
@@ -76,6 +97,7 @@ bool fmt_is_3plane(VkFormat f) {
     }
 }
 bool fmt_xsub(VkFormat f) {
+    if (fmt_packed(f)) return true;
     switch (f) {
         case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:
         case VK_FORMAT_G8_B8R8_2PLANE_422_UNORM:
@@ -115,6 +137,18 @@ bool fmt_ysub(VkFormat f) {
 }
 uint32_t fmt_bits(VkFormat f) {
     switch (f) {
+        case VK_FORMAT_G8B8G8R8_422_UNORM:
+        case VK_FORMAT_B8G8R8G8_422_UNORM:
+            return 8;
+        case VK_FORMAT_G10X6B10X6G10X6R10X6_422_UNORM_4PACK16:
+        case VK_FORMAT_B10X6G10X6R10X6G10X6_422_UNORM_4PACK16:
+            return 10;
+        case VK_FORMAT_G12X4B12X4G12X4R12X4_422_UNORM_4PACK16:
+        case VK_FORMAT_B12X4G12X4R12X4G12X4_422_UNORM_4PACK16:
+            return 12;
+        case VK_FORMAT_G16B16G16R16_422_UNORM:
+        case VK_FORMAT_B16G16R16G16_422_UNORM:
+            return 16;
         case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16:
         case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16:
         case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16:
@@ -474,12 +508,14 @@ bool submit_cb(Ctx& ctx) {
 bool upload_plane(Ctx& ctx, Image& img, VkFormat fmt, uint32_t plane,
                   uint32_t w, uint32_t h, const std::vector<uint8_t>& bytes,
                   bool use_copy2 = false) {
-    const uint32_t pw = plane_w(fmt, plane, w);
-    const uint32_t ph = plane_h(fmt, plane, h);
+    const bool packed = fmt_packed(fmt);
+    const uint32_t pw = packed ? w : plane_w(fmt, plane, w);
+    const uint32_t ph = packed ? h : plane_h(fmt, plane, h);
     const VkImageAspectFlagBits aspect =
-        plane == 0 ? VK_IMAGE_ASPECT_PLANE_0_BIT
-                   : (plane == 1 ? VK_IMAGE_ASPECT_PLANE_1_BIT
-                                 : VK_IMAGE_ASPECT_PLANE_2_BIT);
+        packed ? VK_IMAGE_ASPECT_COLOR_BIT
+               : (plane == 0 ? VK_IMAGE_ASPECT_PLANE_0_BIT
+                    : (plane == 1 ? VK_IMAGE_ASPECT_PLANE_1_BIT
+                                  : VK_IMAGE_ASPECT_PLANE_2_BIT));
     VkDeviceMemory sm = VK_NULL_HANDLE;
     VkBuffer sb = make_buffer(ctx, bytes.size(),
                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sm);
@@ -546,9 +582,12 @@ bool upload_plane(Ctx& ctx, Image& img, VkFormat fmt, uint32_t plane,
 bool download_plane(Ctx& ctx, Image& img, VkFormat fmt, uint32_t plane,
                     uint32_t w, uint32_t h, std::vector<uint8_t>* out,
                     bool use_copy2 = false) {
-    const uint32_t pw = plane_w(fmt, plane, w);
-    const uint32_t ph = plane_h(fmt, plane, h);
-    const size_t bytes = size_t(pw) * ph * plane_bpp(fmt, plane);
+    const bool packed = fmt_packed(fmt);
+    const uint32_t pw = packed ? w : plane_w(fmt, plane, w);
+    const uint32_t ph = packed ? h : plane_h(fmt, plane, h);
+    const size_t bytes = packed
+        ? size_t(pw / 2) * 4 * fmt_bps(fmt) * ph
+        : size_t(pw) * ph * plane_bpp(fmt, plane);
     out->assign(bytes, 0);
     VkDeviceMemory dm = VK_NULL_HANDLE;
     VkBuffer db = make_buffer(ctx, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -562,9 +601,10 @@ bool download_plane(Ctx& ctx, Image& img, VkFormat fmt, uint32_t plane,
     r.bufferRowLength = pw;
     r.bufferImageHeight = ph;
     r.imageSubresource.aspectMask =
-        plane == 0 ? VK_IMAGE_ASPECT_PLANE_0_BIT
-                   : (plane == 1 ? VK_IMAGE_ASPECT_PLANE_1_BIT
-                                 : VK_IMAGE_ASPECT_PLANE_2_BIT);
+        packed ? VK_IMAGE_ASPECT_COLOR_BIT
+               : (plane == 0 ? VK_IMAGE_ASPECT_PLANE_0_BIT
+                    : (plane == 1 ? VK_IMAGE_ASPECT_PLANE_1_BIT
+                                  : VK_IMAGE_ASPECT_PLANE_2_BIT));
     r.imageSubresource.mipLevel = 0;
     r.imageSubresource.baseArrayLayer = 0;
     r.imageSubresource.layerCount = 1;
@@ -874,6 +914,98 @@ std::array<uint32_t, 4> sample_ycbcr_ref(
     return {out[0], out[1], out[2], out[3]};
 }
 
+std::array<uint32_t, 4> sample_ycbcr_packed_ref(
+    VkFormat fmt, const std::vector<uint8_t>& packed, uint32_t w, uint32_t h,
+    const RefCase& c, uint32_t ub, uint32_t vb) {
+    const uint32_t bits = fmt_bits(fmt);
+    const uint32_t bps = fmt_bps(fmt);
+    const uint32_t shift = (bits == 8 || bits >= 16) ? 0 : 16 - bits;
+    const uint32_t mask = (1u << bits) - 1u;
+    const bool b_style = fmt_packed_b(fmt);
+    const uint32_t block_bytes = 4u * bps;
+    const uint32_t row_pitch = (w / 2u) * block_bytes;
+    const uint32_t cw = w / 2u;
+    const uint32_t ch = h;
+    auto readWord = [&](uint64_t off) -> uint32_t {
+        uint32_t raw = packed[size_t(off)];
+        if (bps == 2) raw |= uint32_t(packed[size_t(off + 1)]) << 8;
+        return (raw >> shift) & mask;
+    };
+    auto lumaAt = [&](uint32_t x, uint32_t y) -> uint32_t {
+        const uint32_t widx = ((x & 1u) ? 2u : 0u) + (b_style ? 1u : 0u);
+        const uint64_t off = uint64_t(y) * row_pitch +
+                             uint64_t(x >> 1) * block_bytes +
+                             uint64_t(widx) * bps;
+        return readWord(off);
+    };
+    auto chromaAt = [&](uint32_t x, uint32_t y,
+                        uint32_t* cb, uint32_t* cr) {
+        const uint64_t base = uint64_t(y) * row_pitch +
+                              uint64_t(x) * block_bytes;
+        const uint32_t cb_idx = b_style ? 0u : 1u;
+        const uint32_t cr_idx = b_style ? 2u : 3u;
+        *cb = readWord(base + uint64_t(cb_idx) * bps);
+        *cr = readWord(base + uint64_t(cr_idx) * bps);
+    };
+    auto clamp_idx = [](int64_t i, uint32_t n) {
+        if (i < 0) i = 0;
+        if (uint64_t(i) >= n) i = n - 1;
+        return uint32_t(i);
+    };
+    const uint32_t qu = q16_clamp_ref(ub, bits != 8);
+    const uint32_t qv = q16_clamp_ref(vb, bits != 8);
+    const uint64_t luma_u = uint64_t(qu) * w;
+    const uint64_t luma_v = uint64_t(qv) * h;
+    const bool lin = c.filter == VK_FILTER_LINEAR;
+    uint32_t yraw = 0;
+    if (!lin) {
+        const uint32_t x = clamp_idx(int64_t(luma_u >> 16), w);
+        const uint32_t y = clamp_idx(int64_t(luma_v >> 16), h);
+        yraw = lumaAt(x, y) << 16;
+    } else {
+        const int64_t fx = int64_t(luma_u) - 32768;
+        const int64_t fy = int64_t(luma_v) - 32768;
+        const int64_t x0 = floor_shr(fx, 16), y0 = floor_shr(fy, 16);
+        const uint32_t tx = uint32_t(fx) & 0xffffu;
+        const uint32_t ty = uint32_t(fy) & 0xffffu;
+        const uint32_t ix0 = clamp_idx(x0, w), ix1 = clamp_idx(x0 + 1, w);
+        const uint32_t iy0 = clamp_idx(y0, h), iy1 = clamp_idx(y0 + 1, h);
+        yraw = bilin_q16(lumaAt(ix0, iy0), lumaAt(ix1, iy0),
+                         lumaAt(ix0, iy1), lumaAt(ix1, iy1), tx, ty, bits);
+    }
+    const bool xcos = c.xloc == VK_CHROMA_LOCATION_COSITED_EVEN;
+    const uint64_t cu = (luma_u + (xcos ? 32768ull : 0ull)) >> 1;
+    const uint64_t cv = luma_v;
+    uint32_t cbraw = 0, crraw = 0;
+    if (!lin) {
+        const uint32_t x = clamp_idx(int64_t(cu >> 16), cw);
+        const uint32_t y = clamp_idx(int64_t(cv >> 16), ch);
+        uint32_t cb = 0, cr = 0;
+        chromaAt(x, y, &cb, &cr);
+        cbraw = cb << 16;
+        crraw = cr << 16;
+    } else {
+        const int64_t fx = int64_t(cu) - 32768;
+        const int64_t fy = int64_t(cv) - 32768;
+        const int64_t x0 = floor_shr(fx, 16), y0 = floor_shr(fy, 16);
+        const uint32_t tx = uint32_t(fx) & 0xffffu;
+        const uint32_t ty = uint32_t(fy) & 0xffffu;
+        const uint32_t ix0 = clamp_idx(x0, cw), ix1 = clamp_idx(x0 + 1, cw);
+        const uint32_t iy0 = clamp_idx(y0, ch), iy1 = clamp_idx(y0 + 1, ch);
+        uint32_t cb00, cr00, cb10, cr10, cb01, cr01, cb11, cr11;
+        chromaAt(ix0, iy0, &cb00, &cr00);
+        chromaAt(ix1, iy0, &cb10, &cr10);
+        chromaAt(ix0, iy1, &cb01, &cr01);
+        chromaAt(ix1, iy1, &cb11, &cr11);
+        cbraw = bilin_q16(cb00, cb10, cb01, cb11, tx, ty, bits);
+        crraw = bilin_q16(cr00, cr10, cr01, cr11, tx, ty, bits);
+    }
+    uint32_t out[4];
+    ycbcr_convert_bits_q16_ref(config_word_ref(c), bits, yraw, cbraw, crraw,
+                               out);
+    return {out[0], out[1], out[2], out[3]};
+}
+
 struct Pipeline {
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -1075,6 +1207,14 @@ bool test_features_and_conversion(Ctx& ctx) {
         VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM,
         VK_FORMAT_G16_B16_R16_3PLANE_422_UNORM,
         VK_FORMAT_G16_B16_R16_3PLANE_444_UNORM,
+        VK_FORMAT_G8B8G8R8_422_UNORM,
+        VK_FORMAT_B8G8R8G8_422_UNORM,
+        VK_FORMAT_G10X6B10X6G10X6R10X6_422_UNORM_4PACK16,
+        VK_FORMAT_B10X6G10X6R10X6G10X6_422_UNORM_4PACK16,
+        VK_FORMAT_G12X4B12X4G12X4R12X4_422_UNORM_4PACK16,
+        VK_FORMAT_B12X4G12X4R12X4G12X4_422_UNORM_4PACK16,
+        VK_FORMAT_G16B16G16R16_422_UNORM,
+        VK_FORMAT_B16G16R16G16_422_UNORM,
     };
     for (VkFormat fmt : kSupported) {
         VkFormatProperties fp{};
@@ -1137,14 +1277,6 @@ bool test_features_and_conversion(Ctx& ctx) {
                "YCbCr storage usage format rejected");
     }
     for (VkFormat unsupported : {
-             VK_FORMAT_G8B8G8R8_422_UNORM,
-             VK_FORMAT_B8G8R8G8_422_UNORM,
-             VK_FORMAT_G10X6B10X6G10X6R10X6_422_UNORM_4PACK16,
-             VK_FORMAT_B10X6G10X6R10X6G10X6_422_UNORM_4PACK16,
-             VK_FORMAT_G12X4B12X4G12X4R12X4_422_UNORM_4PACK16,
-             VK_FORMAT_B12X4G12X4R12X4G12X4_422_UNORM_4PACK16,
-             VK_FORMAT_G16B16G16R16_422_UNORM,
-             VK_FORMAT_B16G16R16G16_422_UNORM,
              VK_FORMAT_R12X4G12X4B12X4A12X4_UNORM_4PACK16}) {
         VkFormatProperties fp{};
         vkGetPhysicalDeviceFormatProperties(ctx.phys, unsupported, &fp);
@@ -1333,8 +1465,34 @@ bool test_features_and_conversion(Ctx& ctx) {
                    VK_CHROMA_LOCATION_COSITED_EVEN,
                    VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_NEAREST, ident,
                    VK_FALSE);
-    bad_conversion("single-plane packed 422 format rejected",
-                   VK_FORMAT_G8B8G8R8_422_UNORM,
+    const VkFormat kPacked = VK_FORMAT_G8B8G8R8_422_UNORM;
+    bad_conversion("packed 422 non-identity G swizzle rejected", kPacked,
+                   VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
+                   VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
+                   VK_CHROMA_LOCATION_COSITED_EVEN,
+                   VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_NEAREST, bad_g,
+                   VK_FALSE);
+    bad_conversion("packed 422 partial R/B swap rejected", kPacked,
+                   VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
+                   VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
+                   VK_CHROMA_LOCATION_COSITED_EVEN,
+                   VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_NEAREST,
+                   bad_half_swap, VK_FALSE);
+    bad_conversion("packed 422 alpha R swizzle rejected", kPacked,
+                   VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
+                   VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
+                   VK_CHROMA_LOCATION_COSITED_EVEN,
+                   VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_NEAREST, bad_a,
+                   VK_FALSE);
+    bad_conversion("packed 422 forceExplicitReconstruction rejected",
+                   kPacked,
+                   VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
+                   VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
+                   VK_CHROMA_LOCATION_MIDPOINT,
+                   VK_CHROMA_LOCATION_MIDPOINT, VK_FILTER_LINEAR, ident,
+                   VK_TRUE);
+    bad_conversion("packed RGBA12X4 format is not YCbCr",
+                   VK_FORMAT_R12X4G12X4B12X4A12X4_UNORM_4PACK16,
                    VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
                    VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
                    VK_CHROMA_LOCATION_COSITED_EVEN,
@@ -2531,6 +2689,433 @@ bool test_image_view_sampler_copies(Ctx& ctx) {
         }
     }
 
+    // Single-plane packed 4:2:2 YCbCr formats.
+    {
+        const VkFormat kPacked[] = {
+            VK_FORMAT_G8B8G8R8_422_UNORM,
+            VK_FORMAT_B8G8R8G8_422_UNORM,
+            VK_FORMAT_G10X6B10X6G10X6R10X6_422_UNORM_4PACK16,
+            VK_FORMAT_B10X6G10X6R10X6G10X6_422_UNORM_4PACK16,
+            VK_FORMAT_G12X4B12X4G12X4R12X4_422_UNORM_4PACK16,
+            VK_FORMAT_B12X4G12X4R12X4G12X4_422_UNORM_4PACK16,
+            VK_FORMAT_G16B16G16R16_422_UNORM,
+            VK_FORMAT_B16G16R16G16_422_UNORM,
+        };
+        const VkFormatFeatureFlags need =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+            VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT |
+            VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT;
+        for (VkFormat pf : kPacked) {
+            const uint32_t bits = fmt_bits(pf);
+            const uint32_t bps = fmt_bps(pf);
+            const uint32_t block_bytes = 4u * bps;
+            const uint32_t w = 8, h = 8;
+            const uint32_t pitch = (w / 2u) * block_bytes;
+            VkFormatProperties fp{};
+            vkGetPhysicalDeviceFormatProperties(ctx.phys, pf, &fp);
+            EXPECT(fp.linearTilingFeatures == need &&
+                       fp.optimalTilingFeatures == need &&
+                       fp.bufferFeatures == 0,
+                   "packed 422 format properties exact feature set");
+            EXPECT((fp.linearTilingFeatures &
+                    (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                     VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+                     VK_FORMAT_FEATURE_DISJOINT_BIT |
+                     VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                     VK_FORMAT_FEATURE_BLIT_DST_BIT)) == 0,
+                   "packed 422 reports no attachment/storage/disjoint/blit");
+            VkPhysicalDeviceImageFormatInfo2 ifi{};
+            ifi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+            ifi.format = pf;
+            ifi.type = VK_IMAGE_TYPE_2D;
+            ifi.tiling = VK_IMAGE_TILING_LINEAR;
+            ifi.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            VkSamplerYcbcrConversionImageFormatProperties yifp{};
+            yifp.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES;
+            VkImageFormatProperties2 ifp{};
+            ifp.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+            ifp.pNext = &yifp;
+            EXPECT(vkGetPhysicalDeviceImageFormatProperties2(ctx.phys, &ifi,
+                                                             &ifp) ==
+                       VK_SUCCESS &&
+                       ifp.imageFormatProperties.maxExtent.width == 4096 &&
+                       ifp.imageFormatProperties.maxExtent.height == 4096 &&
+                       ifp.imageFormatProperties.maxMipLevels == 1 &&
+                       ifp.imageFormatProperties.maxArrayLayers == 1 &&
+                       ifp.imageFormatProperties.sampleCounts ==
+                           VK_SAMPLE_COUNT_1_BIT &&
+                       yifp.combinedImageSamplerDescriptorCount == 1,
+                   "packed 422 image format properties2/count");
+            ifi.type = VK_IMAGE_TYPE_1D;
+            EXPECT(vkGetPhysicalDeviceImageFormatProperties2(ctx.phys, &ifi,
+                                                             &ifp) ==
+                       VK_ERROR_FORMAT_NOT_SUPPORTED,
+                   "packed 422 1D query rejected");
+            ifi.type = VK_IMAGE_TYPE_3D;
+            EXPECT(vkGetPhysicalDeviceImageFormatProperties2(ctx.phys, &ifi,
+                                                             &ifp) ==
+                       VK_ERROR_FORMAT_NOT_SUPPORTED,
+                   "packed 422 3D query rejected");
+            ifi.type = VK_IMAGE_TYPE_2D;
+            ifi.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+            EXPECT(vkGetPhysicalDeviceImageFormatProperties2(ctx.phys, &ifi,
+                                                             &ifp) ==
+                       VK_ERROR_FORMAT_NOT_SUPPORTED,
+                   "packed 422 cube query rejected");
+            ifi.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                        VK_IMAGE_CREATE_ALIAS_BIT;
+            EXPECT(vkGetPhysicalDeviceImageFormatProperties2(ctx.phys, &ifi,
+                                                             &ifp) ==
+                       VK_SUCCESS,
+                   "packed 422 mutable/alias query accepted");
+            ifi.flags = VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+            EXPECT(vkGetPhysicalDeviceImageFormatProperties2(ctx.phys, &ifi,
+                                                             &ifp) ==
+                       VK_ERROR_FORMAT_NOT_SUPPORTED,
+                   "packed 422 extended usage query rejected");
+            ifi.flags = 0;
+            ifi.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+            EXPECT(vkGetPhysicalDeviceImageFormatProperties2(ctx.phys, &ifi,
+                                                             &ifp) ==
+                       VK_ERROR_FORMAT_NOT_SUPPORTED,
+                   "packed 422 storage query rejected");
+            ifi.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            EXPECT(vkGetPhysicalDeviceImageFormatProperties2(ctx.phys, &ifi,
+                                                             &ifp) ==
+                       VK_ERROR_FORMAT_NOT_SUPPORTED,
+                   "packed 422 attachment query rejected");
+
+            bad_image("packed 422 odd width rejected", pf,
+                      VK_IMAGE_TYPE_2D, 7, 8, 1, 1, VK_SAMPLE_COUNT_1_BIT, 0,
+                      st);
+            bad_image("packed 422 mips>1 rejected", pf,
+                      VK_IMAGE_TYPE_2D, 8, 8, 2, 1, VK_SAMPLE_COUNT_1_BIT, 0,
+                      st);
+            bad_image("packed 422 array>1 rejected", pf,
+                      VK_IMAGE_TYPE_2D, 8, 8, 1, 2, VK_SAMPLE_COUNT_1_BIT, 0,
+                      st);
+            bad_image("packed 422 MSAA rejected", pf,
+                      VK_IMAGE_TYPE_2D, 8, 8, 1, 1,
+                      VK_SAMPLE_COUNT_4_BIT, 0, st);
+            bad_image("packed 422 cube rejected", pf,
+                      VK_IMAGE_TYPE_2D, 8, 8, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                      VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, st);
+            bad_image("packed 422 3D rejected", pf, VK_IMAGE_TYPE_3D, 8, 8,
+                      1, 1, VK_SAMPLE_COUNT_1_BIT, 0, st);
+            bad_image("packed 422 1D rejected", pf, VK_IMAGE_TYPE_1D, 8, 1,
+                      1, 1, VK_SAMPLE_COUNT_1_BIT, 0, st);
+            bad_image("packed 422 disjoint rejected", pf,
+                      VK_IMAGE_TYPE_2D, 8, 8, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                      VK_IMAGE_CREATE_DISJOINT_BIT, st);
+            bad_image("packed 422 extended usage rejected", pf,
+                      VK_IMAGE_TYPE_2D, 8, 8, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                      VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, st);
+            bad_image("packed 422 storage rejected", pf, VK_IMAGE_TYPE_2D, 8,
+                      8, 1, 1, VK_SAMPLE_COUNT_1_BIT, 0,
+                      VK_IMAGE_USAGE_STORAGE_BIT);
+            bad_image("packed 422 attachment rejected", pf,
+                      VK_IMAGE_TYPE_2D, 8, 8, 1, 1, VK_SAMPLE_COUNT_1_BIT, 0,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+            bad_image("packed 422 input attachment rejected", pf,
+                      VK_IMAGE_TYPE_2D, 8, 8, 1, 1, VK_SAMPLE_COUNT_1_BIT, 0,
+                      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+            {
+                Image oh;
+                const bool ohok = create_ycbcr_image(
+                    ctx, pf, 8, 5,
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT, &oh);
+                EXPECT(ohok, "packed 422 odd height allowed (no y subsampling)");
+                if (ohok) destroy_image(ctx, &oh);
+            }
+
+            Image pimg;
+            bool cok = create_ycbcr_image(
+                ctx, pf, w, h,
+                VK_IMAGE_USAGE_SAMPLED_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT, &pimg);
+            VkMemoryRequirements preq{};
+            if (cok) vkGetImageMemoryRequirements(ctx.device, pimg.image, &preq);
+            EXPECT(cok && preq.size == uint64_t(pitch) * h &&
+                       preq.alignment == 64,
+                   "packed 422 memory size/alignment");
+            VkImageSubresource sr{};
+            sr.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            VkSubresourceLayout play{};
+            if (cok)
+                vkGetImageSubresourceLayout(ctx.device, pimg.image, &sr,
+                                            &play);
+            EXPECT(cok && play.offset == 0 && play.rowPitch == pitch &&
+                       play.size == uint64_t(pitch) * h &&
+                       play.arrayPitch == uint64_t(pitch) * h &&
+                       play.depthPitch == uint64_t(pitch) * h,
+                   "packed 422 COLOR subresource layout");
+            VkSubresourceLayout plane_lay{};
+            sr.aspectMask = VK_IMAGE_ASPECT_PLANE_0_BIT;
+            if (cok)
+                vkGetImageSubresourceLayout(ctx.device, pimg.image, &sr,
+                                            &plane_lay);
+            EXPECT(cok && plane_lay.size == 0,
+                   "packed 422 PLANE_0 layout rejected");
+            std::vector<uint8_t> raw(size_t(pitch) * h);
+            for (size_t i = 0; i < raw.size(); ++i)
+                raw[i] = uint8_t((i * 37u + 11u + bits) & 0xFFu);
+            if (cok) {
+                cok = upload_plane(ctx, pimg, pf, 0, w, h, raw);
+                std::vector<uint8_t> got;
+                cok = cok &&
+                      download_plane(ctx, pimg, pf, 0, w, h, &got) &&
+                      got == raw;
+                EXPECT(cok, "packed 422 upload/download byte-exact");
+            }
+            if (cok) {
+                cok = upload_plane(ctx, pimg, pf, 0, w, h, raw, true);
+                std::vector<uint8_t> got;
+                cok = cok &&
+                      download_plane(ctx, pimg, pf, 0, w, h, &got, true) &&
+                      got == raw;
+                EXPECT(cok, "packed 422 copy2 upload/download byte-exact");
+            }
+            // Partial buffer<->image copy: block-aligned offset and extents.
+            if (cok) {
+                const uint32_t ox = 2, oy = 1, ew = 4, eh = 2;
+                std::vector<uint8_t> srcbuf(size_t(ew / 2u) * block_bytes * eh);
+                for (size_t i = 0; i < srcbuf.size(); ++i)
+                    srcbuf[i] = uint8_t((i * 53u + 7u) & 0xFFu);
+                VkDeviceMemory sm = VK_NULL_HANDLE, dm = VK_NULL_HANDLE;
+                VkBuffer sb = make_buffer(ctx, srcbuf.size(),
+                                          VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                          &sm);
+                const size_t full_bytes = size_t(pitch) * h;
+                VkBuffer db = make_buffer(ctx, full_bytes,
+                                          VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                          &dm);
+                bool pok = sb && db;
+                if (pok) {
+                    void* map = nullptr;
+                    if (vkMapMemory(ctx.device, sm, 0, VK_WHOLE_SIZE, 0,
+                                    &map) == VK_SUCCESS) {
+                        std::memcpy(map, srcbuf.data(), srcbuf.size());
+                        vkUnmapMemory(ctx.device, sm);
+                    } else pok = false;
+                }
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                VkBufferImageCopy r{};
+                r.bufferOffset = 0;
+                r.bufferRowLength = ew;
+                r.bufferImageHeight = eh;
+                r.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                r.imageSubresource.layerCount = 1;
+                r.imageOffset = {int32_t(ox), int32_t(oy), 0};
+                r.imageExtent = {ew, eh, 1};
+                pok = pok && vkBeginCommandBuffer(ctx.cb, &bi) == VK_SUCCESS;
+                vkCmdCopyBufferToImage(ctx.cb, sb, pimg.image,
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                       1, &r);
+                pok = pok && vkEndCommandBuffer(ctx.cb) == VK_SUCCESS &&
+                      submit_cb(ctx);
+                VkBufferImageCopy r2 = r;
+                r2.imageExtent = {8, 8, 1};
+                r2.imageOffset = {0, 0, 0};
+                r2.bufferRowLength = w;
+                r2.bufferImageHeight = h;
+                pok = pok && vkBeginCommandBuffer(ctx.cb, &bi) == VK_SUCCESS;
+                vkCmdCopyImageToBuffer(ctx.cb, pimg.image,
+                                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       db, 1, &r2);
+                pok = pok && vkEndCommandBuffer(ctx.cb) == VK_SUCCESS &&
+                      submit_cb(ctx);
+                std::vector<uint8_t> got(size_t(pitch) * h, 0);
+                void* map = nullptr;
+                if (pok && vkMapMemory(ctx.device, dm, 0, VK_WHOLE_SIZE, 0,
+                                       &map) == VK_SUCCESS) {
+                    std::memcpy(got.data(), map, got.size());
+                    vkUnmapMemory(ctx.device, dm);
+                } else pok = false;
+                std::vector<uint8_t> want = raw;
+                const uint32_t row_bytes = (ew / 2u) * block_bytes;
+                for (uint32_t y = 0; y < eh; ++y)
+                    std::memcpy(want.data() + (oy + y) * pitch + ox / 2u * block_bytes,
+                                srcbuf.data() + y * row_bytes, row_bytes);
+                EXPECT(pok && got == want,
+                       "packed 422 partial buffer/image block copy exact");
+                destroy_buffer(ctx, sb, sm);
+                destroy_buffer(ctx, db, dm);
+            }
+            // Loud copy negatives: reject without modifying the image.
+            if (cok) {
+                std::vector<uint8_t> before, after;
+                cok = download_plane(ctx, pimg, pf, 0, w, h, &before);
+                VkDeviceMemory sm = VK_NULL_HANDLE;
+                VkBuffer sb = make_buffer(ctx, 64,
+                                          VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                          &sm);
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                bool nok = sb != VK_NULL_HANDLE;
+                if (nok)
+                    nok = vkBeginCommandBuffer(ctx.cb, &bi) == VK_SUCCESS;
+                if (nok) {
+                    VkBufferImageCopy r{};
+                    r.bufferRowLength = w;
+                    r.bufferImageHeight = h;
+                    r.imageSubresource.aspectMask =
+                        VK_IMAGE_ASPECT_COLOR_BIT;
+                    r.imageSubresource.layerCount = 1;
+                    r.imageExtent = {8, 8, 1};
+                    VkBufferImageCopy badr = r;
+                    badr.imageOffset = {1, 0, 0};
+                    badr.imageExtent = {4, 1, 1};
+                    vkCmdCopyBufferToImage(
+                        ctx.cb, sb, pimg.image,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &badr);
+                    badr = r;
+                    badr.imageOffset = {0, 0, 0};
+                    badr.imageExtent = {3, 1, 1};
+                    vkCmdCopyBufferToImage(
+                        ctx.cb, sb, pimg.image,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &badr);
+                    badr = r;
+                    badr.bufferOffset = 1;
+                    vkCmdCopyBufferToImage(
+                        ctx.cb, sb, pimg.image,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &badr);
+                    badr = r;
+                    badr.bufferRowLength = 7;
+                    vkCmdCopyBufferToImage(
+                        ctx.cb, sb, pimg.image,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &badr);
+                    badr = r;
+                    badr.imageSubresource.aspectMask =
+                        VK_IMAGE_ASPECT_PLANE_0_BIT;
+                    vkCmdCopyBufferToImage(
+                        ctx.cb, sb, pimg.image,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &badr);
+                    nok = vkEndCommandBuffer(ctx.cb) == VK_SUCCESS &&
+                          submit_cb(ctx);
+                }
+                if (cok && nok)
+                    cok = download_plane(ctx, pimg, pf, 0, w, h, &after) &&
+                          before == after;
+                else
+                    cok = false;
+                EXPECT(cok, "packed 422 malformed copies reject without write");
+                destroy_buffer(ctx, sb, sm);
+            }
+            // Restore the original packed bytes before the image-to-image copy
+            // check (the partial copy above modified the upper-left region).
+            if (cok) cok = upload_plane(ctx, pimg, pf, 0, w, h, raw);
+            // Image-to-image block copy (same format) plus view conversion rules.
+            if (cok) {
+                Image dimg;
+                bool iok = create_ycbcr_image(
+                    ctx, pf, w, h,
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT, &dimg);
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                iok = iok && vkBeginCommandBuffer(ctx.cb, &bi) == VK_SUCCESS;
+                VkImageCopy cp{};
+                cp.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                cp.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                cp.srcSubresource.layerCount = 1;
+                cp.dstSubresource.layerCount = 1;
+                cp.extent = {w, h, 1};
+                vkCmdCopyImage(ctx.cb, pimg.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               dimg.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+                iok = iok && vkEndCommandBuffer(ctx.cb) == VK_SUCCESS &&
+                      submit_cb(ctx);
+                std::vector<uint8_t> got;
+                iok = iok &&
+                      download_plane(ctx, dimg, pf, 0, w, h, &got) &&
+                      got == raw;
+                EXPECT(iok, "packed 422 image-to-image copy byte-exact");
+                destroy_image(ctx, &dimg);
+            }
+            VkSamplerYcbcrConversion pconv = create_conversion(
+                ctx, pf, VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709,
+                VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
+                VK_CHROMA_LOCATION_MIDPOINT,
+                VK_CHROMA_LOCATION_MIDPOINT, VK_FILTER_LINEAR);
+            EXPECT(pconv != VK_NULL_HANDLE, "packed 422 conversion created");
+            if (pconv) {
+                Image pv = pimg;
+                pv.view = VK_NULL_HANDLE;
+                EXPECT(!create_ycbcr_view(ctx, pv, pf, pconv,
+                                          VK_IMAGE_VIEW_TYPE_2D,
+                                          VK_IMAGE_ASPECT_COLOR_BIT, ident,
+                                          false),
+                       "packed 422 sampled view without conversion rejected");
+                pv.view = VK_NULL_HANDLE;
+                EXPECT(create_ycbcr_view(ctx, pv, pf, pconv),
+                       "packed 422 view positive");
+                if (pv.view)
+                    vkDestroyImageView(ctx.device, pv.view, nullptr);
+                pv.view = VK_NULL_HANDLE;
+                EXPECT(!create_ycbcr_view(ctx, pv, pf, pconv,
+                                          VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                          VK_IMAGE_ASPECT_COLOR_BIT, ident,
+                                          true),
+                       "packed 422 2D_ARRAY view rejected");
+                if (pv.view)
+                    vkDestroyImageView(ctx.device, pv.view, nullptr);
+                pv.view = VK_NULL_HANDLE;
+                EXPECT(!create_ycbcr_view(ctx, pv, pf, pconv,
+                                          VK_IMAGE_VIEW_TYPE_2D,
+                                          VK_IMAGE_ASPECT_PLANE_0_BIT, ident,
+                                          true),
+                       "packed 422 plane aspect view rejected");
+                if (pv.view)
+                    vkDestroyImageView(ctx.device, pv.view, nullptr);
+                VkComponentMapping bad_view = ident;
+                bad_view.r = VK_COMPONENT_SWIZZLE_B;
+                pv.view = VK_NULL_HANDLE;
+                EXPECT(!create_ycbcr_view(ctx, pv, pf, pconv,
+                                          VK_IMAGE_VIEW_TYPE_2D,
+                                          VK_IMAGE_ASPECT_COLOR_BIT,
+                                          bad_view, true),
+                       "packed 422 non-identity view components rejected");
+                if (pv.view)
+                    vkDestroyImageView(ctx.device, pv.view, nullptr);
+                VkSampler psmp = create_ycbcr_sampler(ctx, pconv,
+                                                      VK_FILTER_LINEAR);
+                EXPECT(psmp != VK_NULL_HANDLE,
+                       "packed 422 linear sampler created");
+                if (psmp) vkDestroySampler(ctx.device, psmp, nullptr);
+                bad_sampler("packed 422 repeat address rejected", pconv,
+                            VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_FALSE,
+                            VK_FALSE,
+                            VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE);
+                bad_sampler("packed 422 border address rejected", pconv,
+                            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_FALSE,
+                            VK_FALSE,
+                            VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE);
+                VkSamplerYcbcrConversion badconv = create_conversion(
+                    ctx, pf, VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709,
+                    VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
+                    VK_CHROMA_LOCATION_MIDPOINT,
+                    VK_CHROMA_LOCATION_MIDPOINT, VK_FILTER_LINEAR, bad_view);
+                EXPECT(badconv == VK_NULL_HANDLE,
+                       "packed 422 invalid view-style conversion rejected");
+                if (badconv)
+                    vkDestroySamplerYcbcrConversion(ctx.device, badconv,
+                                                    nullptr);
+                vkDestroySamplerYcbcrConversion(ctx.device, pconv, nullptr);
+            }
+            destroy_image(ctx, &pimg);
+        }
+    }
+
     // Descriptor layout immutable combined-image-sampler (used by plane/whole
     // view sampling and CTS sampler arrays).
     {
@@ -2622,7 +3207,7 @@ bool test_image_view_sampler_copies(Ctx& ctx) {
 // RefBackend sampling against CPU reference + differential dump.
 // ---------------------------------------------------------------------------
 bool test_sampling(Ctx& ctx, const char* out_path) {
-    constexpr uint32_t kCases = 26;
+    constexpr uint32_t kCases = 34;
     constexpr uint32_t kPlaneViewCases = 3;
     constexpr uint32_t kLanes = 64;
     constexpr uint32_t kOutBytes = kLanes * 16;
@@ -2787,6 +3372,55 @@ bool test_sampling(Ctx& ctx, const char* out_path) {
          VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
          VK_CHROMA_LOCATION_COSITED_EVEN,
          VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_LINEAR, ident},
+        {"packed_8bit_g422_601_full_cosited_nearest",
+         VK_FORMAT_G8B8G8R8_422_UNORM,
+         VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
+         VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
+         VK_CHROMA_LOCATION_COSITED_EVEN,
+         VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_NEAREST, ident},
+        {"packed_8bit_b422_709_narrow_midpoint_linear",
+         VK_FORMAT_B8G8R8G8_422_UNORM,
+         VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709,
+         VK_SAMPLER_YCBCR_RANGE_ITU_NARROW,
+         VK_CHROMA_LOCATION_MIDPOINT, VK_CHROMA_LOCATION_MIDPOINT,
+         VK_FILTER_LINEAR, ident},
+        {"packed_10bit_g422_2020_full_midpoint_linear",
+         VK_FORMAT_G10X6B10X6G10X6R10X6_422_UNORM_4PACK16,
+         VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020,
+         VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
+         VK_CHROMA_LOCATION_MIDPOINT, VK_CHROMA_LOCATION_MIDPOINT,
+         VK_FILTER_LINEAR, ident},
+        {"packed_10bit_b422_601_narrow_cosited_nearest",
+         VK_FORMAT_B10X6G10X6R10X6G10X6_422_UNORM_4PACK16,
+         VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
+         VK_SAMPLER_YCBCR_RANGE_ITU_NARROW,
+         VK_CHROMA_LOCATION_COSITED_EVEN,
+         VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_NEAREST, ident},
+        {"packed_12bit_g422_709_narrow_linear",
+         VK_FORMAT_G12X4B12X4G12X4R12X4_422_UNORM_4PACK16,
+         VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709,
+         VK_SAMPLER_YCBCR_RANGE_ITU_NARROW,
+         VK_CHROMA_LOCATION_COSITED_EVEN,
+         VK_CHROMA_LOCATION_MIDPOINT, VK_FILTER_LINEAR,
+         a_zero},
+        {"packed_12bit_b422_2020_full_nearest_swap",
+         VK_FORMAT_B12X4G12X4R12X4G12X4_422_UNORM_4PACK16,
+         VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020,
+         VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
+         VK_CHROMA_LOCATION_MIDPOINT, VK_CHROMA_LOCATION_MIDPOINT,
+         VK_FILTER_NEAREST, swap},
+        {"packed_16bit_g422_rgb_identity_alpha_zero",
+         VK_FORMAT_G16B16G16R16_422_UNORM,
+         VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY,
+         VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
+         VK_CHROMA_LOCATION_MIDPOINT, VK_CHROMA_LOCATION_MIDPOINT,
+         VK_FILTER_NEAREST, a_zero},
+        {"packed_16bit_b422_601_alpha_one_linear",
+         VK_FORMAT_B16G16R16G16_422_UNORM,
+         VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
+         VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
+         VK_CHROMA_LOCATION_COSITED_EVEN,
+         VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_LINEAR, a_one},
     };
     Pipeline pipe{};
     if (!create_pipeline(ctx, &pipe)) {
@@ -2820,9 +3454,44 @@ bool test_sampling(Ctx& ctx, const char* out_path) {
             v[off] = uint8_t(word & 0xffu);
             if (bps == 2) v[off + 1] = uint8_t((word >> 8) & 0xffu);
         };
+        const bool packed_fmt = fmt_packed(c.fmt);
+        const bool packed_b = fmt_packed_b(c.fmt);
+        const uint32_t block_bytes = 4u * bps;
+        const uint32_t packed_pitch = (w / 2u) * block_bytes;
         std::vector<uint16_t> luma(w * h);
         std::vector<std::array<uint16_t, 2>> chroma(cw * ch);
         std::vector<uint8_t> luma_bytes(w * h * bps);
+        std::vector<uint8_t> packed_bytes;
+        std::vector<uint8_t> cbytes(cw * ch * 2 * bps);
+        std::vector<uint8_t> cb_plane(cw * ch * bps);
+        std::vector<uint8_t> cr_plane(cw * ch * bps);
+        if (packed_fmt) {
+            packed_bytes.assign(size_t(packed_pitch) * h, 0);
+            const uint32_t cb_idx = packed_b ? 0u : 1u;
+            const uint32_t cr_idx = packed_b ? 2u : 3u;
+            for (uint32_t y = 0; y < h; ++y)
+                for (uint32_t xb = 0; xb < cw; ++xb) {
+                    const uint64_t a = uint64_t(y) * packed_pitch +
+                                       uint64_t(xb) * block_bytes;
+                    const uint32_t cbraw =
+                        (xb * 61u + y * 29u + 91u) & mask;
+                    const uint32_t crraw =
+                        (xb * 23u + y * 71u + 141u) & mask;
+                    putLE(packed_bytes, a + uint64_t(cb_idx) * bps,
+                          enc(cbraw, xb * 5u + y * 11u + 1u));
+                    putLE(packed_bytes, a + uint64_t(cr_idx) * bps,
+                          enc(crraw, xb * 7u + y * 3u + 9u));
+                    for (uint32_t k = 0; k < 2; ++k) {
+                        const uint32_t x = xb * 2u + k;
+                        const uint32_t raw =
+                            (x * 37u + y * 53u + 17u) & mask;
+                        const uint32_t widx =
+                            (k ? 2u : 0u) + (packed_b ? 1u : 0u);
+                        putLE(packed_bytes, a + uint64_t(widx) * bps,
+                              enc(raw, x * 13u + y * 7u + 3u));
+                    }
+                }
+        } else {
         for (uint32_t y = 0; y < h; ++y)
             for (uint32_t x = 0; x < w; ++x) {
                 const uint32_t raw = (x * 37u + y * 53u + 17u) & mask;
@@ -2837,7 +3506,6 @@ bool test_sampling(Ctx& ctx, const char* out_path) {
                 chroma[y * cw + x][0] = uint16_t(cbraw);
                 chroma[y * cw + x][1] = uint16_t(crraw);
             }
-        std::vector<uint8_t> cbytes(cw * ch * 2 * bps);
         for (uint32_t i = 0; i < cw * ch; ++i) {
             const uint32_t x = i % cw, y = i / cw;
             putLE(cbytes, i * 2 * bps,
@@ -2845,14 +3513,13 @@ bool test_sampling(Ctx& ctx, const char* out_path) {
             putLE(cbytes, i * 2 * bps + bps,
                   enc(chroma[i][1], x * 7u + y * 3u + 9u));
         }
-        std::vector<uint8_t> cb_plane(cw * ch * bps);
-        std::vector<uint8_t> cr_plane(cw * ch * bps);
         for (uint32_t i = 0; i < cw * ch; ++i) {
             const uint32_t x = i % cw, y = i / cw;
             putLE(cb_plane, i * bps,
                   enc(chroma[i][0], x * 5u + y * 11u + 1u));
             putLE(cr_plane, i * bps,
                   enc(chroma[i][1], x * 7u + y * 3u + 9u));
+        }
         }
         Image img;
         if (!create_ycbcr_image(ctx, c.fmt, w, h,
@@ -2868,8 +3535,9 @@ bool test_sampling(Ctx& ctx, const char* out_path) {
         }
         VkSampler smp = create_ycbcr_sampler(ctx, conv, c.filter);
         bool ok = smp != VK_NULL_HANDLE &&
-                  upload_plane(ctx, img, c.fmt, 0, w, h, luma_bytes);
-        if (ok) {
+                  upload_plane(ctx, img, c.fmt, 0, w, h,
+                               packed_fmt ? packed_bytes : luma_bytes);
+        if (ok && !packed_fmt) {
             if (fmt_is_3plane(c.fmt)) {
                 ok = upload_plane(ctx, img, c.fmt, 1, w, h, cb_plane) &&
                      upload_plane(ctx, img, c.fmt, 2, w, h, cr_plane);
@@ -2892,8 +3560,11 @@ bool test_sampling(Ctx& ctx, const char* out_path) {
                 const int x = int(i & 7u), y = int((i >> 3) & 7u);
                 const float u = (float(x) - 0.5f) * 0.25f;
                 const float v = (float(y) - 0.5f) * 0.25f;
-                const auto px = sample_ycbcr_ref(
-                    luma, chroma, w, h, c, f32_bits(u), f32_bits(v));
+                const auto px = packed_fmt
+                    ? sample_ycbcr_packed_ref(c.fmt, packed_bytes, w, h, c,
+                                              f32_bits(u), f32_bits(v))
+                    : sample_ycbcr_ref(luma, chroma, w, h, c, f32_bits(u),
+                                       f32_bits(v));
                 for (int ch_i = 0; ch_i < 4; ++ch_i) {
                     const uint32_t bits = px[ch_i];
                     std::memcpy(want.data() + i * 16 + ch_i * 4, &bits, 4);
