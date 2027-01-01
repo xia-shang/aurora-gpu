@@ -10989,25 +10989,33 @@ bool test_depth_clip_control(GfxContext& ctx, VkRenderPass rp,
                "rejected far draw does not overwrite depth");
         dump_attachments("true_depth_less_near_far");
 
-        // Clear to 0.5: z=0 maps to 0.5 under negativeOneToOne and must fail
-        // LESS against the clear value; z=-0.5 maps to 0.25 and passes.
+        // Equal-depth reject: z=0 maps to 0.5 under negativeOneToOne.  Use
+        // the 24-bit grid value 0x7FFFFF/16777215 (float 0x3effffff) as the
+        // clear so the RTL rasterizer's 24-bit floor (0x7FFFFF) equals the
+        // RTL clear raw (round of the same grid value) while the host
+        // reference keeps clear 0x3effffff and fragment depth 0.5, making
+        // both backends reject the equal/just-greater fragment under LESS;
+        // z=-0.5 maps to 0.25 and passes.
+        const float equal_clear =
+            static_cast<float>(0x7FFFFFu) / 16777215.0f;
         if (!draw_scene(p_true_less,
-                        stage_quad(0.0f, 1.0f, 0.0f, 0.0f), 0.5f, 0.0f,
-                        0.0f, 1.0f))
+                        stage_quad(0.0f, 1.0f, 0.0f, 0.0f), equal_clear,
+                        0.0f, 0.0f, 1.0f))
             return false;
         if (!read_color(&px) || !read_depth(&dp)) return false;
         EXPECT(pixel_is(px, center, 0, 0, 255),
-               "depth clear 0.5 rejects equal z=0 (depth 0.5) under LESS");
-        EXPECT(std::fabs(depth_at(dp, center) - 0.5f) < 1e-6f,
+               "depth clear 0x7FFFFF rejects equal z=0 (depth 0.5) under "
+               "LESS");
+        EXPECT(std::fabs(depth_at(dp, center) - equal_clear) < 1e-6f,
                "rejected equal-depth fragment preserves cleared depth");
         dump_attachments("true_clear_reject");
         if (!draw_scene(p_true_less,
-                        stage_quad(-0.5f, 0.0f, 1.0f, 0.0f), 0.5f, 0.0f,
-                        0.0f, 1.0f))
+                        stage_quad(-0.5f, 0.0f, 1.0f, 0.0f), equal_clear,
+                        0.0f, 0.0f, 1.0f))
             return false;
         if (!read_color(&px) || !read_depth(&dp)) return false;
         EXPECT(pixel_is(px, center, 0, 255, 0),
-               "depth 0.25 passes LESS against the 0.5 clear");
+               "depth 0.25 passes LESS against the 0x7FFFFF clear");
         EXPECT(std::fabs(depth_at(dp, center) - 0.25f) < 1e-4f,
                "passing fragment overwrites cleared depth with 0.25");
         (void)red_c;
