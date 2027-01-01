@@ -149,6 +149,10 @@ struct Ctx {
         smf.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT;
         smf.subpassMergeFeedback = VK_TRUE;
+        VkPhysicalDeviceShaderExpectAssumeFeaturesKHR expect_assume{};
+        expect_assume.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR;
+        expect_assume.shaderExpectAssume = VK_TRUE;
         di.pNext = &m4;
         m4.pNext = &pd;
         pd.pNext = &pccc;
@@ -158,7 +162,8 @@ struct Ctx {
         rgba10x6.pNext = &dbc;
         dbc.pNext = &sliced_feat;
         sliced_feat.pNext = &image_2d_view;
-        image_2d_view.pNext = &smi;
+        image_2d_view.pNext = &expect_assume;
+        expect_assume.pNext = &smi;
         smi.pNext = &maxreconv;
         maxreconv.pNext = &smf;
         f2.pNext = &di;
@@ -177,8 +182,9 @@ struct Ctx {
                               "VK_EXT_load_store_op_none",
                               "VK_EXT_shader_module_identifier",
                               "VK_KHR_shader_maximal_reconvergence",
-                              "VK_EXT_subpass_merge_feedback"};
-        dci.enabledExtensionCount = 11;
+                              "VK_EXT_subpass_merge_feedback",
+                              "VK_KHR_shader_expect_assume"};
+        dci.enabledExtensionCount = 12;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -271,6 +277,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_KHR_shader_subgroup_rotate",
         "VK_KHR_shader_subgroup_uniform_control_flow",
         "VK_KHR_shader_maximal_reconvergence",
+        "VK_KHR_shader_expect_assume",
         "VK_KHR_driver_properties",
         "VK_KHR_shader_atomic_int64",
         "VK_KHR_spirv_1_4",
@@ -347,6 +354,9 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT smf_feat{};
     smf_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT;
+    VkPhysicalDeviceShaderExpectAssumeFeaturesKHR expect_assume_feat{};
+    expect_assume_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR;
     f16i8.pNext = &s16;
     s16.pNext = &s8;
     s8.pNext = &subsg;
@@ -364,6 +374,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     mutf.pNext = &image_rob;
     image_rob.pNext = &smi_feat;
     smi_feat.pNext = &smf_feat;
+    smf_feat.pNext = &expect_assume_feat;
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext = &f16i8;
@@ -407,6 +418,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         image_rob.robustImageAccess,
         smi_feat.shaderModuleIdentifier,
         smf_feat.subpassMergeFeedback,
+        expect_assume_feat.shaderExpectAssume,
     };
     for (uint32_t v : feat_checks) dump_word(dump, v ? 1u : 0u);
     EXPECT(f2.features.shaderInt16 == VK_TRUE,
@@ -457,6 +469,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
            "VK_EXT_shader_module_identifier feature true");
     EXPECT(smf_feat.subpassMergeFeedback == VK_TRUE,
            "VK_EXT_subpass_merge_feedback feature true");
+    EXPECT(expect_assume_feat.shaderExpectAssume == VK_TRUE,
+           "VK_KHR_shader_expect_assume feature true");
 
     VkPhysicalDeviceSubgroupProperties sg{};
     sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
@@ -2512,6 +2526,127 @@ bool test_pipeline_creation_feedback(Ctx& ctx) {
     vkDestroyDescriptorSetLayout(ctx.device, set_layout, nullptr);
     std::printf("conformance: VK_EXT_pipeline_creation_feedback advertised "
                 "and measured feedback verified\n");
+    return true;
+}
+
+bool test_shader_expect_assume(Ctx& ctx) {
+    // VK_KHR_shader_expect_assume metadata, feature query and SPIR-V
+    // OpExpectKHR/OpAssumeTrueKHR execution on both RefBackend and RTL.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    uint32_t found = 0;
+    bool spec1 = false;
+    for (const VkExtensionProperties& e : exts)
+        if (std::strcmp(e.extensionName,
+                        "VK_KHR_shader_expect_assume") == 0) {
+            ++found;
+            spec1 = e.specVersion == 1;
+        }
+    EXPECT(found == 1 && spec1,
+           "VK_KHR_shader_expect_assume advertised once at spec version 1");
+    VkPhysicalDeviceShaderExpectAssumeFeaturesKHR feat{};
+    feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &feat;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+    EXPECT(feat.shaderExpectAssume == VK_TRUE,
+           "shaderExpectAssume feature advertised true on both backends");
+
+    const std::vector<uint8_t> bytes =
+        aurora_spirv13_test::shader_expect_assume_module();
+    VkShaderModuleCreateInfo smi{};
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi.codeSize = bytes.size();
+    smi.pCode = reinterpret_cast<const uint32_t*>(bytes.data());
+    VkShaderModule module = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateShaderModule(ctx.device, &smi, nullptr, &module));
+    VkDescriptorSetLayoutBinding binding{};
+    binding.binding = 0;
+    binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binding.descriptorCount = 1;
+    binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo dli{};
+    dli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dli.bindingCount = 1;
+    dli.pBindings = &binding;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &dli, nullptr, &dsl));
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &dsl;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+    VkComputePipelineCreateInfo cpi{};
+    cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = module;
+    cpi.stage.pName = "main";
+    cpi.layout = layout;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &cpi,
+                                      nullptr, &pipeline));
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    VkDescriptorPoolCreateInfo dpi{};
+    dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpi.maxSets = 1;
+    dpi.poolSizeCount = 1;
+    dpi.pPoolSizes = &ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorPool(ctx.device, &dpi, nullptr, &pool));
+    VkDescriptorSetAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &dsl;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &set));
+    Buffer out{};
+    if (!make_buffer(ctx, 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &out))
+        return false;
+    VkDescriptorBufferInfo bi{out.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w{};
+    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w.dstSet = set;
+    w.dstBinding = 0;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w.pBufferInfo = &bi;
+    vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+    VK_CHECK(vkResetCommandBuffer(ctx.cb, 0));
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &cbbi));
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout,
+                            0, 1, &set, 0, nullptr);
+    vkCmdDispatch(ctx.cb, 1, 1, 1);
+    VK_CHECK(vkEndCommandBuffer(ctx.cb));
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &ctx.cb;
+    VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(ctx.queue));
+    uint32_t value = 0;
+    std::memcpy(&value, out.mapped, 4);
+    EXPECT(value == 7u,
+           "OpExpectKHR/OpAssumeTrueKHR dispatch preserves Value (7)");
+    std::printf("conformance: VK_KHR_shader_expect_assume query and "
+                "expect/assume dispatch result %u\n", value);
+    destroy_buffer(ctx, &out);
+    if (pool) vkDestroyDescriptorPool(ctx.device, pool, nullptr);
+    if (pipeline) vkDestroyPipeline(ctx.device, pipeline, nullptr);
+    if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    if (dsl) vkDestroyDescriptorSetLayout(ctx.device, dsl, nullptr);
+    if (module) vkDestroyShaderModule(ctx.device, module, nullptr);
     return true;
 }
 
@@ -5817,6 +5952,7 @@ int main() {
               test_sampler_limits(ctx) && test_query_consistency_breadth(ctx) &&
               test_depth_clip_control(ctx) &&
               test_depth_clip_enable(ctx) &&
+              test_shader_expect_assume(ctx) &&
               test_subgroup_uniform_control_flow(ctx) &&
               test_maximal_reconvergence(ctx) &&
               test_depth_bias_control(ctx) &&

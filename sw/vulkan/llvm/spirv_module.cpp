@@ -132,6 +132,7 @@ const CapabilityName kCapabilityNames[] = {
     {6033, "AtomicFloat32AddEXT"},
     {6034, "AtomicFloat64AddEXT"},
     {6095, "AtomicFloat16AddEXT"},
+    {5629, "ExpectAssumeKHR"},
 };
 
 // Capabilities accepted by the bounded Aurora front-end.  Capabilities that
@@ -212,6 +213,7 @@ bool capability_supported(uint32_t cap) {
         case 6026:  // GroupNonUniformRotateKHR
         case 5612:  // AtomicFloat32MinMaxEXT
         case 6033:  // AtomicFloat32AddEXT
+        case 5629:  // ExpectAssumeKHR (SPV_KHR_expect_assume)
             return true;
         default:
             return false;
@@ -249,6 +251,7 @@ const char* const kSupportedExtensions[] = {
     "SPV_EXT_shader_viewport_index_layer",
     "SPV_EXT_descriptor_indexing",
     "SPV_KHR_no_integer_wrap_decoration",
+    "SPV_KHR_expect_assume",
 };
 
 bool extension_supported(const std::string& extension) {
@@ -405,6 +408,11 @@ bool SpirvEnvironment::finalize(std::string* error) {
         !has_capability(CapPhysicalStorageBufferAddresses))
         return fail("SPIR-V PhysicalStorageBuffer64 addressing requires "
                     "OpCapability PhysicalStorageBufferAddresses");
+    if (has_capability(CapExpectAssumeKHR) &&
+        !has_extension("SPV_KHR_expect_assume"))
+        return fail("SPIR-V capability ExpectAssumeKHR requires the "
+                    "SPV_KHR_expect_assume extension "
+                    "(OpExtension \"SPV_KHR_expect_assume\")");
     return true;
 }
 

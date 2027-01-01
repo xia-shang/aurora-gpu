@@ -673,6 +673,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
             "VK_KHR_shader_subgroup_uniform_control_flow");
     const bool maximal_reconvergence_hidden =
         !find_device_extension("VK_KHR_shader_maximal_reconvergence");
+    const bool shader_expect_assume_hidden =
+        !find_device_extension("VK_KHR_shader_expect_assume");
     const bool core13_unavailable = effective_api_version() < VK_API_VERSION_1_3;
     for (VkBaseOutStructure* s = reinterpret_cast<VkBaseOutStructure*>(
              pFeatures->pNext);
@@ -846,6 +848,16 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
                 f->shaderMaximalReconvergence =
                     maximal_reconvergence_hidden ? VK_FALSE : VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceShaderExpectAssumeFeaturesKHR*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR;
+                f->shaderExpectAssume =
+                    shader_expect_assume_hidden ? VK_FALSE : VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {

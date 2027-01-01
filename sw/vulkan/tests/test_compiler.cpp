@@ -2452,6 +2452,74 @@ void test_atomic_float_meta() {
     std::printf("  atomic_float: metadata/flags/lowering + negatives ok\n");
 }
 
+// SPV_KHR_expect_assume: OpExpectKHR returns the Value operand unchanged,
+// OpAssumeTrueKHR is an assumption hint with no observable effect, and both
+// leave the AISA stream byte-identical to the shader without hints.
+void test_shader_expect_assume() {
+    const std::vector<uint8_t> pos_blob =
+        aurora_spirv13_test::shader_expect_assume_module(true, true, true);
+    const std::vector<uint8_t> base_blob =
+        aurora_spirv13_test::shader_expect_assume_module(false, false, false);
+    aurora::CompileResult pos =
+        aurora::compile_spirv(pos_blob.data(), pos_blob.size());
+    aurora::CompileResult base =
+        aurora::compile_spirv(base_blob.data(), base_blob.size());
+    CHECK(pos.ok, ("expect/assume compute shader: " + pos.error).c_str());
+    CHECK(base.ok, ("baseline compute shader: " + base.error).c_str());
+    if (!pos.ok || !base.ok) return;
+    CHECK(pos.uses_shader_expect_assume,
+          "expect/assume records shaderExpectAssume metadata");
+    CHECK(!base.uses_shader_expect_assume,
+          "baseline leaves shaderExpectAssume metadata clear");
+    CHECK(pos.code == base.code,
+          "expect/assume hints preserve AISA words byte-identically");
+    CHECK(pos.bindings.size() == 1, "expect/assume single storage buffer");
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t out = mem.allocate(64, 16, &err);
+    CHECK(out != 0, "expect/assume output allocation");
+    if (out) {
+        std::vector<uint8_t> zero(64, 0);
+        CHECK(mem.write(out, zero.data(), zero.size(), &err), err.c_str());
+        aurora::Kernel k = make_kernel(pos, 1, addrs({{0, out}}), {});
+        auto backend = aurora::make_ref_backend();
+        aurora::DispatchResult r = backend->dispatch(k, mem);
+        CHECK(r.ok, r.fault.message.c_str());
+        std::vector<uint8_t> result(64, 0);
+        CHECK(mem.read(out, result.data(), result.size(), &err), err.c_str());
+        CHECK(get_u32(result, 0) == 7u,
+              "OpExpectKHR returns the Value operand (7), not ExpectedValue "
+              "(9)");
+    }
+    // Graphics-stage lowering: dead expect/assume hints leave a valid vertex
+    // shader byte-identical to the unstyled baseline.
+    {
+        const std::vector<uint8_t> vpos_blob =
+            aurora_spirv13_test::shader_expect_assume_vertex_module(
+                true, true, true);
+        const std::vector<uint8_t> vbase_blob =
+            aurora_spirv13_test::shader_expect_assume_vertex_module(
+                false, false, false);
+        aurora::CompileResult vpos =
+            aurora::compile_spirv(vpos_blob.data(), vpos_blob.size());
+        aurora::CompileResult vbase =
+            aurora::compile_spirv(vbase_blob.data(), vbase_blob.size());
+        CHECK(vpos.ok, ("expect/assume vertex shader: " + vpos.error)
+                           .c_str());
+        CHECK(vbase.ok, ("baseline vertex shader: " + vbase.error).c_str());
+        if (vpos.ok && vbase.ok) {
+            CHECK(vpos.uses_shader_expect_assume,
+                  "expect/assume vertex metadata recorded");
+            CHECK(vpos.graphics.stage == aurora::GraphicsInfo::Vertex,
+                  "expect/assume vertex stage preserved");
+            CHECK(vpos.code == vbase.code,
+                  "expect/assume hints leave vertex AISA unchanged");
+        }
+    }
+    std::printf("  shader_expect_assume: lowering, metadata and AISA "
+                "invariance ok\n");
+}
+
 int main() {
     std::printf("test_compiler: demo shaders from %s\n", AURORA_SPV_DIR);
     test_vecadd();
@@ -2465,6 +2533,7 @@ int main() {
     test_storage_image_r32();
     test_storage_image_g5xc();
     test_atomic_float_meta();
+    test_shader_expect_assume();
     test_storage_image_1d();
     test_texel_buffers();
     test_viewport_index();

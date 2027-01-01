@@ -6605,6 +6605,123 @@ void test_subgroups() {
     }
 }
 
+// SPV_KHR_expect_assume: OpExpectKHR is an identity copy and OpAssumeTrueKHR
+// is a no-op hint.  Both keep the AISA stream identical to the baseline and
+// record the shaderExpectAssume capability requirement for pipeline gating.
+void test_shader_expect_assume() {
+    using aurora_spirv13_test::Module;
+    using aurora_spirv13_test::kVersion13;
+    const std::vector<uint8_t> pos =
+        aurora_spirv13_test::shader_expect_assume_module(true, true, true);
+    const std::vector<uint8_t> base =
+        aurora_spirv13_test::shader_expect_assume_module(false, false, false);
+    aurora::LlvmCompileResult plr =
+        aurora::compile_spirv_llvm(pos.data(), pos.size(), {});
+    aurora::LlvmCompileResult blr =
+        aurora::compile_spirv_llvm(base.data(), base.size(), {});
+    CHECK(plr.result.ok, ("expect/assume: " + plr.result.error).c_str());
+    CHECK(blr.result.ok, ("baseline: " + blr.result.error).c_str());
+    CHECK(plr.result.ok && plr.result.uses_shader_expect_assume,
+          "ExpectAssumeKHR capability metadata recorded");
+    CHECK(blr.result.ok && !blr.result.uses_shader_expect_assume,
+          "baseline leaves shaderExpectAssume metadata clear");
+    CHECK(plr.result.ok && blr.result.ok &&
+              plr.result.code == blr.result.code,
+          "expect/assume hints preserve AISA words");
+    {
+        const std::vector<uint8_t> vpos =
+            aurora_spirv13_test::shader_expect_assume_vertex_module(
+                true, true, true);
+        const std::vector<uint8_t> vbase =
+            aurora_spirv13_test::shader_expect_assume_vertex_module(
+                false, false, false);
+        aurora::LlvmCompileResult vpr =
+            aurora::compile_spirv_llvm(vpos.data(), vpos.size(), {});
+        aurora::LlvmCompileResult vbr =
+            aurora::compile_spirv_llvm(vbase.data(), vbase.size(), {});
+        CHECK(vpr.result.ok, ("vertex expect/assume: " +
+                              vpr.result.error)
+                                 .c_str());
+        CHECK(vbr.result.ok, ("vertex baseline: " + vbr.result.error)
+                                 .c_str());
+        CHECK(vpr.result.ok && vpr.result.uses_shader_expect_assume,
+              "vertex ExpectAssumeKHR metadata recorded");
+        CHECK(vpr.result.ok && vbr.result.ok &&
+                  vpr.result.code == vbr.result.code,
+              "expect/assume hints preserve vertex AISA words");
+    }
+    {
+        const std::vector<uint8_t> noext =
+            aurora_spirv13_test::shader_expect_assume_module(true, true,
+                                                             false);
+        aurora::LlvmCompileResult r =
+            aurora::compile_spirv_llvm(noext.data(), noext.size(), {});
+        CHECK(!r.result.ok &&
+                  r.result.error.find("SPV_KHR_expect_assume") !=
+                      std::string::npos,
+              "expect/assume without extension rejected");
+        const std::vector<uint8_t> nocap =
+            aurora_spirv13_test::shader_expect_assume_module(true, false,
+                                                             true);
+        aurora::LlvmCompileResult c =
+            aurora::compile_spirv_llvm(nocap.data(), nocap.size(), {});
+        CHECK(!c.result.ok &&
+                  c.result.error.find("ExpectAssumeKHR") !=
+                      std::string::npos,
+              "expect/assume without capability rejected");
+    }
+    // Invalid operand/type shapes stay loud through the LLVM pipeline.
+    {
+        Module m(kVersion13);
+        m.ins(17, {1});
+        m.ins(17, {5629});
+        m.ins(10, Module::str_words("SPV_KHR_expect_assume"));
+        m.ins(14, {0, 1});
+        m.entry_point(5, 9, "main");
+        m.ins(16, {9, 17, 1, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(21, {3, 32, 1});
+        m.ins(22, {4, 32});
+        m.ins(43, {4, 5, 0x3F800000u});
+        m.ins(54, {1, 9, 0, 2});
+        m.ins(248, {6});
+        m.ins(5631, {4, 7, 5, 5});  // float result type is invalid
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(10);
+        const std::vector<uint8_t> bad_float = m.bytes();
+        aurora::LlvmCompileResult r = aurora::compile_spirv_llvm(
+            bad_float.data(), bad_float.size(), {});
+        CHECK(!r.result.ok &&
+                  r.result.error.find("scalar or vector of integer type or "
+                                      "Boolean") != std::string::npos,
+              "OpExpectKHR float result rejected by LLVM pipeline");
+        Module b(kVersion13);
+        b.ins(17, {1});
+        b.ins(17, {5629});
+        b.ins(10, Module::str_words("SPV_KHR_expect_assume"));
+        b.ins(14, {0, 1});
+        b.entry_point(5, 9, "main");
+        b.ins(16, {9, 17, 1, 1, 1});
+        b.ins(19, {1});
+        b.ins(33, {2, 1});
+        b.ins(54, {1, 9, 0, 2});
+        b.ins(248, {6});
+        b.ins(5630, {5});  // missing/undefined condition operand id
+        b.ins(253, {});
+        b.ins(56, {});
+        b.set_bound(10);
+        const std::vector<uint8_t> bad = b.bytes();
+        aurora::LlvmCompileResult br =
+            aurora::compile_spirv_llvm(bad.data(), bad.size(), {});
+        CHECK(!br.result.ok &&
+                  br.result.error.find("OpAssumeTrueKHR") !=
+                      std::string::npos,
+              "OpAssumeTrueKHR invalid condition rejected by LLVM pipeline");
+    }
+}
+
 void test_int16_breadth() {
     const std::vector<uint8_t> blob = read_file(shader("int16_ops.spv"));
     CHECK(!blob.empty(), "int16_ops.spv present");
@@ -15808,6 +15925,7 @@ int main() {
     test_subgroup_f16();
     test_subgroup_rotate();
     test_subgroup_primitive_words();
+    test_shader_expect_assume();
     test_sparse_layout();
     test_storage_images();
     test_texel_buffers();

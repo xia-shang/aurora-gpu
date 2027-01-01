@@ -228,11 +228,15 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT smi{};
     smi.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
+    VkPhysicalDeviceShaderExpectAssumeFeaturesKHR expect_assume{};
+    expect_assume.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR;
 
     VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maxreconv{};
     maxreconv.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
-    smi.pNext = &maxreconv;
+    smi.pNext = &expect_assume;
+    expect_assume.pNext = &maxreconv;
     v11.pNext = &s16;
     s16.pNext = &mv;
     mv.pNext = &vp;
@@ -324,6 +328,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
            "Vulkan11 protected-memory/YCbCr/draw-parameters features agree");
     EXPECT(smi.shaderModuleIdentifier == VK_TRUE,
            "VK_EXT_shader_module_identifier feature reports true in this "
+           "profile");
+    EXPECT(expect_assume.shaderExpectAssume == VK_TRUE,
+           "VK_KHR_shader_expect_assume feature reports true in this "
            "profile");
 
     if (check_12_13) {
@@ -778,6 +785,7 @@ void test_default_api13() {
              "VK_EXT_image_robustness",
              "VK_EXT_shader_module_identifier",
              "VK_EXT_subpass_merge_feedback",
+             "VK_KHR_shader_expect_assume",
              "VK_EXT_pipeline_robustness",
              "VK_EXT_pipeline_creation_feedback",
              "VK_KHR_shader_subgroup_rotate",
@@ -840,6 +848,11 @@ void test_default_api13() {
                    &subpass_feedback_ver) &&
                subpass_feedback_ver == 2,
            "VK_EXT_subpass_merge_feedback advertised at spec version 2");
+    uint32_t shader_expect_assume_ver = 0;
+    EXPECT(has_ext(dexts, "VK_KHR_shader_expect_assume",
+                   &shader_expect_assume_ver) &&
+               shader_expect_assume_ver == 1,
+           "VK_KHR_shader_expect_assume advertised at spec version 1");
     uint32_t sliced_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_image_sliced_view_of_3d", &sliced_ver) &&
                sliced_ver == 1,
@@ -910,6 +923,16 @@ void test_default_api13() {
         vkGetPhysicalDeviceFeatures2(phys, &smff2);
         EXPECT(smf.subpassMergeFeedback == VK_TRUE,
                "VK_EXT_subpass_merge_feedback feature queried true on 1.3");
+        VkPhysicalDeviceShaderExpectAssumeFeaturesKHR ea{};
+        ea.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR;
+        ea.shaderExpectAssume = VK_FALSE;
+        VkPhysicalDeviceFeatures2 eaf2{};
+        eaf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        eaf2.pNext = &ea;
+        vkGetPhysicalDeviceFeatures2(phys, &eaf2);
+        EXPECT(ea.shaderExpectAssume == VK_TRUE,
+               "VK_KHR_shader_expect_assume feature queried true on 1.3");
     }
     {
         VkImageFormatProperties ifp{};
@@ -1353,6 +1376,60 @@ void test_default_api13() {
                               p10, {"VK_EXT_image_robustness"}, &ir, &dbad),
                           VK_ERROR_FEATURE_NOT_PRESENT,
                           "non-boolean robustImageAccess rejected");
+            if (dbad) vkDestroyDevice(dbad, nullptr);
+            vkDestroyInstance(i10p, nullptr);
+        }
+    }
+    // VK_KHR_shader_expect_assume dependency: properties2 or Vulkan 1.1.
+    // A 1.0 instance without properties2 rejects the extension; with
+    // properties2 extension-only and extension+feature devices are created
+    // while requesting the feature without the extension or passing a
+    // non-boolean value is refused loudly.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(
+                    p10, {"VK_KHR_shader_expect_assume"}, nullptr, &dmiss),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "1.0 shader-expect-assume extension requires properties2 or "
+                "Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10p));
+        if (i10p) {
+            VkPhysicalDevice p10 = get_single_phys(i10p);
+            VkDevice dextonly = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_KHR_shader_expect_assume"}, nullptr, &dextonly));
+            if (dextonly) vkDestroyDevice(dextonly, nullptr);
+            VkPhysicalDeviceShaderExpectAssumeFeaturesKHR ea{};
+            ea.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR;
+            ea.shaderExpectAssume = VK_TRUE;
+            VkDevice dfull = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_KHR_shader_expect_assume"}, &ea, &dfull));
+            if (dfull) vkDestroyDevice(dfull, nullptr);
+            VkDevice dnoext = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(p10, {}, &ea, &dnoext),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "shaderExpectAssume feature requires the extension");
+            if (dnoext) vkDestroyDevice(dnoext, nullptr);
+            ea.shaderExpectAssume = static_cast<VkBool32>(2);
+            VkDevice dbad = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(p10, {"VK_KHR_shader_expect_assume"}, &ea,
+                              &dbad),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "non-boolean shaderExpectAssume rejected");
             if (dbad) vkDestroyDevice(dbad, nullptr);
             vkDestroyInstance(i10p, nullptr);
         }
@@ -2059,6 +2136,7 @@ void test_profile11() {
                has_ext(dexts, "VK_EXT_image_robustness") &&
                has_ext(dexts, "VK_EXT_shader_module_identifier") &&
                has_ext(dexts, "VK_EXT_subpass_merge_feedback") &&
+               has_ext(dexts, "VK_KHR_shader_expect_assume") &&
                has_ext(dexts, "VK_EXT_pipeline_robustness") &&
                has_ext(dexts, "VK_EXT_pipeline_creation_feedback") &&
                has_ext(dexts, "VK_EXT_image_sliced_view_of_3d") &&
@@ -2152,6 +2230,12 @@ void test_profile11() {
                       "1.1 non-boolean subpassMergeFeedback rejected");
         if (d_bad) vkDestroyDevice(d_bad, nullptr);
     }
+    uint32_t shader_expect_assume11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_KHR_shader_expect_assume",
+                   &shader_expect_assume11_ver) &&
+               shader_expect_assume11_ver == 1,
+           "1.1 profile advertises VK_KHR_shader_expect_assume at spec "
+           "version 1");
     {
         VkDevice fd = VK_NULL_HANDLE;
         VK_CHECK(create_device(
@@ -2211,6 +2295,38 @@ void test_profile11() {
         EXPECT_RESULT(create_device(phys, both, &smi, &dbad),
                       VK_ERROR_FEATURE_NOT_PRESENT,
                       "1.1 non-boolean shaderModuleIdentifier rejected");
+        if (dbad) vkDestroyDevice(dbad, nullptr);
+    }
+    {
+        VkPhysicalDeviceShaderExpectAssumeFeaturesKHR ea{};
+        ea.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 ef2{};
+        ef2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        ef2.pNext = &ea;
+        vkGetPhysicalDeviceFeatures2(phys, &ef2);
+        EXPECT(ea.shaderExpectAssume == VK_TRUE,
+               "1.1 profile reports shaderExpectAssume feature true");
+        VkDevice dextonly = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_KHR_shader_expect_assume"}, nullptr, &dextonly));
+        if (dextonly) vkDestroyDevice(dextonly, nullptr);
+        ea.shaderExpectAssume = VK_TRUE;
+        VkDevice dfull = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_KHR_shader_expect_assume"}, &ea, &dfull));
+        if (dfull) vkDestroyDevice(dfull, nullptr);
+        VkDevice dnoext = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {}, &ea, &dnoext),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "1.1 shaderExpectAssume feature requires the extension");
+        if (dnoext) vkDestroyDevice(dnoext, nullptr);
+        ea.shaderExpectAssume = static_cast<VkBool32>(2);
+        VkDevice dbad = VK_NULL_HANDLE;
+        EXPECT_RESULT(
+            create_device(phys, {"VK_KHR_shader_expect_assume"}, &ea, &dbad),
+            VK_ERROR_FEATURE_NOT_PRESENT,
+            "1.1 non-boolean shaderExpectAssume rejected");
         if (dbad) vkDestroyDevice(dbad, nullptr);
     }
     {

@@ -103,6 +103,9 @@ int main() {
     cases.push_back({"maximal_reconvergence",
                      aurora_spirv13_test::maximal_reconvergence_module(),
                      5296u});
+    cases.push_back({"shader_expect_assume",
+                     aurora_spirv13_test::shader_expect_assume_module(),
+                     7u});
     for (const Case& c : cases) {
         aurora::CompileResult cr =
             aurora::compile_spirv(c.blob.data(), c.blob.size(), opts);

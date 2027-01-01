@@ -1833,6 +1833,7 @@ namespace spirv_detail {
             case OpPtrDiff:
             case OpCopyObject:
             case OpCopyLogical:
+            case OpExpectKHR:
             case OpCompositeConstruct:
             case OpCompositeExtract:
             case OpCompositeInsert:

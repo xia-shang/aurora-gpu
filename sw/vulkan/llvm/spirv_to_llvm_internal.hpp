@@ -311,6 +311,9 @@ enum SpvOp : uint16_t {
     OpCooperativeMatrixStoreKHR = 4458,
     OpCooperativeMatrixMulAddKHR = 4459,
     OpCooperativeMatrixLengthKHR = 4460,
+    // SPV_KHR_expect_assume.
+    OpAssumeTrueKHR = 5630,
+    OpExpectKHR = 5631,
 };
 
 enum SpvDecoration : uint32_t {
@@ -2220,6 +2223,8 @@ private:
     bool uses_subgroup_rotate_clustered_ = false;
     bool uses_subgroup_uniform_control_flow_ = false;
     bool uses_maximal_reconvergence_ = false;
+    bool uses_shader_expect_assume_ = false;
+    bool uses_shader_expect_assume_extension_ = false;
     bool uses_image_gather_extended_ = false;
     bool uses_clip_distance_ = false;
     bool uses_cull_distance_ = false;

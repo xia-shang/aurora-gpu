@@ -73,6 +73,12 @@ struct FrontendResult {
     // point declares the MaximallyReconvergesKHR execution mode
     // (SPV_KHR_maximal_reconvergence).
     bool uses_maximal_reconvergence = false;
+    // Module declares the SPV_KHR_expect_assume ExpectAssumeKHR capability
+    // (VK_KHR_shader_expect_assume feature shaderExpectAssume gating).
+    bool uses_shader_expect_assume = false;
+    // Module declares OpExtension "SPV_KHR_expect_assume" (pipeline creation
+    // requires the VK_KHR_shader_expect_assume extension to be enabled).
+    bool uses_shader_expect_assume_extension = false;
     // Module declares SPIR-V capability ImageGatherExtended and/or uses the
     // Offset/ConstOffsets gather image operands.  Pipeline creation requires
     // the core shaderImageGatherExtended feature to be enabled.

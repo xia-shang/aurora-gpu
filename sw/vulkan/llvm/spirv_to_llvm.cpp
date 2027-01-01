@@ -71,6 +71,9 @@ namespace spirv_detail {
         r.uses_subgroup_uniform_control_flow =
             uses_subgroup_uniform_control_flow_;
         r.uses_maximal_reconvergence = uses_maximal_reconvergence_;
+        r.uses_shader_expect_assume = uses_shader_expect_assume_;
+        r.uses_shader_expect_assume_extension =
+            uses_shader_expect_assume_extension_;
         r.uses_image_gather_extended = uses_image_gather_extended_;
         r.uses_shader_clip_distance =
             uses_clip_distance_ || has_clip_distance_;
@@ -542,6 +545,8 @@ namespace spirv_detail {
                 }
                 if (a[0] == CapGroupNonUniformRotateKHR)
                     uses_subgroup_rotate_ = true;
+                if (a[0] == CapExpectAssumeKHR)
+                    uses_shader_expect_assume_ = true;
                 if (a[0] == kCapImageGatherExtended)
                     uses_image_gather_extended_ = true;
                 if (a[0] == CapClipDistance)
@@ -841,6 +846,8 @@ namespace spirv_detail {
                     requires_shader_draw_parameters_ = true;
                 if (ext == "SPV_KHR_vulkan_memory_model")
                     uses_vulkan_memory_model_ = true;
+                if (ext == "SPV_KHR_expect_assume")
+                    uses_shader_expect_assume_extension_ = true;
                 return env_.add_extension(ext, error);
             }
             case OpMemberName:

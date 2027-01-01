@@ -642,6 +642,15 @@ struct CompileResult {
     // satisfied by the existing structured BSSY/BSYNC mask-stack
     // reconvergence lowering and leaves AISA words byte-identical.
     bool uses_maximal_reconvergence = false;
+    // VK_KHR_shader_expect_assume feature gating: the module declares the
+    // SPIR-V ExpectAssumeKHR capability (SPV_KHR_expect_assume extension).
+    // Pipeline creation requires the enabled shaderExpectAssume feature; the
+    // expectation/assumption instructions themselves leave the AISA stream
+    // unchanged.
+    bool uses_shader_expect_assume = false;
+    // The module declares OpExtension "SPV_KHR_expect_assume"; pipeline
+    // creation requires VK_KHR_shader_expect_assume to be enabled.
+    bool uses_shader_expect_assume_extension = false;
     // Core shaderImageGatherExtended feature gating: the module declares the
     // SPIR-V ImageGatherExtended capability and/or uses Offset/ConstOffsets.
     bool uses_image_gather_extended = false;

@@ -428,4 +428,97 @@ inline std::vector<uint8_t> maximal_reconvergence_module(
     return m.bytes();
 }
 
+
+// Minimal compute shader using SPV_KHR_expect_assume.  With with_ops the
+// shader wraps the integer constant 7 in OpExpectKHR (expected value 9 is
+// only a hint) and executes OpAssumeTrueKHR on a Boolean true; the result
+// stored to out.v is still 7.  Flags build positive/negative validation
+// variants (missing capability/extension or declaration-only modules).
+inline std::vector<uint8_t> shader_expect_assume_module(
+    bool with_ops = true, bool with_capability = true,
+    bool with_extension = true, uint32_t version = kVersion13) {
+    Module m(version);
+    m.ins(17, {1});   // OpCapability Shader
+    if (with_capability) m.ins(17, {5629});  // ExpectAssumeKHR
+    if (with_extension)
+        m.ins(10, Module::str_words("SPV_KHR_expect_assume"));
+    m.ins(14, {0, 1});  // OpMemoryModel Logical GLSL450
+    m.entry_point(5, 13, "main", {11});  // GLCompute, out
+    m.ins(16, {13, 17, 1, 1, 1});        // LocalSize 1 1 1
+    m.ins(71, {8, 2});          // %out_struct Block
+    m.ins(72, {8, 0, 35, 0});   // member 0 Offset 0
+    m.ins(71, {11, 34, 0});     // DescriptorSet 0
+    m.ins(71, {11, 33, 0});     // Binding 0
+    m.ins(19, {1});             // void
+    m.ins(33, {2, 1});          // fn type
+    m.ins(21, {3, 32, 1});      // int
+    m.ins(20, {4});             // bool
+    m.ins(43, {3, 5, 0});       // int 0
+    m.ins(43, {3, 6, 7});       // int 7
+    m.ins(43, {3, 7, 9});       // int 9
+    m.ins(30, {8, 3});          // struct { int }
+    m.ins(32, {9, 12, 8});      // ptr StorageBuffer struct
+    m.ins(32, {10, 12, 3});     // ptr StorageBuffer int
+    m.ins(41, {4, 12});         // bool true
+    m.ins(59, {9, 11, 12});     // out variable
+    m.ins(54, {1, 13, 0, 2});   // main
+    m.ins(248, {14});           // label
+    if (with_ops) {
+        m.ins(5631, {3, 15, 6, 7});  // %15 = OpExpectKHR int 7, 9
+        m.ins(5630, {12});           // OpAssumeTrueKHR true
+    }
+    m.ins(65, {10, 16, 11, 5});  // &out.v
+    m.ins(62, {16, with_ops ? 15u : 6u});
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(17);
+    return m.bytes();
+}
+
+// Minimal valid vertex shader with dead SPV_KHR_expect_assume hints before
+// writing gl_Position.  Used to check graphics-stage lowering and AISA
+// invariance; the hints do not affect the output value.
+inline std::vector<uint8_t> shader_expect_assume_vertex_module(
+    bool with_ops = true, bool with_capability = true,
+    bool with_extension = true) {
+    Module m(kVersion13);
+    m.ins(17, {1});
+    if (with_capability) m.ins(17, {5629});
+    if (with_extension)
+        m.ins(10, Module::str_words("SPV_KHR_expect_assume"));
+    m.ins(14, {0, 1});
+    m.entry_point(0, 17, "main", {16});
+    m.ins(72, {5, 0, 11, 0});  // gl_PerVertex Position
+    m.ins(71, {5, 2});         // Block
+    m.ins(19, {1});
+    m.ins(33, {2, 1});
+    m.ins(22, {3, 32});
+    m.ins(23, {4, 3, 4});
+    m.ins(30, {5, 4});
+    m.ins(32, {6, 3, 5});
+    m.ins(32, {7, 3, 4});
+    m.ins(21, {8, 32, 1});
+    m.ins(43, {8, 9, 0});
+    m.ins(43, {8, 10, 1});
+    m.ins(43, {8, 11, 2});
+    m.ins(20, {12});
+    m.ins(43, {3, 13, 0x00000000u});
+    m.ins(43, {3, 14, 0x3F800000u});
+    m.ins(44, {4, 15, 13, 13, 13, 14});
+    m.ins(41, {12, 20});
+    m.ins(59, {6, 16, 3});
+    m.ins(54, {1, 17, 0, 2});
+    m.ins(248, {18});
+    if (with_ops) {
+        m.ins(5631, {8, 19, 10, 11});  // OpExpectKHR int 1, 2
+        m.ins(5630, {20});             // OpAssumeTrueKHR true
+    }
+    m.ins(65, {7, 21, 16, 9});
+    m.ins(62, {21, 15});
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(22);
+    return m.bytes();
+}
+
 }  // namespace aurora_spirv13_test

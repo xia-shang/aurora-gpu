@@ -124,6 +124,7 @@ enum SpirvCapabilityId : uint32_t {
     CapAtomicFloat32AddEXT = 6033,
     CapAtomicFloat64AddEXT = 6034,
     CapAtomicFloat16AddEXT = 6095,
+    CapExpectAssumeKHR = 5629,
 };
 
 // Incremental SPIR-V environment: capabilities/extensions/memory model are

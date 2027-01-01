@@ -260,6 +260,21 @@ bool validate_vulkan12_shader_features(VkDevice_T* d,
         *error = VK_ERROR_FEATURE_NOT_PRESENT;
         return false;
     }
+    if (cr.uses_shader_expect_assume_extension &&
+        d->enabled_extensions.count("VK_KHR_shader_expect_assume") == 0) {
+        ICD_ERROR("%s: %s stage '%s' declares SPV_KHR_expect_assume but the "
+                  "VK_KHR_shader_expect_assume extension is not enabled", api,
+                  stage, entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
+    if (cr.uses_shader_expect_assume && !d->shader_expect_assume) {
+        ICD_ERROR("%s: %s stage '%s' declares the ExpectAssumeKHR capability "
+                  "but the shaderExpectAssume feature is not enabled", api,
+                  stage, entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
     if (cr.uses_image_gather_extended && !d->shader_image_gather_extended) {
         ICD_ERROR("%s: %s stage '%s' uses the SPIR-V ImageGatherExtended "
                   "capability or gather Offset/ConstOffsets operands but the "

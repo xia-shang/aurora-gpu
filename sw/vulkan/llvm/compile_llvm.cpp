@@ -136,6 +136,9 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
     r.uses_subgroup_uniform_control_flow =
         fe.uses_subgroup_uniform_control_flow;
     r.uses_maximal_reconvergence = fe.uses_maximal_reconvergence;
+    r.uses_shader_expect_assume = fe.uses_shader_expect_assume;
+    r.uses_shader_expect_assume_extension =
+        fe.uses_shader_expect_assume_extension;
     r.uses_image_gather_extended = fe.uses_image_gather_extended;
     r.uses_shader_clip_distance = fe.uses_shader_clip_distance;
     r.uses_shader_cull_distance = fe.uses_shader_cull_distance;

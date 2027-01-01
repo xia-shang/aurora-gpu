@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <string>
 #include <vector>
@@ -230,6 +231,35 @@ void test_environment() {
                         .c_str());
         CHECK(!r.uses_subgroup_uniform_control_flow,
               "extension declaration alone does not require the feature");
+    }
+    {
+        MinimalSpec s;
+        s.exts = {"SPV_KHR_expect_assume"};
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(r.ok, ("SPV_KHR_expect_assume extension accepted: " +
+                     r.error)
+                        .c_str());
+        CHECK(!r.uses_shader_expect_assume,
+              "extension declaration alone does not require "
+              "shaderExpectAssume");
+    }
+    {
+        MinimalSpec s;
+        s.caps = {1, 5629};
+        s.exts = {"SPV_KHR_expect_assume"};
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(r.ok, ("ExpectAssumeKHR capability accepted: " + r.error)
+                        .c_str());
+        CHECK(r.uses_shader_expect_assume,
+              "ExpectAssumeKHR capability records shaderExpectAssume "
+              "requirement");
+    }
+    {
+        MinimalSpec s;
+        s.caps = {1, 5629};
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(error_has(r, "SPV_KHR_expect_assume"),
+              "ExpectAssumeKHR capability without extension rejected");
     }
     {
         MinimalSpec s;
@@ -881,6 +911,235 @@ void test_entry_and_execution_modes() {
                   "MaximallyReconvergesKHR invalid multi-predecessor block "
                   "rejected");
         }
+    }
+}
+
+void test_expect_assume() {
+    // SPV_KHR_expect_assume instructions are optimization hints:
+    // OpExpectKHR returns Value unchanged and OpAssumeTrueKHR has no
+    // observable effect.  Verify positive compute/graphics lowering, AISA
+    // invariance, result execution and the full operand/type/capability
+    // validation matrix.
+    const std::vector<uint8_t> positive =
+        aurora_spirv13_test::shader_expect_assume_module(true, true, true);
+    const std::vector<uint8_t> baseline =
+        aurora_spirv13_test::shader_expect_assume_module(false, false, false);
+    aurora::CompileResult pr = compile_bytes(positive);
+    aurora::CompileResult br = compile_bytes(baseline);
+    CHECK(pr.ok, ("expect/assume compute shader accepted: " + pr.error)
+                     .c_str());
+    CHECK(br.ok, ("baseline compute shader accepted: " + br.error).c_str());
+    if (pr.ok && br.ok) {
+        CHECK(pr.uses_shader_expect_assume,
+              "ExpectAssumeKHR capability metadata recorded");
+        CHECK(!br.uses_shader_expect_assume,
+              "baseline shader has no shaderExpectAssume requirement");
+        CHECK(pr.code == br.code,
+              "OpExpectKHR/OpAssumeTrueKHR leave AISA words unchanged");
+        uint32_t word = 0xFFFFFFFFu;
+        CHECK(run_compute_word(pr, &word),
+              "expect/assume compute dispatch on RefBackend");
+        CHECK(word == 7u,
+              "OpExpectKHR returns Value unchanged and ignores hint");
+    }
+    // SPV_KHR_expect_assume requires SPIR-V 1.0: all supported environments
+    // (1.0..1.6) are valid.
+    for (uint32_t v : {kVersion10, kVersion13, 0x00010600u}) {
+        aurora::CompileResult r = compile_bytes(
+            aurora_spirv13_test::shader_expect_assume_module(true, true, true,
+                                                             v));
+        CHECK(r.ok, ("expect/assume SPIR-V version accepted: " + r.error)
+                        .c_str());
+        CHECK(r.uses_shader_expect_assume,
+              "expect/assume capability metadata recorded across versions");
+    }
+    // Extension-only and capability-only declarations.
+    {
+        aurora::CompileResult r = compile_bytes(
+            aurora_spirv13_test::shader_expect_assume_module(false, false,
+                                                             true));
+        CHECK(r.ok, ("SPV_KHR_expect_assume extension-only accepted: " +
+                     r.error)
+                        .c_str());
+        CHECK(!r.uses_shader_expect_assume,
+              "extension-only module does not require shaderExpectAssume");
+    }
+    {
+        aurora::CompileResult r = compile_bytes(
+            aurora_spirv13_test::shader_expect_assume_module(false, true,
+                                                             true));
+        CHECK(r.ok, ("ExpectAssumeKHR capability declaration accepted: " +
+                     r.error)
+                        .c_str());
+        CHECK(r.uses_shader_expect_assume,
+              "capability declaration requires shaderExpectAssume");
+    }
+    // Graphics stage lowering: SPV_KHR_expect_assume has no stage
+    // restrictions per spec; a vertex shader with the ops compiles unchanged.
+    {
+        const std::vector<uint8_t> vpos =
+            aurora_spirv13_test::shader_expect_assume_vertex_module(
+                true, true, true);
+        const std::vector<uint8_t> vbase =
+            aurora_spirv13_test::shader_expect_assume_vertex_module(
+                false, false, false);
+        aurora::CompileResult vr = compile_bytes(vpos);
+        aurora::CompileResult vb = compile_bytes(vbase);
+        CHECK(vr.ok, ("expect/assume vertex shader accepted: " + vr.error)
+                         .c_str());
+        CHECK(vb.ok, ("baseline vertex shader accepted: " + vb.error)
+                         .c_str());
+        if (vr.ok && vb.ok) {
+            CHECK(vr.uses_shader_expect_assume,
+                  "expect/assume vertex metadata recorded");
+            CHECK(vr.code == vb.code,
+                  "expect/assume hints preserve vertex AISA words");
+        }
+    }
+    // Module requiring the capability but omitting the extension declaration.
+    {
+        aurora::CompileResult r = compile_bytes(
+            aurora_spirv13_test::shader_expect_assume_module(true, true,
+                                                             false));
+        CHECK(error_has(r, "SPV_KHR_expect_assume"),
+              "expect/assume without OpExtension rejected");
+    }
+    // Instructions requiring the ExpectAssumeKHR capability.
+    {
+        aurora::CompileResult r = compile_bytes(
+            aurora_spirv13_test::shader_expect_assume_module(true, false,
+                                                             true));
+        CHECK(error_has(r, "ExpectAssumeKHR") &&
+                  error_has(r, "capability"),
+              "expect/assume without ExpectAssumeKHR capability rejected");
+    }
+
+    auto build_probe = [](std::function<void(Module&)> body,
+                          bool with_ext = true, bool with_cap = true,
+                          uint32_t version = kVersion13) {
+        Module m(version);
+        m.ins(17, {1});  // Shader
+        if (with_cap) m.ins(17, {5629});  // ExpectAssumeKHR
+        if (with_ext)
+            m.ins(10, Module::str_words("SPV_KHR_expect_assume"));
+        m.ins(14, {0, 1});
+        m.entry_point(5, 20, "main");
+        m.ins(16, {20, 17, 1, 1, 1});
+        m.ins(19, {1});          // void
+        m.ins(33, {2, 1});       // fn
+        m.ins(21, {3, 32, 1});   // int
+        m.ins(21, {4, 32, 0});   // uint
+        m.ins(22, {5, 32});      // float
+        m.ins(20, {6});          // bool
+        m.ins(43, {3, 7, 1});    // int 1
+        m.ins(43, {4, 8, 1});    // uint 1
+        m.ins(43, {5, 9, 0x3F800000u});  // float 1
+        m.ins(41, {6, 10});      // bool true
+        m.ins(23, {11, 3, 2});   // v2int
+        m.ins(44, {11, 12, 7, 7});  // v2int (1,1)
+        m.ins(23, {13, 6, 2});   // v2bool
+        m.ins(44, {13, 14, 10, 10});  // v2bool(true,true)
+        m.ins(32, {15, 7, 3});   // ptr Function int (for rejected pointer result)
+        m.ins(54, {1, 20, 0, 2});
+        m.ins(248, {21});
+        body(m);
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(30);
+        return m.w;
+    };
+    auto compile_probe = [&](std::function<void(Module&)> body,
+                             bool with_ext = true, bool with_cap = true) {
+        return compile_words(build_probe(body, with_ext, with_cap));
+    };
+
+    // Valid scalar/vector integer and Boolean forms.
+    {
+        aurora::CompileResult r = compile_probe([](Module& m) {
+            m.ins(5631, {3, 22, 7, 7});    // int expect
+            m.ins(5630, {10});             // bool assume true
+            m.ins(5631, {6, 23, 10, 10});  // bool expect
+            m.ins(5631, {11, 24, 12, 12}); // vector int expect
+            m.ins(5631, {13, 25, 14, 14}); // vector bool expect
+        });
+        CHECK(r.ok, ("valid expect/assume scalar/vector forms accepted: " +
+                     r.error)
+                        .c_str());
+    }
+    // Malformed operand counts.
+    {
+        aurora::CompileResult r =
+            compile_probe([](Module& m) { m.ins(5631, {3, 22, 7}); });
+        CHECK(error_has(r, "malformed OpExpectKHR"),
+              "missing ExpectedValue operand rejected");
+        r = compile_probe(
+            [](Module& m) { m.ins(5631, {3, 22, 7, 7, 7}); });
+        CHECK(error_has(r, "malformed OpExpectKHR"),
+              "extra OpExpectKHR operand rejected");
+        r = compile_probe([](Module& m) { m.ins(5631, {3, 22}); });
+        CHECK(error_has(r, "malformed OpExpectKHR"),
+              "OpExpectKHR without Value/ExpectedValue rejected");
+        r = compile_probe([](Module& m) { m.ins(5630, {}); });
+        CHECK(error_has(r, "malformed OpAssumeTrueKHR"),
+              "OpAssumeTrueKHR without Condition rejected");
+        r = compile_probe([](Module& m) { m.ins(5630, {10, 10}); });
+        CHECK(error_has(r, "malformed OpAssumeTrueKHR"),
+              "extra OpAssumeTrueKHR operand rejected");
+    }
+    // Type rules.
+    {
+        aurora::CompileResult r =
+            compile_probe([](Module& m) { m.ins(5631, {5, 22, 9, 9}); });
+        CHECK(error_has(r, "scalar or vector of integer type or Boolean"),
+              "OpExpectKHR float result type rejected");
+        r = compile_probe([](Module& m) { m.ins(5631, {15, 22, 7, 7}); });
+        CHECK(!r.ok, "OpExpectKHR pointer result type rejected");
+        r = compile_probe([](Module& m) { m.ins(5631, {3, 22, 8, 7}); });
+        CHECK(error_has(r, "Value operand of OpExpectKHR"),
+              "OpExpectKHR Value type mismatch rejected");
+        r = compile_probe([](Module& m) { m.ins(5631, {3, 22, 7, 8}); });
+        CHECK(error_has(r, "ExpectedValue operand of OpExpectKHR"),
+              "OpExpectKHR ExpectedValue type mismatch rejected");
+        r = compile_probe([](Module& m) { m.ins(5630, {7}); });
+        CHECK(error_has(r, "boolean scalar"),
+              "OpAssumeTrueKHR non-Boolean condition rejected");
+        r = compile_probe([](Module& m) { m.ins(5630, {14}); });
+        CHECK(error_has(r, "boolean scalar"),
+              "OpAssumeTrueKHR vector Boolean condition rejected");
+        r = compile_probe([](Module& m) { m.ins(5631, {3, 22, 7, 7}); },
+                          true, false);
+        CHECK(error_has(r, "ExpectAssumeKHR") &&
+                  error_has(r, "capability"),
+              "OpExpectKHR without capability rejected");
+        r = compile_probe([](Module& m) { m.ins(5630, {10}); }, true, false);
+        CHECK(error_has(r, "ExpectAssumeKHR") &&
+                  error_has(r, "capability"),
+              "OpAssumeTrueKHR without capability rejected");
+        r = compile_probe([](Module& m) { m.ins(5631, {3, 22, 7, 7}); },
+                          false, true);
+        CHECK(error_has(r, "SPV_KHR_expect_assume"),
+              "OpExpectKHR without extension rejected");
+    }
+    // Instructions are not valid at module scope.
+    {
+        Module m;
+        m.ins(17, {1});
+        m.ins(17, {5629});
+        m.ins(10, Module::str_words("SPV_KHR_expect_assume"));
+        m.ins(14, {0, 1});
+        m.entry_point(5, 5, "main");
+        m.ins(16, {5, 17, 1, 1, 1});
+        m.ins(5631, {1, 6, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(54, {1, 5, 0, 2});
+        m.ins(248, {7});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(8);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(error_has(r, "module scope"),
+              "module-scope OpExpectKHR rejected");
     }
 }
 
@@ -1604,6 +1863,7 @@ int main() {
     test_environment();
     test_type_capabilities();
     test_entry_and_execution_modes();
+    test_expect_assume();
     test_entry_interface();
     test_subgroup_and_copy_logical();
     test_decorations_and_module_scope();

@@ -2389,6 +2389,9 @@ struct VkDevice_T {
     // VK_KHR_shader_maximal_reconvergence feature enabled at device creation
     // (gates pipelines using MaximallyReconvergesKHR).
     bool shader_maximal_reconvergence = false;
+    // VK_KHR_shader_expect_assume feature enabled at device creation (gates
+    // pipelines whose shader declares the ExpectAssumeKHR capability).
+    bool shader_expect_assume = false;
     // Core shaderImageGatherExtended feature enabled at device creation.
     bool shader_image_gather_extended = false;
     // Core Vulkan 1.0 shaderClipDistance / shaderCullDistance features

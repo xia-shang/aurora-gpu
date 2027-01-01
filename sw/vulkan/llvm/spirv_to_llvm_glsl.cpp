@@ -3929,6 +3929,100 @@ namespace spirv_detail {
                 values_[ins.args[1]] = v;
                 return true;
             }
+            case OpExpectKHR: {
+                // SPV_KHR_expect_assume: OpExpectKHR copies Value and
+                // optionally tells an optimizer that ExpectedValue is the
+                // probable value.  The hint has no observable semantics, so
+                // the result aliases Value unchanged and emits no AISA/LLVM
+                // instructions.  Result Type must be a scalar or vector of
+                // integer type or Boolean type, and both Value and
+                // ExpectedValue must have the same type as Result Type.
+                if (ins.args.size() != 4)
+                    return fail(error,
+                                "malformed OpExpectKHR (expected Result Type, "
+                                "Result, Value and ExpectedValue operands)");
+                if (!env_.has_capability(CapExpectAssumeKHR))
+                    return fail(error,
+                                "OpExpectKHR requires the SPIR-V "
+                                "ExpectAssumeKHR capability");
+                const uint32_t result_type = ins.args[0];
+                const uint32_t result_id = ins.args[1];
+                const uint32_t value_id = ins.args[2];
+                const uint32_t expected_id = ins.args[3];
+                const Type* rt = type_of(result_type);
+                if (!rt)
+                    return fail(error,
+                                "OpExpectKHR has an unknown result type");
+                bool allowed = rt->kind == Type::Bool ||
+                               rt->kind == Type::Int;
+                if (rt->kind == Type::Vector) {
+                    const Type* et = type_of(rt->elem);
+                    allowed = et && (et->kind == Type::Bool ||
+                                     et->kind == Type::Int);
+                }
+                if (!allowed)
+                    return fail(error,
+                                "OpExpectKHR Result Type must be a scalar or "
+                                "vector of integer type or Boolean type");
+                auto type_matches = [&](uint32_t operand_id,
+                                        const char* what) -> bool {
+                    const uint32_t tid = value_type_id(operand_id);
+                    const Type* ot = type_of(tid);
+                    if (!ot)
+                        return fail(error,
+                                    std::string("OpExpectKHR ") + what +
+                                        " operand has no defined type");
+                    if (tid != result_type && !types_logically_match(ot, rt))
+                        return fail(error,
+                                    std::string("Type of ") + what +
+                                        " operand of OpExpectKHR does not "
+                                        "match the result type");
+                    return true;
+                };
+                if (!type_matches(value_id, "Value")) return false;
+                if (!type_matches(expected_id, "ExpectedValue")) return false;
+                Emitted v, expected;
+                if (!operand(value_id, &v, error)) return false;
+                if (!emitted_matches_type(v, rt))
+                    return fail(error,
+                                "Type of Value operand of OpExpectKHR does "
+                                "not match the result type");
+                if (!operand(expected_id, &expected, error)) return false;
+                if (!emitted_matches_type(expected, rt))
+                    return fail(error,
+                                "Type of ExpectedValue operand of OpExpectKHR "
+                                "does not match the result type");
+                values_[result_id] = v;
+                return true;
+            }
+            case OpAssumeTrueKHR: {
+                // SPV_KHR_expect_assume: the condition must be a scalar
+                // Boolean value.  The assumption is a hint only and has no
+                // observable runtime effect; emit no code.
+                if (ins.args.size() != 1)
+                    return fail(error,
+                                "malformed OpAssumeTrueKHR (expected one "
+                                "Condition operand)");
+                if (!env_.has_capability(CapExpectAssumeKHR))
+                    return fail(error,
+                                "OpAssumeTrueKHR requires the SPIR-V "
+                                "ExpectAssumeKHR capability");
+                const uint32_t condition_id = ins.args[0];
+                const Type* ct = type_of(value_type_id(condition_id));
+                if (!ct || ct->kind != Type::Bool)
+                    return fail(error,
+                                "Value operand of OpAssumeTrueKHR must be a "
+                                "boolean scalar");
+                Emitted condition;
+                if (!operand(condition_id, &condition, error)) return false;
+                if (condition.ty != "i1" || condition.is_vector() ||
+                    condition.is_matrix() || condition.is_array() ||
+                    condition.is_struct() || condition.tuple)
+                    return fail(error,
+                                "Value operand of OpAssumeTrueKHR must be a "
+                                "boolean scalar");
+                return true;
+            }
             case OpIAdd:
             case OpISub:
             case OpIMul:
