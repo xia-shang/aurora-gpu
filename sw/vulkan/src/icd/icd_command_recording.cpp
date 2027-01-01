@@ -1257,53 +1257,10 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
             cb->dyn_provoking_vertex_mode ==
             VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
     }
-    auto pipeline_color_format = [&](size_t i) -> VkFormat {
-        if (!p) return VK_FORMAT_UNDEFINED;
-        if (p->dynamic_rendering) {
-            return i < p->dynamic_color_formats.size()
-                       ? p->dynamic_color_formats[i]
-                       : VK_FORMAT_UNDEFINED;
-        }
-        if (p->subpass < p->render_pass_compat.subpasses.size()) {
-            const VkRenderSubpassDesc& sub =
-                p->render_pass_compat.subpasses[p->subpass];
-            if (i < sub.colors.size() &&
-                sub.colors[i].attachment != VK_ATTACHMENT_UNUSED &&
-                sub.colors[i].attachment <
-                    p->render_pass_compat.attachments.size())
-                return p->render_pass_compat
-                    .attachments[sub.colors[i].attachment]
-                    .desc.format;
-        }
-        return VK_FORMAT_UNDEFINED;
-    };
-    const bool rtl_graphics_path =
-        cb->device && cb->device->backend &&
-        cb->device->backend->rtl_graphics();
-    for (size_t i = 0; i < color_attachment_count; ++i) {
-        const VkFormat fmt = pipeline_color_format(i);
-        if (fmt == VK_FORMAT_UNDEFINED) continue;
-        const bool blend =
-            i < gs->blend_enables.size() && gs->blend_enables[i];
-        // The host generic ROP implements RGBA32F and R8/R8G8 blending via
-        // the mandatory format table.  The RTL ROP v2 encodings 4/5/6 remain
-        // replace-only in hardware, so the SimBackend rejects those states
-        // loudly instead of faulting the ROP job.
-        if (rtl_graphics_path && blend && is_rgba32f_image_format(fmt))
-            return reject("RGBA32F colour attachment " + std::to_string(i) +
-                          " supports replace-only blending on the RTL path "
-                          "(blendEnable must be VK_FALSE)");
-        if (rtl_graphics_path && blend &&
-            (fmt == VK_FORMAT_R16_SFLOAT ||
-             fmt == VK_FORMAT_R16G16_SFLOAT ||
-             fmt == VK_FORMAT_R16G16B16A16_SFLOAT ||
-             fmt == VK_FORMAT_R32_SFLOAT ||
-             fmt == VK_FORMAT_R32G32_SFLOAT))
-            return reject("floating-point colour attachment " +
-                          std::to_string(i) +
-                          " supports replace/write-mask only on the RTL path "
-                          "(blendEnable must be VK_FALSE)");
-    }
+    // Bounded RGBA32F/SFLOAT float blending is validated and staged by
+    // execute_rtl_draw at submit (1x factors 0..14, no MSAA float blend, no
+    // dual-source float factors, no RGBA32F logicOp); recording does not
+    // blanket-reject these formats.
     if (gs->polygon_mode != VK_POLYGON_MODE_FILL) {
         if (gs->rasterization_samples != VK_SAMPLE_COUNT_1_BIT)
             return reject("non-fill polygon mode supports 1x only");
