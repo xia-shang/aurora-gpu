@@ -664,6 +664,124 @@ class CubeShadowLodEmulatorTests(unittest.TestCase):
                                      SH_OUT_ADDR + lane * 16)
             self.assertEqual(got, want, f"lane {lane} mip {mip} ref {ref}")
 
+        # Native compare TXL (non-cube, reference in ra+3, explicit Lod in
+        # ra+2): exercise 2D mips/Lod clamping, 2x2 linear PCF, 2D-array
+        # layers and 3D volume W slices through the shared tex_txl3d.s raw
+        # kernel (ra=R4: u,v,lod,ref, W/layer at ra+7).  Cube raw compare+TXL
+        # remains a loud code-1 fault (cube explicit Lod uses TEX.CUBE).
+        txl_prog = assembler.assemble_file(
+            ROOT / "tests/programs/tex_txl3d.s")
+
+        def run_txl(desc, img, lanes):
+            mem = bytearray(0x8000)
+            txl_prog.write_image(mem)
+            bank = bytearray(0x10000)
+            struct.pack_into("<III", bank, 0x00, 1, 1, 1)
+            struct.pack_into("<III", bank, 0x0C, 32, 1, 1)
+            struct.pack_into("<I", bank, 0x20, 32 * 1024)
+            mem[SH_DESC_IMAGE:SH_DESC_IMAGE + 48] = desc
+            bank[SH_DESC_BANK:SH_DESC_BANK + 48] = desc
+            base = struct.unpack_from("<Q", desc, 0)[0]
+            mem[base:base + len(img)] = img
+            for lane, (u, v, lod, ref, w) in enumerate(lanes):
+                struct.pack_into("<II", mem, SH_XY_ADDR + lane * 8,
+                                 f32_bits(u), f32_bits(v))
+                if isinstance(lod, int):
+                    struct.pack_into("<I", mem, SH_LAYER_ADDR + lane * 4,
+                                     lod)
+                else:
+                    struct.pack_into("<I", mem, SH_LAYER_ADDR + lane * 4,
+                                     f32_bits(lod))
+                struct.pack_into("<I", mem, SH_Z_ADDR + 0x80 + lane * 4,
+                                 f32_bits(ref))
+                struct.pack_into("<I", mem, SH_DDY_ADDR + lane * 4,
+                                 f32_bits(w))
+            return emu.run(txl_prog, grid=(1, 1, 1), block=(32, 1, 1),
+                           memory=mem, const=bytes(bank), load_image=False)
+
+        # 2D R8 4x4+2x2+1x1 uniform per-mip depth (mip0=40 fail, mip1=140,
+        # mip2=240 pass against ref 0.5, LEQUAL) with explicit Lod values.
+        def desc_2d(fmt=12, w=4, h=4, pitch=4, mips=3, layers=0,
+                    flags=0, filt=0):
+            d = bytearray(48)
+            struct.pack_into("<QIIIIIIIIII", d, 0, SH_TEX_ADDR, w, h,
+                             pitch, filt, 0, 0, fmt,
+                             mips | (layers << 16), 0,
+                             flags | (1 << 6) | (3 << 16) | (15 << 23))
+            return d
+
+        img_2d = bytearray(21)
+        img_2d[0:16] = bytes([40]) * 16
+        img_2d[16:20] = bytes([140]) * 4
+        img_2d[20] = 240
+        lods = [0.0, 1.0, 2.0, -2.0, 40.0, 0x7FC00000, 0x7F800000, 0.5]
+        want_2d = [0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0]
+        lanes = [(0.5, 0.5, lods[l], 0.5, 0.0) for l in range(8)]
+        for filt in (0, 1):
+            d = desc_2d(filt=filt)
+            res = run_txl(d, img_2d, lanes)
+            self.assertTrue(res.ok, str(res.fault) if res.fault else "")
+            for lane in range(8):
+                w = f32_bits(1.0 if want_2d[lane] else 0.0)
+                got = struct.unpack_from("<IIII", res.memory,
+                                         SH_OUT_ADDR + lane * 16)
+                self.assertEqual(got, (w, w, w, w),
+                                 f"2D compare TXL filt={filt} lane {lane}")
+
+        # 2D linear PCF exact 2x2 blend at u=v=0.25: fail(0)+pass*3 ->
+        # 191/255.
+        pcf = bytearray(16)
+        pcf[0] = 10
+        pcf[1] = pcf[4] = pcf[5] = 255
+        res = run_txl(desc_2d(mips=1, filt=1), pcf,
+                      [(0.25, 0.25, 0.25, 0.5, 0.0)] * 32)
+        self.assertTrue(res.ok, str(res.fault) if res.fault else "")
+        want_pcf = f32_bits(191.0 / 255.0)
+        for lane in range(32):
+            got = struct.unpack_from("<IIII", res.memory,
+                                     SH_OUT_ADDR + lane * 16)
+            self.assertEqual(got, (want_pcf,) * 4,
+                             f"2D compare TXL PCF lane {lane}")
+
+        # 2D-array R8: layer 0 fail, layer 1 pass (uniform per layer).
+        img_arr = bytes([10]) * 16 + bytes([240]) * 16
+        d_arr = desc_2d(mips=1, layers=2, flags=(1 << 7))
+        arr_lanes = [(0.5, 0.5, 0.5, 0.5, float(l & 1))
+                     for l in range(32)]
+        res = run_txl(d_arr, img_arr, arr_lanes)
+        self.assertTrue(res.ok, str(res.fault) if res.fault else "")
+        for lane in range(32):
+            w = f32_bits(1.0 if (lane & 1) else 0.0)
+            got = struct.unpack_from("<IIII", res.memory,
+                                     SH_OUT_ADDR + lane * 16)
+            self.assertEqual(got, (w, w, w, w),
+                             f"2D-array compare TXL lane {lane}")
+
+        # 3D volume R8 (depth 2): W=0.25 slice 0 fail, W=0.75 slice 1 pass.
+        img_vol = bytes([10]) * 16 + bytes([240]) * 16
+        d_vol = desc_2d(mips=1, layers=2, flags=(1 << 28))
+        vol_lanes = [(0.5, 0.5, 0.5, 0.5, 0.25 if (l & 1) == 0 else 0.75)
+                     for l in range(32)]
+        res = run_txl(d_vol, img_vol, vol_lanes)
+        self.assertTrue(res.ok, str(res.fault) if res.fault else "")
+        for lane in range(32):
+            w = f32_bits(1.0 if (lane & 1) else 0.0)
+            got = struct.unpack_from("<IIII", res.memory,
+                                     SH_OUT_ADDR + lane * 16)
+            self.assertEqual(got, (w, w, w, w),
+                             f"3D volume compare TXL lane {lane}")
+
+        # Cube raw compare+TXL rejects loudly with code 1.
+        d_cube = bytearray(48)
+        struct.pack_into("<QIIIIIIIIII", d_cube, 0, SH_TEX_ADDR, 4, 4, 4,
+                         0, 0, 0, 12, 1 | (6 << 16), 0,
+                         (1 << 27) | (1 << 6) | (3 << 16) | (15 << 23))
+        res = run_txl(d_cube, bytes([10]) * 96,
+                      [(1.0, 0.0, 0.5, 0.5, 0.0)] * 32)
+        self.assertFalse(res.ok, "cube compare+TXL should fault")
+        self.assertEqual(res.fault.code, 1)
+        self.assertIn("TEX.CUBE", str(res.fault))
+
     def test_cube_shadow_negative_faults(self):
         desc = build_shadow_cube_descriptor(
             layers=6,

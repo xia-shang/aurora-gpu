@@ -1377,7 +1377,8 @@ _TEX_INFOS: list[OpInfo] = [
               "implicit LOD = descriptor bias; rd..rd+3 = RGBA F32"),
     OpInfo(
         "TXL", CLS_TEX, 1, (RD, RA, RB), default_typ=TYP_F32,
-        notes="sample like TEX with explicit F32 LOD in ra+2; "
+        notes="sample like TEX with explicit F32 LOD in ra+2; a depth "
+              "compare reference is at ra+3 (non-cube); "
               "rd..rd+3 = RGBA F32"),
     OpInfo(
         "TEX.GRAD", CLS_TEX, 6, (RD, RA, RB, RC_OPT), default_typ=TYP_F32,

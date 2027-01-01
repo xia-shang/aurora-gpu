@@ -161,14 +161,17 @@ object FloatToQ16 {
     *
     * 32 is the largest base level a 4096-wide image can have; the value is
     * clamped again to `mipCount-1` after the Q4.4 descriptor bias is added.
-    * NaN maps to 0, infinities and values above 32 saturate.  Same integer
-    * shift/round-free contract as `clamped`, so the emulator and RTL agree.
+    * NaN/negative/infinite LOD values normalize to 0 (matching the shared
+    * RefBackend/emulator TXL contract); finite values above 32 saturate.
+    * Same integer shift/round-free contract as `clamped`, so the emulator
+    * and RTL agree.
     */
   def lod(bits: UInt): UInt = {
     val sign = bits(31)
-    val nan = isNaN(bits)
+    val nonFinite = bits(30, 23) === 255.U
     val maxBits = "h42000000".U(32.W)  // 32.0f
-    val x = Mux(nan || sign, 0.U(32.W), Mux(bits >= maxBits, maxBits, bits))
+    val x = Mux(nonFinite || sign, 0.U(32.W),
+      Mux(bits >= maxBits, maxBits, bits))
     val exp = x(30, 23)
     val frac = x(22, 0)
     val mant = Mux(exp === 0.U, frac, Cat(1.U(1.W), frac))
@@ -3397,16 +3400,19 @@ class TextureUnit(c: AuroraConfig) extends Module {
         // G6.6e/G6.6p: depth formats are compare-only except R8_UNORM, which
         // may be sampled as a single-channel colour texture (Y'CbCr plane
         // views) when compareEnable is off; compare needs a depth format, no
-        // TLD/TXL, no BC/integer; anisotropy is supported for colour and
-        // depth-compare sampling (not integer/compressed/TLD).
+        // TLD except bounded raw-depth TLD, no BC/integer; anisotropy is
+        // supported for colour and depth-compare sampling (not integer/
+        // compressed/TLD).  Non-cube compare TXL uses the explicit Lod in
+        // ra+2 with reference in ra+3; cube depth compare explicit Lod keeps
+        // the TEX.CUBE (opcode 9) encoding and raw cube compare+TXL rejects.
         (depth && !flags(6) && format =/= 12.U) ||
         (compressed && flags(6)) ||
         (flags(6) && !depth) ||
         // Bounded B1 raw-depth TLD: compare-enabled R8/R16/D16/D32
         // 2D/2D-array/cube descriptors may use TLD to fetch raw depth in
-        // channel 0 (compiler OpImageDrefGather); other compare+TLD/TXL and
-        // volume combinations reject.
-        (flags(6) && (reqReg.txl ||
+        // channel 0 (compiler OpImageDrefGather); volume compare+TLD and raw
+        // cube compare+TXL remain loud rejects.
+        (flags(6) && ((reqReg.txl && cube) ||
           (reqReg.tld && (!depth || volume)))) ||
         (anisoCode =/= 0.U && (integer || compressed)) ||
         (anisoCode =/= 0.U && reqReg.tld) ||

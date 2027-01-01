@@ -756,6 +756,12 @@ namespace spirv_detail {
                  "declare float @aurora.texture_sample_dref_grad_cube_array"
                  "(i32, float, float, float, float, float, float, float, float, "
                  "float, float)",
+                 "declare float @aurora.texture_sample_dref_lod"
+                 "(i32, float, float, float, float)",
+                 "declare float @aurora.texture_sample_dref_lod_array"
+                 "(i32, float, float, float, float, float)",
+                 "declare float @aurora.texture_sample_dref_lod_3d"
+                 "(i32, float, float, float, float, float)",
                  "declare float @aurora.texture_sample_lod"
                  "(i32, float, float, float, i32)",
                  "declare float @aurora.texture_sample_lod_array"

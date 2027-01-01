@@ -1702,17 +1702,20 @@ void test_graphics() {
         CHECK(fragilelod.result.graphics.has_derivatives,
               "gl_FragCoord implicit LOD marks zero derivative metadata");
     }
-    // G6.6r breadth: nonzero Dref explicit Lod lowers through the bounded
-    // compare TEX.GRAD path (synthesized LOD footprint; compare+TXL is still
-    // not an instruction and cube Dref nonzero Lod stays a loud rejection).
+    // G6.6r/compare-TXL: nonzero Dref explicit Lod lowers through the native
+    // compare TXL path for non-cube forms (explicit Lod in ra+2, reference in
+    // ra+3); cube/cube-array and Offset/MinLod forms keep the bounded
+    // synthesized TEX.CUBE/TEX.GRAD compare path.
     aurora::LlvmCompileResult shadowlod =
         llvm_compile(shader("shadow_lod_bad.frag.spv"));
     CHECK(shadowlod.result.ok,
           ("nonzero Dref explicit Lod: " + shadowlod.result.error).c_str());
     if (shadowlod.result.ok) {
         CHECK(shadowlod.spirv_ir.find(
-                  "@aurora.texture_sample_dref_grad") != std::string::npos,
-              "nonzero Dref explicit Lod emits compare TEX.GRAD");
+                  "@aurora.texture_sample_dref_lod") != std::string::npos,
+              "nonzero Dref explicit Lod emits native compare TXL");
+        CHECK(shadowlod.result.listing.find("TXL") != std::string::npos,
+              "nonzero Dref explicit Lod lowers to TXL");
     }
     // G6.5 sample-rate shading builtins: the optional 16-byte sample block
     // follows the varying/derivative area; shaders that do not use it keep
@@ -14663,8 +14666,8 @@ void test_image_offsets_and_projection() {
                   "dref MinLod emits per-level compare TEX.GRAD");
         }
     }
-    // Nonzero/dynamic explicit Lod Dref sampling lower through the bounded
-    // compare TEX.GRAD path with an LOD-derived footprint.
+    // Nonzero/dynamic explicit Lod Dref sampling uses native compare TXL for
+    // the bounded non-cube forms (reference at ra+3, explicit Lod at ra+2).
     {
         ImageFixtureOpts o;
         o.opcode = 90;  // OpImageSampleDrefExplicitLod
@@ -14676,10 +14679,96 @@ void test_image_offsets_and_projection() {
         auto lr = llvm_compile_blob(make_image_sample_fixture(o));
         CHECK(lr.result.ok, ("dref explicit Lod 1: " +
                              lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.spirv_ir.find("@aurora.texture_sample_dref_lod") !=
+                      std::string::npos,
+                  "dref nonzero Lod lowers to native compare TXL");
+            CHECK(lr.result.listing.find("TXL") != std::string::npos,
+                  "dref nonzero Lod emits TXL");
+            CHECK(lr.result.listing.find("TEX.GRAD") == std::string::npos,
+                  "dref nonzero Lod no longer emits compare TEX.GRAD");
+        }
+    }
+    // Dynamic Lod, 2D-array and 3D volume explicit Dref sampling all use the
+    // native compare TXL forms; MinLod/Offset keep the bounded synthesis.
+    {
+        ImageFixtureOpts o;
+        o.opcode = 90;
+        o.dref = true;
+        o.dim = 1;
+        o.coord_comps = 2;
+        o.mask = 0x2u;
+        o.dynamic_lod = true;
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(lr.result.ok, ("dref dynamic Lod 2D: " +
+                             lr.result.error).c_str());
         if (lr.result.ok)
+            CHECK(lr.spirv_ir.find("@aurora.texture_sample_dref_lod(") !=
+                      std::string::npos &&
+                  lr.result.listing.find("TXL") != std::string::npos,
+                  "dref dynamic Lod 2D emits native compare TXL");
+    }
+    {
+        ImageFixtureOpts o;
+        o.opcode = 90;
+        o.dref = true;
+        o.dim = 1;
+        o.arrayed = true;
+        o.coord_comps = 3;
+        o.mask = 0x2u;
+        o.lod_bits = 0x3f800000u;
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(lr.result.ok, ("dref explicit Lod 1 2D-array: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.spirv_ir.find(
+                      "@aurora.texture_sample_dref_lod_array") !=
+                      std::string::npos,
+                  "2D-array dref nonzero Lod emits native compare TXL");
+            CHECK(lr.result.listing.find("TXL") != std::string::npos &&
+                      lr.result.listing.find("TEX.GRAD") ==
+                          std::string::npos,
+                  "2D-array dref nonzero Lod lowers to TXL");
+        }
+    }
+    {
+        ImageFixtureOpts o;
+        o.opcode = 90;
+        o.dref = true;
+        o.dim = 2;  // 3D volume
+        o.coord_comps = 3;
+        o.mask = 0x2u;
+        o.lod_bits = 0x3f800000u;
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(lr.result.ok, ("dref explicit Lod 1 3D: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.spirv_ir.find(
+                      "@aurora.texture_sample_dref_lod_3d") !=
+                      std::string::npos,
+                  "3D dref nonzero Lod emits native compare TXL");
+            CHECK(lr.result.listing.find("TXL") != std::string::npos &&
+                      lr.result.listing.find("TEX.GRAD") ==
+                          std::string::npos,
+                  "3D dref nonzero Lod lowers to TXL");
+        }
+    }
+    {
+        ImageFixtureOpts o;
+        o.opcode = 90;
+        o.dref = true;
+        o.dim = 1;
+        o.coord_comps = 2;
+        o.mask = 0x2u | 0x80u;  // Lod | MinLod keeps synthesized path
+        o.lod_bits = 0x3f800000u;
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(lr.result.ok, ("dref explicit Lod + MinLod 2D: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
             CHECK(lr.spirv_ir.find("@aurora.texture_sample_dref_grad") !=
                       std::string::npos,
-                  "dref nonzero Lod lowers to compare TEX.GRAD");
+                  "2D dref explicit Lod + MinLod keeps compare TEX.GRAD");
+        }
     }
     // Cube/CubeArray explicit Lod Dref sampling reuses the bounded compare
     // TEX.CUBE encoding (opcode 9, reference in rc) with per-level
@@ -14929,6 +15018,299 @@ void test_image_offsets_and_projection() {
         CHECK(!lr.result.ok &&
                   lr.result.error.find("Arrayed/Cube") != std::string::npos,
               "cube projection rejected per SPIR-V rules");
+    }
+    // Compare TXL RefBackend execution: native compare TXL for 2D, 2D-array
+    // and 3D volume descriptors, plus loud rejection of the unsupported cube
+    // raw compare+TXL encoding (cube uses TEX.CUBE).
+    {
+        auto run_dref_lod =
+            [&](const aurora::CompileResult& cr,
+                const std::vector<uint8_t>& img, uint32_t width,
+                uint32_t height, uint32_t pitch, uint32_t format,
+                uint32_t mips, uint32_t layers, uint32_t extra_flags,
+                const float coords[3], bool has_dynamic_lod,
+                uint32_t lod_bits, float* out_val,
+                std::string* fault_msg) -> bool {
+            aurora::Memory mem;
+            std::string err;
+            const uint64_t img_addr = mem.allocate(img.size(), 16, &err);
+            const uint32_t in_stride = cr.graphics.input_stride;
+            const uint32_t out_stride = cr.graphics.output_stride;
+            const uint64_t in_addr = mem.allocate(in_stride, 16, &err);
+            const uint64_t out_addr = mem.allocate(out_stride, 16, &err);
+            if (!img_addr || !in_addr || !out_addr) return false;
+            if (!mem.write(img_addr, img.data(), img.size(), &err))
+                return false;
+            std::vector<uint8_t> in_bytes(in_stride, 0);
+            for (uint32_t c = 0; c < 3; ++c)
+                std::memcpy(in_bytes.data() + 32 + c * 4, &coords[c], 4);
+            if (has_dynamic_lod)
+                std::memcpy(in_bytes.data() + 48, &lod_bits, 4);
+            if (!mem.write(in_addr, in_bytes.data(), in_bytes.size(), &err))
+                return false;
+            std::vector<uint8_t> out_zero(out_stride, 0);
+            if (!mem.write(out_addr, out_zero.data(), out_zero.size(), &err))
+                return false;
+            aurora::Kernel k;
+            k.code = cr.code;
+            k.entry_pc = cr.entry_pc[0];
+            k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+            k.smem_bytes = cr.smem_bytes;
+            k.num_gprs = cr.num_gprs;
+            k.launch.grid[0] = k.launch.grid[1] = k.launch.grid[2] = 1;
+            k.launch.block[0] = 1;
+            k.launch.block[1] = k.launch.block[2] = 1;
+            put_u64(k.constants, aurora::abi::GRAPHICS_IN_BASE, in_addr);
+            put_u32(k.constants, aurora::abi::GRAPHICS_IN_STRIDE, in_stride);
+            put_u64(k.constants, aurora::abi::GRAPHICS_OUT_BASE, out_addr);
+            put_u32(k.constants, aurora::abi::GRAPHICS_OUT_STRIDE,
+                    out_stride);
+            put_u32(k.constants, aurora::abi::GRAPHICS_INVOCATION_COUNT, 1);
+            put_u32(k.constants, aurora::abi::GRAPHICS_VERTEX_INDEX_BASE, 0);
+            for (const auto& b : cr.bindings) {
+                if (b.kind != aurora::BindingSlot::Kind::SampledImage)
+                    continue;
+                put_u64(k.constants, b.const_bank_offset, img_addr);
+                put_u64(k.constants, b.const_bank_offset + 8, img.size());
+                const uint32_t td =
+                    aurora::abi::texture_descriptor_offset(b.const_bank_offset);
+                put_u64(k.constants, td + aurora::abi::TEXTURE_TEXEL_BASE,
+                        img_addr);
+                put_u32(k.constants, td + aurora::abi::TEXTURE_WIDTH, width);
+                put_u32(k.constants, td + aurora::abi::TEXTURE_HEIGHT, height);
+                put_u32(k.constants, td + aurora::abi::TEXTURE_ROW_PITCH,
+                        pitch);
+                put_u32(k.constants, td + aurora::abi::TEXTURE_FILTER,
+                        (extra_flags & 0x80000000u) ? 1u : 0u);
+                put_u32(k.constants, td + aurora::abi::TEXTURE_ADDRESS_U, 0);
+                put_u32(k.constants, td + aurora::abi::TEXTURE_ADDRESS_V, 0);
+                put_u32(k.constants, td + aurora::abi::TEXTURE_FORMAT, format);
+                put_u32(k.constants, td + aurora::abi::TEXTURE_MIP_COUNT,
+                        mips | (layers << 16));
+                put_u32(k.constants, td + aurora::abi::TEXTURE_MIP_STRIDE, 0);
+                const uint32_t flags =
+                    (extra_flags & 0x7fffffffu) |
+                    aurora::abi::TEXTURE_FLAG_COMPARE |
+                    (3u << aurora::abi::TEXTURE_COMPARE_OP_SHIFT) |
+                    (15u << 23);
+                put_u32(k.constants, td + aurora::abi::TEXTURE_FLAGS, flags);
+            }
+            const aurora::DispatchResult r =
+                aurora::make_ref_backend()->dispatch(k, mem);
+            if (!r.ok) {
+                if (fault_msg) *fault_msg = r.fault.message;
+                return false;
+            }
+            uint8_t out4[4] = {0, 0, 0, 0};
+            if (!mem.read(out_addr, out4, 4, &err)) return false;
+            std::memcpy(out_val, out4, 4);
+            return true;
+        };
+        auto fbits_of = [](float v) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return b;
+        };
+        // 2D constant Lod 1.0: uniform mip depths (mip0=40 fail, mip1=140
+        // pass, mip2=240 pass against ref 0.5, LEQUAL).
+        {
+            ImageFixtureOpts o;
+            o.opcode = 90;
+            o.dref = true;
+            o.dim = 1;
+            o.coord_comps = 2;
+            o.mask = 0x2u;
+            o.lod_bits = 0x3f800000u;  // 1.0f
+            auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+            CHECK(lr.result.ok, ("2D dref TXL exec compile: " +
+                                 lr.result.error).c_str());
+            if (lr.result.ok) {
+                std::vector<uint8_t> img(21, 0);
+                std::memset(img.data() + 0, 40, 16);
+                std::memset(img.data() + 16, 140, 4);
+                img[20] = 240;
+                float coords[3] = {0.5f, 0.5f, 0.0f};
+                float got = 0.0f;
+                std::string msg;
+                const bool ran = run_dref_lod(
+                    lr.result, img, 4, 4, 4,
+                    aurora::abi::TEXTURE_FORMAT_R8_UNORM, 3, 0, 0,
+                    coords, false, 0, &got, &msg);
+                CHECK(ran, ("2D compare TXL RefBackend run: " + msg).c_str());
+                CHECK(ran && got == 1.0f,
+                      "2D compare TXL explicit Lod 1 selects pass mip");
+            }
+        }
+        // 2D dynamic Lod: negative/NaN clamp to mip 0 (fail), large clamps to
+        // last mip (pass); linear PCF uniform mip still pass.
+        {
+            ImageFixtureOpts o;
+            o.opcode = 90;
+            o.dref = true;
+            o.dim = 1;
+            o.coord_comps = 2;
+            o.mask = 0x2u;
+            o.dynamic_lod = true;
+            auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+            CHECK(lr.result.ok, ("2D dref dynamic TXL exec compile: " +
+                                 lr.result.error).c_str());
+            if (lr.result.ok) {
+                std::vector<uint8_t> img(21, 0);
+                std::memset(img.data() + 0, 40, 16);
+                std::memset(img.data() + 16, 140, 4);
+                img[20] = 240;
+                float coords[3] = {0.5f, 0.5f, 0.0f};
+                const struct { uint32_t bits; float want; const char* what; } cases[] = {
+                    {fbits_of(-2.0f), 0.0f, "negative Lod clamps to mip 0"},
+                    {0x7fc00000u, 0.0f, "NaN Lod clamps to mip 0"},
+                    {fbits_of(2.0f), 1.0f, "explicit Lod 2 selects last mip"},
+                    {fbits_of(40.0f), 1.0f, "large Lod clamps to last mip"}};
+                for (const auto& c : cases) {
+                    float got = -1.0f;
+                    std::string msg;
+                    const bool ran = run_dref_lod(
+                        lr.result, img, 4, 4, 4,
+                        aurora::abi::TEXTURE_FORMAT_R8_UNORM, 3, 0, 0,
+                        coords, true, c.bits, &got, &msg);
+                    CHECK(ran, ("2D compare dynamic Lod run: " + msg).c_str());
+                    CHECK(ran && got == c.want,
+                          ("2D compare TXL " + std::string(c.what)).c_str());
+                }
+                // Linear 2x2 PCF blend: pass bits 0,255,255,255 average to
+                // 191/255 against ref 0.5 at u=v=0.25 (half-texel weights).
+                std::vector<uint8_t> pcf(16, 0);
+                pcf[0] = 10;   // (0,0) fail
+                pcf[1] = 255;  // (1,0) pass
+                pcf[4] = 255;  // (0,1) pass
+                pcf[5] = 255;  // (1,1) pass
+                float pcoords[3] = {0.25f, 0.25f, 0.0f};
+                float got = -1.0f;
+                std::string msg;
+                const bool ran = run_dref_lod(
+                    lr.result, pcf, 4, 4, 4,
+                    aurora::abi::TEXTURE_FORMAT_R8_UNORM, 1, 0,
+                    0x80000000u, pcoords, true, 0, &got, &msg);
+                CHECK(ran, ("2D compare TXL linear PCF run: " + msg).c_str());
+                CHECK(ran && std::fabs(got - 191.0f / 255.0f) <= 1e-6f,
+                      "2D compare TXL linear 2x2 PCF exact blend");
+            }
+        }
+        // 2D-array compare TXL: layer 1 pass, layer 0 fail (uniform depths).
+        {
+            ImageFixtureOpts o;
+            o.opcode = 90;
+            o.dref = true;
+            o.dim = 1;
+            o.arrayed = true;
+            o.coord_comps = 3;
+            o.mask = 0x2u;
+            o.lod_bits = 0x3f800000u;
+            auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+            CHECK(lr.result.ok, ("2D-array dref TXL exec compile: " +
+                                 lr.result.error).c_str());
+            if (lr.result.ok) {
+                std::vector<uint8_t> img(32, 0);
+                std::memset(img.data(), 10, 16);
+                std::memset(img.data() + 16, 240, 16);
+                for (int layer = 0; layer < 2; ++layer) {
+                    float coords[3] = {0.5f, 0.5f, static_cast<float>(layer)};
+                    float got = -1.0f;
+                    std::string msg;
+                    const bool ran = run_dref_lod(
+                        lr.result, img, 4, 4, 4,
+                        aurora::abi::TEXTURE_FORMAT_R8_UNORM, 1, 2,
+                        aurora::abi::TEXTURE_FLAG_ARRAYED, coords, false, 0,
+                        &got, &msg);
+                    CHECK(ran, ("2D-array compare TXL run: " + msg).c_str());
+                    CHECK(ran && got == (layer == 1 ? 1.0f : 0.0f),
+                          "2D-array compare TXL layer selection exact");
+                }
+            }
+        }
+        // 3D volume compare TXL: slice 1 pass, slice 0 fail at W=0.75/0.25.
+        {
+            ImageFixtureOpts o;
+            o.opcode = 90;
+            o.dref = true;
+            o.dim = 2;
+            o.coord_comps = 3;
+            o.mask = 0x2u;
+            o.lod_bits = 0x3f800000u;
+            auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+            CHECK(lr.result.ok, ("3D dref TXL exec compile: " +
+                                 lr.result.error).c_str());
+            if (lr.result.ok) {
+                std::vector<uint8_t> img(32, 0);
+                std::memset(img.data(), 10, 16);
+                std::memset(img.data() + 16, 240, 16);
+                for (int z = 0; z < 2; ++z) {
+                    float coords[3] = {0.5f, 0.5f,
+                                       z == 0 ? 0.25f : 0.75f};
+                    float got = -1.0f;
+                    std::string msg;
+                    const bool ran = run_dref_lod(
+                        lr.result, img, 4, 4, 4,
+                        aurora::abi::TEXTURE_FORMAT_R8_UNORM, 1, 2,
+                        aurora::abi::TEXTURE_FLAG_VOLUME, coords, false, 0,
+                        &got, &msg);
+                    CHECK(ran, ("3D compare TXL run: " + msg).c_str());
+                    CHECK(ran && got == (z == 1 ? 1.0f : 0.0f),
+                          "3D volume compare TXL W slice exact");
+                }
+            }
+        }
+        // Raw cube depth compare TXL remains a loud RefBackend reject.
+        {
+            using namespace aurora::aisa;
+            Builder b;
+            b.emit(make_mov_imm(24, 0));
+            b.emit(make_mov_imm(25, 0));
+            b.emit(make_mov_imm(26, 0));
+            b.emit(make_mov_imm(27, 0));
+            b.emit(make_mov_imm(3, 0x900));
+            b.emit(make_tex(tex::TXL, 28, 24, 3, TYP_F32));
+            b.emit(make_exit());
+            std::string berr;
+            CHECK(b.finish(&berr), ("raw cube compare TXL assemble: " +
+                                    berr).c_str());
+            if (berr.empty()) {
+                aurora::Memory mem;
+                std::string err;
+                const uint64_t img = mem.allocate(16, 16, &err);
+                std::vector<uint8_t> d8(16, 0);
+                if (img) mem.write(img, d8.data(), d8.size(), &err);
+                aurora::Kernel k;
+                k.code = b.words();
+                k.entry_pc = 0;
+                k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                k.smem_bytes = 0;
+                k.num_gprs = 32;
+                k.launch.grid[0] = k.launch.grid[1] = k.launch.grid[2] = 1;
+                k.launch.block[0] = k.launch.block[1] =
+                    k.launch.block[2] = 1;
+                const uint32_t td = aurora::abi::TEXTURE_DESCRIPTOR_TABLE;
+                put_u64(k.constants, td + aurora::abi::TEXTURE_TEXEL_BASE,
+                        img);
+                put_u32(k.constants, td + aurora::abi::TEXTURE_WIDTH, 4);
+                put_u32(k.constants, td + aurora::abi::TEXTURE_HEIGHT, 4);
+                put_u32(k.constants, td + aurora::abi::TEXTURE_ROW_PITCH, 4);
+                put_u32(k.constants, td + aurora::abi::TEXTURE_FORMAT,
+                        aurora::abi::TEXTURE_FORMAT_R8_UNORM);
+                put_u32(k.constants, td + aurora::abi::TEXTURE_MIP_COUNT,
+                        1 | (6u << 16));
+                put_u32(k.constants, td + aurora::abi::TEXTURE_FLAGS,
+                        aurora::abi::TEXTURE_FLAG_CUBE |
+                            aurora::abi::TEXTURE_FLAG_COMPARE |
+                            (3u << aurora::abi::TEXTURE_COMPARE_OP_SHIFT) |
+                            (15u << 23));
+                const aurora::DispatchResult r =
+                    aurora::make_ref_backend()->dispatch(k, mem);
+                CHECK(!r.ok &&
+                          r.fault.message.find("TEX.CUBE") !=
+                              std::string::npos,
+                      "RefBackend rejects cube compare+TXL loudly");
+            }
+        }
     }
     std::printf("  image offset/projection: positive/negative matrix ok\n");
 }

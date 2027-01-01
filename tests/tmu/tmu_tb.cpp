@@ -4090,6 +4090,278 @@ int main(int argc, char **argv) {
                    gdxu, gdxv, gdyu, gdyv);
     }
 
+    // Compare TXL: explicit F32 Lod in ra+2, compare reference in ra+3.
+    // Covers R8/R16/D16/D32 nearest + 2x2 linear PCF, all eight compare ops,
+    // packed mip selection (nearest + trilinear), clamped/negative/NaN/inf
+    // Lod, border depth, 2D arrays and 3D volumes.
+    {
+      auto putDepthRaw = [&](uint64_t addr, uint32_t fmt, uint32_t raw) {
+        if (fmt == 12) {
+          mem[addr] = static_cast<uint8_t>(raw & 0xffu);
+        } else if (fmt == 13 || fmt == 14) {
+          mem[addr] = static_cast<uint8_t>(raw & 0xffu);
+          mem[addr + 1] = static_cast<uint8_t>((raw >> 8) & 0xffu);
+        } else {
+          put32(addr, raw);
+        }
+      };
+      struct TxlFmt { uint32_t fmt; uint64_t base; const char *name; };
+      TxlFmt tfmts[4] = {{12, 0xc0000, "R8_UNORM"},
+                         {13, 0xc1000, "R16_UNORM"},
+                         {14, 0xc2000, "D16_UNORM"},
+                         {15, 0xc3000, "D32_SFLOAT"}};
+      // 4x4 + 2x2 + 1x1 packed mip ladder per format.
+      for (const TxlFmt &tf : tfmts) {
+        Desc d;
+        d.base = tf.base; d.width = 4; d.height = 4;
+        d.pitch = 4u * (tf.fmt == 12 ? 1u : tf.fmt == 15 ? 4u : 2u);
+        d.format = tf.fmt; d.mipCount = 3; d.layerCount = 0;
+        for (uint32_t m = 0; m < 3; m++) {
+          Level l = levelOf(d, m, 0);
+          for (uint32_t y = 0; y < l.h; y++)
+            for (uint32_t x = 0; x < l.w; x++) {
+              uint32_t raw;
+              if (tf.fmt == 12) {
+                raw = (23u + m * 71u + x * 43u + y * 37u) & 0xffu;
+              } else if (tf.fmt == 13 || tf.fmt == 14) {
+                raw = (1200u + m * 17000u + x * 9000u + y * 6000u) & 0xffffu;
+              } else {
+                raw = f2b(0.03f + 0.21f * static_cast<float>(m) +
+                          0.11f * static_cast<float>(x) +
+                          0.17f * static_cast<float>(y));
+              }
+              putDepthRaw(l.base + y * l.pitch +
+                              x * (tf.fmt == 12 ? 1u :
+                                   tf.fmt == 15 ? 4u : 2u),
+                          tf.fmt, raw);
+            }
+        }
+        uint32_t tu[32]{}, tv[32]{}, tlod[32]{}, tref[32]{};
+        const float fu[7] = {0.05f, 0.2f, 0.35f, 0.5f, 0.65f, 0.8f, 0.95f};
+        const float fv[7] = {0.1f, 0.3f, 0.5f, 0.7f, 0.9f, 0.2f, 0.6f};
+        const float fl[7] = {0.0f, 0.5f, 1.0f, 1.49f, 2.0f, -3.0f, 40.0f};
+        const float fr[7] = {0.0f, 0.15f, 0.3f, 0.45f, 0.6f, 0.75f, 0.333f};
+        for (int l = 0; l < 7; l++) {
+          std::memcpy(&tu[l], &fu[l], 4);
+          std::memcpy(&tv[l], &fv[l], 4);
+          std::memcpy(&tlod[l], &fl[l], 4);
+          std::memcpy(&tref[l], &fr[l], 4);
+        }
+        if (tf.fmt == 15) tref[6] = 0x7fc00000u;  // NaN reference lane
+        Desc dtxl = d;
+        dtxl.flags = (1u << 6) | (3u << 16) | (15u << 23);  // LEQUAL
+        writeDesc(0x900, dtxl);
+        pulseInvalidate();
+        char nm[128];
+        std::snprintf(nm, sizeof nm, "%s compare TXL nearest", tf.name);
+        runModelCase(nm, dtxl, false, false, 0x7f, tu, tv, true, tlod,
+                     tref);
+        Desc dtxll = dtxl;
+        dtxll.filter = 1;
+        writeDesc(0x900, dtxll);
+        pulseInvalidate();
+        std::snprintf(nm, sizeof nm, "%s compare TXL linear PCF", tf.name);
+        runModelCase(nm, dtxll, false, true, 0x7f, tu, tv, true, tlod,
+                     tref);
+        // Trilinear mip blending with explicit Lod (including negative/NaN
+        // clamping below) on each format.
+        Desc dtxlt = dtxll;
+        dtxlt.flags |= 2u;  // mipmap linear
+        writeDesc(0x900, dtxlt);
+        pulseInvalidate();
+        std::snprintf(nm, sizeof nm, "%s compare TXL trilinear", tf.name);
+        runModelCase(nm, dtxlt, false, true, 0x7f, tu, tv, true, tlod,
+                     tref);
+      }
+      // All eight compare ops with R16 compare TXL nearest.
+      {
+        Desc d;
+        d.base = tfmts[1].base; d.width = 4; d.height = 4; d.pitch = 8;
+        d.format = 13; d.mipCount = 3; d.layerCount = 0;
+        uint32_t tu[32]{}, tv[32]{}, tlod[32]{};
+        for (int l = 0; l < 4; l++) {
+          float uu = 0.12f + 0.22f * l, vv = 0.83f - 0.19f * l;
+          float ll = 0.0f + 0.9f * l;
+          std::memcpy(&tu[l], &uu, 4);
+          std::memcpy(&tv[l], &vv, 4);
+          std::memcpy(&tlod[l], &ll, 4);
+        }
+        for (uint32_t op = 0; op < 8; op++) {
+          Desc dtxl = d;
+          dtxl.flags = (1u << 6) | (op << 16) | (15u << 23);
+          writeDesc(0x900, dtxl);
+          pulseInvalidate();
+          uint32_t tref[32]{};
+          float rr[4] = {0.31f, 0.62f, 0.17f, 0.88f};
+          for (int l = 0; l < 4; l++) {
+            std::memcpy(&tref[l], &rr[l], 4);
+          }
+          char nm[128];
+          std::snprintf(nm, sizeof nm,
+                        "R16 compare TXL op %u nearest", op);
+          runModelCase(nm, dtxl, false, false, 0xf, tu, tv, true, tlod,
+                       tref);
+        }
+      }
+      // Explicit mip/Lod clamping contract: uniform per-mip depth selects the
+      // compared mip, negative/NaN/inf Lod clamp to 0, large Lod clamps to
+      // the last mip (R8 mip0=40 fail, mip1=140 pass, mip2=240 pass LEQUAL).
+      {
+        Desc du;
+        du.base = 0xc4000; du.width = 4; du.height = 4; du.pitch = 4;
+        du.format = 12; du.mipCount = 3; du.layerCount = 0; du.filter = 0;
+        du.flags = (1u << 6) | (3u << 16) | (15u << 23);
+        const uint8_t vals[3] = {40u, 140u, 240u};
+        for (uint32_t m = 0; m < 3; m++) {
+          Level l = levelOf(du, m, 0);
+          std::memset(&mem[l.base], vals[m], l.pitch * l.h);
+        }
+        writeDesc(0x900, du);
+        pulseInvalidate();
+        uint32_t tu[32]{}, tv[32]{}, tlod[32]{}, tref[32]{};
+        const float fl[8] = {0.0f, 1.0f, 2.0f, -2.0f, 33.0f,
+                             NAN, INFINITY, 0.5f};
+        const bool pass[8] = {false, true, true, false, true,
+                              false, false, true};
+        for (int l = 0; l < 8; l++) {
+          float uu = 0.5f, vv = 0.5f, rr = 0.5f;
+          std::memcpy(&tu[l], &uu, 4);
+          std::memcpy(&tv[l], &vv, 4);
+          if (l == 5) tlod[l] = 0x7fc00000u;       // NaN Lod -> 0
+          else if (l == 6) tlod[l] = 0x7f800000u;  // +inf Lod -> 0
+          else std::memcpy(&tlod[l], &fl[l], 4);
+          std::memcpy(&tref[l], &rr, 4);
+        }
+        Sample got = runTmu(false, 0x900, 0xff, tu, tv, 200000, true, tlod,
+                            tref);
+        check(!got.fault, "compare TXL Lod clamp accepted");
+        if (!got.fault) {
+          for (int l = 0; l < 8; l++) {
+            uint32_t w = f2b(pass[l] ? 1.0f : 0.0f);
+            bool ok = got.r[l] == w && got.g[l] == w &&
+                      got.b[l] == w && got.a[l] == w;
+            if (!ok)
+              std::printf("FAIL compare TXL Lod clamp lane %d got "
+                          "(%08x %08x %08x %08x) want %08x\n",
+                          l, got.r[l], got.g[l], got.b[l], got.a[l], w);
+            check(ok, "compare TXL Lod clamp / mip selection");
+          }
+        }
+      }
+      // Border depth compare with explicit Lod: transparent-black border
+      // raw=0 fails LEQUAL ref 0.5; opaque-white raw=max passes.
+      for (const TxlFmt &tf : tfmts) {
+        Desc db;
+        db.base = tf.base; db.width = 4; db.height = 4;
+        db.pitch = 4u * (tf.fmt == 12 ? 1u : tf.fmt == 15 ? 4u : 2u);
+        db.format = tf.fmt; db.mipCount = 1; db.layerCount = 0;
+        db.wrapU = 3; db.wrapV = 3;
+        uint32_t bu[32]{}, bv[32]{}, blod[32]{}, bref[32]{};
+        float uu = -0.25f, vv = 0.5f, ll = 1.0f, rr = 0.5f;
+        for (int l = 0; l < 2; l++) {
+          std::memcpy(&bu[l], &uu, 4);
+          std::memcpy(&bv[l], &vv, 4);
+          std::memcpy(&blod[l], &ll, 4);
+          std::memcpy(&bref[l], &rr, 4);
+        }
+        for (uint32_t bm = 0; bm < 3; bm += 2) {
+          Desc ddb = db;
+          ddb.flags = (1u << 6) | (3u << 16) | (bm << 2) | (15u << 23);
+          writeDesc(0x900, ddb);
+          pulseInvalidate();
+          char nm[128];
+          std::snprintf(nm, sizeof nm,
+                        "%s compare TXL border mode %u", tf.name, bm);
+          runModelCase(nm, ddb, false, false, 0x2, bu, bv, true, blod,
+                       bref);
+          Sample s = runTmu(false, 0x900, 0x1, bu, bv, 200000, true, blod,
+                            bref);
+          const bool pass = bm == 2;
+          uint32_t w = f2b(pass ? 1.0f : 0.0f);
+          check(!s.fault && s.r[0] == w && s.g[0] == w &&
+                s.b[0] == w && s.a[0] == w,
+                "compare TXL border depth exact");
+        }
+      }
+      // 2D-array R8 compare TXL (two layers, explicit Lod, nearest+linear).
+      {
+        Desc da;
+        da.base = 0xc5000; da.width = 4; da.height = 4; da.pitch = 4;
+        da.format = 12; da.mipCount = 1; da.layerCount = 2;
+        da.flags = (1u << 7) | (1u << 6) | (3u << 16) | (15u << 23);
+        for (uint32_t ly = 0; ly < 2; ly++) {
+          Level l = levelOf(da, 0, ly);
+          for (uint32_t y = 0; y < 4; y++)
+            for (uint32_t x = 0; x < 4; x++)
+              mem[l.base + y * l.pitch + x] = static_cast<uint8_t>(
+                  (ly == 0 ? 25u + x * 39u + y * 71u
+                           : 220u - x * 37u - y * 67u) & 0xffu);
+        }
+        uint32_t au[32]{}, av[32]{}, alod[32]{}, aref[32]{};
+        uint32_t alayer[32]{};
+        for (int l = 0; l < 4; l++) {
+          float uu = 0.1f + 0.23f * l, vv = 0.87f - 0.18f * l;
+          float ll = 0.25f + 0.75f * l, rr = 0.2f + 0.16f * l;
+          std::memcpy(&au[l], &uu, 4);
+          std::memcpy(&av[l], &vv, 4);
+          std::memcpy(&alod[l], &ll, 4);
+          std::memcpy(&aref[l], &rr, 4);
+          alayer[l] = f2b(static_cast<float>(l & 1));
+        }
+        writeDesc(0x900, da);
+        pulseInvalidate();
+        runModelCase("array R8 compare TXL nearest per layer", da, false,
+                     false, 0xf, au, av, true, alod, aref, false, nullptr,
+                     nullptr, nullptr, nullptr, alayer);
+        Desc dal = da;
+        dal.filter = 1;
+        writeDesc(0x900, dal);
+        pulseInvalidate();
+        runModelCase("array R8 compare TXL linear PCF per layer", dal, false,
+                     true, 0xf, au, av, true, alod, aref, false, nullptr,
+                     nullptr, nullptr, nullptr, alayer);
+      }
+      // 3D volume R8 compare TXL (nearest + linear PCF, explicit Lod, W).
+      {
+        Desc dv;
+        dv.base = 0xc6000; dv.width = 4; dv.height = 4; dv.pitch = 4;
+        dv.format = 12; dv.mipCount = 1; dv.layerCount = 2;
+        dv.flags = (1u << 28) | (1u << 6) | (3u << 16) | (15u << 23);
+        for (uint32_t z = 0; z < 2; z++) {
+          Level l = levelOf(dv, 0, 0);
+          for (uint32_t y = 0; y < 4; y++)
+            for (uint32_t x = 0; x < 4; x++)
+              mem[l.base + z * l.slice + y * l.pitch + x] =
+                  static_cast<uint8_t>((z ? 225u - x * 37u - y * 41u
+                                          : 20u + x * 39u + y * 43u) &
+                                       0xffu);
+        }
+        uint32_t vu[32]{}, vv[32]{}, vlod[32]{}, vref[32]{}, vw[32]{};
+        for (int l = 0; l < 4; l++) {
+          float uu = 0.15f + 0.21f * l, vvv = 0.81f - 0.17f * l;
+          float ww = 0.2f + 0.3f * l, ll = 0.0f + 0.5f * l;
+          float rr = 0.3f + 0.12f * l;
+          std::memcpy(&vu[l], &uu, 4);
+          std::memcpy(&vv[l], &vvv, 4);
+          std::memcpy(&vw[l], &ww, 4);
+          std::memcpy(&vlod[l], &ll, 4);
+          std::memcpy(&vref[l], &rr, 4);
+        }
+        writeDesc(0x900, dv);
+        pulseInvalidate();
+        runModelCase("volume R8 compare TXL nearest", dv, false, false, 0xf,
+                     vu, vv, true, vlod, vref, false, nullptr, nullptr,
+                     nullptr, nullptr, vw);
+        Desc dvl = dv;
+        dvl.filter = 1;
+        writeDesc(0x900, dvl);
+        pulseInvalidate();
+        runModelCase("volume R8 compare TXL linear PCF", dvl, false, true,
+                     0xf, vu, vv, true, vlod, vref, false, nullptr, nullptr,
+                     nullptr, nullptr, vw);
+      }
+    }
+
     // Bounded B1 raw-depth TLD: compare-enabled D32_SFLOAT returns raw depth
     // in channel 0, zero G/B and alpha 1.0 (compiler OpImageDrefGather path).
     {
@@ -4650,11 +4922,11 @@ int main(int argc, char **argv) {
     Desc daniso = d; daniso.flags = 1u << 4;               // aniso + TLD
     // D16 compare + TLD is supported on 2D/array/cube; volume compare + TLD
     // remains a loud reject.
-    Desc dctld = dnc; dctld.flags = 1u << 6;
     Desc dctldv = dnc; dctldv.mipCount = 1; dctldv.layerCount = 4;
     dctldv.flags = (1u << 6) | (1u << 28);
-    Desc dctld32 = dnc; dctld32.format = 15; dctld32.pitch = 16;
-    dctld32.flags = 1u << 6;  // D32 compare + TXL
+    Desc dctc = dnc; dctc.width = 4; dctc.height = 4; dctc.pitch = 8;
+    dctc.mipCount = 1; dctc.layerCount = 6;
+    dctc.flags = (1u << 27) | (1u << 6);  // cube compare + raw TXL reject
     struct Bad2 { Desc d; bool tld; bool txl; const char *what; };
     Bad2 bads2[] = {{dcmp, false, false, "compare on RGBA8 faults"},
                     {dnc, false, false, "depth without compare faults"},
@@ -4662,8 +4934,7 @@ int main(int argc, char **argv) {
                     {dint, false, false, "anisotropy on integer format faults"},
                     {daniso, true, false, "anisotropy with TLD faults"},
                     {dctldv, true, false, "volume compare with TLD faults"},
-                    {dctld, false, true, "compare with TXL faults"},
-                    {dctld32, false, true, "D32 compare with TXL faults"}};
+                    {dctc, false, true, "cube compare with TXL faults"}};
     for (const Bad2 &b : bads2) {
       writeDesc(0x900, b.d);
       pulseInvalidate();
@@ -7000,8 +7271,9 @@ int main(int argc, char **argv) {
       d = badBase(); d.format = 12; d.flags = (1u << 6) | (1u << 28);
       d.mipCount = 1; d.layerCount = 4;
       bads.push_back({"volume compare with TLD", d, true, false});
-      d = badBase(); d.format = 12; d.flags = 1u << 6;
-      bads.push_back({"compare with TXL", d, false, true});
+      d = badBase(); d.format = 12; d.layerCount = 6;
+      d.flags = (1u << 27) | (1u << 6);
+      bads.push_back({"cube compare with TXL", d, false, true});
       d = badBase(); d.width = 8; d.height = 4; d.pitch = 32;
       d.layerCount = 6; d.flags = (1u << 27);
       bads.push_back({"non-square cube descriptor", d, false, false});

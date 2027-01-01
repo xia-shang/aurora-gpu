@@ -1484,18 +1484,25 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     }
     // Bounded B1 raw-depth fetch: TLD on a compare-enabled R8/R16/D16/D32
     // 2D/2D-array/cube descriptor returns the raw depth value in channel 0
-    // (the compiler lowers OpImageDrefGather to four such fetches).  Every
-    // other compare+TLD/TXL/volume combination stays a loud rejection.
+    // (the compiler lowers OpImageDrefGather to four such fetches).  Compare
+    // TXL is supported for non-cube 1D/2D/2D-array/3D descriptors with the
+    // reference at ra+3; cube depth compare explicit Lod keeps the existing
+    // TEX.CUBE (opcode 9) encoding and raw cube compare+TXL is rejected.
     const bool raw_depth_tld =
         compare && op == aisa::tex::TLD && format >= abi::TEXTURE_FORMAT_R8_UNORM &&
         format <= abi::TEXTURE_FORMAT_D32_SFLOAT && !volume;
-    if (compare && op != aisa::tex::TEX &&
+    if (compare && op != aisa::tex::TEX && op != aisa::tex::TXL &&
         op != aisa::tex::TEX_GRAD && op != aisa::tex::TEX_CUBE &&
         !raw_depth_tld) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                     "TEX depth compare supports TEX, TEX.GRAD and TEX.CUBE "
-                     "only (no TLD/TXL except bounded R8/R16/D16/D32 "
-                     "raw-depth TLD)");
+                     "TEX depth compare supports TEX, non-cube TXL, TEX.GRAD "
+                     "and TEX.CUBE only (no TLD except bounded "
+                     "R8/R16/D16/D32 raw-depth TLD)");
+    }
+    if (cube && compare && op == aisa::tex::TXL) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "cube depth compare explicit Lod needs the TEX.CUBE "
+                     "(opcode 9) encoding (raw compare+TXL is non-cube only)");
     }
     if (cube && compare && grad_op && !cube_grad_op) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,

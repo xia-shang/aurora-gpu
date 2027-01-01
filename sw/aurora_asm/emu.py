@@ -2137,8 +2137,9 @@ class _Sim:
         bounded 1/2/4/8-tap budget; TEX/TXL keep the fixed U-axis maximum;
         G6.6p extends this to volume U/V/W footprints with a capped UV*W
         sub-sample budget and supports compare+anisotropy per tap; cube shadow
-        implicit LOD uses TEX.CUBE opcode 9 with the compare reference in rc)
-        are implemented.  VK_EXT_sampler_filter_minmax MIN/MAX reduction is
+        implicit LOD uses TEX.CUBE opcode 9 with the compare reference in rc;
+        non-cube TXL compare uses the explicit Lod in ra+2 and reference in
+        ra+3) are implemented.  VK_EXT_sampler_filter_minmax MIN/MAX reduction is
         encoded in flags bits 16..17 when compare is disabled (component-wise
         reduction over non-zero-weight footprint texels, including mipmap
         linear and anisotropic footprints; nearest/TLD reduce one texel).  G6.6j adds
@@ -2542,10 +2543,16 @@ class _Sim:
                          "TEX anisotropy does not apply to TLD fetches")
         raw_depth_tld = (compare and tld and 12 <= fmt <= 15 and
                          not volume)
-        if compare and (txl or (tld and not raw_depth_tld)):
+        if compare and tld and not raw_depth_tld:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                         "TEX depth compare supports TEX only (no TLD/TXL "
-                         "except bounded R8/R16/D16/D32 raw-depth TLD)")
+                         "TEX depth compare supports TEX, non-cube TXL, "
+                         "TEX.GRAD and TEX.CUBE only (no TLD except bounded "
+                         "R8/R16/D16/D32 raw-depth TLD)")
+        if compare and txl and cube:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "cube depth compare explicit Lod needs the TEX.CUBE "
+                         "(opcode 9) encoding (raw compare+TXL is non-cube "
+                         "only)")
         if compare and any_linear:
             pass  # 2x2 PCF is the documented linear-compare contract
         mips = 1 if mip_count <= 1 else mip_count

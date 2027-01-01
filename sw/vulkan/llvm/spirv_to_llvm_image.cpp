@@ -1616,11 +1616,11 @@ namespace spirv_detail {
             uint32_t bits = 0;
             if (!constant_u32(opinfo.lod_id, &bits) || bits != 0u) {
                 use_txl_dref = true;
-                // Compare+TXL is not an AISA/TMU opcode.  Nonzero/dynamic
-                // explicit Lod Dref sampling lowers through the bounded
-                // compare TEX.GRAD (2D/array/3D) or TEX.CUBE (cube/cube-array)
-                // per-level synthesized-LOD footprint below, reusing the
-                // existing instruction encodings with bounded mip selection.
+                // Nonzero/dynamic explicit Lod Dref sampling uses native
+                // compare TXL for the bounded non-cube forms (reference in
+                // ra+3, explicit Lod in ra+2).  Cube/cube-array and the
+                // offset/MinLod-lowered forms keep the bounded compare
+                // TEX.GRAD / TEX.CUBE synthesized-LOD footprint below.
             }
         }
         if (use_explicit_grad) {
@@ -1796,6 +1796,12 @@ namespace spirv_detail {
             min_lod_arg = min_lod_val.text;
         }
         const bool has_min_lod = opinfo.has_min_lod;
+        // Native compare TXL is defined for the non-cube explicit-Lod forms
+        // without Offset/MinLod (those need per-level coordinate clamping or
+        // shader-side LOD folding and stay on the synthesized compare path).
+        const bool native_txl_dref =
+            use_txl_dref && !cube && !has_offset && !has_min_lod;
+        const bool synth_txl_dref = use_txl_dref && !native_txl_dref;
         Emitted out;
         out.ty = "float";
         out.uniform = false;
@@ -1849,7 +1855,8 @@ namespace spirv_detail {
             }
         }
 
-        if ((has_offset || has_min_lod || use_txl_dref) && !simple_level0) {
+        if ((has_offset || has_min_lod || synth_txl_dref) &&
+            !simple_level0) {
             ImageOffsetDescInfo di;
             if (!image_offset_desc_info(desc, &di, error)) return false;
             const std::string width_i = tmp_expr(
@@ -2115,7 +2122,27 @@ namespace spirv_detail {
         }
 
         if (!use_explicit_grad && explicit_lod) {
-            if (volume) {
+            if (native_txl_dref) {
+                if (volume) {
+                    out.text = tmp_expr(
+                        "call float @aurora.texture_sample_dref_lod_3d(i32 " +
+                        desc + ", float " + cx + ", float " + cy +
+                        ", float " + cz + ", float " + lod_val.text +
+                        ", float " + dref_text + ")");
+                } else if (arrayed) {
+                    out.text = tmp_expr(
+                        "call float @aurora.texture_sample_dref_lod_array("
+                        "i32 " + desc + ", float " + cx + ", float " + cy +
+                        ", float " + layer + ", float " + lod_val.text +
+                        ", float " + dref_text + ")");
+                } else {
+                    out.text = tmp_expr(
+                        "call float @aurora.texture_sample_dref_lod(i32 " +
+                        desc + ", float " + cx + ", float " + cy +
+                        ", float " + lod_val.text + ", float " + dref_text +
+                        ")");
+                }
+            } else if (volume) {
                 out.text = tmp_expr(
                     "call float @aurora.texture_sample_dref_3d(i32 " + desc +
                     ", float " + cx + ", float " + cy + ", float " + cz +

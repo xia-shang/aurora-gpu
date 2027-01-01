@@ -3521,6 +3521,42 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.texture_sample_dref_lod" ||
+        name == "@aurora.texture_sample_dref_lod_array" ||
+        name == "@aurora.texture_sample_dref_lod_3d") {
+        // Bounded compare TXL: ra+0/1=(u,v), ra+2=explicit Lod, ra+3=compare
+        // reference, ra+7=array layer or volume W; rb names a separately
+        // allocated descriptor-offset register (ra+3 is the reference, not
+        // the descriptor offset).  No new ISA opcode or descriptor field.
+        const bool arr = name == "@aurora.texture_sample_dref_lod_array";
+        const bool vol = name == "@aurora.texture_sample_dref_lod_3d";
+        if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2))
+            return false;
+        if (arr || vol) {
+            if (!put_arg(kArrBlock + 7, 3)) return false;
+            if (!put_arg(kArrBlock + 2, 4) ||
+                !put_arg(kArrBlock + 3, 5))
+                return false;
+        } else {
+            if (!put_arg(kArrBlock + 2, 3) ||
+                !put_arg(kArrBlock + 3, 4))
+                return false;
+        }
+        const int desc_reg = alloc_regs(1);
+        if (desc_reg < 0) return false;
+        if (!put_desc(desc_reg, 0)) {
+            free_regs(desc_reg, 1);
+            return false;
+        }
+        b_.emit(aisa::make_tex(aisa::tex::TXL, kArrRd, kArrBlock,
+                               desc_reg, aisa::TYP_F32));
+        free_regs(desc_reg, 1);
+        const int out = alloc_regs(1);
+        if (out < 0) return false;
+        b_.emit(aisa::make_mov(out, kArrRd));
+        vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.texture_sample_lod" ||
         name == "@aurora.texture_sample_lod_array" ||
         name == "@aurora.texture_sample_lod_3d" ||
