@@ -300,15 +300,12 @@ const DepAtom kDepAtoms[] = {
     // VK_KHR_shader_subgroup_uniform_control_flow: VK_VERSION_1_1
     {"VK_VERSION_1_1", 0x00401000u, false},
     // VK_EXT_shader_module_identifier:
-    // ((VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)) AND
-    // ((VK_EXT_pipeline_creation_cache_control) OR (VK_VERSION_1_3))
+    // (((VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)) AND
+    //  (VK_EXT_pipeline_creation_cache_control)) OR (VK_VERSION_1_3)
     {"VK_KHR_get_physical_device_properties2", 0u, true},
     {"VK_EXT_pipeline_creation_cache_control", 0u, false},
-    {"VK_KHR_get_physical_device_properties2", 0u, true},
-    {"VK_VERSION_1_3", 0x00403000u, false},
     {"VK_VERSION_1_1", 0x00401000u, false},
     {"VK_EXT_pipeline_creation_cache_control", 0u, false},
-    {"VK_VERSION_1_1", 0x00401000u, false},
     {"VK_VERSION_1_3", 0x00403000u, false},
 };
 const DepTerm kDepTerms[] = {
@@ -444,9 +441,8 @@ const DepTerm kDepTerms[] = {
     {146, 1},  // VK_VERSION_1_1
     {147, 1},  // VK_VERSION_1_1
     {148, 2},  // VK_KHR_get_physical_device_properties2 AND VK_EXT_pipeline_creation_cache_control
-    {150, 2},  // VK_KHR_get_physical_device_properties2 AND VK_VERSION_1_3
-    {152, 2},  // VK_VERSION_1_1 AND VK_EXT_pipeline_creation_cache_control
-    {154, 2},  // VK_VERSION_1_1 AND VK_VERSION_1_3
+    {150, 2},  // VK_VERSION_1_1 AND VK_EXT_pipeline_creation_cache_control
+    {152, 1},  // VK_VERSION_1_3
 };
 const DepExtension kDepExtensions[] = {
     {"VK_EXT_color_write_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
@@ -524,7 +520,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_EXT_mutable_descriptor_type", 126, 2},  // (VK_KHR_maintenance3) OR (VK_VERSION_1_1)
     {"VK_EXT_image_2d_view_of_3d", 128, 2},  // (VK_KHR_maintenance1 & VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_shader_subgroup_uniform_control_flow", 130, 1},  // (VK_VERSION_1_1)
-    {"VK_EXT_shader_module_identifier", 131, 4},  // ((VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)) AND ((VK_EXT_pipeline_creation_cache_control) OR (VK_VERSION_1_3))
+    {"VK_EXT_shader_module_identifier", 131, 3},  // ((VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)) AND (VK_EXT_pipeline_creation_cache_control) OR (VK_VERSION_1_3)
 };
 
 struct CommandEntry {
