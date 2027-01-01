@@ -547,6 +547,16 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
         EXPECT(tba.texelBufferAlignment == VK_TRUE,
                "VK_EXT_texel_buffer_alignment texelBufferAlignment feature "
                "advertised true");
+        VkPhysicalDeviceImageSlicedViewOf3DFeaturesEXT sliced_feat{};
+        sliced_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 sf2{};
+        sf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        sf2.pNext = &sliced_feat;
+        vkGetPhysicalDeviceFeatures2(phys, &sf2);
+        EXPECT(sliced_feat.imageSlicedViewOf3D == VK_TRUE,
+               "VK_EXT_image_sliced_view_of_3d imageSlicedViewOf3D feature "
+               "advertised true");
         VkPhysicalDeviceTexelBufferAlignmentProperties tbp{};
         tbp.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES;
@@ -714,6 +724,7 @@ void test_default_api13() {
              "VK_EXT_depth_clip_control",
              "VK_EXT_primitive_topology_list_restart",
              "VK_EXT_texel_buffer_alignment",
+             "VK_EXT_image_sliced_view_of_3d",
              "VK_EXT_rgba10x6_formats"})
         EXPECT(has_ext(dexts, name), name);
     uint32_t rotate_ver = 0;
@@ -736,6 +747,10 @@ void test_default_api13() {
     EXPECT(has_ext(dexts, "VK_EXT_pipeline_robustness", &pr_ver) &&
                pr_ver == 1,
            "VK_EXT_pipeline_robustness advertised at spec version 1");
+    uint32_t sliced_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_image_sliced_view_of_3d", &sliced_ver) &&
+               sliced_ver == 1,
+           "VK_EXT_image_sliced_view_of_3d advertised at spec version 1");
     EXPECT(!has_ext(dexts, "VK_KHR_cooperative_matrix"),
            "cooperative matrix is not advertised");
     {
@@ -1136,6 +1151,14 @@ void test_default_api13() {
                           "1.0 texel-buffer-alignment extension requires "
                           "properties2 or Vulkan 1.1");
             if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10, {"VK_EXT_image_sliced_view_of_3d"}, nullptr,
+                              &dmiss),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 image-sliced-view extension requires "
+                          "properties2 and maintenance1 or Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
             vkDestroyInstance(i10, nullptr);
         }
         VkInstance i10p = VK_NULL_HANDLE;
@@ -1197,6 +1220,41 @@ void test_default_api13() {
                           VK_ERROR_FEATURE_NOT_PRESENT,
                           "non-boolean texelBufferAlignment rejected");
             if (dbad) vkDestroyDevice(dbad, nullptr);
+            // VK_EXT_image_sliced_view_of_3d dependency: properties2 alone is
+            // not enough at 1.0; VK_KHR_maintenance1 must also be enabled.
+            VkPhysicalDeviceImageSlicedViewOf3DFeaturesEXT sfeat{};
+            sfeat.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT;
+            sfeat.imageSlicedViewOf3D = VK_TRUE;
+            VkDevice dslice = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10, {"VK_EXT_image_sliced_view_of_3d"},
+                              &sfeat, &dslice),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 sliced view extension with properties2 only "
+                          "still requires maintenance1");
+            if (dslice) vkDestroyDevice(dslice, nullptr);
+            VkDevice dslice_ok = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10,
+                {"VK_EXT_image_sliced_view_of_3d", "VK_KHR_maintenance1"},
+                &sfeat, &dslice_ok));
+            if (dslice_ok) vkDestroyDevice(dslice_ok, nullptr);
+            VkDevice dslice_noext = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(p10, {}, &sfeat, &dslice_noext),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "imageSlicedViewOf3D feature requires the extension");
+            if (dslice_noext) vkDestroyDevice(dslice_noext, nullptr);
+            sfeat.imageSlicedViewOf3D = static_cast<VkBool32>(2);
+            VkDevice dslice_bad = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10,
+                              {"VK_EXT_image_sliced_view_of_3d",
+                               "VK_KHR_maintenance1"},
+                              &sfeat, &dslice_bad),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "non-boolean imageSlicedViewOf3D rejected");
+            if (dslice_bad) vkDestroyDevice(dslice_bad, nullptr);
             vkDestroyInstance(i10p, nullptr);
         }
     }
@@ -1476,7 +1534,8 @@ void test_profile11() {
                has_ext(dexts, "VK_KHR_spirv_1_4") &&
                has_ext(dexts, "VK_KHR_shader_subgroup_rotate") &&
                has_ext(dexts, "VK_EXT_texel_buffer_alignment") &&
-               has_ext(dexts, "VK_EXT_pipeline_robustness"),
+               has_ext(dexts, "VK_EXT_pipeline_robustness") &&
+               has_ext(dexts, "VK_EXT_image_sliced_view_of_3d"),
            "1.1 profile advertises pre-1.2 EXT extensions and promoted KHR "
            "extensions plus subgroup rotate");
     uint32_t pr11_ver = 0;
@@ -1495,6 +1554,19 @@ void test_profile11() {
         EXPECT(rot.shaderSubgroupRotate == VK_TRUE &&
                    rot.shaderSubgroupRotateClustered == VK_TRUE,
                "1.1 profile reports subgroup rotate features true");
+        VkPhysicalDeviceImageSlicedViewOf3DFeaturesEXT sliced_feat{};
+        sliced_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 sf2{};
+        sf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        sf2.pNext = &sliced_feat;
+        vkGetPhysicalDeviceFeatures2(phys, &sf2);
+        EXPECT(sliced_feat.imageSlicedViewOf3D == VK_TRUE,
+               "1.1 profile reports imageSlicedViewOf3D true");
+        VkDevice sd = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_EXT_image_sliced_view_of_3d"}, &sliced_feat, &sd));
+        if (sd) vkDestroyDevice(sd, nullptr);
     }
     {
         VkDevice d = VK_NULL_HANDLE;

@@ -289,6 +289,149 @@ std::vector<uint8_t> make_tex2d_fetch_module(int32_t x, int32_t y) {
     return m.bytes();
 }
 
+// Hand-built SPIR-V compute probe for bounded 3D storage images
+// (image3D/uimage3D).  Binding 0 src image3D, binding 1 dst image3D,
+// binding 2 storage-buffer Out { uint data[16]; }.  The probe queries the
+// source image size/levels, reads a fixed in-range and fixed out-of-range
+// ivec3 coordinate, and writes fixed uvec4 texels to both coordinates.
+// `format` is the SPIR-V image format (33 R32ui or 32 Rgba8ui).
+std::vector<uint8_t> make_storage3d_probe_module(
+    uint32_t format, int32_t cx, int32_t cy, int32_t cz, int32_t ox,
+    int32_t oy, int32_t oz, uint32_t w0, uint32_t w1, uint32_t w2,
+    uint32_t w3, uint32_t oob_value = 0x5A5A5A5Au) {
+    using aurora_spirv13_test::Module;
+    Module m(aurora_spirv13_test::kVersion13);
+    uint32_t id = 1;
+    auto nid = [&]() { return id++; };
+    const uint32_t void_t = nid();
+    const uint32_t fn_t = nid();
+    const uint32_t int_t = nid();
+    const uint32_t uint_t = nid();
+    const uint32_t v3i_t = nid();
+    const uint32_t v3u_t = nid();
+    const uint32_t v4u_t = nid();
+    const uint32_t arr_t = nid();
+    const uint32_t block_t = nid();
+    const uint32_t ptr_block_t = nid();
+    const uint32_t ptr_uint_t = nid();
+    const uint32_t img_t = nid();
+    const uint32_t ptr_img_t = nid();
+    const uint32_t src_var = nid();
+    const uint32_t dst_var = nid();
+    const uint32_t out_var = nid();
+    const uint32_t mainf = nid();
+    const uint32_t label = nid();
+    const uint32_t ci0 = nid();
+    const uint32_t ci16 = nid();
+    uint32_t ci_idx[16];
+    for (uint32_t i = 0; i < 16; ++i) ci_idx[i] = nid();
+    const uint32_t c_zero = nid();
+    const uint32_t c_w0 = nid();
+    const uint32_t c_w1 = nid();
+    const uint32_t c_w2 = nid();
+    const uint32_t c_w3 = nid();
+    const uint32_t c_oob = nid();
+    const uint32_t c_cx = nid();
+    const uint32_t c_cy = nid();
+    const uint32_t c_cz = nid();
+    const uint32_t c_ox = nid();
+    const uint32_t c_oy = nid();
+    const uint32_t c_oz = nid();
+    const uint32_t coord = nid();
+    const uint32_t oob_coord = nid();
+    const uint32_t write_texel = nid();
+    const uint32_t oob_texel = nid();
+
+    m.ins(17, {1});   // OpCapability Shader
+    m.ins(17, {50});  // OpCapability ImageQuery
+    m.ins(14, {0, 1});
+    m.entry_point_vec(5, mainf, "main", {out_var, src_var, dst_var});
+    m.ins(16, {mainf, 17, 1, 1, 1});  // LocalSize 1 1 1
+    m.ins(71, {arr_t, 6, 4});         // ArrayStride 4
+    m.ins(71, {block_t, 2});          // Block
+    m.ins(72, {block_t, 0, 35, 0});   // member 0 offset 0
+    m.ins(71, {out_var, 34, 0});
+    m.ins(71, {out_var, 33, 2});
+    m.ins(71, {src_var, 34, 0});
+    m.ins(71, {src_var, 33, 0});
+    m.ins(71, {dst_var, 34, 0});
+    m.ins(71, {dst_var, 33, 1});
+    m.ins(19, {void_t});
+    m.ins(33, {fn_t, void_t});
+    m.ins(21, {int_t, 32, 1});
+    m.ins(21, {uint_t, 32, 0});
+    m.ins(23, {v3i_t, int_t, 3});
+    m.ins(23, {v3u_t, uint_t, 3});
+    m.ins(23, {v4u_t, uint_t, 4});
+    m.ins(25, {img_t, uint_t, 2u, 0u, 0u, 0u, 2u, format});  // 3D storage
+    m.ins(32, {ptr_img_t, 0, img_t});
+    m.ins(43, {int_t, ci0, 0});
+    m.ins(43, {int_t, ci16, 16});
+    for (uint32_t i = 0; i < 16; ++i)
+        m.ins(43, {int_t, ci_idx[i], i});
+    m.ins(28, {arr_t, uint_t, ci16});
+    m.ins(30, {block_t, arr_t});
+    m.ins(32, {ptr_block_t, 12, block_t});
+    m.ins(32, {ptr_uint_t, 12, uint_t});
+    m.ins(43, {int_t, c_zero, 0});
+    m.ins(43, {uint_t, c_w0, w0});
+    m.ins(43, {uint_t, c_w1, w1});
+    m.ins(43, {uint_t, c_w2, w2});
+    m.ins(43, {uint_t, c_w3, w3});
+    m.ins(43, {uint_t, c_oob, oob_value});
+    m.ins(43, {int_t, c_cx, static_cast<uint32_t>(cx)});
+    m.ins(43, {int_t, c_cy, static_cast<uint32_t>(cy)});
+    m.ins(43, {int_t, c_cz, static_cast<uint32_t>(cz)});
+    m.ins(43, {int_t, c_ox, static_cast<uint32_t>(ox)});
+    m.ins(43, {int_t, c_oy, static_cast<uint32_t>(oy)});
+    m.ins(43, {int_t, c_oz, static_cast<uint32_t>(oz)});
+    m.ins(44, {v3i_t, coord, c_cx, c_cy, c_cz});
+    m.ins(44, {v3i_t, oob_coord, c_ox, c_oy, c_oz});
+    m.ins(44, {v4u_t, write_texel, c_w0, c_w1, c_w2, c_w3});
+    m.ins(44, {v4u_t, oob_texel, c_oob, c_oob, c_oob, c_oob});
+    m.ins(59, {ptr_img_t, src_var, 0});
+    m.ins(59, {ptr_img_t, dst_var, 0});
+    m.ins(59, {ptr_block_t, out_var, 12});
+    m.ins(54, {void_t, mainf, 0, fn_t});
+    m.ins(248, {label});
+    const uint32_t src_img = nid();
+    const uint32_t dst_img = nid();
+    m.ins(61, {img_t, src_img, src_var});  // OpLoad source storage image
+    m.ins(61, {img_t, dst_img, dst_var});  // OpLoad destination image
+    auto store_u = [&](uint32_t value, uint32_t index) {
+        const uint32_t ptr = nid();
+        m.ins(65, {ptr_uint_t, ptr, out_var, ci0, ci_idx[index]});
+        m.ins(62, {ptr, value});
+    };
+    const uint32_t size = nid();
+    m.ins(104, {v3u_t, size, src_img});  // OpImageQuerySize
+    for (uint32_t c = 0; c < 3; ++c) {
+        const uint32_t comp = nid();
+        m.ins(81, {uint_t, comp, size, c});
+        store_u(comp, c);
+    }
+    const uint32_t levels = nid();
+    m.ins(106, {uint_t, levels, src_img});  // OpImageQueryLevels
+    store_u(levels, 3);
+    auto read_store = [&](uint32_t at, uint32_t base) {
+        const uint32_t rd = nid();
+        m.ins(98, {v4u_t, rd, src_img, at});  // OpImageRead
+        for (uint32_t c = 0; c < 4; ++c) {
+            const uint32_t comp = nid();
+            m.ins(81, {uint_t, comp, rd, c});
+            store_u(comp, base + c);
+        }
+    };
+    read_store(coord, 4);
+    read_store(oob_coord, 8);
+    m.ins(99, {dst_img, coord, write_texel});      // OpImageWrite
+    m.ins(99, {dst_img, oob_coord, oob_texel});    // OOB write discarded
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(nid());
+    return m.bytes();
+}
+
 // Exact packed UFLOAT decode reference matching format_info.cpp.
 uint32_t packed_ufloat11_ref_bits(uint32_t v) {
     const uint32_t exp = (v >> 6) & 0x1fu;
@@ -357,7 +500,8 @@ struct Ctx {
     bool init(bool expect_empty = true, bool sampler_filter_minmax = false,
               bool sampler_mirror_clamp = false,
               bool mirror_clamp_ext = false,
-              bool v12_struct_always = false) {
+              bool v12_struct_always = false,
+              bool image_sliced_view = true) {
         EXPECT(!expect_empty || aurora_icd_live_objects() == 0,
                "ICD starts with live objects");
         VkApplicationInfo app{};
@@ -386,11 +530,18 @@ struct Ctx {
         rgba10x6.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RGBA10X6_FORMATS_FEATURES_EXT;
         rgba10x6.formatRgba10x6WithoutYCbCrSampler = VK_TRUE;
+        VkPhysicalDeviceImageSlicedViewOf3DFeaturesEXT sliced{};
+        sliced.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT;
+        sliced.imageSlicedViewOf3D = image_sliced_view ? VK_TRUE : VK_FALSE;
+        if (image_sliced_view) rgba10x6.pNext = &sliced;
         const bool use_v12 = sampler_filter_minmax || sampler_mirror_clamp ||
                              v12_struct_always;
-        const char* ext_names[2];
+        const char* ext_names[3];
         uint32_t ext_count = 0;
         ext_names[ext_count++] = "VK_EXT_rgba10x6_formats";
+        if (image_sliced_view)
+            ext_names[ext_count++] = "VK_EXT_image_sliced_view_of_3d";
         if (mirror_clamp_ext)
             ext_names[ext_count++] = "VK_KHR_sampler_mirror_clamp_to_edge";
         VkPhysicalDeviceFeatures core{};
@@ -2342,6 +2493,139 @@ bool dispatch_int(Ctx& ctx, IntPipeline& p, VkResult* submit_result) {
     return vkQueueWaitIdle(ctx.queue) == VK_SUCCESS;
 }
 
+struct StoragePipeline {
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+};
+
+bool create_storage_pipeline_blob(Ctx& ctx, const std::vector<uint8_t>& blob,
+                                  StoragePipeline* p) {
+    *p = StoragePipeline{};
+    if (blob.empty()) return false;
+    VkDescriptorSetLayoutBinding binds[3]{};
+    binds[0].binding = 0;
+    binds[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    binds[0].descriptorCount = 1;
+    binds[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    binds[1] = binds[0];
+    binds[1].binding = 1;
+    binds[2].binding = 2;
+    binds[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binds[2].descriptorCount = 1;
+    binds[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo sli{};
+    sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.bindingCount = 3;
+    sli.pBindings = binds;
+    if (vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr,
+                                    &p->set_layout) != VK_SUCCESS)
+        return false;
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &p->set_layout;
+    if (vkCreatePipelineLayout(ctx.device, &pli, nullptr, &p->layout) !=
+        VK_SUCCESS)
+        return false;
+    VkDescriptorPoolSize sizes[2]{};
+    sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    sizes[0].descriptorCount = 2;
+    sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    sizes[1].descriptorCount = 1;
+    VkDescriptorPoolCreateInfo dpi{};
+    dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpi.maxSets = 1;
+    dpi.poolSizeCount = 2;
+    dpi.pPoolSizes = sizes;
+    if (vkCreateDescriptorPool(ctx.device, &dpi, nullptr, &p->pool) !=
+        VK_SUCCESS)
+        return false;
+    VkDescriptorSetAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = p->pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &p->set_layout;
+    if (vkAllocateDescriptorSets(ctx.device, &ai, &p->set) != VK_SUCCESS)
+        return false;
+    VkShaderModuleCreateInfo smi{};
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi.codeSize = blob.size();
+    smi.pCode = reinterpret_cast<const uint32_t*>(blob.data());
+    VkShaderModule mod = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(ctx.device, &smi, nullptr, &mod) != VK_SUCCESS)
+        return false;
+    VkComputePipelineCreateInfo cpi{};
+    cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = mod;
+    cpi.stage.pName = "main";
+    cpi.layout = p->layout;
+    const VkResult r = vkCreateComputePipelines(
+        ctx.device, VK_NULL_HANDLE, 1, &cpi, nullptr, &p->pipeline);
+    vkDestroyShaderModule(ctx.device, mod, nullptr);
+    return r == VK_SUCCESS;
+}
+
+void destroy_storage_pipeline(Ctx& ctx, StoragePipeline* p) {
+    if (p->pipeline) vkDestroyPipeline(ctx.device, p->pipeline, nullptr);
+    if (p->pool) vkDestroyDescriptorPool(ctx.device, p->pool, nullptr);
+    if (p->layout) vkDestroyPipelineLayout(ctx.device, p->layout, nullptr);
+    if (p->set_layout)
+        vkDestroyDescriptorSetLayout(ctx.device, p->set_layout, nullptr);
+    *p = StoragePipeline{};
+}
+
+void update_storage_desc(Ctx& ctx, StoragePipeline& p, VkImageView view,
+                         VkBuffer out, VkDeviceSize range) {
+    VkDescriptorImageInfo ii{};
+    ii.imageView = view;
+    ii.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkDescriptorBufferInfo bi{};
+    bi.buffer = out;
+    bi.offset = 0;
+    bi.range = range;
+    VkWriteDescriptorSet w[3]{};
+    w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[0].dstSet = p.set;
+    w[0].dstBinding = 0;
+    w[0].descriptorCount = 1;
+    w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    w[0].pImageInfo = &ii;
+    w[1] = w[0];
+    w[1].dstBinding = 1;
+    w[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[2].dstSet = p.set;
+    w[2].dstBinding = 2;
+    w[2].descriptorCount = 1;
+    w[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w[2].pBufferInfo = &bi;
+    vkUpdateDescriptorSets(ctx.device, 3, w, 0, nullptr);
+}
+
+bool dispatch_storage(Ctx& ctx, StoragePipeline& p, VkResult* submit_result) {
+    if (vkResetCommandBuffer(ctx.cb, 0) != VK_SUCCESS) return false;
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    if (vkBeginCommandBuffer(ctx.cb, &bi) != VK_SUCCESS) return false;
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+    vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout,
+                            0, 1, &p.set, 0, nullptr);
+    vkCmdDispatch(ctx.cb, 1, 1, 1);
+    if (vkEndCommandBuffer(ctx.cb) != VK_SUCCESS) return false;
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &ctx.cb;
+    const VkResult r = vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
+    if (submit_result) *submit_result = r;
+    if (r != VK_SUCCESS) return false;
+    return vkQueueWaitIdle(ctx.queue) == VK_SUCCESS;
+}
+
 bool create_int_sampler(Ctx& ctx, VkFilter filter,
                         VkSamplerMipmapMode mipmode, VkBorderColor border,
                         VkSampler* out) {
@@ -2758,6 +3042,785 @@ bool test_integer(Ctx& ctx, const char* out_path) {
         destroy_buffer(ctx, mout, mout_mem);
         if (smp_mip) vkDestroySampler(ctx.device, smp_mip, nullptr);
         ok = ok && mok;
+    }
+
+    // ---- VK_EXT_image_sliced_view_of_3d spec-first view validation ------
+    // Sliced views are 3D views only (VUID ...-image-07869 / viewType-07909);
+    // sliceOffset/sliceCount affect storage image3D descriptors only and are
+    // ignored for sampled/other descriptors.
+    {
+        constexpr uint32_t kSW = 4, kSH = 4, kSD = 4;
+        auto px4 = [](uint32_t z, uint32_t x, uint32_t y,
+                      uint32_t c) -> uint8_t {
+            return static_cast<uint8_t>(
+                (z * 67u + x * 11u + y * 17u + c * 31u + 5u) & 0xFFu);
+        };
+        auto make_3d_image = [&](Image* out, uint32_t w, uint32_t h,
+                                 uint32_t d, uint32_t mips, VkFormat fmt,
+                                 VkImageUsageFlags vusage,
+                                 VkImageCreateFlags vflags = 0) -> bool {
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.flags = vflags;
+            ii.imageType = VK_IMAGE_TYPE_3D;
+            ii.format = fmt;
+            ii.extent = {w, h, d};
+            ii.mipLevels = mips;
+            ii.arrayLayers = 1;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = vusage;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (vkCreateImage(ctx.device, &ii, nullptr, &out->image) !=
+                VK_SUCCESS)
+                return false;
+            VkMemoryRequirements req{};
+            vkGetImageMemoryRequirements(ctx.device, out->image, &req);
+            VkMemoryAllocateInfo mai{};
+            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = 0;
+            if (vkAllocateMemory(ctx.device, &mai, nullptr, &out->memory) !=
+                    VK_SUCCESS ||
+                vkBindImageMemory(ctx.device, out->image, out->memory, 0) !=
+                    VK_SUCCESS)
+                return false;
+            return true;
+        };
+        auto make_slice_3d_view =
+            [&](VkDevice d, VkImage image, VkFormat fmt, VkImageViewType vt,
+                uint32_t levels, uint32_t base_layer, uint32_t layer_count,
+                uint32_t offset, uint32_t count, VkImageView* out,
+                bool duplicate = false, bool unknown_next = false,
+                uint32_t base_mip = 0) -> VkResult {
+            VkImageViewSlicedCreateInfoEXT si{};
+            si.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_SLICED_CREATE_INFO_EXT;
+            si.sliceOffset = offset;
+            si.sliceCount = count;
+            VkImageViewSlicedCreateInfoEXT si2 = si;
+            VkBaseInStructure unknown{};
+            unknown.sType = static_cast<VkStructureType>(0x7fff0100);
+            if (duplicate)
+                si.pNext = &si2;
+            else if (unknown_next)
+                si.pNext = &unknown;
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.pNext = &si;
+            vi.image = image;
+            vi.viewType = vt;
+            vi.format = fmt;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, base_mip,
+                                   levels, base_layer, layer_count};
+            return vkCreateImageView(d, &vi, nullptr, out);
+        };
+        Image vol{};
+        bool vok = make_3d_image(&vol, kSW, kSH, kSD, 1,
+                                 VK_FORMAT_R8G8B8A8_UINT, usage);
+        std::vector<uint8_t> vdata(static_cast<size_t>(kSW) * kSH * kSD * 4);
+        for (uint32_t z = 0; z < kSD; ++z)
+            for (uint32_t y = 0; y < kSH; ++y)
+                for (uint32_t x = 0; x < kSW; ++x)
+                    for (uint32_t c = 0; c < 4; ++c)
+                        vdata[((static_cast<size_t>(z) * kSH + y) * kSW + x) *
+                                  4 + c] = px4(z, x, y, c);
+        if (vok) {
+            VkDeviceMemory sm = VK_NULL_HANDLE;
+            VkBuffer sb = make_buffer(ctx, vdata.size(),
+                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sm);
+            vok = sb != VK_NULL_HANDLE;
+            if (vok) {
+                void* map = nullptr;
+                VK_CHECK(vkMapMemory(ctx.device, sm, 0, VK_WHOLE_SIZE, 0,
+                                     &map));
+                std::memcpy(map, vdata.data(), vdata.size());
+                vkUnmapMemory(ctx.device, sm);
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+                VkBufferImageCopy r{};
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                r.imageExtent = {kSW, kSH, kSD};
+                vkCmdCopyBufferToImage(ctx.cb, sb, vol.image,
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                       1, &r);
+                VkImageMemoryBarrier bar{};
+                bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex =
+                    VK_QUEUE_FAMILY_IGNORED;
+                bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
+                                    VK_ACCESS_SHADER_WRITE_BIT;
+                bar.image = vol.image;
+                bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                        1};
+                vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                     0, nullptr, 0, nullptr, 1, &bar);
+                VK_CHECK(vkEndCommandBuffer(ctx.cb));
+                VkSubmitInfo subst{};
+                subst.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                subst.commandBufferCount = 1;
+                subst.pCommandBuffers = &ctx.cb;
+                vok =
+                    vkQueueSubmit(ctx.queue, 1, &subst, VK_NULL_HANDLE) ==
+                        VK_SUCCESS &&
+                    vkQueueWaitIdle(ctx.queue) == VK_SUCCESS;
+            }
+            destroy_buffer(ctx, sb, sm);
+        }
+        EXPECT(vok, "3D view validation volume created/uploaded");
+        auto expect_slice_reject = [&](const char* what, VkImage image,
+                                       VkImageViewType vt, uint32_t levels,
+                                       uint32_t base_layer,
+                                       uint32_t layer_count, uint32_t offset,
+                                       uint32_t count, bool duplicate = false,
+                                       bool unknown_next = false,
+                                       uint32_t base_mip = 0) -> bool {
+            VkImageView v = VK_NULL_HANDLE;
+            const VkResult r = make_slice_3d_view(
+                ctx.device, image, VK_FORMAT_R8G8B8A8_UINT, vt, levels,
+                base_layer, layer_count, offset, count, &v, duplicate,
+                unknown_next, base_mip);
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            EXPECT(r != VK_SUCCESS, what);
+            if (r != VK_SUCCESS)
+                std::printf("ok   %s rejected loudly (VkResult %d)\n", what,
+                            static_cast<int>(r));
+            return r != VK_SUCCESS;
+        };
+        bool content_ok = vok;
+        VkImageView sliced_sampled = VK_NULL_HANDLE;
+        VkImageView rem_sampled = VK_NULL_HANDLE;
+        if (vok) {
+            content_ok =
+                make_slice_3d_view(ctx.device, vol.image,
+                                   VK_FORMAT_R8G8B8A8_UINT,
+                                   VK_IMAGE_VIEW_TYPE_3D, 1, 0, 1, 1, 2,
+                                   &sliced_sampled) == VK_SUCCESS &&
+                make_slice_3d_view(ctx.device, vol.image,
+                                   VK_FORMAT_R8G8B8A8_UINT,
+                                   VK_IMAGE_VIEW_TYPE_3D, 1, 0, 1, 1,
+                                   VK_REMAINING_3D_SLICES_EXT,
+                                   &rem_sampled) == VK_SUCCESS;
+            EXPECT(content_ok, "3D sliced view offset/count and remaining");
+            if (content_ok)
+                std::printf("ok   3D sliced views: offset/count and "
+                            "VK_REMAINING_3D_SLICES_EXT accepted\n");
+        }
+        // Sampled 3D descriptor ignores sliceOffset/sliceCount and sees the
+        // full underlying volume (spec non-storage ignore rule).
+        if (content_ok) {
+            IntPipeline vp{};
+            bool good = create_int_pipeline(ctx, "volume_fetch_u.spv", &vp);
+            if (good) {
+                void* mapped = nullptr;
+                if (vkMapMemory(ctx.device, out_mem, 0, VK_WHOLE_SIZE, 0,
+                                &mapped) == VK_SUCCESS) {
+                    std::memset(mapped, 0, kOutBytes);
+                    vkUnmapMemory(ctx.device, out_mem);
+                }
+                update_int_desc(ctx, vp, sliced_sampled, smp_nearest, out_buf,
+                                kOutBytes);
+                VkResult sr = VK_SUCCESS;
+                good = dispatch_int(ctx, vp, &sr) && sr == VK_SUCCESS;
+            }
+            uint32_t mismatches = 0;
+            void* mapped = nullptr;
+            if (good &&
+                vkMapMemory(ctx.device, out_mem, 0, VK_WHOLE_SIZE, 0,
+                            &mapped) == VK_SUCCESS) {
+                const uint8_t* got = static_cast<const uint8_t*>(mapped);
+                for (uint32_t i = 0; i < 32; ++i) {
+                    const uint32_t x = i & 3u, y = (i >> 2) & 3u,
+                                   z = i >> 4;  // 4x4x2 volume_fetch_u
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        const uint32_t w = px4(z, x, y, c);
+                        uint32_t g = 0;
+                        std::memcpy(&g, got + (i * 4 + c) * 4, 4);
+                        if (g != w) ++mismatches;
+                    }
+                }
+                vkUnmapMemory(ctx.device, out_mem);
+            } else {
+                good = false;
+            }
+            EXPECT(good && mismatches == 0,
+                   "3D sliced sampled view ignores slice fields");
+            if (good && mismatches == 0)
+                std::printf("ok   3D sliced view sampled fields ignored: "
+                            "128/128 words exact (full volume)\n");
+            content_ok = content_ok && good && mismatches == 0;
+            destroy_int_pipeline(ctx, &vp);
+        }
+        if (vok) {
+            Image mipped{};
+            const bool mok =
+                make_3d_image(&mipped, 4, 4, 2, 2,
+                              VK_FORMAT_R8G8B8A8_UINT, usage);
+            content_ok =
+                expect_slice_reject("sliced 2D view with 3D image", vol.image,
+                                    VK_IMAGE_VIEW_TYPE_2D, 1, 0, 1, 0, 1) &&
+                content_ok;
+            content_ok =
+                expect_slice_reject("sliced 2D_ARRAY view with 3D image",
+                                    vol.image, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                    1, 0, 1, 0, 1) &&
+                content_ok;
+            content_ok =
+                expect_slice_reject("sliced 1D view with 3D image", vol.image,
+                                    VK_IMAGE_VIEW_TYPE_1D, 1, 0, 1, 0, 1) &&
+                content_ok;
+            content_ok =
+                expect_slice_reject("sliced CUBE view with 3D image",
+                                    vol.image, VK_IMAGE_VIEW_TYPE_CUBE, 1, 0,
+                                    1, 0, 1) &&
+                content_ok;
+            content_ok =
+                expect_slice_reject("sliced 3D view on 2D image", tex_u.image,
+                                    VK_IMAGE_VIEW_TYPE_3D, 1, 0, 1, 0, 1) &&
+                content_ok;
+            content_ok =
+                expect_slice_reject("sliced view duplicate pNext struct",
+                                    vol.image, VK_IMAGE_VIEW_TYPE_3D, 1, 0,
+                                    1, 0, 2, true) &&
+                content_ok;
+            content_ok =
+                expect_slice_reject("sliced view unknown pNext struct",
+                                    vol.image, VK_IMAGE_VIEW_TYPE_3D, 1, 0,
+                                    1, 0, 2, false, true) &&
+                content_ok;
+            content_ok =
+                expect_slice_reject("sliced view sliceOffset out of range",
+                                    vol.image, VK_IMAGE_VIEW_TYPE_3D, 1, 0,
+                                    1, 4, 1) &&
+                content_ok;
+            content_ok =
+                expect_slice_reject("sliced view zero sliceCount", vol.image,
+                                    VK_IMAGE_VIEW_TYPE_3D, 1, 0, 1, 0, 0) &&
+                content_ok;
+            content_ok =
+                expect_slice_reject("sliced view slice range overrun",
+                                    vol.image, VK_IMAGE_VIEW_TYPE_3D, 1, 0,
+                                    1, 2, 3) &&
+                content_ok;
+            content_ok =
+                expect_slice_reject(
+                    "sliced view overflow sliceOffset+sliceCount", vol.image,
+                    VK_IMAGE_VIEW_TYPE_3D, 1, 0, 1, 2, 0xFFFFFFFEu) &&
+                content_ok;
+            content_ok =
+                expect_slice_reject("sliced view multi-mip levelCount=2",
+                                    mipped.image, VK_IMAGE_VIEW_TYPE_3D, 2,
+                                    0, 1, 0, 2) &&
+                content_ok;
+            content_ok =
+                expect_slice_reject("sliced view baseMip out of range",
+                                    vol.image, VK_IMAGE_VIEW_TYPE_3D, 1, 0,
+                                    1, 0, 1, false, false, 1) &&
+                content_ok;
+            content_ok =
+                expect_slice_reject(
+                    "sliced view mip1 depth-1 slice overrun", mipped.image,
+                    VK_IMAGE_VIEW_TYPE_3D, 1, 0, 1, 0, 2, false, false, 1) &&
+                content_ok;
+            content_ok =
+                expect_slice_reject("sliced view baseArrayLayer=1",
+                                    vol.image, VK_IMAGE_VIEW_TYPE_3D, 1, 1,
+                                    1, 0, 1) &&
+                content_ok;
+            content_ok =
+                expect_slice_reject("sliced view layerCount=2", vol.image,
+                                    VK_IMAGE_VIEW_TYPE_3D, 1, 0, 2, 0, 1) &&
+                content_ok;
+            if (mok) {
+                VkImageView miv = VK_NULL_HANDLE;
+                const VkResult mr = make_slice_3d_view(
+                    ctx.device, mipped.image, VK_FORMAT_R8G8B8A8_UINT,
+                    VK_IMAGE_VIEW_TYPE_3D, 1, 0, 1, 0, 1, &miv, false, false,
+                    1);
+                if (miv) vkDestroyImageView(ctx.device, miv, nullptr);
+                EXPECT(mr == VK_SUCCESS,
+                       "3D sliced view baseMip=1 depth-1 count=1 accepted");
+                if (mr == VK_SUCCESS)
+                    std::printf("ok   3D sliced view baseMip=1 depth-1 "
+                                "count=1 accepted\n");
+                content_ok = content_ok && mr == VK_SUCCESS;
+                // A sliced 3D view with STORAGE usage is accepted and maps
+                // through the bounded 3D storage path (covered below).
+            }
+            destroy_image(ctx, &mipped);
+        }
+        // Feature-off device rejects the chained struct loudly.
+        {
+            Ctx n;
+            if (n.init(false, false, false, false, false, false)) {
+                Image nimg{};
+                bool made = create_image_format(
+                    n, &nimg, kIntTex, kIntTex, usage,
+                    VK_FORMAT_R8G8B8A8_UINT);
+                if (made) {
+                    VkImageView nv = VK_NULL_HANDLE;
+                    const VkResult nr = make_slice_3d_view(
+                        n.device, nimg.image, VK_FORMAT_R8G8B8A8_UINT,
+                        VK_IMAGE_VIEW_TYPE_3D, 1, 0, 1, 0, 1, &nv);
+                    if (nv) vkDestroyImageView(n.device, nv, nullptr);
+                    EXPECT(nr == VK_ERROR_FEATURE_NOT_PRESENT,
+                           "sliced 3D view without imageSlicedViewOf3D "
+                           "feature rejected loudly");
+                    if (nr == VK_ERROR_FEATURE_NOT_PRESENT)
+                        std::printf("ok   sliced 3D view without "
+                                    "imageSlicedViewOf3D feature rejected "
+                                    "loudly (VkResult %d)\n",
+                                    static_cast<int>(nr));
+                    content_ok =
+                        content_ok && nr == VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                destroy_image(n, &nimg);
+            }
+            n.destroy();
+        }
+        ok = ok && content_ok;
+        if (sliced_sampled)
+            vkDestroyImageView(ctx.device, sliced_sampled, nullptr);
+        if (rem_sampled)
+            vkDestroyImageView(ctx.device, rem_sampled, nullptr);
+        destroy_image(ctx, &vol);
+    }
+
+    // ---- bounded 3D storage-image execution (R32_UINT and RGBA8_UINT) ---
+    {
+        auto make_storage_volume = [&](Image* out, uint32_t w, uint32_t h,
+                                       uint32_t d, VkFormat fmt) -> bool {
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = VK_IMAGE_TYPE_3D;
+            ii.format = fmt;
+            ii.extent = {w, h, d};
+            ii.mipLevels = 1;
+            ii.arrayLayers = 1;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = VK_IMAGE_USAGE_STORAGE_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (vkCreateImage(ctx.device, &ii, nullptr, &out->image) !=
+                VK_SUCCESS)
+                return false;
+            VkMemoryRequirements req{};
+            vkGetImageMemoryRequirements(ctx.device, out->image, &req);
+            VkMemoryAllocateInfo mai{};
+            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = 0;
+            return vkAllocateMemory(ctx.device, &mai, nullptr,
+                                    &out->memory) == VK_SUCCESS &&
+                   vkBindImageMemory(ctx.device, out->image, out->memory,
+                                     0) == VK_SUCCESS;
+        };
+        auto upload_volume = [&](Image& img, const std::vector<uint8_t>& data,
+                                 uint32_t w, uint32_t h, uint32_t d) -> bool {
+            VkDeviceMemory sm = VK_NULL_HANDLE;
+            VkBuffer sb = make_buffer(ctx, data.size(),
+                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sm);
+            if (!sb) return false;
+            void* map = nullptr;
+            VK_CHECK(vkMapMemory(ctx.device, sm, 0, VK_WHOLE_SIZE, 0, &map));
+            std::memcpy(map, data.data(), data.size());
+            vkUnmapMemory(ctx.device, sm);
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bool good = vkBeginCommandBuffer(ctx.cb, &bi) == VK_SUCCESS;
+            if (good) {
+                VkBufferImageCopy r{};
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                r.imageExtent = {w, h, d};
+                vkCmdCopyBufferToImage(ctx.cb, sb, img.image,
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                       1, &r);
+                VkImageMemoryBarrier bar{};
+                bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex =
+                    VK_QUEUE_FAMILY_IGNORED;
+                bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
+                                    VK_ACCESS_SHADER_WRITE_BIT;
+                bar.image = img.image;
+                bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                        1};
+                vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                     0, nullptr, 0, nullptr, 1, &bar);
+                good = vkEndCommandBuffer(ctx.cb) == VK_SUCCESS;
+            }
+            if (good) {
+                VkSubmitInfo si{};
+                si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &ctx.cb;
+                good = vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE) ==
+                           VK_SUCCESS &&
+                       vkQueueWaitIdle(ctx.queue) == VK_SUCCESS;
+            }
+            destroy_buffer(ctx, sb, sm);
+            return good;
+        };
+        auto readback_volume = [&](Image& img, uint32_t w, uint32_t h,
+                                   uint32_t d, VkDeviceSize bytes,
+                                   std::vector<uint8_t>* out) -> bool {
+            VkDeviceMemory rm = VK_NULL_HANDLE;
+            VkBuffer rb = make_buffer(ctx, bytes,
+                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rm);
+            if (!rb) return false;
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bool good = vkBeginCommandBuffer(ctx.cb, &bi) == VK_SUCCESS;
+            if (good) {
+                VkImageMemoryBarrier bar{};
+                bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex =
+                    VK_QUEUE_FAMILY_IGNORED;
+                bar.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                bar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                bar.image = img.image;
+                bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                        1};
+                vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                                     nullptr, 0, nullptr, 1, &bar);
+                VkBufferImageCopy r{};
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                r.imageExtent = {w, h, d};
+                vkCmdCopyImageToBuffer(ctx.cb, img.image,
+                                       VK_IMAGE_LAYOUT_GENERAL, rb, 1, &r);
+                good = vkEndCommandBuffer(ctx.cb) == VK_SUCCESS;
+            }
+            if (good) {
+                VkSubmitInfo si{};
+                si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &ctx.cb;
+                good = vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE) ==
+                           VK_SUCCESS &&
+                       vkQueueWaitIdle(ctx.queue) == VK_SUCCESS;
+            }
+            if (good) {
+                void* map = nullptr;
+                if (vkMapMemory(ctx.device, rm, 0, VK_WHOLE_SIZE, 0, &map) ==
+                    VK_SUCCESS) {
+                    out->resize(bytes);
+                    std::memcpy(out->data(), map, bytes);
+                    vkUnmapMemory(ctx.device, rm);
+                } else {
+                    good = false;
+                }
+            }
+            destroy_buffer(ctx, rb, rm);
+            return good;
+        };
+        auto make_storage_view = [&](VkImage image, VkFormat fmt,
+                                     uint32_t offset, uint32_t count,
+                                     bool sliced, VkImageView* out) -> VkResult {
+            VkImageViewSlicedCreateInfoEXT si{};
+            si.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_SLICED_CREATE_INFO_EXT;
+            si.sliceOffset = offset;
+            si.sliceCount = count;
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.pNext = sliced ? &si : nullptr;
+            vi.image = image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_3D;
+            vi.format = fmt;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            return vkCreateImageView(ctx.device, &vi, nullptr, out);
+        };
+        constexpr uint32_t kDW = 4, kDH = 4, kDD = 4;
+        VkDeviceMemory probe_mem = VK_NULL_HANDLE;
+        VkBuffer probe_out = make_buffer(ctx, 64,
+                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                         &probe_mem);
+        bool sok = probe_out != VK_NULL_HANDLE;
+        auto run_probe =
+            [&](VkImageView view, uint32_t format, int32_t z,
+                std::array<uint32_t, 16>* out_words, const char* label) -> bool {
+            // R32 writes the packed word 0x11223344; RGBA8_UINT writes one
+            // clamped component per channel, producing bytes 44 33 22 11.
+            const uint32_t w0 = format == 32 ? 0x44u : 0x11223344u;
+            const uint32_t w1 = format == 32 ? 0x33u : 0x55667733u;
+            const uint32_t w2 = format == 32 ? 0x22u : 0x99AABB22u;
+            const uint32_t w3 = format == 32 ? 0x11u : 0xDDEEFF11u;
+            std::vector<uint8_t> blob = make_storage3d_probe_module(
+                format, 1, 1, static_cast<uint32_t>(z), 4, 0, 0,
+                w0, w1, w2, w3);
+            StoragePipeline sp{};
+            bool made = create_storage_pipeline_blob(ctx, blob, &sp);
+            EXPECT(made, (std::string("3D storage pipeline: ") + label).c_str());
+            if (!made) {
+                destroy_storage_pipeline(ctx, &sp);
+                return false;
+            }
+            void* map = nullptr;
+            if (vkMapMemory(ctx.device, probe_mem, 0, VK_WHOLE_SIZE, 0,
+                            &map) == VK_SUCCESS) {
+                std::memset(map, 0, 64);
+                vkUnmapMemory(ctx.device, probe_mem);
+            }
+            update_storage_desc(ctx, sp, view, probe_out, 64);
+            VkResult sr = VK_SUCCESS;
+            bool good = dispatch_storage(ctx, sp, &sr) && sr == VK_SUCCESS;
+            if (good &&
+                vkMapMemory(ctx.device, probe_mem, 0, VK_WHOLE_SIZE, 0,
+                            &map) == VK_SUCCESS) {
+                std::memcpy(out_words->data(), map, 64);
+                vkUnmapMemory(ctx.device, probe_mem);
+            } else {
+                good = false;
+            }
+            EXPECT(good, label);
+            if (good) std::printf("ok   %s\n", label);
+            destroy_storage_pipeline(ctx, &sp);
+            return good;
+        };
+        // R32_UINT unsliced 3D storage image: query size/levels, read/write
+        // and OOB guard.
+        {
+            Image img{};
+            std::vector<uint8_t> data(static_cast<size_t>(kDW) * kDH * kDD * 4);
+            std::vector<uint32_t> orig(kDW * kDH * kDD);
+            for (uint32_t z = 0; z < kDD; ++z)
+                for (uint32_t y = 0; y < kDH; ++y)
+                    for (uint32_t x = 0; x < kDW; ++x) {
+                        const uint32_t v =
+                            0x10000000u + z * 0x10000u + y * 0x100u + x;
+                        orig[(z * kDH + y) * kDW + x] = v;
+                        std::memcpy(data.data() +
+                                        ((static_cast<size_t>(z) * kDH + y) *
+                                             kDW +
+                                         x) *
+                                            4,
+                                    &v, 4);
+                    }
+            bool ok3 = make_storage_volume(&img, kDW, kDH, kDD,
+                                           VK_FORMAT_R32_UINT) &&
+                       upload_volume(img, data, kDW, kDH, kDD);
+            VkImageView v = VK_NULL_HANDLE;
+            if (ok3)
+                ok3 = make_storage_view(img.image, VK_FORMAT_R32_UINT, 0, 0,
+                                        false, &v) == VK_SUCCESS;
+            std::array<uint32_t, 16> w{};
+            if (ok3)
+                ok3 = run_probe(v, 33, 2, &w,
+                                "3D storage R32_UINT unsliced probe");
+            const uint32_t readv = orig[(2 * kDH + 1) * kDW + 1];
+            const bool words_ok =
+                w[0] == kDW && w[1] == kDH && w[2] == kDD && w[3] == 1 &&
+                w[4] == readv && w[5] == 0 && w[6] == 0 && w[7] == 1 &&
+                w[8] == 0 && w[9] == 0 && w[10] == 0 && w[11] == 1;
+            EXPECT(ok3 && words_ok,
+                   "3D storage R32_UINT query/read/OOB exact");
+            if (ok3 && words_ok)
+                std::printf("ok   3D storage R32_UINT query/read/OOB exact: "
+                            "query size=(%u,%u,%u) levels=%u read=%08x "
+                            "OOB=0\n",
+                            w[0], w[1], w[2], w[3], w[4]);
+            std::vector<uint8_t> rb;
+            bool rb_ok = ok3 && readback_volume(img, kDW, kDH, kDD,
+                                                data.size(), &rb);
+            if (rb_ok) {
+                uint32_t got = 0;
+                std::memcpy(&got, rb.data() + ((2 * kDH + 1) * kDW + 1) * 4,
+                            4);
+                if (got != 0x11223344u) rb_ok = false;
+                for (uint32_t z = 0; z < kDD && rb_ok; ++z)
+                    for (uint32_t y = 0; y < kDH && rb_ok; ++y)
+                        for (uint32_t x = 0; x < kDW && rb_ok; ++x) {
+                            if (z == 2 && x == 1 && y == 1) continue;
+                            uint32_t g = 0;
+                            std::memcpy(&g, rb.data() +
+                                                ((z * kDH + y) * kDW + x) * 4,
+                                        4);
+                            if (g != orig[(z * kDH + y) * kDW + x])
+                                rb_ok = false;
+                        }
+            }
+            EXPECT(ok3 && rb_ok,
+                   "3D storage R32_UINT write hits only in-range texel");
+            if (ok3 && rb_ok)
+                std::printf("ok   3D storage R32_UINT write exact, OOB "
+                            "discarded\n");
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            destroy_image(ctx, &img);
+            sok = sok && ok3 && words_ok && rb_ok;
+        }
+        // RGBA8_UINT unsliced 3D storage image read/write/query.
+        {
+            Image img{};
+            std::vector<uint8_t> data(static_cast<size_t>(kDW) * kDH * kDD * 4);
+            for (size_t i = 0; i < data.size(); ++i)
+                data[i] = static_cast<uint8_t>((i * 37u + 19u) & 0xFFu);
+            bool ok3 = make_storage_volume(&img, kDW, kDH, kDD,
+                                           VK_FORMAT_R8G8B8A8_UINT) &&
+                       upload_volume(img, data, kDW, kDH, kDD);
+            VkImageView v = VK_NULL_HANDLE;
+            if (ok3)
+                ok3 = make_storage_view(img.image, VK_FORMAT_R8G8B8A8_UINT,
+                                        0, 0, false, &v) == VK_SUCCESS;
+            std::array<uint32_t, 16> w{};
+            if (ok3)
+                ok3 = run_probe(v, 32, 1, &w,
+                                "3D storage RGBA8_UINT unsliced probe");
+            const size_t off =
+                ((static_cast<size_t>(1) * kDH + 1) * kDW + 1) * 4;
+            const bool words_ok =
+                w[0] == kDW && w[1] == kDH && w[2] == kDD && w[3] == 1 &&
+                w[4] == data[off + 0] && w[5] == data[off + 1] &&
+                w[6] == data[off + 2] && w[7] == data[off + 3] &&
+                w[8] == 0 && w[9] == 0 && w[10] == 0 && w[11] == 0;
+            EXPECT(ok3 && words_ok,
+                   "3D storage RGBA8_UINT query/read/OOB exact");
+            if (ok3 && words_ok)
+                std::printf("ok   3D storage RGBA8_UINT query/read exact\n");
+            std::vector<uint8_t> rb;
+            bool rb_ok = ok3 && readback_volume(img, kDW, kDH, kDD,
+                                                data.size(), &rb);
+            if (rb_ok) {
+                const uint8_t wb[4] = {0x44, 0x33, 0x22, 0x11};
+                if (std::memcmp(rb.data() + off, wb, 4) != 0) rb_ok = false;
+                if (std::memcmp(rb.data(), data.data(), off) != 0 ||
+                    std::memcmp(rb.data() + off + 4, data.data() + off + 4,
+                                data.size() - off - 4) != 0)
+                    rb_ok = false;
+            }
+            EXPECT(ok3 && rb_ok,
+                   "3D storage RGBA8_UINT write hits only in-range texel");
+            if (ok3 && rb_ok)
+                std::printf("ok   3D storage RGBA8_UINT write exact, OOB "
+                            "discarded\n");
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            destroy_image(ctx, &img);
+            sok = sok && ok3 && words_ok && rb_ok;
+        }
+        // Sliced 3D storage view: 4x4x4 R32_UINT image, offset=1 count=2.
+        // Shader W=0 maps original z1, W=1 maps z2, W=2 is OOB and must not
+        // alias original z3 (read zero, write discarded).
+        {
+            Image img{};
+            std::vector<uint8_t> data(static_cast<size_t>(kDW) * kDH * kDD * 4);
+            std::vector<uint32_t> orig(kDW * kDH * kDD);
+            for (uint32_t z = 0; z < kDD; ++z)
+                for (uint32_t y = 0; y < kDH; ++y)
+                    for (uint32_t x = 0; x < kDW; ++x) {
+                        const uint32_t v =
+                            0x20000000u + z * 0x10000u + y * 0x100u + x;
+                        orig[(z * kDH + y) * kDW + x] = v;
+                        std::memcpy(data.data() +
+                                        ((static_cast<size_t>(z) * kDH + y) *
+                                             kDW +
+                                         x) *
+                                            4,
+                                    &v, 4);
+                    }
+            bool ok3 = make_storage_volume(&img, kDW, kDH, kDD,
+                                           VK_FORMAT_R32_UINT) &&
+                       upload_volume(img, data, kDW, kDH, kDD);
+            VkImageView sv = VK_NULL_HANDLE, remv = VK_NULL_HANDLE;
+            if (ok3)
+                ok3 = make_storage_view(img.image, VK_FORMAT_R32_UINT, 1, 2,
+                                        true, &sv) == VK_SUCCESS &&
+                       make_storage_view(img.image, VK_FORMAT_R32_UINT, 1,
+                                         VK_REMAINING_3D_SLICES_EXT, true,
+                                         &remv) == VK_SUCCESS;
+            EXPECT(ok3, "3D sliced storage views created");
+            auto check_slice_probe =
+                [&](VkImageView view, int32_t wz, uint32_t expect_depth,
+                    uint32_t expect_src_z, const char* label) -> bool {
+                std::array<uint32_t, 16> w{};
+                bool good = run_probe(view, 33, wz, &w, label);
+                const uint32_t want_read =
+                    expect_src_z < kDD
+                        ? orig[(expect_src_z * kDH + 1) * kDW + 1]
+                        : 0u;
+                const bool words_ok =
+                    w[0] == kDW && w[1] == kDH && w[2] == expect_depth &&
+                    w[3] == 1 && w[4] == want_read && w[5] == 0 &&
+                    w[6] == 0 && w[7] == 1 && w[8] == 0 && w[9] == 0 &&
+                    w[10] == 0 && w[11] == 1;
+                EXPECT(good && words_ok, label);
+                if (good && words_ok)
+                    std::printf("ok   %s: depth=%u read=%08x exact\n", label,
+                                w[2], w[4]);
+                return good && words_ok;
+            };
+            bool sres = ok3;
+            if (ok3) {
+                sres = check_slice_probe(
+                           sv, 0, 2, 1,
+                           "3D sliced storage W=0 maps slice1") &&
+                       sres;
+                sres = check_slice_probe(
+                           sv, 1, 2, 2,
+                           "3D sliced storage W=1 maps slice2") &&
+                       sres;
+                sres = check_slice_probe(
+                           sv, 2, 2, kDD,
+                           "3D sliced storage W=2 OOB guarded") &&
+                       sres;
+            }
+            std::vector<uint8_t> rb;
+            bool rb_ok = ok3 && readback_volume(img, kDW, kDH, kDD,
+                                                data.size(), &rb);
+            if (rb_ok) {
+                // W=0 wrote slice1 and W=1 wrote slice2 at (1,1); W=2 was
+                // discarded so slice3 and slice0 remain original.
+                for (uint32_t z = 0; z < kDD && rb_ok; ++z)
+                    for (uint32_t y = 0; y < kDH && rb_ok; ++y)
+                        for (uint32_t x = 0; x < kDW && rb_ok; ++x) {
+                            uint32_t g = 0;
+                            std::memcpy(&g, rb.data() +
+                                                ((z * kDH + y) * kDW + x) * 4,
+                                        4);
+                            const uint32_t want =
+                                ((z == 1 || z == 2) && x == 1 && y == 1)
+                                    ? 0x11223344u
+                                    : orig[(z * kDH + y) * kDW + x];
+                            if (g != want) rb_ok = false;
+                        }
+            }
+            EXPECT(ok3 && rb_ok,
+                   "3D sliced storage write hits slices 1/2 and discards W=2");
+            if (ok3 && rb_ok)
+                std::printf("ok   3D sliced storage write slices 1/2 exact; "
+                            "W=2 OOB wrote nothing (slice3 unchanged)\n");
+            // Remaining sliceCount from offset 1 exposes depth 3 (slices
+            // 1..3); W=2 maps original slice3.
+            if (ok3) {
+                // Reset slices 1/2 changed above before checking W=2 on rem.
+                std::array<uint32_t, 16> w{};
+                bool rgood = check_slice_probe(
+                    remv, 2, 3, 3,
+                    "3D sliced storage offset=1 remaining W=2 maps slice3");
+                if (rgood) {
+                    ok3 = true;
+                }
+                (void)w;
+                sres = sres && rgood;
+            }
+            if (sv) vkDestroyImageView(ctx.device, sv, nullptr);
+            if (remv) vkDestroyImageView(ctx.device, remv, nullptr);
+            destroy_image(ctx, &img);
+            sok = sok && ok3 && sres && rb_ok;
+        }
+        destroy_buffer(ctx, probe_out, probe_mem);
+        ok = ok && sok;
     }
 
     // ---- negative: linear filtering / mipmap linear / float border / ----
@@ -14094,9 +15157,11 @@ bool test_volume(Ctx& ctx, const char* out_path) {
             "3D colour attachment usage", k3D, 4, 1,
             VK_SAMPLE_COUNT_1_BIT, 0, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
             VK_FORMAT_R8G8B8A8_UNORM);
+        // Uncompressed 3D storage images are supported (bounded 3D storage
+        // slice); compressed 3D formats have no STORAGE role and reject.
         ok = ok && expect_image_fail(
             "3D storage usage", k3D, 4, 1, VK_SAMPLE_COUNT_1_BIT, 0,
-            VK_IMAGE_USAGE_STORAGE_BIT, VK_FORMAT_R8G8B8A8_UNORM);
+            VK_IMAGE_USAGE_STORAGE_BIT, VK_FORMAT_BC1_RGBA_UNORM_BLOCK);
         ok = ok && expect_image_fail(
             "3D BC6H unsupported compressed", k3D, 4, 1,
             VK_SAMPLE_COUNT_1_BIT, 0, vol_usage,

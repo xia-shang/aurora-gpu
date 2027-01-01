@@ -1807,13 +1807,25 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             VkImage_T* image = img.view->image;
             const VkFormat view_format = img.view->format;
             const bool one_d = image->info.imageType == VK_IMAGE_TYPE_1D;
+            const bool three_d = image->info.imageType == VK_IMAGE_TYPE_3D;
             if (one_d != b.storage_1d) {
                 *error = std::string("storage image descriptor dimension "
                                      "mismatch: shader expects ") +
                          (b.storage_1d ? "a 1D/1DArray image1D*"
-                                       : "a 2D image2D") +
+                                       : (b.storage_3d ? "a 3D image3D"
+                                                       : "a 2D image2D")) +
                          " but the bound image is " +
-                         (one_d ? "VK_IMAGE_TYPE_1D" : "2D");
+                         (one_d ? "VK_IMAGE_TYPE_1D"
+                                : (three_d ? "VK_IMAGE_TYPE_3D"
+                                           : "VK_IMAGE_TYPE_2D"));
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (b.storage_3d && !three_d) {
+                *error = std::string("storage image descriptor dimension "
+                                     "mismatch: shader expects a 3D image3D "
+                                     "but the bound image is ") +
+                         (one_d ? "VK_IMAGE_TYPE_1D"
+                                : "VK_IMAGE_TYPE_2D");
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             if (one_d) {
@@ -1833,9 +1845,23 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                              "shader's image1D/image1DArray type";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
+            } else if (b.storage_3d) {
+                if (img.view->view_type != VK_IMAGE_VIEW_TYPE_3D ||
+                    img.view->layer_count != 1 ||
+                    img.view->mip_levels != 1 ||
+                    img.view->base_array_layer != 0) {
+                    *error = "3D storage image descriptor requires a 1x, "
+                             "single-mip, single-layer VK_IMAGE_VIEW_TYPE_3D "
+                             "view";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
             } else if (img.view->view_type != VK_IMAGE_VIEW_TYPE_2D ||
                        img.view->layer_count != 1 ||
                        img.view->mip_levels != 1) {
+                // A 2D image2D storage descriptor may still bind a legacy
+                // maintenance1 2D view of a 3D image when the image carries
+                // VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT; view geometry
+                // selects the requested z slice.
                 *error = "storage image descriptor requires a single-mip, "
                          "single-layer 2D view";
                 return VK_ERROR_INITIALIZATION_FAILED;
@@ -2041,7 +2067,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                          "constant bank";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const uint64_t view_base = image->device_address + vg.base;
+            uint64_t view_base = image->device_address + vg.base;
             const uint32_t width = vg.width;
             // 1D descriptors reuse the height field as the view's layer
             // count: non-arrayed 1D views have height=1 (y fixed to 0), and
@@ -2051,7 +2077,27 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                                           : vg.height;
             const uint32_t row_pitch =
                 static_cast<uint32_t>(vg.row_pitch);
-            const uint32_t zero = 0;
+            uint32_t depth_hi = 0;
+            if (b.storage_3d) {
+                // Single-mip 3D storage view.  A VkImageViewSlicedCreateInfoEXT
+                // maps shader W=0..sliceCount-1 to original slices
+                // sliceOffset..sliceOffset+sliceCount-1; unsliced views expose
+                // the full effective mip depth.
+                const uint32_t slice_offset =
+                    img.view->sliced ? img.view->slice_offset : 0u;
+                depth_hi =
+                    img.view->sliced ? img.view->slice_count : vg.depth;
+                if (depth_hi == 0) {
+                    *error = "3D storage image view has zero effective depth";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (slice_offset != 0) {
+                    const uint64_t slice_bytes = image_mip_slice_size(
+                        image, img.view->base_mip_level);
+                    view_base +=
+                        static_cast<uint64_t>(slice_offset) * slice_bytes;
+                }
+            }
             const uint32_t flag_word =
                 format_view_rb_alias_swap(view_format, image->info.format)
                     ? aurora::abi::STORAGE_IMAGE_FLAG_RB_SWAP
@@ -2064,7 +2110,8 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                         4);
             std::memcpy(d + aurora::abi::STORAGE_IMAGE_FORMAT, &fmt, 4);
             std::memcpy(d + aurora::abi::STORAGE_IMAGE_FLAGS, &flag_word, 4);
-            std::memcpy(d + aurora::abi::STORAGE_IMAGE_FLAGS + 4, &zero, 4);
+            std::memcpy(d + aurora::abi::STORAGE_IMAGE_FLAGS + 4, &depth_hi,
+                        4);
             // Also publish the whole image range (base of layer 0, not the
             // view's layer offset) in the ordinary descriptor slot so the
             // address is visible if the shader ever loads it as a buffer and

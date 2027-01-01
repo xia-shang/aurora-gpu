@@ -504,17 +504,18 @@ static VkResult query_image_format_properties_impl(
     if (volume_query) {
         VkImageUsageFlags volume_usage =
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
         if (query_array_compatible)
             volume_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
-                            VK_IMAGE_USAGE_STORAGE_BIT;
+                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
         if (!is_volume_image_format(format) || cube_flags ||
-            (usage & ~volume_usage) != 0) {
+            (usage & ~volume_usage) != 0 ||
+            ((usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 &&
+             !is_storage_image_format(format))) {
             ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: 3D query "
                      "for format %d / usage 0x%x is outside the bounded "
-                     "sampled/transfer volume subset",
+                     "sampled/transfer/storage volume subset",
                      static_cast<int>(format), static_cast<unsigned>(usage));
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
@@ -1394,6 +1395,17 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT;
                 f->texelBufferAlignment =
                     find_device_extension("VK_EXT_texel_buffer_alignment")
+                        ? VK_TRUE
+                        : VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceImageSlicedViewOf3DFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT;
+                f->imageSlicedViewOf3D =
+                    find_device_extension("VK_EXT_image_sliced_view_of_3d")
                         ? VK_TRUE
                         : VK_FALSE;
                 break;

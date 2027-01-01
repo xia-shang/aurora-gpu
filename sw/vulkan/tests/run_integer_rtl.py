@@ -67,7 +67,32 @@ def main() -> int:
             failures.append(f"{backend} run did not report the integer PASS")
         for marker in ("RGBA8_UINT texelFetch", "RGBA8_SINT texelFetch",
                        "RGBA8_UINT nearest Lod-0 sample",
-                       "RGBA8_SINT nearest Lod-0 sample"):
+                       "RGBA8_SINT nearest Lod-0 sample",
+                       "3D sliced views: offset/count",
+                       "3D sliced view sampled fields ignored",
+                       "sliced 2D view with 3D image rejected loudly",
+                       "sliced 2D_ARRAY view with 3D image rejected loudly",
+                       "sliced view duplicate pNext struct rejected loudly",
+                       "sliced view sliceOffset out of range rejected loudly",
+                       "sliced view zero sliceCount rejected loudly",
+                       "sliced view slice range overrun rejected loudly",
+                       "sliced view overflow sliceOffset+sliceCount rejected "
+                       "loudly",
+                       "sliced view multi-mip levelCount=2 rejected loudly",
+                       "sliced 3D view without imageSlicedViewOf3D feature "
+                       "rejected loudly",
+                       "3D storage R32_UINT unsliced probe",
+                       "3D storage R32_UINT query/read/OOB exact",
+                       "3D storage R32_UINT write exact, OOB discarded",
+                       "3D storage RGBA8_UINT unsliced probe",
+                       "3D storage RGBA8_UINT query/read exact",
+                       "3D storage RGBA8_UINT write exact, OOB discarded",
+                       "3D sliced storage W=0 maps slice1",
+                       "3D sliced storage W=1 maps slice2",
+                       "3D sliced storage W=2 OOB guarded",
+                       "3D sliced storage write slices 1/2 exact",
+                       "3D sliced storage offset=1 remaining W=2 maps "
+                       "slice3"):
             if marker not in log:
                 failures.append(f"{backend} run did not execute {marker}")
         if "integer implicit-LOD shader accepted" not in log:

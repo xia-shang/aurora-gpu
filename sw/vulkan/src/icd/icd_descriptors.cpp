@@ -1688,10 +1688,6 @@ bool apply_descriptor_write(
                     is_storage_image_format(v->format);
                 const bool one_d =
                     simg->info.imageType == VK_IMAGE_TYPE_1D;
-                const bool view_ok =
-                    one_d ? (v->view_type == VK_IMAGE_VIEW_TYPE_1D ||
-                             v->view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY)
-                          : (v->view_type == VK_IMAGE_VIEW_TYPE_2D);
                 const bool image_is_3d =
                     simg->info.imageType == VK_IMAGE_TYPE_3D;
                 const bool view_3d_2d_array =
@@ -1699,6 +1695,13 @@ bool apply_descriptor_write(
                     (simg->info.flags &
                      VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0 &&
                     v->view_type == VK_IMAGE_VIEW_TYPE_2D;
+                const bool view_ok =
+                    one_d ? (v->view_type == VK_IMAGE_VIEW_TYPE_1D ||
+                             v->view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY)
+                          : (image_is_3d
+                                 ? (v->view_type == VK_IMAGE_VIEW_TYPE_3D ||
+                                    view_3d_2d_array)
+                                 : (v->view_type == VK_IMAGE_VIEW_TYPE_2D));
                 const uint32_t max_layers =
                     view_3d_2d_array
                         ? aurora::vk11::maint::image_mip_depth_sized(
@@ -1722,7 +1725,7 @@ bool apply_descriptor_write(
                     ok = false;
                     ICD_ERROR("descriptor write: STORAGE_IMAGE "
                               "binding %u element %u requires a 1x, "
-                              "single-mip-level 1D/1D_ARRAY or 2D view "
+                              "single-mip-level 1D/1D_ARRAY, 2D or 3D view "
                               "of an RGBA8_UNORM/UINT/SINT, R32_UINT/"
                               "SINT/SFLOAT, RGBA16F/UINT/SINT or R8/R16/"
                               "RG16 UINT/SINT/SFLOAT-compatible image",

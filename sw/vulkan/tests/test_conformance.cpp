@@ -126,6 +126,10 @@ struct Ctx {
         dbc.leastRepresentableValueForceUnormRepresentation = VK_TRUE;
         dbc.floatRepresentation = VK_TRUE;
         dbc.depthBiasExact = VK_TRUE;
+        VkPhysicalDeviceImageSlicedViewOf3DFeaturesEXT sliced_feat{};
+        sliced_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT;
+        sliced_feat.imageSlicedViewOf3D = VK_TRUE;
         di.pNext = &m4;
         m4.pNext = &pd;
         pd.pNext = &pccc;
@@ -133,6 +137,7 @@ struct Ctx {
         hqr.pNext = &sds;
         sds.pNext = &rgba10x6;
         rgba10x6.pNext = &dbc;
+        dbc.pNext = &sliced_feat;
         f2.pNext = &di;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -143,8 +148,9 @@ struct Ctx {
                               "VK_KHR_buffer_device_address",
                               "VK_EXT_rgba10x6_formats",
                               "VK_EXT_depth_bias_control",
-                              "VK_EXT_memory_budget"};
-        dci.enabledExtensionCount = 5;
+                              "VK_EXT_memory_budget",
+                              "VK_EXT_image_sliced_view_of_3d"};
+        dci.enabledExtensionCount = 6;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -238,6 +244,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_shader_atomic_float",
         "VK_EXT_shader_atomic_float2",
         "VK_EXT_memory_budget",
+        "VK_EXT_image_sliced_view_of_3d",
     };
     for (const char* name : required) {
         const bool found = has_extension(exts, name);
@@ -274,6 +281,9 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     v12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     VkPhysicalDeviceVulkan13Features v13{};
     v13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    VkPhysicalDeviceImageSlicedViewOf3DFeaturesEXT sliced_feat{};
+    sliced_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT;
     VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures subsg{};
     subsg.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
@@ -289,6 +299,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     r2.pNext = &bda;
     bda.pNext = &v12;
     v12.pNext = &v13;
+    v13.pNext = &sliced_feat;
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext = &f16i8;
@@ -323,6 +334,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         v12.subgroupBroadcastDynamicId, v12.shaderSubgroupExtendedTypes,
         v13.synchronization2, v13.shaderIntegerDotProduct,
         v13.dynamicRendering,
+        sliced_feat.imageSlicedViewOf3D,
     };
     for (uint32_t v : feat_checks) dump_word(dump, v ? 1u : 0u);
     EXPECT(f2.features.shaderInt16 == VK_TRUE,
@@ -356,6 +368,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
            "robustness2 feature consistency");
     EXPECT(v12.shaderSubgroupExtendedTypes == VK_TRUE,
            "subgroup extended types feature true");
+    EXPECT(sliced_feat.imageSlicedViewOf3D == VK_TRUE,
+           "VK_EXT_image_sliced_view_of_3d feature true");
 
     VkPhysicalDeviceSubgroupProperties sg{};
     sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
@@ -2295,6 +2309,113 @@ bool test_pipeline_robustness_query(Ctx& ctx) {
            "VK_EXT_pipeline_robustness defaults match implementation");
     std::printf("conformance: VK_EXT_pipeline_robustness feature/properties "
                 "verified\n");
+    return true;
+}
+
+bool test_image_sliced_view(Ctx& ctx) {
+    // Spec-first VK_EXT_image_sliced_view_of_3d contract shared by both
+    // backends: feature query was checked in query_matrix; here exercise 3D
+    // sliced view validation and loud invalid-usage negatives.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    bool found = false, spec1 = false;
+    for (const VkExtensionProperties& e : exts)
+        if (std::strcmp(e.extensionName,
+                        "VK_EXT_image_sliced_view_of_3d") == 0) {
+            found = true;
+            spec1 = e.specVersion == 1;
+        }
+    EXPECT(found && spec1,
+           "VK_EXT_image_sliced_view_of_3d advertised at spec version 1");
+    VkPhysicalDeviceImageSlicedViewOf3DFeaturesEXT q{};
+    q.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 qf2{};
+    qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    qf2.pNext = &q;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &qf2);
+    EXPECT(q.imageSlicedViewOf3D == VK_TRUE,
+           "VK_EXT_image_sliced_view_of_3d feature reported true");
+
+    VkImageCreateInfo ii{};
+    ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ii.imageType = VK_IMAGE_TYPE_3D;
+    ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ii.extent = {8, 8, 4};
+    ii.mipLevels = 1;
+    ii.arrayLayers = 1;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_LINEAR;
+    ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage img = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateImage(ctx.device, &ii, nullptr, &img));
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(ctx.device, img, &req);
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = 0;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VK_CHECK(vkAllocateMemory(ctx.device, &mai, nullptr, &mem));
+    VK_CHECK(vkBindImageMemory(ctx.device, img, mem, 0));
+
+    auto make_view = [&](VkImageViewType vt, uint32_t levels, uint32_t offset,
+                         uint32_t count, bool dup, VkImageView* out) {
+        *out = VK_NULL_HANDLE;
+        VkImageViewSlicedCreateInfoEXT si{};
+        si.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_SLICED_CREATE_INFO_EXT;
+        si.sliceOffset = offset;
+        si.sliceCount = count;
+        VkImageViewSlicedCreateInfoEXT si2 = si;
+        if (dup) si.pNext = &si2;
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.pNext = &si;
+        vi.image = img;
+        vi.viewType = vt;
+        vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
+        return vkCreateImageView(ctx.device, &vi, nullptr, out);
+    };
+    VkImageView v_3d = VK_NULL_HANDLE;
+    VkResult r = make_view(VK_IMAGE_VIEW_TYPE_3D, 1, 1, 2, false, &v_3d);
+    EXPECT(r == VK_SUCCESS, "conformance RTL/Ref sliced 3D view accepted");
+    VkImageView bad = VK_NULL_HANDLE;
+    EXPECT(make_view(VK_IMAGE_VIEW_TYPE_2D, 1, 0, 1, false, &bad) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT &&
+               bad == VK_NULL_HANDLE,
+           "conformance sliced 2D view invalid usage rejected");
+    EXPECT(make_view(VK_IMAGE_VIEW_TYPE_2D_ARRAY, 1, 0, 1, false, &bad) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT &&
+               bad == VK_NULL_HANDLE,
+           "conformance sliced 2D_ARRAY view invalid usage rejected");
+    EXPECT(make_view(VK_IMAGE_VIEW_TYPE_3D, 1, 4, 1, false, &bad) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT &&
+               bad == VK_NULL_HANDLE,
+           "conformance sliced view offset out of range rejected");
+    EXPECT(make_view(VK_IMAGE_VIEW_TYPE_3D, 1, 0, 0, false, &bad) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT &&
+               bad == VK_NULL_HANDLE,
+           "conformance sliced view zero sliceCount rejected");
+    EXPECT(make_view(VK_IMAGE_VIEW_TYPE_3D, 2, 0, 2, false, &bad) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT &&
+               bad == VK_NULL_HANDLE,
+           "conformance sliced multi-mip view rejected");
+    EXPECT(make_view(VK_IMAGE_VIEW_TYPE_3D, 1, 0, 2, true, &bad) ==
+                   VK_ERROR_INITIALIZATION_FAILED &&
+               bad == VK_NULL_HANDLE,
+           "conformance duplicate sliced pNext rejected");
+    if (v_3d) vkDestroyImageView(ctx.device, v_3d, nullptr);
+    vkDestroyImage(ctx.device, img, nullptr);
+    vkFreeMemory(ctx.device, mem, nullptr);
+    std::printf("conformance: VK_EXT_image_sliced_view_of_3d feature/view "
+                "gating verified\n");
     return true;
 }
 
@@ -4418,7 +4539,8 @@ int main() {
               test_depth_clip_enable(ctx) && test_depth_bias_control(ctx) &&
               test_4444_formats(ctx) && test_rgba10x6_formats(ctx) &&
               test_texel_buffer_alignment(ctx) &&
-              test_pipeline_robustness_query(ctx);
+              test_pipeline_robustness_query(ctx) &&
+              test_image_sliced_view(ctx);
     if (!ok) ++g_failures;
     test_device_validation(ctx);
     if (!test_update_after_bind_and_lifetime(ctx, &dump)) {

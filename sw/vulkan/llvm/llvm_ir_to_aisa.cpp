@@ -2467,6 +2467,36 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             name == "@aurora.storage_image_store_b16_array";
         const bool is_dim = name == "@aurora.storage_image_dim" ||
                             name == "@aurora.storage_image_dim_array";
+        // Bounded 3D storage images append a trailing z coordinate to the
+        // non-array load/store intrinsics.  The base arity identifies whether
+        // the optional trailing coordinate is present; 1D/2D/array calls keep
+        // their exact existing argument counts and AISA expansion.
+        bool is_3d = false;
+        size_t zarg = 0;
+        if (!is_array) {
+            size_t base_arity = 0;
+            if (name == "@aurora.storage_image_load" ||
+                name == "@aurora.storage_image_load_u32" ||
+                name == "@aurora.storage_image_load_pair" ||
+                name == "@aurora.storage_image_load_rgba16f" ||
+                is_quad_load_w)
+                base_arity = 3;
+            else if (name == "@aurora.storage_image_store" ||
+                     name == "@aurora.storage_image_store_u32" ||
+                     name == "@aurora.storage_image_load_b8" ||
+                     name == "@aurora.storage_image_store_b8" ||
+                     name == "@aurora.storage_image_load_b16" ||
+                     name == "@aurora.storage_image_store_b16")
+                base_arity = 4;
+            else if (name == "@aurora.storage_image_store_pair" ||
+                     name == "@aurora.storage_image_store_rgba16f" ||
+                     is_quad_store)
+                base_arity = 5;
+            if (base_arity != 0 && args.size() == base_arity + 1) {
+                is_3d = true;
+                zarg = base_arity;
+            }
+        }
         int64_t desc = 0, count = 1;
         if (!int_arg(0, &desc)) return false;
         if (is_array && !int_arg(1, &count)) return false;
@@ -2516,17 +2546,17 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         if (is_dim) {
             int64_t dim = 0;
             if (!int_arg(is_array ? 3 : 1, &dim)) return false;
-            if (dim < 0 || dim > 1)
+            if (dim < 0 || dim > (is_array ? 1 : 2))
                 return fail("LLVM backend: storage-image dimension index must "
-                            "be 0 (width) or 1 (height)");
+                            "be 0 (width), 1 (height) or 2 (depth)");
             if (!is_array) {
                 int rd = alloc_regs(1);
                 if (rd < 0) return false;
+                const uint32_t dim_off =
+                    dim == 2 ? abi::STORAGE_IMAGE_DEPTH
+                             : abi::STORAGE_IMAGE_WIDTH + 4u * dim;
                 b_.emit(aisa::make_ldc(
-                    rd,
-                    static_cast<int32_t>(desc + abi::STORAGE_IMAGE_WIDTH +
-                                         4 * dim),
-                    aisa::TYP_U32));
+                    rd, static_cast<int32_t>(desc + dim_off), aisa::TYP_U32));
                 vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
                 return true;
             }
@@ -2573,6 +2603,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         const int rw = alloc_regs(1);
         const int rh = alloc_regs(1);
         const int rp = alloc_regs(1);
+        const int rz = is_3d ? alloc_regs(1) : -1;
         // Mutable-format BGRA8/RGBA8 storage views carry a per-descriptor R/B
         // byte-swap flag.  Only 4-byte load/store paths can observe it.
         const bool need_alias = !is_b8 && !is_b16 && !is_rgba16f &&
@@ -2583,6 +2614,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                 free_regs(rflag, 1);
                 rflag = -1;
             }
+            if (rz >= 0) free_regs(rz, 1);
             if (rp >= 0) free_regs(rp, 1);
             if (rh >= 0) free_regs(rh, 1);
             if (rw >= 0) free_regs(rw, 1);
@@ -2596,6 +2628,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         };
         if (need_alias && is_array) rflag = alloc_regs(1);
         if (rbase < 0 || rw < 0 || rh < 0 || rp < 0 ||
+            (is_3d && rz < 0) ||
             (need_alias && is_array && rflag < 0)) {
             free_fields();
             return false;
@@ -2660,6 +2693,11 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                                    static_cast<int32_t>(desc +
                                                         abi::STORAGE_IMAGE_ROW_PITCH),
                                    aisa::TYP_U32));
+            if (is_3d)
+                b_.emit(aisa::make_ldc(
+                    rz,
+                    static_cast<int32_t>(desc + abi::STORAGE_IMAGE_DEPTH),
+                    aisa::TYP_U32));
         }
         if (is_dim) {
             int64_t dim = 0;
@@ -2676,21 +2714,32 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         }
         const size_t xarg = is_array ? 3 : 1;
         const size_t yarg = xarg + 1;
-        int xr = -1, yr = -1;
+        int xr = -1, yr = -1, zr = -1;
         if (!reg_arg(xarg, kScratchA, &xr) ||
-            !reg_arg(yarg, kScratchB, &yr)) {
+            !reg_arg(yarg, kScratchB, &yr) ||
+            (is_3d && !reg_arg(zarg, kScratchC, &zr))) {
             free_fields();
             return false;
         }
         int xo = alloc_regs(1), yo = alloc_regs(1);
         int xc = alloc_regs(1), yc = alloc_regs(1);
+        int zo = -1, zc = -1;
+        if (is_3d) {
+            zo = alloc_regs(1);
+            zc = alloc_regs(1);
+        }
         auto free_coords = [&]() {
+            if (is_3d) {
+                if (zc >= 0) free_regs(zc, 1);
+                if (zo >= 0) free_regs(zo, 1);
+            }
             if (yc >= 0) free_regs(yc, 1);
             if (xc >= 0) free_regs(xc, 1);
             if (yo >= 0) free_regs(yo, 1);
             if (xo >= 0) free_regs(xo, 1);
         };
-        if (xo < 0 || yo < 0 || xc < 0 || yc < 0) {
+        if (xo < 0 || yo < 0 || xc < 0 || yc < 0 ||
+            (is_3d && (zo < 0 || zc < 0))) {
             free_coords();
             free_fields();
             return false;
@@ -2699,6 +2748,10 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         b_.emit(aisa::make_mov(yo, yr));
         b_.emit(aisa::make_mov(xc, xo));
         b_.emit(aisa::make_mov(yc, yo));
+        if (is_3d) {
+            b_.emit(aisa::make_mov(zo, zr));
+            b_.emit(aisa::make_mov(zc, zo));
+        }
         auto clamp_axis = [&](int reg, int extent) {
             materialize_int(kScratchD, 0);
             b_.emit(aisa::make_alu(aisa::alu::MAX, reg, reg, kScratchD,
@@ -2711,6 +2764,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         };
         clamp_axis(xc, rw);
         clamp_axis(yc, rh);
+        if (is_3d) clamp_axis(zc, rz);
         PredGuard in_range(this);
         if (in_range.p < 0) {
             free_coords();
@@ -2725,6 +2779,11 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         b_.emit(aisa::make_alu(aisa::alu::ISUB, kScratchD, yo, yc));
         b_.emit(aisa::make_alu(aisa::alu::OR, kScratchF, kScratchF,
                                kScratchD));
+        if (is_3d) {
+            b_.emit(aisa::make_alu(aisa::alu::ISUB, kScratchD, zo, zc));
+            b_.emit(aisa::make_alu(aisa::alu::OR, kScratchF, kScratchF,
+                                   kScratchD));
+        }
         b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, static_cast<uint8_t>(in_range.p), rw, 0,
                                aisa::TYP_U32));
         b_.emit(aisa::make_p2r(kScratchD, static_cast<uint8_t>(in_range.p)));
@@ -2735,6 +2794,15 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         b_.emit(aisa::make_p2r(kScratchD, static_cast<uint8_t>(in_range.p)));
         b_.emit(aisa::make_alu(aisa::alu::OR, kScratchF, kScratchF,
                                kScratchD));
+        if (is_3d) {
+            b_.emit(aisa::make_alu(aisa::alu::SETP_EQ,
+                                   static_cast<uint8_t>(in_range.p), rz, 0,
+                                   aisa::TYP_U32));
+            b_.emit(aisa::make_p2r(kScratchD,
+                                   static_cast<uint8_t>(in_range.p)));
+            b_.emit(aisa::make_alu(aisa::alu::OR, kScratchF, kScratchF,
+                                   kScratchD));
+        }
         // Also require the accessed bytes to fit in one descriptor row
         // (rowPitch).  For regular storage images rowPitch always covers the
         // full texel; for texel buffers rowPitch is the format texel stride,
@@ -2761,8 +2829,17 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                                kScratchD));
         b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, static_cast<uint8_t>(in_range.p), kScratchF, 0,
                                aisa::TYP_U32));
-        // byte offset = yc * rowPitch + xc * texelBytes (1, 2, 4 or 8)
+        // byte offset = yc * rowPitch + [zc * (rowPitch * height)] +
+        // xc * texelBytes (1, 2, 4 or 8)
         b_.emit(aisa::make_alu(aisa::alu::IMUL, kScratchF, yc, rp));
+        if (is_3d) {
+            b_.emit(aisa::make_alu(aisa::alu::IMUL, kScratchD, rp, rh,
+                                   aisa::TYP_U32));
+            b_.emit(aisa::make_alu(aisa::alu::IMUL, kScratchD, zc, kScratchD,
+                                   aisa::TYP_U32));
+            b_.emit(aisa::make_alu(aisa::alu::IADD, kScratchF, kScratchF,
+                                   kScratchD, aisa::TYP_U32));
+        }
         const int texel_bytes =
             is_b8 ? 1
                   : (is_b16 ? 2 : (is_quad ? 16 : (is_rgba16f ? 8 : 4)));

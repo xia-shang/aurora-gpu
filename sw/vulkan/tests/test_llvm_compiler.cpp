@@ -2312,9 +2312,9 @@ void test_1d_storage_images() {
         aurora::LlvmCompileResult bad =
             aurora::compile_spirv_llvm(dim3.data(), dim3.size(), {});
         CHECK(!bad.result.ok &&
-                  bad.result.error.find("non-MS 1D/1DArray or a non-arrayed "
-                                        "2D") != std::string::npos,
-              "3D storage image rejected loudly");
+                  bad.result.error.find("storage 3D image coordinate must be "
+                                        "an ivec3") != std::string::npos,
+              "scalar 3D storage image coordinate rejected loudly");
         std::vector<uint8_t> arr = patch_image(base, 5, 1);
         aurora::LlvmCompileResult bad2 =
             aurora::compile_spirv_llvm(arr.data(), arr.size(), {});

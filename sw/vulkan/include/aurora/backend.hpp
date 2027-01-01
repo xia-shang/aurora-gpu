@@ -1321,6 +1321,9 @@ constexpr uint32_t STORAGE_IMAGE_FORMAT = 0x14;     // u32 see FORMAT_* below
 // texel_format_meta); bits 30..31 remain reserved (must be zero).
 constexpr uint32_t STORAGE_IMAGE_FLAGS = 0x18;
 constexpr uint32_t STORAGE_IMAGE_FLAG_RB_SWAP = 1u << 29;
+// The 8-byte word at 0x18..0x1f carries flags in its low 32 bits and the
+// bounded 3D storage-image depth in its upper 32 bits (0 for 1D/2D).
+constexpr uint32_t STORAGE_IMAGE_DEPTH = 0x1c;
 constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA8_UNORM = 0;
 // Formats the storage-image path deliberately rejects: RGBA32F and the
 // remaining matrix stay encoded as unsupported format IDs.

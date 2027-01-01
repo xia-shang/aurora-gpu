@@ -741,6 +741,7 @@ struct Emitted {
     // ivec2(x, layer), mapped to the height/layer-count descriptor.
     bool storage_1d = false;
     bool storage_arrayed = false;
+    bool storage_3d = false;
     aurora::BindingSlot::StorageFormat storage_format =
         aurora::BindingSlot::StorageFormat::Rgba8Unorm;
     std::vector<Emitted> comps;
@@ -871,6 +872,7 @@ struct Ptr {
     std::string storage_array_index;
     bool storage_1d = false;
     bool storage_arrayed = false;
+    bool storage_3d = false;
     aurora::BindingSlot::StorageFormat storage_format =
         aurora::BindingSlot::StorageFormat::Rgba8Unorm;
     // OpTypeImage Dim=Buffer texel buffer variable: uniform (samplerBuffer)
@@ -1879,8 +1881,8 @@ private:
                               std::string* error);
 
     bool storage_image_coord(const Emitted& coord, bool texel_buffer,
-                             bool one_d, bool arrayed, Emitted* out,
-                             std::string* error);
+                             bool one_d, bool arrayed, bool three_d,
+                             Emitted* out, std::string* error);
 
     // Exact IEEE binary16 <-> binary32 conversions through integer ALU
     // operations (no F2F.F16/F2F.F32 instruction: the RTL build has no FP16

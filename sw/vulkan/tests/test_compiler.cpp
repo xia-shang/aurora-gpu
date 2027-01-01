@@ -1447,10 +1447,10 @@ void test_storage_image_1d() {
         if (!blob.empty() && patch_spirv_type_image_dim(blob, 2)) {
             aurora::CompileResult bad =
                 aurora::compile_spirv(blob.data(), blob.size());
-            CHECK(!bad.ok, "3D storage image rejected loudly");
-            CHECK(bad.error.find("non-MS 1D/1DArray or a non-arrayed 2D") !=
-                      std::string::npos,
-                  "storage dimension diagnostic names the 1D/2D slice");
+            CHECK(!bad.ok, "scalar 3D storage image coordinate rejected");
+            CHECK(bad.error.find("storage 3D image coordinate must be an "
+                                 "ivec3") != std::string::npos,
+                  "3D storage coordinate diagnostic names ivec3");
         } else {
             CHECK(false, "could not patch 1D storage image to 3D");
         }

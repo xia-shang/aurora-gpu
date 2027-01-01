@@ -1149,8 +1149,10 @@ void test_maintenance2_3d_views(Ctx& c) {
         EXPECT(vkGetPhysicalDeviceImageFormatProperties(
                    c.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_3D,
                    VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_STORAGE_BIT, 0,
-                   &ifp) == VK_ERROR_FORMAT_NOT_SUPPORTED,
-               "3D STORAGE query without 2D_ARRAY_COMPATIBLE rejected");
+                   &ifp) == VK_SUCCESS && ifp.maxMipLevels == 1 &&
+                   ifp.maxArrayLayers == 1,
+               "3D STORAGE query without 2D_ARRAY_COMPATIBLE succeeds with "
+               "single mip/layer limits");
 
         VkResult r = VK_SUCCESS;
         Image vol = c.make_image(

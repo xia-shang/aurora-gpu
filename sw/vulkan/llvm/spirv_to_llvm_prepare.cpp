@@ -1071,6 +1071,7 @@ namespace spirv_detail {
             bool sampled_ms = false;
             bool storage_1d = false;
             bool storage_arrayed = false;
+            bool storage_3d = false;
             bool image_array = false;
             bool runtime_array = false;
             bool separate_image = false;
@@ -1099,6 +1100,7 @@ namespace spirv_detail {
             bool sampled_ms = false;
             bool storage_1d = false;
             bool storage_arrayed = false;
+            bool storage_3d = false;
             bool image_array = false;
             bool runtime_array = false;
             bool separate_image = false;
@@ -1127,8 +1129,9 @@ namespace spirv_detail {
                                      sampled_arrayed, sampled_cube,
                                      sampled_volume, sampled_1d, sampled_depth,
                                      sampled_ms, storage_1d, storage_arrayed,
-                                     image_array, runtime_array, separate_image,
-                                     count, input_attachment_index});
+                                     storage_3d, image_array, runtime_array,
+                                     separate_image, count,
+                                     input_attachment_index});
                     continue;
                 }
                 if (pt->kind == Type::Array ||
@@ -1446,8 +1449,15 @@ namespace spirv_detail {
                         return fail(error,
                                     "storage image array '" + v.name +
                                         "' must be an array of OpTypeImage");
+                    if (image->image_dim == 2 && image_array)
+                        return fail(error,
+                                    "3D storage image array '" + v.name +
+                                        "' is not supported (bounded to a "
+                                        "single non-arrayed image3D/uimage3D/"
+                                        "iimage3D descriptor)");
                     const bool storage_dim_ok =
-                        image->image_dim == 1 || image->image_dim == 0;
+                        image->image_dim == 1 || image->image_dim == 0 ||
+                        image->image_dim == 2;
                     const bool storage_arrayed_ok =
                         image->image_dim == 0 || image->image_arrayed == 0;
                     if (!storage_dim_ok || image->image_depth != 0 ||
@@ -1455,7 +1465,7 @@ namespace spirv_detail {
                         return fail(error,
                                     "storage image '" + v.name +
                                         "' must be a non-MS 1D/1DArray or a "
-                                        "non-arrayed 2D image");
+                                        "non-arrayed 2D/3D image");
                     const Type* st = type_of(image->elem);
                     struct StorageFmtCase {
                         uint32_t image_format;
@@ -1554,6 +1564,7 @@ namespace spirv_detail {
                     }
                     storage_format = sf->fmt;
                     storage_1d = image->image_dim == 0;
+                    storage_3d = image->image_dim == 2;
                     storage_arrayed = image->image_arrayed != 0;
                     kind = aurora::BindingSlot::Kind::StorageImage;
                 } else {
@@ -1649,8 +1660,9 @@ namespace spirv_detail {
                              kind, sampled, storage_format, sampled_arrayed,
                              sampled_cube, sampled_volume, sampled_1d,
                              sampled_depth, sampled_ms, storage_1d,
-                             storage_arrayed, image_array, runtime_array,
-                             separate_image, count, input_attachment_index});
+                             storage_arrayed, storage_3d, image_array,
+                             runtime_array, separate_image, count,
+                             input_attachment_index});
         }
         std::sort(descs.begin(), descs.end(), [](const D& a, const D& b) {
             if (a.set != b.set) return a.set < b.set;
@@ -1671,6 +1683,7 @@ namespace spirv_detail {
             slot.sampled_ms = descs[i].sampled_ms;
             slot.storage_1d = descs[i].storage_1d;
             slot.storage_arrayed = descs[i].storage_arrayed;
+            slot.storage_3d = descs[i].storage_3d;
             slot.separate_image = descs[i].separate_image;
             slot.input_attachment_index =
                 descs[i].input_attachment_index;

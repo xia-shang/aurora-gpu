@@ -597,6 +597,14 @@ struct VkImageView_T {
     // compatible single-plane format); plane 0..2 in ycbcr_plane.
     bool ycbcr_plane_view = false;
     uint32_t ycbcr_plane = 0;
+    // VK_EXT_image_sliced_view_of_3d: when a VkImageViewSlicedCreateInfoEXT
+    // was chained to a 3D view, slice_offset/slice_count hold the resolved Z
+    // slice range of the 3D image at base_mip_level.  Only STORAGE_IMAGE
+    // descriptors use the range; sampled/other descriptors ignore it and
+    // observe the full view volume.
+    bool sliced = false;
+    uint32_t slice_offset = 0;
+    uint32_t slice_count = 0;
 };
 
 enum RenderAttachmentRole : uint8_t {
@@ -2406,6 +2414,9 @@ struct VkDevice_T {
     // VK_EXT_rgba10x6_formats formatRgba10x6WithoutYCbCrSampler feature enabled
     // at device creation (gates non-YCbCr use of the packed 10-bit RGBA format).
     bool format_rgba10x6 = false;
+    // VK_EXT_image_sliced_view_of_3d imageSlicedViewOf3D feature enabled at
+    // device creation (gates VkImageViewSlicedCreateInfoEXT on views).
+    bool image_sliced_view_of_3d = false;
     // Lazy 64-byte zero-load and discard-store scratch allocations backing
     // guarded buffer accesses, plus a 4 KiB zero texture backing null
     // sampled image descriptors.  Released in vkDestroyDevice.

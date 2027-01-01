@@ -160,6 +160,9 @@ struct BindingSlot {
     // VK_IMAGE_TYPE_1D image; non-1D storage images stay 2D.
     bool storage_1d = false;
     bool storage_arrayed = false;
+    // Bounded 3D storage image (image3D/uimage3D/iimage3D): the shader
+    // supplies ivec3 coordinates and OpImageQuerySize returns 3 components.
+    bool storage_3d = false;
     // Bounded separate image object (OpTypeImage UniformConstant variable
     // loaded directly and bound to VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE instead
     // of a combined OpTypeSampledImage variable).  The ICD requires the

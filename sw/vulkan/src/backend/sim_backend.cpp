@@ -1004,15 +1004,18 @@ bool SimBackendImpl::relocate_constant_addresses(
         if (off + abi::STORAGE_IMAGE_DESCRIPTOR_BYTES > constants->size())
             break;
         uint64_t base = 0;
-        uint32_t pitch = 0, height = 0;
+        uint32_t pitch = 0, height = 0, depth = 0;
         std::memcpy(&base, constants->data() + off + abi::STORAGE_IMAGE_BASE,
                     8);
         std::memcpy(&pitch,
                     constants->data() + off + abi::STORAGE_IMAGE_ROW_PITCH, 4);
         std::memcpy(&height,
                     constants->data() + off + abi::STORAGE_IMAGE_HEIGHT, 4);
+        std::memcpy(&depth,
+                    constants->data() + off + abi::STORAGE_IMAGE_DEPTH, 4);
         if (base == 0) continue;
-        const uint64_t range = static_cast<uint64_t>(pitch) * height;
+        const uint64_t range = static_cast<uint64_t>(pitch) * height *
+                               (depth ? depth : 1u);
         uint64_t mapped = 0;
         if (!map_address(rel, base, range, &mapped, error)) {
             if (error)

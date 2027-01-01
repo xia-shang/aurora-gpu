@@ -1353,20 +1353,18 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     if (volume_image) {
         VkImageUsageFlags volume_usage =
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
         if (array_compatible)
             volume_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
-                            VK_IMAGE_USAGE_STORAGE_BIT;
+                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
         if ((pCreateInfo->usage & ~volume_usage) != 0) {
             ICD_ERROR("vkCreateImage: 3D images support only "
-                      "SAMPLED/TRANSFER%s usage (got usage 0x%x)",
+                      "SAMPLED/TRANSFER/STORAGE%s usage (got usage 0x%x)",
                       array_compatible
-                          ? " plus COLOUR/DEPTH_STENCIL/INPUT_ATTACHMENT/"
-                            "STORAGE with "
+                          ? " plus COLOUR/DEPTH_STENCIL/INPUT_ATTACHMENT with "
                             "VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT"
-                          : " (no colour/depth attachment or storage usage)",
+                          : " (no colour/depth attachment usage)",
                       static_cast<unsigned>(pCreateInfo->usage));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
@@ -1426,8 +1424,9 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                       "image over the bounded storage format matrix "
                       "(RGBA8_UNORM/UINT/SINT, R32_UINT/SINT/SFLOAT, "
                       "RGBA16F/UINT/SINT, R8/R16/RG16 UINT/SINT/SFLOAT); 2D "
-                      "images are single-layer, 1D images allow 1..%u layers "
-                      "(format %d, %u mips, layers %u, 4x=%d, 1D=%d)",
+                      "and 3D images are single-layer, 1D images allow "
+                      "1..%u layers (format %d, %u mips, layers %u, 4x=%d, "
+                      "1D=%d)",
                       kMaxImageArrayLayers,
                       static_cast<int>(pCreateInfo->format),
                       pCreateInfo->mipLevels, array_layers,
@@ -1796,6 +1795,7 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     bool has_view_usage_info = false;
     const VkSamplerYcbcrConversionInfo* ycbcr_info = nullptr;
     const VkImageViewMinLodCreateInfoEXT* view_min_lod = nullptr;
+    const VkImageViewSlicedCreateInfoEXT* view_sliced = nullptr;
     int chain_count = 0;
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
@@ -1846,6 +1846,17 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
             s = next;
             continue;
         }
+        if (s->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_SLICED_CREATE_INFO_EXT) {
+            if (view_sliced) {
+                ICD_ERROR("vkCreateImageView: duplicate "
+                          "VkImageViewSlicedCreateInfoEXT in pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            view_sliced = reinterpret_cast<
+                const VkImageViewSlicedCreateInfoEXT*>(s);
+            s = next;
+            continue;
+        }
         ICD_ERROR("vkCreateImageView: unsupported pNext structure sType %u",
                   static_cast<unsigned>(s->sType));
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -1858,6 +1869,15 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                   "minLod=%f requires the unadvertised VK_EXT_image_view_min_lod "
                   "extension",
                   static_cast<double>(view_min_lod->minLod));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (view_sliced &&
+        (view_dev->enabled_extensions.count(
+             "VK_EXT_image_sliced_view_of_3d") == 0 ||
+         !view_dev->image_sliced_view_of_3d)) {
+        ICD_ERROR("vkCreateImageView: VkImageViewSlicedCreateInfoEXT "
+                  "requires the enabled VK_EXT_image_sliced_view_of_3d "
+                  "extension and imageSlicedViewOf3D feature");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     VkImage_T* img = reinterpret_cast<VkImage_T*>(pCreateInfo->image);
@@ -2037,8 +2057,26 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
         one_d_array_view ||
         pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY ||
         cube_view || cube_array_view;
-    const bool view_3d_2d_array = aurora::vk11::maint::is_3d_2d_array_view(
-        img->info.imageType, img->info.flags, pCreateInfo->viewType);
+    const bool sliced_view = view_sliced != nullptr;
+    if (sliced_view) {
+        // VK_EXT_image_sliced_view_of_3d is a sliced 3D view: VUID
+        // VkImageViewSlicedCreateInfoEXT-image-07869 / viewType-07909.
+        if (img->info.imageType != VK_IMAGE_TYPE_3D) {
+            ICD_ERROR("vkCreateImageView: VkImageViewSlicedCreateInfoEXT "
+                      "requires a VK_IMAGE_TYPE_3D image (got image type %d)",
+                      static_cast<int>(img->info.imageType));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_3D) {
+            ICD_ERROR("vkCreateImageView: VkImageViewSlicedCreateInfoEXT "
+                      "requires VK_IMAGE_VIEW_TYPE_3D (got viewType %d)",
+                      static_cast<int>(pCreateInfo->viewType));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
+    const bool view_3d_2d_array =
+        aurora::vk11::maint::is_3d_2d_array_view(
+            img->info.imageType, img->info.flags, pCreateInfo->viewType);
     if (volume_image) {
         if (!volume_view && !view_3d_2d_array) {
             ICD_ERROR("vkCreateImageView: a VK_IMAGE_TYPE_3D image requires "
@@ -2071,13 +2109,15 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     const bool single_level_view =
-        view_3d_2d_array || block_texel_view_is_uncompressed;
+        view_3d_2d_array || block_texel_view_is_uncompressed || sliced_view;
     const bool base_mip_ok = r.baseMipLevel < image_mips;
+    const uint32_t sliced_effective_depth =
+        base_mip_ok
+            ? aurora::vk11::maint::image_mip_depth_sized(
+                  img->info.extent.depth, r.baseMipLevel)
+            : 0u;
     const uint32_t mip_depth_for_view =
-        view_3d_2d_array
-            ? aurora::vk11::maint::image_mip_depth_sized(img->info.extent.depth,
-                                                         r.baseMipLevel)
-            : image_layers;
+        view_3d_2d_array ? sliced_effective_depth : image_layers;
     // VK_REMAINING_MIP_LEVELS / VK_REMAINING_ARRAY_LAYERS select the rest of
     // the image range.  Normalize them before validating and storing the view.
     // A 2D/2D_ARRAY view of a 3D image must still explicitly select one mip
@@ -2097,13 +2137,58 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                    ? remaining_view_layers - r.baseArrayLayer
                    : 0u)
             : r.layerCount;
+    uint32_t resolved_slice_offset = 0;
+    uint32_t resolved_slice_count = 0;
+    if (sliced_view) {
+        if (!base_mip_ok) {
+            ICD_ERROR("vkCreateImageView: sliced view baseMipLevel %u is "
+                      "outside the image mip count %u",
+                      r.baseMipLevel, image_mips);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (resolved_levels != 1u) {
+            ICD_ERROR("vkCreateImageView: VkImageViewSlicedCreateInfoEXT "
+                      "requires exactly one mip level in the view (got %u)",
+                      static_cast<unsigned>(resolved_levels));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (view_sliced->sliceOffset >= sliced_effective_depth) {
+            ICD_ERROR("vkCreateImageView: VkImageViewSlicedCreateInfoEXT "
+                      "sliceOffset %u is >= the effective view depth %u",
+                      view_sliced->sliceOffset, sliced_effective_depth);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        resolved_slice_offset = view_sliced->sliceOffset;
+        if (view_sliced->sliceCount == VK_REMAINING_3D_SLICES_EXT) {
+            resolved_slice_count =
+                sliced_effective_depth - resolved_slice_offset;
+        } else {
+            if (view_sliced->sliceCount == 0 ||
+                view_sliced->sliceCount >
+                    sliced_effective_depth - resolved_slice_offset) {
+                ICD_ERROR("vkCreateImageView: VkImageViewSlicedCreateInfoEXT "
+                          "sliceOffset %u + sliceCount %u exceeds the "
+                          "effective view depth %u (sliceCount must be "
+                          "non-zero or VK_REMAINING_3D_SLICES_EXT)",
+                          view_sliced->sliceOffset,
+                          view_sliced->sliceCount, sliced_effective_depth);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            resolved_slice_count = view_sliced->sliceCount;
+        }
+        if (resolved_slice_count == 0) {
+            ICD_ERROR("vkCreateImageView: sliced view resolved to zero "
+                      "slices");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
     // Any valid mip/layer subresource range is accepted for 1D/2D/3D and
     // array/cube views (including sampled views with baseMipLevel > 0 or a
     // levelCount subset): the sampled-image descriptor carries the view base
     // mip geometry/ladder and, for arrayed/cube views whose range is not the
     // full image mip ladder, the absolute full-layer byte stride.  Bounded
-    // single-level forms (2D/2D_ARRAY views of 3D images and uncompressed
-    // block-texel views) still require exactly one mip level.
+    // single-level forms (2D/2D_ARRAY views of 3D images, sliced views and
+    // uncompressed block-texel views) still require exactly one mip level.
     const bool layer_ok =
         view_3d_2d_array
             ? (aurora::vk11::maint::view_3d_layer_range_ok(
@@ -2309,6 +2394,9 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     v->base_array_layer = r.baseArrayLayer;
     v->layer_count = r.layerCount ? resolved_layers : 1;
     v->aspect_mask = r.aspectMask;
+    v->sliced = sliced_view;
+    v->slice_offset = sliced_view ? resolved_slice_offset : 0;
+    v->slice_count = sliced_view ? resolved_slice_count : 0;
     v->block_texel_view = block_texel_view_is_uncompressed;
     v->usage = view_usage;
     v->usage_override = has_view_usage_info;

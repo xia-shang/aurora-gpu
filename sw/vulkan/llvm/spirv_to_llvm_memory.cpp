@@ -1397,6 +1397,7 @@ namespace spirv_detail {
             e.uniform_texel = p.texel_uniform;
             e.storage_1d = false;
             e.storage_arrayed = false;
+            e.storage_3d = false;
             e.storage_desc = p.storage_desc;
             e.storage_array = p.storage_array;
             e.storage_array_count = p.storage_array_count;
@@ -1415,6 +1416,7 @@ namespace spirv_detail {
             e.storage_image = true;
             e.storage_1d = rt->image_dim == 0;
             e.storage_arrayed = rt->image_arrayed != 0;
+            e.storage_3d = rt->image_dim == 2;
             e.storage_desc = p.storage_desc;
             e.storage_array = p.storage_array;
             e.storage_array_count = p.storage_array_count;

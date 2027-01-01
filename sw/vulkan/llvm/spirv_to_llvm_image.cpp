@@ -3581,16 +3581,33 @@ namespace spirv_detail {
                               std::string* error) {
         if (!e.storage_image)
             return fail(error, std::string(what) +
-                                   " requires a loaded 1D/1DArray/2D storage "
-                                   "image (`layout(rgba8)`/`layout(rgba16f)`/"
-                                   "`layout(r32ui)`/`layout(r32i)` "
-                                   "image*/uimage*/iimage*)");
+                                   " requires a loaded 1D/1DArray/2D/3D "
+                                   "storage image (`layout(rgba8)`/"
+                                   "`layout(rgba16f)`/`layout(r32ui)`/"
+                                   "`layout(r32i)` image*/uimage*/iimage*)");
         return true;
     }
 
     bool Frontend::storage_image_coord(const Emitted& coord, bool texel_buffer,
-                             bool one_d, bool arrayed, Emitted* out,
-                             std::string* error) {
+                             bool one_d, bool arrayed, bool three_d,
+                             Emitted* out, std::string* error) {
+        if (three_d) {
+            if (!coord.is_vector() || coord.count() != 3)
+                return fail(error,
+                            "storage 3D image coordinate must be an ivec3");
+            for (uint32_t c = 0; c < 3; ++c) {
+                if (coord.comp(c).ty != "i32")
+                    return fail(error,
+                                "storage 3D image coordinate components must "
+                                "be 32-bit integers");
+                if (!coord.comp(c).integer_constant &&
+                    coord.comp(c).text.empty())
+                    return fail(error,
+                                "storage 3D image coordinate has no value");
+            }
+            *out = coord;
+            return true;
+        }
         if (texel_buffer || (one_d && !arrayed)) {
             if (coord.is_vector() || coord.ty != "i32" ||
                 ((!coord.integer_constant && coord.text.empty()) &&
@@ -3837,13 +3854,15 @@ namespace spirv_detail {
             Emitted tc;
             if (!storage_image_coord(coord, image.texel_buffer,
                                      image.storage_1d, image.storage_arrayed,
-                                     &tc, error))
+                                     image.storage_3d, &tc, error))
                 return false;
             coord = tc;
         }
         if (read_has_offset) {
             const uint32_t need_off =
-                (image.texel_buffer || image.storage_1d) ? 1u : 2u;
+                (image.texel_buffer || image.storage_1d)
+                    ? 1u
+                    : (image.storage_3d ? 3u : 2u);
             std::vector<Emitted> oc;
             bool osigned = false, ozero = true;
             if (!validate_image_offset_operand(read_offset_id, need_off,
@@ -3859,12 +3878,18 @@ namespace spirv_detail {
                     add_coord(1u, oc[0].text);
                 else if (image.storage_1d)
                     add_coord(0u, oc[0].text);
-                else {
+                else if (image.storage_3d) {
+                    add_coord(0u, oc[0].text);
+                    add_coord(1u, oc[1].text);
+                    add_coord(2u, oc[2].text);
+                } else {
                     add_coord(0u, oc[0].text);
                     add_coord(1u, oc[1].text);
                 }
             }
         }
+        const std::string z_tail =
+            image.storage_3d ? ", i32 " + coord.comp(2).text : "";
         const auto fmt = image.storage_format;
         const auto storage_load_u32_word = [&]() -> std::string {
             return tmp_expr(
@@ -3874,11 +3899,11 @@ namespace spirv_detail {
                           std::to_string(image.storage_array_count) +
                           ", i32 " + image.storage_array_index + ", i32 " +
                           coord.comp(0).text + ", i32 " +
-                          coord.comp(1).text + ")"
+                          coord.comp(1).text + z_tail +")"
                     : "call i32 @aurora.storage_image_load_u32(i32 " +
                           std::to_string(image.storage_desc) + ", i32 " +
                           coord.comp(0).text + ", i32 " +
-                          coord.comp(1).text + ")");
+                          coord.comp(1).text + z_tail +")");
         };
         if (fmt == aurora::BindingSlot::StorageFormat::Rgba8Snorm) {
             if (!image_result_type(result_type, "OpImageRead", error))
@@ -3934,11 +3959,11 @@ namespace spirv_detail {
                           std::to_string(image.storage_array_count) +
                           ", i32 " + image.storage_array_index + ", i32 " +
                           coord.comp(0).text + ", i32 " +
-                          coord.comp(1).text + ")"
+                          coord.comp(1).text + z_tail +")"
                     : "call i64 @aurora.storage_image_load_pair(i32 " +
                           std::to_string(image.storage_desc) + ", i32 " +
                           coord.comp(0).text + ", i32 " +
-                          coord.comp(1).text + ")");
+                          coord.comp(1).text + z_tail +")");
             const std::string lo = tmp_expr("trunc i64 " + pair + " to i32");
             const std::string hi_shift =
                 tmp_expr("lshr i64 " + pair + ", 32");
@@ -3999,12 +4024,12 @@ namespace spirv_detail {
                               std::to_string(image.storage_array_count) +
                               ", i32 " + image.storage_array_index + ", i32 " +
                               coord.comp(0).text + ", i32 " +
-                              coord.comp(1).text + ")"
+                              coord.comp(1).text + z_tail +")"
                         : std::string("call i32 @aurora.") + fn_base +
                               "(i32 " +
                               std::to_string(image.storage_desc) + ", i32 " +
                               coord.comp(0).text + ", i32 " +
-                              coord.comp(1).text + ")");
+                              coord.comp(1).text + z_tail +")");
             };
             const std::string words[4] = {
                 load_quad_word("storage_image_load_quad_w0"),
@@ -4054,11 +4079,11 @@ namespace spirv_detail {
                           std::to_string(image.storage_array_count) +
                           ", i32 " + image.storage_array_index + ", i32 " +
                           coord.comp(0).text + ", i32 " +
-                          coord.comp(1).text + ")"
+                          coord.comp(1).text + z_tail +")"
                     : "call i32 @aurora.storage_image_load_u32(i32 " +
                           std::to_string(image.storage_desc) + ", i32 " +
                           coord.comp(0).text + ", i32 " +
-                          coord.comp(1).text + ")");
+                          coord.comp(1).text + z_tail +")");
             Emitted out;
             out.ty = r32_float ? "float" : "i32";
             out.uniform = false;
@@ -4150,11 +4175,11 @@ namespace spirv_detail {
                           std::to_string(image.storage_array_count) +
                           ", i32 " + image.storage_array_index + ", i32 " +
                           coord.comp(0).text + ", i32 " +
-                          coord.comp(1).text + ")"
+                          coord.comp(1).text + z_tail +")"
                     : "call i64 " + fn + "(i32 " +
                           std::to_string(image.storage_desc) + ", i32 " +
                           coord.comp(0).text + ", i32 " +
-                          coord.comp(1).text + ")");
+                          coord.comp(1).text + z_tail +")");
             const std::string lo = tmp_expr("trunc i64 " + pair + " to i32");
             const std::string hi_shift =
                 tmp_expr("lshr i64 " + pair + ", 32");
@@ -4237,11 +4262,11 @@ namespace spirv_detail {
                                   std::to_string(image.storage_array_count) +
                                   ", i32 " + image.storage_array_index +
                                   ", i32 " + coord.comp(0).text + ", i32 " +
-                                  coord.comp(1).text + ", i32 " + sflag + ")"
+                                  coord.comp(1).text + ", i32 " + sflag + z_tail +")"
                             : std::string("call i32 ") + fn + "(i32 " +
                                   std::to_string(image.storage_desc) +
                                   ", i32 " + coord.comp(0).text + ", i32 " +
-                                  coord.comp(1).text + ", i32 " + sflag + ")");
+                                  coord.comp(1).text + ", i32 " + sflag + z_tail +")");
                 } else {
                     raw = tmp_expr(
                         image.storage_array
@@ -4251,11 +4276,11 @@ namespace spirv_detail {
                                   std::to_string(image.storage_array_count) +
                                   ", i32 " + image.storage_array_index +
                                   ", i32 " + coord.comp(0).text + ", i32 " +
-                                  coord.comp(1).text + ")"
+                                  coord.comp(1).text + z_tail +")"
                             : "call i32 @aurora.storage_image_load_u32(i32 " +
                                   std::to_string(image.storage_desc) +
                                   ", i32 " + coord.comp(0).text + ", i32 " +
-                                  coord.comp(1).text + ")");
+                                  coord.comp(1).text + z_tail +")");
                 }
                 Emitted out;
                 out.ty = is_float ? "float" : "i32";
@@ -4338,11 +4363,11 @@ namespace spirv_detail {
                       std::to_string(image.storage_desc) +
                       ", i32 " + std::to_string(image.storage_array_count) +
                       ", i32 " + image.storage_array_index + ", i32 " +
-                      coord.comp(0).text + ", i32 " + coord.comp(1).text + ")"
+                      coord.comp(0).text + ", i32 " + coord.comp(1).text + z_tail +")"
                 : "call i32 @aurora.storage_image_load(i32 " +
                       std::to_string(image.storage_desc) + ", i32 " +
                       coord.comp(0).text + ", i32 " + coord.comp(1).text +
-                      ")");
+                      z_tail +")");
         const std::string inv255 = float_literal_bits(0x3B808081u);  // 1/255
         Emitted out;
         out.ty = "float";
@@ -4396,6 +4421,11 @@ namespace spirv_detail {
                         "OpImageTexelPointer requires a storage-image or "
                         "storage texel buffer variable");
         Ptr p = pit->second;
+        if (p.storage_3d)
+            return fail(error,
+                        "OpImageTexelPointer/atomics on 3D storage images are "
+                        "not supported (image atomics are bounded to 1D/2D "
+                        "R32 formats)");
         if (texel_buffer && p.texel_uniform)
             return fail(error,
                         "OpImageTexelPointer/atomic operations require a "
@@ -4428,7 +4458,8 @@ namespace spirv_detail {
         {
             Emitted tc;
             if (!storage_image_coord(coord, texel_buffer, p.storage_1d,
-                                     p.storage_arrayed, &tc, error))
+                                     p.storage_arrayed, p.storage_3d, &tc,
+                                     error))
                 return false;
             coord = tc;
         }
@@ -4507,13 +4538,15 @@ namespace spirv_detail {
             Emitted tc;
             if (!storage_image_coord(coord, image.texel_buffer,
                                      image.storage_1d, image.storage_arrayed,
-                                     &tc, error))
+                                     image.storage_3d, &tc, error))
                 return false;
             coord = tc;
         }
         if (write_has_offset) {
             const uint32_t need_off =
-                (image.texel_buffer || image.storage_1d) ? 1u : 2u;
+                (image.texel_buffer || image.storage_1d)
+                    ? 1u
+                    : (image.storage_3d ? 3u : 2u);
             std::vector<Emitted> oc;
             bool osigned = false, ozero = true;
             if (!validate_image_offset_operand(write_offset_id, need_off,
@@ -4529,12 +4562,18 @@ namespace spirv_detail {
                     add_coord(1u, oc[0].text);
                 else if (image.storage_1d)
                     add_coord(0u, oc[0].text);
-                else {
+                else if (image.storage_3d) {
+                    add_coord(0u, oc[0].text);
+                    add_coord(1u, oc[1].text);
+                    add_coord(2u, oc[2].text);
+                } else {
                     add_coord(0u, oc[0].text);
                     add_coord(1u, oc[1].text);
                 }
             }
         }
+        const std::string z_tail =
+            image.storage_3d ? ", i32 " + coord.comp(2).text : "";
         auto store_u32_word = [&](const std::string& word) {
             emit_line(
                 image.storage_array
@@ -4543,11 +4582,11 @@ namespace spirv_detail {
                           std::to_string(image.storage_array_count) +
                           ", i32 " + image.storage_array_index + ", i32 " +
                           coord.comp(0).text + ", i32 " +
-                          coord.comp(1).text + ", i32 " + word + ")"
+                          coord.comp(1).text + ", i32 " + word + z_tail +")"
                     : "call void @aurora.storage_image_store_u32(i32 " +
                           std::to_string(image.storage_desc) + ", i32 " +
                           coord.comp(0).text + ", i32 " +
-                          coord.comp(1).text + ", i32 " + word + ")");
+                          coord.comp(1).text + ", i32 " + word + z_tail +")");
         };
         if (image.storage_format ==
             aurora::BindingSlot::StorageFormat::Rgba8Snorm) {
@@ -4656,12 +4695,12 @@ namespace spirv_detail {
                               ", i32 " + image.storage_array_index + ", i32 " +
                               coord.comp(0).text + ", i32 " +
                               coord.comp(1).text + ", i32 " + w[0] + ", i32 " +
-                              w[1] + ")"
+                              w[1] + z_tail +")"
                         : "call void @aurora.storage_image_store_pair(i32 " +
                               std::to_string(image.storage_desc) + ", i32 " +
                               coord.comp(0).text + ", i32 " +
                               coord.comp(1).text + ", i32 " + w[0] + ", i32 " +
-                              w[1] + ")");
+                              w[1] + z_tail +")");
                 return true;
             }
             auto emit_quad_store = [&](const char* fn_base, const std::string& a,
@@ -4675,13 +4714,13 @@ namespace spirv_detail {
                               ", i32 " + image.storage_array_index + ", i32 " +
                               coord.comp(0).text + ", i32 " +
                               coord.comp(1).text + ", i32 " + a + ", i32 " +
-                              b + ")"
+                              b + z_tail +")"
                         : std::string("call void @aurora.") + fn_base +
                               "(i32 " +
                               std::to_string(image.storage_desc) + ", i32 " +
                               coord.comp(0).text + ", i32 " +
                               coord.comp(1).text + ", i32 " + a + ", i32 " +
-                              b + ")");
+                              b + z_tail +")");
             };
             emit_quad_store("storage_image_store_quad_lo", w[0], w[1]);
             emit_quad_store("storage_image_store_quad_hi", w[2], w[3]);
@@ -4740,11 +4779,11 @@ namespace spirv_detail {
                           std::to_string(image.storage_array_count) +
                           ", i32 " + image.storage_array_index + ", i32 " +
                           coord.comp(0).text + ", i32 " +
-                          coord.comp(1).text + ", i32 " + packed + ")"
+                          coord.comp(1).text + ", i32 " + packed + z_tail +")"
                     : "call void @aurora.storage_image_store_u32(i32 " +
                           std::to_string(image.storage_desc) + ", i32 " +
                           coord.comp(0).text + ", i32 " +
-                          coord.comp(1).text + ", i32 " + packed + ")");
+                          coord.comp(1).text + ", i32 " + packed + z_tail +")");
             return true;
         }
         if (image.storage_format ==
@@ -4789,11 +4828,11 @@ namespace spirv_detail {
                           std::to_string(image.storage_array_count) +
                           ", i32 " + image.storage_array_index + ", i32 " +
                           coord.comp(0).text + ", i32 " +
-                          coord.comp(1).text + ", i32 " + word + ")"
+                          coord.comp(1).text + ", i32 " + word + z_tail +")"
                     : "call void @aurora.storage_image_store_u32(i32 " +
                           std::to_string(image.storage_desc) + ", i32 " +
                           coord.comp(0).text + ", i32 " +
-                          coord.comp(1).text + ", i32 " + word + ")");
+                          coord.comp(1).text + ", i32 " + word + z_tail +")");
             return true;
         }
         {
@@ -4861,11 +4900,11 @@ namespace spirv_detail {
                                   std::to_string(image.storage_array_count) +
                                   ", i32 " + image.storage_array_index +
                                   ", i32 " + coord.comp(0).text + ", i32 " +
-                                  coord.comp(1).text + ", i32 " + word + ")"
+                                  coord.comp(1).text + ", i32 " + word + z_tail +")"
                             : "call void @aurora.storage_image_store_u32(i32 " +
                                   std::to_string(image.storage_desc) +
                                   ", i32 " + coord.comp(0).text + ", i32 " +
-                                  coord.comp(1).text + ", i32 " + word + ")");
+                                  coord.comp(1).text + ", i32 " + word + z_tail +")");
                 } else {
                     const char* fn =
                         wr8 ? "@aurora.storage_image_store_b8"
@@ -4879,11 +4918,11 @@ namespace spirv_detail {
                                   std::to_string(image.storage_array_count) +
                                   ", i32 " + image.storage_array_index +
                                   ", i32 " + coord.comp(0).text + ", i32 " +
-                                  coord.comp(1).text + ", i32 " + v0 + ")"
+                                  coord.comp(1).text + ", i32 " + v0 + z_tail +")"
                             : std::string("call void ") + fn + "(i32 " +
                                   std::to_string(image.storage_desc) +
                                   ", i32 " + coord.comp(0).text + ", i32 " +
-                                  coord.comp(1).text + ", i32 " + v0 + ")");
+                                  coord.comp(1).text + ", i32 " + v0 + z_tail +")");
                 }
                 return true;
             }
@@ -4915,11 +4954,11 @@ namespace spirv_detail {
                               std::to_string(image.storage_array_count) +
                               ", i32 " + image.storage_array_index +
                               ", i32 " + coord.comp(0).text + ", i32 " +
-                              coord.comp(1).text + ", i32 " + word + ")"
+                              coord.comp(1).text + ", i32 " + word + z_tail +")"
                         : "call void @aurora.storage_image_store_u32(i32 " +
                               std::to_string(image.storage_desc) + ", i32 " +
                               coord.comp(0).text + ", i32 " +
-                              coord.comp(1).text + ", i32 " + word + ")");
+                              coord.comp(1).text + ", i32 " + word + z_tail +")");
                 return true;
             }
             for (uint32_t c = 0; c < 4; ++c)
@@ -4948,12 +4987,12 @@ namespace spirv_detail {
                           ", i32 " + image.storage_array_index + ", i32 " +
                           coord.comp(0).text + ", i32 " +
                           coord.comp(1).text + ", i32 " + lo + ", i32 " + hi +
-                          ")"
+                          z_tail +")"
                     : "call void @aurora.storage_image_store_pair(i32 " +
                           std::to_string(image.storage_desc) + ", i32 " +
                           coord.comp(0).text + ", i32 " +
                           coord.comp(1).text + ", i32 " + lo + ", i32 " + hi +
-                          ")");
+                          z_tail +")");
             return true;
         }
         for (uint32_t c = 0; c < 4; ++c)
@@ -4992,12 +5031,12 @@ namespace spirv_detail {
                           ", i32 " + image.storage_array_index + ", i32 " +
                           coord.comp(0).text + ", i32 " +
                           coord.comp(1).text + ", i32 " + lo + ", i32 " + hi +
-                          ")"
+                          z_tail +")"
                     : "call void @aurora.storage_image_store_rgba16f(i32 " +
                           std::to_string(image.storage_desc) + ", i32 " +
                           coord.comp(0).text + ", i32 " +
                           coord.comp(1).text + ", i32 " + lo + ", i32 " + hi +
-                          ")");
+                          z_tail +")");
             return true;
         }
         if (image.storage_format ==
@@ -5027,11 +5066,11 @@ namespace spirv_detail {
                               std::to_string(image.storage_array_count) +
                               ", i32 " + image.storage_array_index + ", i32 " +
                               coord.comp(0).text + ", i32 " +
-                              coord.comp(1).text + ", i32 " + h0 + ")"
+                              coord.comp(1).text + ", i32 " + h0 + z_tail +")"
                         : "call void @aurora.storage_image_store_b16(i32 " +
                               std::to_string(image.storage_desc) + ", i32 " +
                               coord.comp(0).text + ", i32 " +
-                              coord.comp(1).text + ", i32 " + h0 + ")");
+                              coord.comp(1).text + ", i32 " + h0 + z_tail +")");
             } else {
                 const std::string fbits1 = tmp_expr(
                     "bitcast float " + texel.comp(1).text + " to i32");
@@ -5049,11 +5088,11 @@ namespace spirv_detail {
                               std::to_string(image.storage_array_count) +
                               ", i32 " + image.storage_array_index + ", i32 " +
                               coord.comp(0).text + ", i32 " +
-                              coord.comp(1).text + ", i32 " + word + ")"
+                              coord.comp(1).text + ", i32 " + word + z_tail +")"
                         : "call void @aurora.storage_image_store_u32(i32 " +
                               std::to_string(image.storage_desc) + ", i32 " +
                               coord.comp(0).text + ", i32 " +
-                              coord.comp(1).text + ", i32 " + word + ")");
+                              coord.comp(1).text + ", i32 " + word + z_tail +")");
             }
             return true;
         }
@@ -5096,11 +5135,11 @@ namespace spirv_detail {
                       std::to_string(image.storage_array_count) + ", i32 " +
                       image.storage_array_index + ", i32 " +
                       coord.comp(0).text + ", i32 " + coord.comp(1).text +
-                      ", i32 " + word + ")"
+                      ", i32 " + word + z_tail +")"
                 : "call void @aurora.storage_image_store(i32 " +
                       std::to_string(image.storage_desc) + ", i32 " +
                       coord.comp(0).text + ", i32 " + coord.comp(1).text +
-                      ", i32 " + word + ")");
+                      ", i32 " + word + z_tail +")");
         return true;
     }
 
@@ -5122,6 +5161,19 @@ namespace spirv_detail {
         const uint32_t result_id = ins.args[1];
         Emitted image;
         if (!operand(ins.args[2], &image, error)) return false;
+        if (levels && image.storage_image && !image.texel_buffer) {
+            const Type* rt = type_of(result_type);
+            if (!rt || rt->kind != Type::Int || rt->width != 32)
+                return fail(error,
+                            "OpImageQueryLevels result must be a 32-bit "
+                            "integer scalar");
+            Emitted out;
+            out.ty = "i32";
+            out.uniform = false;
+            out.text = "1";
+            values_[result_id] = out;
+            return true;
+        }
         if (!image.sampled_image || !image.image_only || image.texel_buffer ||
             image.storage_image || image.sampled_subpass)
             return fail(error, std::string(what) +
@@ -5701,6 +5753,34 @@ namespace spirv_detail {
                     ce.text = c;
                     out.comps.push_back(ce);
                 }
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        if (image.storage_3d) {
+            if (!rt || rt->kind != Type::Vector || rt->count != 3)
+                return fail(error,
+                            "OpImageQuerySize for a 3D storage image must "
+                            "produce an ivec3/uvec3");
+            const Type* re = type_of(rt->elem);
+            if (!re || re->kind != Type::Int || re->width != 32)
+                return fail(error,
+                            "OpImageQuerySize 3D storage image result "
+                            "components must be 32-bit integers");
+            if (!storage_image_handle(image, "OpImageQuerySize", error))
+                return false;
+            Emitted out;
+            out.ty = "i32";
+            out.uniform = false;
+            for (uint32_t c = 0; c < 3; ++c) {
+                Emitted ce;
+                ce.ty = "i32";
+                ce.uniform = false;
+                ce.text = tmp_expr(
+                    "call i32 @aurora.storage_image_dim(i32 " +
+                    std::to_string(image.storage_desc) + ", i32 " +
+                    std::to_string(c) + ")");
+                out.comps.push_back(ce);
             }
             values_[result_id] = out;
             return true;
