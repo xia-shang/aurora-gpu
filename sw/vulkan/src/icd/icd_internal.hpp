@@ -78,6 +78,17 @@ inline bool format_rgba10x6_usable(const VkDevice_T* dev, VkFormat format) {
     return dev->format_rgba10x6;
 }
 
+// VK_EXT_pipeline_creation_feedback has no feature struct and no extension
+// dependencies; it was promoted to core Vulkan 1.3.  The feedback create-info
+// pNext structure is valid as core 1.3 or when the extension is enabled on an
+// older API version.
+inline bool pipeline_creation_feedback_usable(const VkDevice_T* dev) {
+    if (!dev) return false;
+    if (dev->instance_api_version >= VK_API_VERSION_1_3) return true;
+    return dev->enabled_extensions.count(
+               "VK_EXT_pipeline_creation_feedback") != 0;
+}
+
 // Loader-facing Vulkan entry point declarations (definitions live in the
 // icd_*.cpp entry-point modules).
 extern "C" {
@@ -1565,7 +1576,8 @@ bool validate_pipeline_creation_feedback(
     const VkPipelineCreationFeedbackCreateInfo* fb, uint32_t stage_count);
 
 void apply_pipeline_creation_feedback(
-    const VkPipelineCreationFeedbackCreateInfo* fb, uint32_t stage_count);
+    const VkPipelineCreationFeedbackCreateInfo* fb, uint32_t stage_count,
+    uint64_t pipeline_duration_ns, const uint64_t* stage_duration_ns);
 
 bool validate_used_binding_kinds(const VkPipelineLayout_T* layout,
                                  const std::vector<aurora::BindingSlot>& used,

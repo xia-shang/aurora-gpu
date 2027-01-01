@@ -246,6 +246,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_memory_budget",
         "VK_EXT_image_sliced_view_of_3d",
         "VK_EXT_mutable_descriptor_type",
+        "VK_EXT_pipeline_creation_feedback",
     };
     for (const char* name : required) {
         const bool found = has_extension(exts, name);
@@ -2317,6 +2318,122 @@ bool test_pipeline_robustness_query(Ctx& ctx) {
            "VK_EXT_pipeline_robustness defaults match implementation");
     std::printf("conformance: VK_EXT_pipeline_robustness feature/properties "
                 "verified\n");
+    return true;
+}
+
+bool test_pipeline_creation_feedback(Ctx& ctx) {
+    // VK_EXT_pipeline_creation_feedback is advertised at spec version 1 and
+    // promoted to core Vulkan 1.3 (no feature struct).  The shared pipeline
+    // creation path on both backends reports host-measured VALID durations
+    // without claiming unimplemented cache hits or base acceleration.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    bool found = false;
+    bool version1 = false;
+    uint32_t matches = 0;
+    for (const VkExtensionProperties& e : exts) {
+        if (std::strcmp(e.extensionName,
+                        "VK_EXT_pipeline_creation_feedback") == 0) {
+            found = true;
+            version1 = e.specVersion == 1;
+            ++matches;
+        }
+    }
+    EXPECT(found && version1 && matches == 1,
+           "VK_EXT_pipeline_creation_feedback advertised once at spec "
+           "version 1");
+
+    const std::vector<uint8_t> spv =
+        read_file(std::string(AURORA_SPV_DIR) + "/conformance_update.spv");
+    EXPECT(!spv.empty(), "conformance_update.spv present for feedback test");
+    if (spv.empty()) return false;
+    VkDescriptorSetLayoutBinding b[2]{};
+    for (int i = 0; i < 2; ++i) {
+        b[i].binding = i;
+        b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        b[i].descriptorCount = 1;
+        b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo sli{};
+    sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.bindingCount = 2;
+    sli.pBindings = b;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr,
+                                         &set_layout));
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &set_layout;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+    VkShaderModuleCreateInfo smi{};
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi.codeSize = spv.size();
+    smi.pCode = reinterpret_cast<const uint32_t*>(spv.data());
+    VkShaderModule module = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateShaderModule(ctx.device, &smi, nullptr, &module));
+
+    const uint64_t kUnset = ~uint64_t{0};
+    auto make_cpi = [&](VkComputePipelineCreateInfo* cpi) {
+        *cpi = VkComputePipelineCreateInfo{};
+        cpi->sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpi->stage.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpi->stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpi->stage.module = module;
+        cpi->stage.pName = "main";
+        cpi->layout = layout;
+    };
+    VkPipelineCreationFeedback fb{};
+    VkPipelineCreationFeedback sfb{};
+    fb.flags = 0xFFFFFFFFu;
+    fb.duration = kUnset;
+    sfb.flags = 0xFFFFFFFFu;
+    sfb.duration = kUnset;
+    VkPipelineCreationFeedbackCreateInfo fbci{};
+    fbci.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO;
+    fbci.pPipelineCreationFeedback = &fb;
+    fbci.pipelineStageCreationFeedbackCount = 1;
+    fbci.pPipelineStageCreationFeedbacks = &sfb;
+    VkComputePipelineCreateInfo cpi{};
+    make_cpi(&cpi);
+    cpi.pNext = &fbci;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &cpi,
+                                      nullptr, &pipeline));
+    EXPECT(fb.flags == VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT &&
+               fb.duration != kUnset &&
+               sfb.flags == VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT &&
+               sfb.duration != kUnset,
+           "conformance feedback reports VALID pipeline/stage durations");
+    if (pipeline) vkDestroyPipeline(ctx.device, pipeline, nullptr);
+
+    fb.flags = 0xFFFFFFFFu;
+    fb.duration = kUnset;
+    VkPipelineCreationFeedbackCreateInfo fbci_zero = fbci;
+    fbci_zero.pipelineStageCreationFeedbackCount = 0;
+    fbci_zero.pPipelineStageCreationFeedbacks = nullptr;
+    make_cpi(&cpi);
+    cpi.pNext = &fbci_zero;
+    pipeline = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &cpi,
+                                      nullptr, &pipeline));
+    EXPECT(fb.flags == VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT &&
+               fb.duration != kUnset,
+           "conformance feedback zero stage count reports VALID pipeline "
+           "duration");
+    if (pipeline) vkDestroyPipeline(ctx.device, pipeline, nullptr);
+
+    vkDestroyShaderModule(ctx.device, module, nullptr);
+    vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    vkDestroyDescriptorSetLayout(ctx.device, set_layout, nullptr);
+    std::printf("conformance: VK_EXT_pipeline_creation_feedback advertised "
+                "and measured feedback verified\n");
     return true;
 }
 
@@ -4567,6 +4684,7 @@ int main() {
               test_4444_formats(ctx) && test_rgba10x6_formats(ctx) &&
               test_texel_buffer_alignment(ctx) &&
               test_pipeline_robustness_query(ctx) &&
+              test_pipeline_creation_feedback(ctx) &&
               test_image_sliced_view(ctx);
     if (!ok) ++g_failures;
     test_device_validation(ctx);

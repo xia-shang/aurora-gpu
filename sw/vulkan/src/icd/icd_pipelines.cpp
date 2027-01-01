@@ -2,6 +2,20 @@
 // (split from sw/vulkan/src/icd/icd.cpp; see icd_internal.hpp for shared declarations.)
 #include "icd_internal.hpp"
 
+#include <chrono>
+
+namespace {
+
+uint64_t steady_elapsed_ns(std::chrono::steady_clock::time_point start,
+                           std::chrono::steady_clock::time_point end) {
+    const auto ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(end - start)
+            .count();
+    return ns > 0 ? static_cast<uint64_t>(ns) : uint64_t{0};
+}
+
+}  // namespace
+
 // ---------------------------------------------------------------------------
 // Pipeline layout / pipelines
 // ---------------------------------------------------------------------------
@@ -589,6 +603,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         pPipelines[i] = VK_NULL_HANDLE;
     VkResult overall = VK_SUCCESS;
     for (uint32_t i = 0; i < createInfoCount; ++i) {
+        const auto pipeline_start = std::chrono::steady_clock::now();
         const VkComputePipelineCreateInfo& ci = pCreateInfos[i];
         const VkPipelineShaderStageCreateInfo& stage = ci.stage;
         if (ci.sType != VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO) {
@@ -634,6 +649,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         const VkPipelineRobustnessCreateInfoEXT* robustness_info = nullptr;
         bool robustness_seen = false;
         bool compute_pnext_ok = true;
+        uint64_t compute_stage_duration_ns = 0;
         for (const VkBaseInStructure* b =
                  reinterpret_cast<const VkBaseInStructure*>(ci.pNext);
              b; b = b->pNext) {
@@ -643,6 +659,16 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
                     ICD_ERROR("vkCreateComputePipelines: duplicate pipeline "
                               "creation feedback pNext");
                     overall = VK_ERROR_INITIALIZATION_FAILED;
+                    feedback = nullptr;
+                    compute_pnext_ok = false;
+                    break;
+                }
+                if (!pipeline_creation_feedback_usable(d)) {
+                    ICD_ERROR("vkCreateComputePipelines: "
+                              "VkPipelineCreationFeedbackCreateInfo requires "
+                              "Vulkan 1.3 or the enabled "
+                              "VK_EXT_pipeline_creation_feedback extension");
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
                     feedback = nullptr;
                     compute_pnext_ok = false;
                     break;
@@ -753,9 +779,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         opts.narrow_addresses = d->backend->requires_narrow_addresses();
         opts.dispatch_base =
             (ci.flags & VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0;
+        const auto compile_start = std::chrono::steady_clock::now();
         aurora::CompileResult cr = compile_shader(
             reinterpret_cast<const uint8_t*>(module->code.data()),
             module->code.size() * 4, opts);
+        const auto compile_end = std::chrono::steady_clock::now();
+        compute_stage_duration_ns =
+            steady_elapsed_ns(compile_start, compile_end);
         if (!cr.ok) {
             ICD_ERROR("compute pipeline for '%s' rejected: %s",
                       stage.pName, cr.error.c_str());
@@ -887,7 +917,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             (ci.flags & VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT) != 0;
         p->protected_access_only =
             (ci.flags & VK_PIPELINE_CREATE_PROTECTED_ACCESS_ONLY_BIT_EXT) != 0;
-        apply_pipeline_creation_feedback(feedback, 1);
+        const uint64_t pipeline_duration_ns = steady_elapsed_ns(
+            pipeline_start, std::chrono::steady_clock::now());
+        apply_pipeline_creation_feedback(feedback, 1, pipeline_duration_ns,
+                                         &compute_stage_duration_ns);
         if (layout) ++layout->pipeline_refs;
         pPipelines[i] = reinterpret_cast<VkPipeline>(p);
         if (i == 0)
@@ -921,6 +954,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         pPipelines[i] = VK_NULL_HANDLE;
     VkResult overall = VK_SUCCESS;
     for (uint32_t i = 0; i < createInfoCount; ++i) {
+        const auto pipeline_start = std::chrono::steady_clock::now();
         const VkGraphicsPipelineCreateInfo& ci = pCreateInfos[i];
         if (ci.sType != VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO) {
             ICD_ERROR("vkCreateGraphicsPipelines: bad sType");
@@ -957,6 +991,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
+        std::vector<uint64_t> stage_durations_ns(ci.stageCount, 0);
         VkRenderPass_T* rp = reinterpret_cast<VkRenderPass_T*>(ci.renderPass);
         VkPipelineLayout_T* layout =
             reinterpret_cast<VkPipelineLayout_T*>(ci.layout);
@@ -1023,6 +1058,16 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                         ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
                                   "pipeline creation feedback in pNext");
                         overall = VK_ERROR_INITIALIZATION_FAILED;
+                        pnext_ok = false;
+                        break;
+                    }
+                    if (!pipeline_creation_feedback_usable(d)) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "VkPipelineCreationFeedbackCreateInfo "
+                                  "requires Vulkan 1.3 or the enabled "
+                                  "VK_EXT_pipeline_creation_feedback "
+                                  "extension");
+                        overall = VK_ERROR_FEATURE_NOT_PRESENT;
                         pnext_ok = false;
                         break;
                     }
@@ -1186,6 +1231,16 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                         pnext_ok = false;
                         break;
                     }
+                    if (!pipeline_creation_feedback_usable(d)) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "VkPipelineCreationFeedbackCreateInfo "
+                                  "requires Vulkan 1.3 or the enabled "
+                                  "VK_EXT_pipeline_creation_feedback "
+                                  "extension");
+                        overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                        pnext_ok = false;
+                        break;
+                    }
                     feedback = reinterpret_cast<
                         const VkPipelineCreationFeedbackCreateInfo*>(b);
                 } else if (b->sType ==
@@ -1266,6 +1321,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         }
         const VkPipelineShaderStageCreateInfo* vs = nullptr;
         const VkPipelineShaderStageCreateInfo* fs = nullptr;
+        uint32_t vs_stage_index = 0;
+        uint32_t fs_stage_index = 0;
         bool bad_stage = false;
         VkResult bad_stage_result = VK_ERROR_FEATURE_NOT_PRESENT;
         for (uint32_t s = 0; s < ci.stageCount; ++s) {
@@ -1295,6 +1352,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     break;
                 }
                 vs = &st;
+                vs_stage_index = s;
             } else if (st.stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
                 if (fs) {
                     ICD_ERROR("vkCreateGraphicsPipelines: duplicate fragment "
@@ -1304,6 +1362,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     break;
                 }
                 fs = &st;
+                fs_stage_index = s;
             } else {
                 ICD_ERROR("vkCreateGraphicsPipelines: stage 0x%x is not part "
                           "of the Aurora graphics subset",
@@ -3212,7 +3271,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             d->shader_zero_initialize_workgroup_memory;
         auto compile_stage = [&](const VkPipelineShaderStageCreateInfo* st,
                                  aurora::CompileResult* out,
-                                 VkResult* err_out) -> bool {
+                                 VkResult* err_out,
+                                 uint64_t* duration_ns) -> bool {
             aurora::CompileOptions stage_opts = opts;
             if (!collect_specialization_constants(
                     st->pSpecializationInfo, "vkCreateGraphicsPipelines",
@@ -3225,9 +3285,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             stage_opts.entry_point_name = st->pName;
             stage_opts.execution_model =
                 st->stage == VK_SHADER_STAGE_VERTEX_BIT ? 0 : 4;
+            const auto compile_start = std::chrono::steady_clock::now();
             *out = compile_shader(
                 reinterpret_cast<const uint8_t*>(m->code.data()),
                 m->code.size() * 4, stage_opts);
+            const auto compile_end = std::chrono::steady_clock::now();
+            *duration_ns = steady_elapsed_ns(compile_start, compile_end);
             if (!out->ok) {
                 ICD_ERROR("graphics pipeline %s stage '%s' rejected: %s",
                           st->stage == VK_SHADER_STAGE_VERTEX_BIT
@@ -3241,7 +3304,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         };
         aurora::CompileResult vcr, fcr;
         VkResult stage_err = VK_ERROR_INITIALIZATION_FAILED;
-        if (!compile_stage(vs, &vcr, &stage_err)) {
+        if (!compile_stage(vs, &vcr, &stage_err,
+                           &stage_durations_ns[vs_stage_index])) {
             overall = stage_err;
             continue;
         }
@@ -3265,7 +3329,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 }
             }
         }
-        if (has_fragment && !compile_stage(fs, &fcr, &stage_err)) {
+        if (has_fragment &&
+            !compile_stage(fs, &fcr, &stage_err,
+                           &stage_durations_ns[fs_stage_index])) {
             overall = stage_err;
             continue;
         }
@@ -3957,7 +4023,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 continue;
             }
         }
-        apply_pipeline_creation_feedback(feedback, ci.stageCount);
+        const uint64_t pipeline_duration_ns = steady_elapsed_ns(
+            pipeline_start, std::chrono::steady_clock::now());
+        apply_pipeline_creation_feedback(feedback, ci.stageCount,
+                                         pipeline_duration_ns,
+                                         stage_durations_ns.data());
         if (layout) ++layout->pipeline_refs;
         pPipelines[i] = reinterpret_cast<VkPipeline>(p);
     }

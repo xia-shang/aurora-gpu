@@ -61,6 +61,68 @@ std::vector<uint32_t> read_spv(const char* name) {
     return words;
 }
 
+// Minimal feature-free compute SPIR-V module for pipeline-creation feedback
+// gating tests (no descriptor bindings, no optional capabilities).
+std::vector<uint32_t> minimal_compute_spirv() {
+    std::vector<uint32_t> w;
+    auto ins = [&](uint16_t op, std::initializer_list<uint32_t> args) {
+        w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+        w.insert(w.end(), args.begin(), args.end());
+    };
+    w = {0x07230203u, 0x00010000u, 0u, 9u, 0u};
+    ins(17, {1});                        // OpCapability Shader
+    ins(14, {0, 1});                     // OpMemoryModel Logical GLSL450
+    ins(15, {5, 4, 0x6e69616du});        // OpEntryPoint GLCompute %main
+    ins(16, {4, 17, 1, 1, 1});           // OpExecutionMode LocalSize 1 1 1
+    ins(19, {1});                        // OpTypeVoid
+    ins(33, {2, 1});                     // OpTypeFunction
+    ins(54, {1, 4, 0, 2});               // OpFunction %void %main
+    ins(248, {5});                       // OpLabel
+    ins(253, {});                        // OpReturn
+    ins(56, {});                         // OpFunctionEnd
+    return w;
+}
+
+VkResult create_feedback_compute_pipeline(
+    VkDevice dev, const std::vector<uint32_t>& spv, bool with_feedback,
+    VkPipelineCreationFeedback* fb, VkPipelineCreationFeedback* sfb,
+    VkPipeline* out) {
+    *out = VK_NULL_HANDLE;
+    if (spv.empty()) return VK_ERROR_INITIALIZATION_FAILED;
+    VkShaderModuleCreateInfo smi{};
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi.codeSize = spv.size() * sizeof(uint32_t);
+    smi.pCode = spv.data();
+    VkShaderModule mod = VK_NULL_HANDLE;
+    VkResult r = vkCreateShaderModule(dev, &smi, nullptr, &mod);
+    if (r != VK_SUCCESS) return r;
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    r = vkCreatePipelineLayout(dev, &pli, nullptr, &pl);
+    if (r != VK_SUCCESS) {
+        vkDestroyShaderModule(dev, mod, nullptr);
+        return r;
+    }
+    VkPipelineCreationFeedbackCreateInfo fbci{};
+    fbci.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO;
+    fbci.pPipelineCreationFeedback = fb;
+    fbci.pipelineStageCreationFeedbackCount = sfb ? 1u : 0u;
+    fbci.pPipelineStageCreationFeedbacks = sfb;
+    VkComputePipelineCreateInfo cpi{};
+    cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    if (with_feedback) cpi.pNext = &fbci;
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = mod;
+    cpi.stage.pName = "main";
+    cpi.layout = pl;
+    r = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, nullptr, out);
+    vkDestroyPipelineLayout(dev, pl, nullptr);
+    vkDestroyShaderModule(dev, mod, nullptr);
+    return r;
+}
+
 // Creates a compute pipeline whose descriptor set layout mirrors the
 // supplied binding types.
 VkResult create_typed_compute_pipeline(VkDevice dev,
@@ -217,6 +279,7 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_depth_clip_enable",
     "VK_EXT_robustness2",
     "VK_EXT_pipeline_robustness",
+    "VK_EXT_pipeline_creation_feedback",
     "VK_EXT_mutable_descriptor_type",
     "VK_KHR_buffer_device_address",
     "VK_EXT_scalar_block_layout",
@@ -324,6 +387,8 @@ int main(int argc, char** argv) {
         uint32_t pipeline_robustness_count = 0;
         bool sliced_v1 = false;
         bool mutable_descriptor_v1 = false;
+        bool pipeline_feedback_v1 = false;
+        uint32_t pipeline_feedback_count = 0;
         for (const auto& e : exts) {
             if (std::strcmp(e.extensionName,
                             "VK_EXT_depth_bias_control") == 0)
@@ -354,6 +419,11 @@ int main(int argc, char** argv) {
             if (std::strcmp(e.extensionName,
                             "VK_EXT_mutable_descriptor_type") == 0)
                 mutable_descriptor_v1 = e.specVersion == 1;
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_pipeline_creation_feedback") == 0) {
+                pipeline_feedback_v1 = e.specVersion == 1;
+                ++pipeline_feedback_count;
+            }
         }
         EXPECT(dbc_v1,
                "VK_EXT_depth_bias_control advertised at spec version 1");
@@ -374,6 +444,9 @@ int main(int argc, char** argv) {
                "VK_EXT_image_sliced_view_of_3d advertised at spec version 1");
         EXPECT(mutable_descriptor_v1,
                "VK_EXT_mutable_descriptor_type advertised at spec version 1");
+        EXPECT(pipeline_feedback_v1 && pipeline_feedback_count == 1,
+               "VK_EXT_pipeline_creation_feedback advertised once at spec "
+               "version 1");
         EXPECT(n == exts.size(),
                "device extension count matches enumerated entries");
         EXPECT(!has_extension(exts, "VK_EXT_transform_feedback"),
@@ -2127,6 +2200,96 @@ int main(int argc, char** argv) {
             if (p_legacy)
                 vkDestroyPipeline(legacy_dev, p_legacy, nullptr);
             vkDestroyDevice(legacy_dev, nullptr);
+        }
+    }
+
+    // VK_EXT_pipeline_creation_feedback has no feature struct and no
+    // dependencies.  On Vulkan 1.3 the pNext structure is core; below 1.3 it
+    // requires the enabled extension, which is accepted on a 1.0 instance
+    // without dependencies.  Feedback reports VALID plus measured durations.
+    {
+        const std::vector<uint32_t> spv = minimal_compute_spirv();
+        const uint64_t kUnset = ~uint64_t{0};
+        auto run = [&](VkDevice d, bool with_feedback,
+                       VkResult* result) -> VkPipeline {
+            VkPipelineCreationFeedback fb{};
+            VkPipelineCreationFeedback sfb{};
+            fb.flags = 0xFFFFFFFFu;
+            fb.duration = kUnset;
+            sfb.flags = 0xFFFFFFFFu;
+            sfb.duration = kUnset;
+            VkPipeline p = VK_NULL_HANDLE;
+            *result = create_feedback_compute_pipeline(
+                d, spv, with_feedback, &fb, &sfb, &p);
+            if (with_feedback && *result == VK_SUCCESS) {
+                EXPECT(fb.flags ==
+                               VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT &&
+                           fb.duration != kUnset &&
+                           sfb.flags ==
+                               VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT &&
+                           sfb.duration != kUnset,
+                       "feedback pNext reports VALID measured durations");
+            }
+            return p;
+        };
+        VkResult r = VK_SUCCESS;
+        VkPipeline p = run(dev, true, &r);
+        EXPECT(r == VK_SUCCESS && p != VK_NULL_HANDLE,
+               "extension-enabled device accepts feedback pNext");
+        if (p) vkDestroyPipeline(dev, p, nullptr);
+
+        VkApplicationInfo a10{};
+        a10.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        a10.apiVersion = VK_API_VERSION_1_0;
+        VkInstanceCreateInfo iici{};
+        iici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        iici.pApplicationInfo = &a10;
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateInstance(&iici, nullptr, &i10));
+        if (i10) {
+            uint32_t pn = 1;
+            VkPhysicalDevice p10 = VK_NULL_HANDLE;
+            VK_CHECK(vkEnumeratePhysicalDevices(i10, &pn, &p10));
+            VkDeviceCreateInfo noext = dci;
+            noext.pNext = nullptr;
+            noext.enabledExtensionCount = 0;
+            noext.ppEnabledExtensionNames = nullptr;
+            VkDevice d10 = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateDevice(p10, &noext, nullptr, &d10));
+            if (d10) {
+                VkResult rr = VK_SUCCESS;
+                VkPipeline bad = run(d10, true, &rr);
+                EXPECT(rr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                           bad == VK_NULL_HANDLE,
+                       "below Vulkan 1.3 feedback pNext requires "
+                       "VK_EXT_pipeline_creation_feedback");
+                if (bad) vkDestroyPipeline(d10, bad, nullptr);
+                rr = VK_SUCCESS;
+                VkPipeline okp = run(d10, false, &rr);
+                EXPECT(rr == VK_SUCCESS && okp != VK_NULL_HANDLE,
+                       "1.0 compute pipeline without feedback pNext succeeds");
+                if (okp) vkDestroyPipeline(d10, okp, nullptr);
+                vkDestroyDevice(d10, nullptr);
+            }
+            const char* fb_ext[] = {"VK_EXT_pipeline_creation_feedback"};
+            VkDeviceCreateInfo withext = dci;
+            withext.pNext = nullptr;
+            withext.enabledExtensionCount = 1;
+            withext.ppEnabledExtensionNames = fb_ext;
+            VkDevice d10ext = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(p10, &withext, nullptr, &d10ext) ==
+                           VK_SUCCESS &&
+                       d10ext != VK_NULL_HANDLE,
+                   "1.0 extension-only no-dependency feedback device created");
+            if (d10ext) {
+                VkResult rr = VK_SUCCESS;
+                VkPipeline p1 = run(d10ext, true, &rr);
+                EXPECT(rr == VK_SUCCESS && p1 != VK_NULL_HANDLE,
+                       "1.0 extension device accepts feedback pNext");
+                if (p1) vkDestroyPipeline(d10ext, p1, nullptr);
+                vkDestroyDevice(d10ext, nullptr);
+            }
+            vkDestroyInstance(i10, nullptr);
         }
     }
 

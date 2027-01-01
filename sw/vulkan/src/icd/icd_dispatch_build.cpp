@@ -283,24 +283,29 @@ bool validate_pipeline_creation_feedback(
     return true;
 }
 
-// The bounded compiler has no per-creation timing or cache-hit telemetry.
-// Accepting VkPipelineCreationFeedbackCreateInfo and publishing the
-// documented "feedback not valid" state (zero flags/duration) is honest and
-// leaves callers with defined output values instead of rejecting a core
-// Vulkan 1.3 pipeline create pNext structure.
+// Publish host-measured creation feedback.  Pipeline and stage durations are
+// steady_clock nanoseconds measured by the callers around the per-pipeline
+// create operation and each stage's SPIR-V->AISA compile/lower call.  The
+// bounded pipeline cache stores no serialized pipeline blobs and always
+// recompiles, and base pipelines are accepted only as hints, so no cache-hit
+// or base-pipeline acceleration bits are claimed: VALID is the only flag.
 void apply_pipeline_creation_feedback(
-    const VkPipelineCreationFeedbackCreateInfo* fb, uint32_t stage_count) {
+    const VkPipelineCreationFeedbackCreateInfo* fb, uint32_t stage_count,
+    uint64_t pipeline_duration_ns, const uint64_t* stage_duration_ns) {
     if (!fb) return;
     if (fb->pPipelineCreationFeedback) {
-        fb->pPipelineCreationFeedback->flags = 0;
-        fb->pPipelineCreationFeedback->duration = 0;
+        fb->pPipelineCreationFeedback->flags =
+            VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT;
+        fb->pPipelineCreationFeedback->duration = pipeline_duration_ns;
     }
     const uint32_t count =
         std::min(fb->pipelineStageCreationFeedbackCount, stage_count);
     if (fb->pPipelineStageCreationFeedbacks) {
         for (uint32_t i = 0; i < count; ++i) {
-            fb->pPipelineStageCreationFeedbacks[i].flags = 0;
-            fb->pPipelineStageCreationFeedbacks[i].duration = 0;
+            fb->pPipelineStageCreationFeedbacks[i].flags =
+                VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT;
+            fb->pPipelineStageCreationFeedbacks[i].duration =
+                stage_duration_ns ? stage_duration_ns[i] : 0;
         }
     }
 }

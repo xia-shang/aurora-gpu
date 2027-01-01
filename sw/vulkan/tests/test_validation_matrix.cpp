@@ -1554,14 +1554,16 @@ bool test_pipelines(Ctx& ctx) {
                                                &c, nullptr, &pipe),
                       VK_ERROR_FEATURE_NOT_PRESENT,
                       "compute shader stage flags rejected");
-        // Core 1.3 pipeline creation feedback pNext: accepted with the
-        // documented invalid/zero output state (no timing telemetry).
+        // Core 1.3 pipeline creation feedback pNext: host measured creation
+        // and compute-stage durations with the VALID flag only (no cache-hit
+        // or base-pipeline acceleration bits are claimed).
+        const uint64_t kUnsetDuration = ~uint64_t{0};
         VkPipelineCreationFeedback fb{};
         VkPipelineCreationFeedback sfb{};
         fb.flags = 0xFFFFFFFFu;
-        fb.duration = 123;
+        fb.duration = kUnsetDuration;
         sfb.flags = 0xFFFFFFFFu;
-        sfb.duration = 456;
+        sfb.duration = kUnsetDuration;
         VkPipelineCreationFeedbackCreateInfo fbci{};
         fbci.sType =
             VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO;
@@ -1574,9 +1576,33 @@ bool test_pipelines(Ctx& ctx) {
                                                &c, nullptr, &pipe),
                       VK_SUCCESS,
                       "compute pipeline creation feedback pNext accepted");
-        EXPECT(fb.flags == 0 && fb.duration == 0 && sfb.flags == 0 &&
-                   sfb.duration == 0,
-               "creation feedback pNext is initialized to invalid/zero");
+        EXPECT(fb.flags == VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT &&
+                   fb.duration != kUnsetDuration &&
+                   sfb.flags ==
+                       VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT &&
+                   sfb.duration != kUnsetDuration,
+               "compute creation feedback reports VALID measured durations");
+        if (pipe) {
+            vkDestroyPipeline(ctx.device, pipe, nullptr);
+            pipe = VK_NULL_HANDLE;
+        }
+        // Zero stage feedback count is valid with a null stage array and
+        // still reports the pipeline-level VALID duration.
+        fb.flags = 0xFFFFFFFFu;
+        fb.duration = kUnsetDuration;
+        VkPipelineCreationFeedbackCreateInfo fbci_zero = fbci;
+        fbci_zero.pipelineStageCreationFeedbackCount = 0;
+        fbci_zero.pPipelineStageCreationFeedbacks = nullptr;
+        c = cpi;
+        c.pNext = &fbci_zero;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &pipe),
+                      VK_SUCCESS,
+                      "compute feedback zero stage count accepted");
+        EXPECT(fb.flags == VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT &&
+                   fb.duration != kUnsetDuration,
+               "compute feedback zero stage count reports valid pipeline "
+               "duration");
         if (pipe) {
             vkDestroyPipeline(ctx.device, pipe, nullptr);
             pipe = VK_NULL_HANDLE;
@@ -2291,31 +2317,88 @@ bool test_pipelines(Ctx& ctx) {
         expect_gfx_reject(c, VK_ERROR_INITIALIZATION_FAILED,
                           "graphics derivative invalid base rejected");
         // Creation feedback pNext alongside dynamic-rendering info.
+        const uint64_t kUnsetDuration = ~uint64_t{0};
         VkPipelineCreationFeedback fb{};
-        VkPipelineCreationFeedback sfb{};
+        VkPipelineCreationFeedback sfb[2]{};
         VkPipelineCreationFeedbackCreateInfo fbci{};
         fbci.sType =
             VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO;
         fbci.pPipelineCreationFeedback = &fb;
         fbci.pipelineStageCreationFeedbackCount = 2;
-        fbci.pPipelineStageCreationFeedbacks = &sfb;
+        fbci.pPipelineStageCreationFeedbacks = sfb;
         VkPipelineRenderingCreateInfo pri_fb = pri;
         pri_fb.pNext = &fbci;
         c = gpi;
         c.pNext = &pri_fb;
         c.flags = VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT;
         fb.flags = 0xFFFFFFFFu;
-        fb.duration = 99;
-        sfb.flags = 0xFFFFFFFFu;
+        fb.duration = kUnsetDuration;
+        for (auto& entry : sfb) {
+            entry.flags = 0xFFFFFFFFu;
+            entry.duration = kUnsetDuration;
+        }
         EXPECT_RESULT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1,
                                                 &c, nullptr, &gpipe),
                       VK_SUCCESS,
                       "graphics pipeline creation feedback pNext accepted");
-        EXPECT(fb.flags == 0 && fb.duration == 0 && sfb.flags == 0,
-               "graphics creation feedback output initialized invalid/zero");
+        EXPECT(fb.flags == VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT &&
+                   fb.duration != kUnsetDuration &&
+                   sfb[0].flags ==
+                       VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT &&
+                   sfb[0].duration != kUnsetDuration &&
+                   sfb[1].flags ==
+                       VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT &&
+                   sfb[1].duration != kUnsetDuration,
+               "graphics creation feedback reports VALID measured pipeline "
+               "and per-stage durations");
         if (gpipe) {
             vkDestroyPipeline(ctx.device, gpipe, nullptr);
             gpipe = VK_NULL_HANDLE;
+        }
+        // Multiple graphics pipelines in one call carry independent feedback
+        // structures and per-stage arrays.
+        {
+            VkPipelineCreationFeedback bfb[2]{};
+            VkPipelineCreationFeedback bsfb[2][2]{};
+            VkPipelineCreationFeedbackCreateInfo bfbci[2]{};
+            VkPipelineRenderingCreateInfo bpri[2] = {pri, pri};
+            VkGraphicsPipelineCreateInfo bci[2] = {gpi, gpi};
+            for (int b = 0; b < 2; ++b) {
+                bfb[b].flags = 0xFFFFFFFFu;
+                bfb[b].duration = kUnsetDuration;
+                for (int s = 0; s < 2; ++s) {
+                    bsfb[b][s].flags = 0xFFFFFFFFu;
+                    bsfb[b][s].duration = kUnsetDuration;
+                }
+                bfbci[b].sType =
+                    VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO;
+                bfbci[b].pPipelineCreationFeedback = &bfb[b];
+                bfbci[b].pipelineStageCreationFeedbackCount = 2;
+                bfbci[b].pPipelineStageCreationFeedbacks = bsfb[b];
+                bpri[b].pNext = &bfbci[b];
+                bci[b].pNext = &bpri[b];
+            }
+            VkPipeline bpipes[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+            EXPECT_RESULT(vkCreateGraphicsPipelines(
+                              ctx.device, VK_NULL_HANDLE, 2, bci, nullptr,
+                              bpipes),
+                          VK_SUCCESS,
+                          "graphics batch feedback pipelines created");
+            for (int b = 0; b < 2; ++b) {
+                EXPECT(bfb[b].flags ==
+                               VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT &&
+                           bfb[b].duration != kUnsetDuration &&
+                           bsfb[b][0].flags ==
+                               VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT &&
+                           bsfb[b][0].duration != kUnsetDuration &&
+                           bsfb[b][1].flags ==
+                               VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT &&
+                           bsfb[b][1].duration != kUnsetDuration,
+                       "graphics batch pipeline has independent VALID "
+                       "feedback and stage durations");
+                if (bpipes[b])
+                    vkDestroyPipeline(ctx.device, bpipes[b], nullptr);
+            }
         }
         VkPipelineCreationFeedbackCreateInfo badfb = fbci;
         badfb.pPipelineCreationFeedback = nullptr;
@@ -2745,6 +2828,40 @@ bool test_pipelines(Ctx& ctx) {
         EXPECT_RESULT(vkMergePipelineCaches(ctx.device, bad_cache, 0, nullptr),
                       VK_ERROR_INITIALIZATION_FAILED,
                       "pipeline cache invalid destination rejected");
+        // The bounded cache stores no pipeline blobs, so creating a pipeline
+        // with a real VkPipelineCache still compiles and reports VALID only
+        // (never a false pipeline-cache-hit bit).
+        {
+            const uint64_t kUnset = ~uint64_t{0};
+            VkPipelineCreationFeedback cfb{};
+            VkPipelineCreationFeedback csfb{};
+            cfb.flags = 0xFFFFFFFFu;
+            cfb.duration = kUnset;
+            csfb.flags = 0xFFFFFFFFu;
+            csfb.duration = kUnset;
+            VkPipelineCreationFeedbackCreateInfo cfbci{};
+            cfbci.sType =
+                VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO;
+            cfbci.pPipelineCreationFeedback = &cfb;
+            cfbci.pipelineStageCreationFeedbackCount = 1;
+            cfbci.pPipelineStageCreationFeedbacks = &csfb;
+            VkComputePipelineCreateInfo cci = cpi;
+            cci.pNext = &cfbci;
+            VkPipeline cp = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateComputePipelines(ctx.device, cache, 1, &cci,
+                                                   nullptr, &cp),
+                          VK_SUCCESS,
+                          "cache-backed pipeline with feedback created");
+            EXPECT(cfb.flags ==
+                           VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT &&
+                       cfb.duration != kUnset &&
+                       csfb.flags ==
+                           VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT &&
+                       csfb.duration != kUnset,
+                   "cache-backed creation reports VALID measured feedback "
+                   "without a false cache-hit claim");
+            if (cp) vkDestroyPipeline(ctx.device, cp, nullptr);
+        }
         if (cache2) vkDestroyPipelineCache(ctx.device, cache2, nullptr);
         if (cache) vkDestroyPipelineCache(ctx.device, cache, nullptr);
     }

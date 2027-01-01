@@ -718,6 +718,7 @@ void test_default_api13() {
              "VK_KHR_shader_atomic_int64", "VK_KHR_spirv_1_4",
              "VK_EXT_pipeline_protected_access",
              "VK_EXT_pipeline_robustness",
+             "VK_EXT_pipeline_creation_feedback",
              "VK_KHR_shader_subgroup_rotate",
              "VK_EXT_depth_bias_control",
              "VK_EXT_memory_budget",
@@ -756,6 +757,11 @@ void test_default_api13() {
     EXPECT(has_ext(dexts, "VK_EXT_mutable_descriptor_type", &mut_ver) &&
                mut_ver == 1,
            "VK_EXT_mutable_descriptor_type advertised at spec version 1");
+    uint32_t feedback_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_pipeline_creation_feedback",
+                   &feedback_ver) &&
+               feedback_ver == 1,
+           "VK_EXT_pipeline_creation_feedback advertised at spec version 1");
     {
         VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mut{};
         mut.sType =
@@ -1195,6 +1201,20 @@ void test_default_api13() {
             vkDestroyInstance(i10p, nullptr);
         }
     }
+    // VK_EXT_pipeline_creation_feedback has no dependencies and no feature
+    // struct: it is enabled extension-only even on a Vulkan 1.0 instance.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice d = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_EXT_pipeline_creation_feedback"}, nullptr, &d));
+            if (d) vkDestroyDevice(d, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+    }
     // VK_EXT_memory_budget dependency: properties2 or Vulkan 1.1.  The
     // extension adds no feature struct or command; Properties2 and the KHR
     // alias both expose the budget struct on a 1.0+properties2 instance.
@@ -1604,6 +1624,7 @@ void test_profile11() {
                has_ext(dexts, "VK_KHR_shader_subgroup_rotate") &&
                has_ext(dexts, "VK_EXT_texel_buffer_alignment") &&
                has_ext(dexts, "VK_EXT_pipeline_robustness") &&
+               has_ext(dexts, "VK_EXT_pipeline_creation_feedback") &&
                has_ext(dexts, "VK_EXT_image_sliced_view_of_3d") &&
                has_ext(dexts, "VK_EXT_mutable_descriptor_type"),
            "1.1 profile advertises pre-1.2 EXT extensions and promoted KHR "
@@ -1618,6 +1639,18 @@ void test_profile11() {
                mut11_ver == 1,
            "1.1 profile advertises VK_EXT_mutable_descriptor_type at spec "
            "version 1");
+    uint32_t feedback11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_pipeline_creation_feedback",
+                   &feedback11_ver) &&
+               feedback11_ver == 1,
+           "1.1 profile advertises VK_EXT_pipeline_creation_feedback at spec "
+           "version 1");
+    {
+        VkDevice fd = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_EXT_pipeline_creation_feedback"}, nullptr, &fd));
+        if (fd) vkDestroyDevice(fd, nullptr);
+    }
     {
         VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mut{};
         mut.sType =
