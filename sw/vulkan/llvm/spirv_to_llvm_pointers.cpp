@@ -278,7 +278,7 @@ namespace spirv_detail {
             if (p->space == Ptr::Space::Storage && !p->val_addr.empty()) {
                 p->llvm = tmp_expr("call ptr @aurora.buffer_ptr(i64 " +
                                    p->val_addr + ")");
-                if (opts_.robust_buffer_access && !p->val_base.empty() &&
+                if (robust_buffer_access_for(p->storage) && !p->val_base.empty() &&
                     !p->val_end.empty()) {
                     p->base_llvm = p->val_base;
                     if (p->range_llvm.empty())
@@ -318,7 +318,7 @@ namespace spirv_detail {
                 if (cacheable && desc_base_cache_.count(key)) {
                     p->llvm = desc_base_cache_.at(key);
                     p->base_llvm = p->llvm;
-                    if (opts_.robust_buffer_access) {
+                    if (robust_buffer_access_for(p->storage)) {
                         p->range_llvm = desc_range_cache_.at(key);
                         if (p->offset_expr.empty()) p->offset_expr = "0";
                     }
@@ -330,7 +330,7 @@ namespace spirv_detail {
                 p->llvm = tmp_expr(std::string("call ptr @") + fn + "(i32 " +
                                    std::to_string(it->second) + ")");
                 p->base_llvm = p->llvm;
-                if (opts_.robust_buffer_access) {
+                if (robust_buffer_access_for(p->storage)) {
                     p->range_llvm = tmp_expr(
                         "call i64 @aurora.buffer_range(i32 " +
                         std::to_string(it->second) + ")");
@@ -338,7 +338,7 @@ namespace spirv_detail {
                 }
                 if (cacheable) {
                     desc_base_cache_[key] = p->llvm;
-                    if (opts_.robust_buffer_access)
+                    if (robust_buffer_access_for(p->storage))
                         desc_range_cache_[key] = p->range_llvm;
                 }
             }
@@ -347,7 +347,7 @@ namespace spirv_detail {
 
     void Frontend::flush_ptr(Ptr* p) {
         if (p->const_offset == 0 || p->llvm.empty()) return;
-        if (opts_.robust_buffer_access && !p->base_llvm.empty()) {
+        if (robust_buffer_access_for(p->storage) && !p->base_llvm.empty()) {
             const std::string cur =
                 p->offset_expr.empty() ? "0" : p->offset_expr;
             p->offset_expr = tmp_expr(
@@ -385,7 +385,7 @@ namespace spirv_detail {
         } else {
             p->dyn = tmp_expr("add " + idx.ty + " " + p->dyn + ", " + scaled);
         }
-        if (opts_.robust_buffer_access && !p->base_llvm.empty()) {
+        if (robust_buffer_access_for(p->storage) && !p->base_llvm.empty()) {
             const std::string wide =
                 idx.ty == "i64"
                     ? idx.text
@@ -1541,7 +1541,7 @@ namespace spirv_detail {
                     p.llvm = tmp_expr("select i1 " +
                                       p.descriptor_select_cond + ", ptr " +
                                       pa + ", ptr " + pb);
-                    if (opts_.robust_buffer_access) {
+                    if (robust_buffer_access_for(p.storage)) {
                         const std::string ra = tmp_expr(
                             "call i64 @aurora.buffer_array_range(i32 " +
                             std::to_string(p.descriptor_slot_a) + ", " +
@@ -1576,7 +1576,7 @@ namespace spirv_detail {
                     std::to_string(sit->second) + ", " + idx.ty + " " +
                     idx.text + ", i32 " +
                     std::to_string(p.descriptor_count) + ")");
-                if (opts_.robust_buffer_access) {
+                if (robust_buffer_access_for(p.storage)) {
                     p.base_llvm = p.llvm;
                     p.range_llvm = tmp_expr(
                         "call i64 @aurora.buffer_array_range(i32 " +

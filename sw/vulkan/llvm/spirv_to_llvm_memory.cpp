@@ -1894,7 +1894,7 @@ namespace spirv_detail {
             (p.space == Ptr::Space::Storage ||
              p.space == Ptr::Space::Physical) &&
             !p.matrix_row_major &&
-            !opts_.robust_buffer_access2) {
+            !robust_buffer_access2_for(p.storage)) {
             const Type* et = type_of(rt->elem);
             const bool i32 = et && et->kind == Type::Int && et->width == 32;
             const bool f32 = et && et->kind == Type::Float && et->width == 32;
@@ -1904,8 +1904,8 @@ namespace spirv_detail {
             // the pointer is not 16-byte aligned (the generic vector path
             // below loads each component at its exact byte offset).
             if (rt->count == 4 && (i32 || f32) &&
-                !opts_.robust_buffer_access2 && p.const_offset % 16 == 0 &&
-                p.aligned16) {
+                !robust_buffer_access2_for(p.storage) &&
+                p.const_offset % 16 == 0 && p.aligned16) {
                 Ptr q = p;
                 ensure_base(&q);
                 flush_ptr(&q);
@@ -2315,6 +2315,22 @@ namespace spirv_detail {
         return true;
     }
 
+    bool Frontend::robust_buffer_access_for(uint32_t storage) const {
+        if (opts_.pipeline_robustness_override)
+            return storage == StorageUniform
+                       ? opts_.robust_uniform_buffer_access
+                       : opts_.robust_storage_buffer_access;
+        return opts_.robust_buffer_access;
+    }
+
+    bool Frontend::robust_buffer_access2_for(uint32_t storage) const {
+        if (opts_.pipeline_robustness_override)
+            return storage == StorageUniform
+                       ? opts_.robust_uniform_buffer_access2
+                       : opts_.robust_storage_buffer_access2;
+        return opts_.robust_buffer_access2;
+    }
+
     // G5.4 robust buffer access: select a valid scratch pointer when the
     // descriptor-relative byte range [offset, offset + size) is outside the
     // descriptor range (or the descriptor is null).  Loads select the
@@ -2323,7 +2339,7 @@ namespace spirv_detail {
                           std::string* out_ptr, std::string* out_ok) {
         *out_ptr = q.llvm;
         out_ok->clear();
-        if (!opts_.robust_buffer_access ||
+        if (!robust_buffer_access_for(q.storage) ||
             q.space != Ptr::Space::Storage)
             return true;
         std::string off, range;
@@ -2591,7 +2607,8 @@ namespace spirv_detail {
             const bool pack_half =
                 p.scalars.empty() && p.space == Ptr::Space::Storage &&
                 elem_size == 2 && elem_half && p.aligned4 &&
-                !opts_.robust_buffer_access && !opts_.robust_buffer_access2;
+                !robust_buffer_access_for(p.storage) &&
+                !robust_buffer_access2_for(p.storage);
             if (pack_half) {
                 bool values_ok = true;
                 for (uint32_t c = 0; c < cols && values_ok; ++c)
@@ -2678,13 +2695,14 @@ namespace spirv_detail {
                 return fail(error, "vector store width mismatch");
             if ((p.space == Ptr::Space::Storage ||
                  p.space == Ptr::Space::Physical) && vt->count == 4 &&
-                !p.matrix_row_major && !opts_.robust_buffer_access2) {
+                !p.matrix_row_major &&
+                !robust_buffer_access2_for(p.storage)) {
                 const Type* et = type_of(vt->elem);
                 const bool i32 = et && et->kind == Type::Int &&
                                  et->width == 32;
                 const bool f32 = et && et->kind == Type::Float &&
                                  et->width == 32;
-                if ((i32 || f32) && !opts_.robust_buffer_access2 &&
+                if ((i32 || f32) && !robust_buffer_access2_for(p.storage) &&
                     p.const_offset % 16 == 0 && p.aligned16) {
                     Ptr q = p;
                     ensure_base(&q);
@@ -2747,7 +2765,8 @@ namespace spirv_detail {
                  (elem_t->kind == Type::Int && elem_t->width == 16));
             if (p.scalars.empty() && p.space == Ptr::Space::Storage &&
                 comp_stride == 2 && elem_half && p.aligned4 &&
-                !opts_.robust_buffer_access && !opts_.robust_buffer_access2 &&
+                !robust_buffer_access_for(p.storage) &&
+                !robust_buffer_access2_for(p.storage) &&
                 (v.count() % 2) == 0) {
                 bool values_ok = true;
                 for (uint32_t c = 0; c < v.count(); ++c)

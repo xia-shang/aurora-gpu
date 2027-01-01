@@ -2198,6 +2198,56 @@ bool test_texel_buffer_alignment(Ctx& ctx) {
     return ok;
 }
 
+bool test_pipeline_robustness_query(Ctx& ctx) {
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    bool found = false;
+    bool version1 = false;
+    uint32_t matches = 0;
+    for (const VkExtensionProperties& e : exts) {
+        if (std::strcmp(e.extensionName,
+                        "VK_EXT_pipeline_robustness") == 0) {
+            found = true;
+            version1 = e.specVersion == 1;
+            ++matches;
+        }
+    }
+    EXPECT(found && version1 && matches == 1,
+           "VK_EXT_pipeline_robustness advertised once at spec version 1");
+    VkPhysicalDevicePipelineRobustnessFeaturesEXT prf{};
+    prf.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &prf;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+    EXPECT(prf.pipelineRobustness == VK_TRUE,
+           "VK_EXT_pipeline_robustness feature advertised true");
+    VkPhysicalDevicePipelineRobustnessPropertiesEXT prp{};
+    prp.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_PROPERTIES_EXT;
+    VkPhysicalDeviceProperties2 p2{};
+    p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    p2.pNext = &prp;
+    vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
+    EXPECT(prp.defaultRobustnessStorageBuffers ==
+                   VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT &&
+               prp.defaultRobustnessUniformBuffers ==
+                   VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT &&
+               prp.defaultRobustnessVertexInputs ==
+                   VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT &&
+               prp.defaultRobustnessImages ==
+                   VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_EXT,
+           "VK_EXT_pipeline_robustness defaults match implementation");
+    std::printf("conformance: VK_EXT_pipeline_robustness feature/properties "
+                "verified\n");
+    return true;
+}
+
 bool test_device_validation(Ctx& ctx) {
     // Unsupported core/extension/feature requests fail loudly.
     {
@@ -4317,7 +4367,8 @@ int main() {
               test_depth_clip_control(ctx) &&
               test_depth_clip_enable(ctx) && test_depth_bias_control(ctx) &&
               test_4444_formats(ctx) && test_rgba10x6_formats(ctx) &&
-              test_texel_buffer_alignment(ctx);
+              test_texel_buffer_alignment(ctx) &&
+              test_pipeline_robustness_query(ctx);
     if (!ok) ++g_failures;
     test_device_validation(ctx);
     if (!test_update_after_bind_and_lifetime(ctx, &dump)) {

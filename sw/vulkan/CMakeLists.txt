@@ -2604,7 +2604,7 @@ target_link_libraries(test_robustness2 PRIVATE vulkan_aurora)
 target_compile_definitions(test_robustness2 PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_robustness2 shader_robust2_vec shader_robust2_graphics
-  shader_storage_image_robust shader_depth_tri_vert)
+  shader_storage_image_robust shader_depth_tri_vert shader_uniform_robust)
 add_test(NAME robustness2_host COMMAND test_robustness2)
 
 add_executable(test_graphics_storage tests/test_graphics_storage.cpp)

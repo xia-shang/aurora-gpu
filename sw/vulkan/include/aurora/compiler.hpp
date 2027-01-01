@@ -270,6 +270,20 @@ struct CompileOptions {
     // guarded 32-bit components).  Requires robust_buffer_access for the
     // scalar/null guards; descriptor ranges remain byte-granular.
     bool robust_buffer_access2 = false;
+    // VK_EXT_pipeline_robustness per-pipeline override slice.  When false
+    // (the default) robust_buffer_access / robust_buffer_access2 apply to all
+    // storage and uniform buffer accesses unchanged.  When true the caller
+    // (the ICD) has resolved VkPipelineRobustnessCreateInfoEXT per resource
+    // class: robust_buffer_access is true when either storage or uniform
+    // guards are requested, and the four flags below select which buffer
+    // class is guarded and whether component-wise robustBufferAccess2 vector
+    // lowering applies to it.  Storage and uniform guards are independent
+    // even though both use the @aurora.buffer descriptor range ABI.
+    bool pipeline_robustness_override = false;
+    bool robust_storage_buffer_access = false;
+    bool robust_storage_buffer_access2 = false;
+    bool robust_uniform_buffer_access = false;
+    bool robust_uniform_buffer_access2 = false;
     // Vulkan 1.2 scalarBlockLayout: Block-decorated structs in uniform,
     // storage-buffer and push-constant interfaces may use scalar alignment
     // (component alignment for vectors and matrices).  Without this feature

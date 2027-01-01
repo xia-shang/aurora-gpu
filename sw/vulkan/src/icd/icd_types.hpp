@@ -2187,6 +2187,11 @@ struct VkDevice_T {
     bool robust_image_access = false;
     bool robust_image_access2 = false;
     bool null_descriptor = false;
+    // VK_EXT_pipeline_robustness: feature enabled at device creation.  When
+    // true, VkPipelineRobustnessCreateInfoEXT is accepted on graphics and
+    // compute pipeline create pNext chains and resolved into per-pipeline
+    // compiler robustness options.
+    bool pipeline_robustness = false;
     // Vulkan 1.3 inline uniform block feature state (core or
     // VK_EXT_inline_uniform_block feature chain).
     bool inline_uniform_block = false;

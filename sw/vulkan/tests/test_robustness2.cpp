@@ -7,6 +7,7 @@
 // gating and device-creation negative validation.
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -62,9 +63,12 @@ struct Ctx {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cb = VK_NULL_HANDLE;
     bool robust2 = false;
+    bool pipeline_robustness = false;
 
     VkResult create_device(VkDevice* out_device, bool enable_robust2,
-                           bool enable_robust_image, VkQueue* out_queue) {
+                           bool enable_robust_image, VkQueue* out_queue,
+                           bool enable_pipeline_extension = false,
+                           bool enable_pipeline_feature = false) {
         VkPhysicalDeviceVulkan13Features v13{};
         v13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         v13.robustImageAccess = enable_robust_image ? VK_TRUE : VK_FALSE;
@@ -74,23 +78,30 @@ struct Ctx {
         rob2.nullDescriptor = VK_TRUE;
         rob2.robustBufferAccess2 = enable_robust2 ? VK_TRUE : VK_FALSE;
         rob2.robustImageAccess2 = enable_robust2 ? VK_TRUE : VK_FALSE;
+        VkPhysicalDevicePipelineRobustnessFeaturesEXT prf{};
+        prf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT;
+        prf.pipelineRobustness =
+            enable_pipeline_feature ? VK_TRUE : VK_FALSE;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.features.robustBufferAccess = VK_TRUE;
         f2.pNext = &v13;
         v13.pNext = &rob2;
+        if (enable_pipeline_extension) rob2.pNext = &prf;
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
         qci.queueFamilyIndex = 0;
         qci.queueCount = 1;
         qci.pQueuePriorities = &prio;
-        const char* exts[] = {"VK_EXT_robustness2"};
+        const char* exts[2] = {"VK_EXT_robustness2",
+                               "VK_EXT_pipeline_robustness"};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 1;
+        dci.enabledExtensionCount = enable_pipeline_extension ? 2u : 1u;
         dci.ppEnabledExtensionNames = exts;
         dci.pNext = &f2;
         VkResult r = vkCreateDevice(phys, &dci, nullptr, out_device);
@@ -99,9 +110,11 @@ struct Ctx {
         return r;
     }
 
-    bool init(bool use_robust2) {
+    bool init(bool use_robust2, bool enable_pipeline_extension = false,
+              bool enable_pipeline_feature = false) {
         EXPECT(aurora_icd_live_objects() == 0, "ICD starts with live objects");
         robust2 = use_robust2;
+        pipeline_robustness = enable_pipeline_feature;
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.apiVersion = VK_API_VERSION_1_3;
@@ -113,7 +126,9 @@ struct Ctx {
         VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, nullptr));
         EXPECT(count == 1, "exactly one physical device");
         VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, &phys));
-        VK_CHECK(create_device(&device, use_robust2, use_robust2, &queue));
+        VK_CHECK(create_device(&device, use_robust2, use_robust2, &queue,
+                               enable_pipeline_extension,
+                               enable_pipeline_feature));
         VkCommandPoolCreateInfo pci{};
         pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         pci.queueFamilyIndex = 0;
@@ -300,11 +315,13 @@ bool create_desc_resources(Ctx& ctx, const std::vector<VkDescriptorSetLayoutBind
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
          static_cast<uint32_t>(bindings.size())},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         static_cast<uint32_t>(bindings.size())},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
          static_cast<uint32_t>(bindings.size())}};
     VkDescriptorPoolCreateInfo dpi{};
     dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dpi.maxSets = 1;
-    dpi.poolSizeCount = 2;
+    dpi.poolSizeCount = 3;
     dpi.pPoolSizes = sizes;
     VK_CHECK(vkCreateDescriptorPool(ctx.device, &dpi, nullptr, &out->pool));
     VkDescriptorSetAllocateInfo ai{};
@@ -324,6 +341,12 @@ void destroy_desc_resources(Ctx& ctx, DescResources* d) {
         vkDestroyDescriptorSetLayout(ctx.device, d->layout, nullptr);
     *d = DescResources{};
 }
+
+bool seed_buffer_words(Ctx& ctx, const Buffer& b,
+                       const std::vector<uint32_t>& words);
+bool fill_buffer_bytes(Ctx& ctx, const Buffer& b, uint8_t value);
+std::vector<uint32_t> read_buffer_words(Ctx& ctx, const Buffer& b);
+bool reset_image_bytes(Ctx& ctx, const Image& img, uint8_t value);
 
 bool submit_and_wait(Ctx& ctx) {
     VK_CHECK(vkEndCommandBuffer(ctx.cb));
@@ -440,6 +463,34 @@ bool test_features(Ctx& ctx) {
                    VK_ERROR_FEATURE_NOT_PRESENT,
                "transform feedback feature struct is refused loudly");
         if (d) vkDestroyDevice(d, nullptr);
+    }
+    {
+        VkPhysicalDevicePipelineRobustnessFeaturesEXT prf{};
+        prf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &prf;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+        EXPECT(prf.pipelineRobustness == VK_TRUE,
+               "pipelineRobustness feature advertised");
+        VkPhysicalDevicePipelineRobustnessPropertiesEXT prp{};
+        prp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &prp;
+        vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
+        EXPECT(prp.defaultRobustnessStorageBuffers ==
+                       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT &&
+                   prp.defaultRobustnessUniformBuffers ==
+                       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT &&
+                   prp.defaultRobustnessVertexInputs ==
+                       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT &&
+                   prp.defaultRobustnessImages ==
+                       VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_EXT,
+               "pipeline robustness properties reflect implementation "
+               "defaults");
     }
     return true;
 }
@@ -819,8 +870,6 @@ bool test_graphics_robust2(Ctx& ctx) {
     VkPipeline pipe = VK_NULL_HANDLE;
     VkResult pr = vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1,
                                             &gpi, nullptr, &pipe);
-    vkDestroyShaderModule(ctx.device, vs, nullptr);
-    vkDestroyShaderModule(ctx.device, fs, nullptr);
     if (pr != VK_SUCCESS) {
         EXPECT(false, "robust2_graphics pipeline created");
         destroy_desc_resources(ctx, &desc);
@@ -906,9 +955,92 @@ bool test_graphics_robust2(Ctx& ctx) {
     for (uint8_t b : img_bytes) img_ok = img_ok && b == 0x77;
     EXPECT(img_ok,
            "fragment storage-image out-of-range store is discarded");
+    if (ctx.pipeline_robustness) {
+        VkPipelineRobustnessCreateInfoEXT rob{};
+        rob.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT;
+        rob.storageBuffers =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+        rob.uniformBuffers =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT;
+        rob.vertexInputs =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+        rob.images =
+            VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT;
+        rob.pNext = &pri;
+        VkGraphicsPipelineCreateInfo gpi_rob = gpi;
+        gpi_rob.pNext = &rob;
+        VkPipeline pipe_rob = VK_NULL_HANDLE;
+        VkResult rr = vkCreateGraphicsPipelines(
+            ctx.device, VK_NULL_HANDLE, 1, &gpi_rob, nullptr, &pipe_rob);
+        EXPECT(rr == VK_SUCCESS && pipe_rob != VK_NULL_HANDLE,
+               "graphics pipeline with storage DISABLED created");
+        VkPipelineRobustnessCreateInfoEXT badf = rob;
+        badf.storageBuffers =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT;
+        badf.vertexInputs =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+        badf.pNext = &pri;
+        gpi_rob.pNext = &badf;
+        VkPipeline bad_pipe = reinterpret_cast<VkPipeline>(0x1);
+        EXPECT(vkCreateGraphicsPipelines(
+                   ctx.device, VK_NULL_HANDLE, 1, &gpi_rob, nullptr,
+                   &bad_pipe) == VK_ERROR_FEATURE_NOT_PRESENT &&
+                   bad_pipe == VK_NULL_HANDLE,
+               "graphics robust vertex-input request rejected");
+        if (pipe_rob) {
+            fill_buffer_bytes(ctx, dst, 0xEE);
+            reset_image_bytes(ctx, img, 0x77);
+            if (vkResetCommandBuffer(ctx.cb, 0) == VK_SUCCESS) {
+                VkCommandBufferBeginInfo bci2{};
+                bci2.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bci2));
+                vkCmdBeginRendering(ctx.cb, &ri);
+                vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  pipe_rob);
+                vkCmdBindDescriptorSets(
+                    ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    desc.pipeline_layout, 0, 1, &desc.set, 0, nullptr);
+                VkDeviceSize off2 = 0;
+                vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off2);
+                vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+                vkCmdEndRendering(ctx.cb);
+                if (submit_and_wait(ctx)) {
+                    std::vector<uint8_t> c2 = read_image(ctx, color);
+                    std::vector<uint8_t> d2 = read_buffer(ctx, dst);
+                    std::vector<uint8_t> i2 = read_image(ctx, img);
+                    bool c_ok = c2.size() >= 8 * 4 * 4;
+                    for (uint32_t px = 0; px < 8 * 4 && c_ok; ++px) {
+                        const uint8_t* p = c2.data() + px * 4;
+                        c_ok = c_ok && p[0] == 1 && p[1] == 2 &&
+                               p[2] == 3 && p[3] == 0;
+                    }
+                    EXPECT(c_ok,
+                           "graphics storage DISABLED still guards images "
+                           "and preserves color output");
+                    EXPECT(read_word(d2, 0) == 1 &&
+                               read_word(d2, 1) == 2 &&
+                               read_word(d2, 2) == 3 &&
+                               read_word(d2, 3) == 4,
+                           "graphics storage DISABLED writes full OOB vector "
+                           "to backing buffer");
+                    bool i_ok = true;
+                    for (uint8_t b : i2) i_ok = i_ok && b == 0x77;
+                    EXPECT(i_ok,
+                           "graphics image guards remain active with "
+                           "DEVICE_DEFAULT images");
+                } else {
+                    EXPECT(false, "graphics robustness dispatch");
+                }
+            }
+            vkDestroyPipeline(ctx.device, pipe_rob, nullptr);
+        }
+    }
     std::printf("test_robustness2: graphics %s PASS\n",
                 ctx.robust2 ? "robust2" : "robust1");
     vkDestroyPipeline(ctx.device, pipe, nullptr);
+    vkDestroyShaderModule(ctx.device, vs, nullptr);
+    vkDestroyShaderModule(ctx.device, fs, nullptr);
     destroy_buffer(ctx, &vb);
     destroy_desc_resources(ctx, &desc);
     destroy_buffer(ctx, &src);
@@ -918,11 +1050,597 @@ bool test_graphics_robust2(Ctx& ctx) {
     return true;
 }
 
+VkResult create_compute_pipeline_pnext(Ctx& ctx, VkShaderModule mod,
+                                       VkPipelineLayout layout,
+                                       const void* pnext,
+                                       VkPipeline* out) {
+    *out = VK_NULL_HANDLE;
+    VkComputePipelineCreateInfo cpi{};
+    cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpi.pNext = pnext;
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = mod;
+    cpi.stage.pName = "main";
+    cpi.layout = layout;
+    return vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &cpi,
+                                    nullptr, out);
+}
+
+bool seed_buffer_words(Ctx& ctx, const Buffer& b,
+                       const std::vector<uint32_t>& words) {
+    void* mapped = nullptr;
+    if (vkMapMemory(ctx.device, b.memory, 0, VK_WHOLE_SIZE, 0, &mapped) !=
+        VK_SUCCESS)
+        return false;
+    std::memset(mapped, 0, static_cast<size_t>(b.size));
+    std::memcpy(mapped, words.data(),
+                std::min(static_cast<size_t>(b.size), words.size() * 4));
+    vkUnmapMemory(ctx.device, b.memory);
+    return true;
+}
+
+bool fill_buffer_bytes(Ctx& ctx, const Buffer& b, uint8_t value) {
+    void* mapped = nullptr;
+    if (vkMapMemory(ctx.device, b.memory, 0, VK_WHOLE_SIZE, 0, &mapped) !=
+        VK_SUCCESS)
+        return false;
+    std::memset(mapped, value, static_cast<size_t>(b.size));
+    vkUnmapMemory(ctx.device, b.memory);
+    return true;
+}
+
+std::vector<uint32_t> read_buffer_words(Ctx& ctx, const Buffer& b) {
+    std::vector<uint8_t> bytes = read_buffer(ctx, b);
+    std::vector<uint32_t> words(bytes.size() / 4, 0);
+    if (!words.empty()) std::memcpy(words.data(), bytes.data(), bytes.size());
+    return words;
+}
+
+bool reset_image_bytes(Ctx& ctx, const Image& img, uint8_t value) {
+    void* mapped = nullptr;
+    if (vkMapMemory(ctx.device, img.memory, 0, VK_WHOLE_SIZE, 0, &mapped) !=
+        VK_SUCCESS)
+        return false;
+    std::memset(mapped, value, img.bytes);
+    vkUnmapMemory(ctx.device, img.memory);
+    return true;
+}
+
+bool test_pipeline_robustness(Ctx& ctx) {
+    EXPECT(ctx.pipeline_robustness,
+           "pipeline robustness feature enabled on test device");
+    VkPipelineRobustnessCreateInfoEXT base{};
+    base.sType = VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT;
+    base.storageBuffers =
+        VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT;
+    base.uniformBuffers =
+        VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT;
+    base.vertexInputs =
+        VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT;
+    base.images =
+        VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT;
+
+    auto run_compute = [&](VkPipeline pipe, VkPipelineLayout layout,
+                           VkDescriptorSet set) -> bool {
+        if (vkResetCommandBuffer(ctx.cb, 0) != VK_SUCCESS) return false;
+        VkCommandBufferBeginInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bci));
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                layout, 0, 1, &set, 0, nullptr);
+        vkCmdDispatch(ctx.cb, 1, 1, 1);
+        return submit_and_wait(ctx);
+    };
+
+    // ---- storage-buffer per-pipeline overrides ---------------------------
+    {
+        Buffer src, dst, out;
+        if (!create_buffer(ctx, 32,
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, {}, &src) ||
+            !create_buffer(ctx, 32,
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, {}, &dst) ||
+            !create_buffer(ctx, 32,
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, {}, &out))
+            return false;
+        std::vector<VkDescriptorSetLayoutBinding> binds(3);
+        for (uint32_t i = 0; i < 3; ++i) {
+            binds[i].binding = i;
+            binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            binds[i].descriptorCount = 1;
+            binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        DescResources desc;
+        if (!create_desc_resources(ctx, binds, &desc)) return false;
+        VkDescriptorBufferInfo info[3] = {
+            {src.buffer, 0, 12}, {dst.buffer, 0, 12}, {out.buffer, 0, 32}};
+        VkWriteDescriptorSet writes[3]{};
+        for (uint32_t i = 0; i < 3; ++i) {
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = desc.set;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = &info[i];
+        }
+        vkUpdateDescriptorSets(ctx.device, 3, writes, 0, nullptr);
+        VkShaderModule mod = load_module(ctx, "robust2_vec.spv");
+        if (!mod) return false;
+
+        VkPipelineRobustnessCreateInfoEXT rd = base;
+        rd.storageBuffers =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+        rd.vertexInputs =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+        VkPipelineRobustnessCreateInfoEXT rb = rd;
+        rb.storageBuffers =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+        VkPipelineRobustnessCreateInfoEXT r2 = rd;
+        r2.storageBuffers =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
+
+        // Malformed and unsupported requests reject loudly with null output.
+        {
+            VkPipeline bad = reinterpret_cast<VkPipeline>(0x1);
+            VkPipelineRobustnessCreateInfoEXT rv = base;
+            rv.vertexInputs =
+                VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+            EXPECT(create_compute_pipeline_pnext(
+                       ctx, mod, desc.pipeline_layout, &rv, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   "per-pipeline robust vertex input (robust1) rejected");
+            bad = reinterpret_cast<VkPipeline>(0x1);
+            rv.vertexInputs =
+                VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
+            EXPECT(create_compute_pipeline_pnext(
+                       ctx, mod, desc.pipeline_layout, &rv, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   "per-pipeline robust vertex input (robust2) rejected");
+            bad = reinterpret_cast<VkPipeline>(0x1);
+            VkPipelineRobustnessCreateInfoEXT re = base;
+            re.storageBuffers = static_cast<
+                VkPipelineRobustnessBufferBehaviorEXT>(99);
+            EXPECT(create_compute_pipeline_pnext(
+                       ctx, mod, desc.pipeline_layout, &re, &bad) !=
+                           VK_SUCCESS &&
+                       bad == VK_NULL_HANDLE,
+                   "malformed storageBuffers enum rejected");
+            bad = reinterpret_cast<VkPipeline>(0x1);
+            re = base;
+            re.uniformBuffers = static_cast<
+                VkPipelineRobustnessBufferBehaviorEXT>(99);
+            EXPECT(create_compute_pipeline_pnext(
+                       ctx, mod, desc.pipeline_layout, &re, &bad) !=
+                           VK_SUCCESS &&
+                       bad == VK_NULL_HANDLE,
+                   "malformed uniformBuffers enum rejected");
+            bad = reinterpret_cast<VkPipeline>(0x1);
+            re = base;
+            re.vertexInputs = static_cast<
+                VkPipelineRobustnessBufferBehaviorEXT>(99);
+            EXPECT(create_compute_pipeline_pnext(
+                       ctx, mod, desc.pipeline_layout, &re, &bad) !=
+                           VK_SUCCESS &&
+                       bad == VK_NULL_HANDLE,
+                   "malformed vertexInputs enum rejected");
+            bad = reinterpret_cast<VkPipeline>(0x1);
+            re = base;
+            re.images = static_cast<VkPipelineRobustnessImageBehaviorEXT>(99);
+            EXPECT(create_compute_pipeline_pnext(
+                       ctx, mod, desc.pipeline_layout, &re, &bad) !=
+                           VK_SUCCESS &&
+                       bad == VK_NULL_HANDLE,
+                   "malformed images enum rejected");
+            bad = reinterpret_cast<VkPipeline>(0x1);
+            VkPipelineRobustnessCreateInfoEXT dup1 = base;
+            VkPipelineRobustnessCreateInfoEXT dup2 = base;
+            dup1.pNext = &dup2;
+            EXPECT(create_compute_pipeline_pnext(
+                       ctx, mod, desc.pipeline_layout, &dup1, &bad) ==
+                           VK_ERROR_INITIALIZATION_FAILED &&
+                       bad == VK_NULL_HANDLE,
+                   "duplicate VkPipelineRobustnessCreateInfoEXT rejected");
+            dup1.pNext = nullptr;
+            bad = reinterpret_cast<VkPipeline>(0x1);
+            VkPipelineRobustnessCreateInfoEXT wrong = base;
+            wrong.sType = static_cast<VkStructureType>(0x7fff0100);
+            EXPECT(create_compute_pipeline_pnext(
+                       ctx, mod, desc.pipeline_layout, &wrong, &bad) !=
+                           VK_SUCCESS &&
+                       bad == VK_NULL_HANDLE,
+                   "malformed robustness pNext sType rejected");
+            bad = reinterpret_cast<VkPipeline>(0x1);
+            VkPipelineRobustnessCreateInfoEXT rdsp = base;
+            rdsp.images =
+                VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
+            EXPECT(create_compute_pipeline_pnext(
+                       ctx, mod, desc.pipeline_layout, &rdsp, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   "per-pipeline image DISABLED rejected");
+            bad = reinterpret_cast<VkPipeline>(0x1);
+            rdsp.images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2_EXT;
+            EXPECT(create_compute_pipeline_pnext(
+                       ctx, mod, desc.pipeline_layout, &rdsp, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   "per-pipeline image ROBUST_IMAGE_ACCESS_2 rejected");
+            bad = reinterpret_cast<VkPipeline>(0x1);
+            VkPipelineRobustnessCreateInfoEXT rdv = base;
+            rdv.vertexInputs =
+                VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+            VkPipelineShaderStageCreateInfo stage{};
+            stage.sType =
+                VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            stage.module = mod;
+            stage.pName = "main";
+            stage.pNext = &rdv;
+            VkComputePipelineCreateInfo cpi_bad{};
+            cpi_bad.sType =
+                VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+            cpi_bad.stage = stage;
+            cpi_bad.layout = desc.pipeline_layout;
+            EXPECT(vkCreateComputePipelines(
+                       ctx.device, VK_NULL_HANDLE, 1, &cpi_bad, nullptr,
+                       &bad) == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   "robustness struct on shader stage pNext rejected");
+        }
+
+        VkPipeline p_disable = VK_NULL_HANDLE;
+        VkPipeline p_basic = VK_NULL_HANDLE;
+        VkPipeline p_access2 = VK_NULL_HANDLE;
+        VkPipeline p_default = VK_NULL_HANDLE;
+        EXPECT(create_compute_pipeline_pnext(
+                   ctx, mod, desc.pipeline_layout, &rd, &p_disable) ==
+                   VK_SUCCESS,
+               "storage DISABLED pipeline created");
+        EXPECT(create_compute_pipeline_pnext(
+                   ctx, mod, desc.pipeline_layout, &rb, &p_basic) ==
+                   VK_SUCCESS,
+               "storage ROBUST pipeline created");
+        EXPECT(create_compute_pipeline_pnext(
+                   ctx, mod, desc.pipeline_layout, &r2, &p_access2) ==
+                   VK_SUCCESS,
+               "storage ROBUST2 pipeline created");
+        EXPECT(create_compute_pipeline_pnext(
+                   ctx, mod, desc.pipeline_layout, &base, &p_default) ==
+                   VK_SUCCESS,
+               "storage DEVICE_DEFAULT pipeline created");
+
+        const std::vector<uint32_t> src_words = {1, 2, 3, 4, 0, 0, 0, 0};
+        auto prepare = [&]() {
+            seed_buffer_words(ctx, src, src_words);
+            fill_buffer_bytes(ctx, dst, 0xEE);
+            fill_buffer_bytes(ctx, out, 0);
+        };
+        if (p_disable) {
+            prepare();
+            EXPECT(run_compute(p_disable, desc.pipeline_layout, desc.set),
+                   "storage DISABLED dispatch");
+            std::vector<uint32_t> w = read_buffer_words(ctx, out);
+            std::vector<uint32_t> d = read_buffer_words(ctx, dst);
+            EXPECT(w.size() >= 8 && w[0] == 1 && w[1] == 2 && w[2] == 3 &&
+                       w[3] == 4 && w[4] == 0 && w[7] == 0 &&
+                       d.size() >= 4 && d[0] == 1 && d[2] == 3 &&
+                       d[3] == 4,
+                   "storage DISABLED omits bounds guards (OOB reads data and "
+                   "OOB descriptor store reaches backing buffer)");
+        }
+        if (p_basic) {
+            prepare();
+            EXPECT(run_compute(p_basic, desc.pipeline_layout, desc.set),
+                   "storage ROBUST dispatch");
+            std::vector<uint32_t> w = read_buffer_words(ctx, out);
+            std::vector<uint32_t> d = read_buffer_words(ctx, dst);
+            bool wz = true, dz = true;
+            for (size_t i = 0; i < w.size(); ++i) wz = wz && w[i] == 0;
+            for (size_t i = 0; i < d.size(); ++i)
+                dz = dz && d[i] == 0xEEEEEEEEu;
+            EXPECT(wz && dz,
+                   "storage ROBUST guards whole-vector OOB load/store");
+        }
+        if (p_access2) {
+            prepare();
+            EXPECT(run_compute(p_access2, desc.pipeline_layout, desc.set),
+                   "storage ROBUST2 dispatch");
+            std::vector<uint32_t> w = read_buffer_words(ctx, out);
+            std::vector<uint32_t> d = read_buffer_words(ctx, dst);
+            EXPECT(w.size() >= 8 && w[0] == 1 && w[1] == 2 && w[2] == 3 &&
+                       w[3] == 0 && w[4] == 0 &&
+                       d.size() >= 4 && d[0] == 1 && d[1] == 2 &&
+                       d[2] == 3 && d[3] == 0xEEEEEEEEu,
+                   "storage ROBUST2 guards per component");
+        }
+        if (p_default) {
+            prepare();
+            EXPECT(run_compute(p_default, desc.pipeline_layout, desc.set),
+                   "storage DEVICE_DEFAULT dispatch");
+            std::vector<uint32_t> w = read_buffer_words(ctx, out);
+            std::vector<uint32_t> d = read_buffer_words(ctx, dst);
+            EXPECT(w.size() >= 8 && w[0] == 1 && w[1] == 2 && w[2] == 3 &&
+                       w[3] == 0 && w[5] == 0 &&
+                       d.size() >= 4 && d[3] == 0xEEEEEEEEu,
+                   "storage DEVICE_DEFAULT follows enabled robust2 feature");
+        }
+        if (p_disable) vkDestroyPipeline(ctx.device, p_disable, nullptr);
+        if (p_basic) vkDestroyPipeline(ctx.device, p_basic, nullptr);
+        if (p_access2) vkDestroyPipeline(ctx.device, p_access2, nullptr);
+        if (p_default) vkDestroyPipeline(ctx.device, p_default, nullptr);
+        vkDestroyShaderModule(ctx.device, mod, nullptr);
+        destroy_desc_resources(ctx, &desc);
+        destroy_buffer(ctx, &src);
+        destroy_buffer(ctx, &dst);
+        destroy_buffer(ctx, &out);
+    }
+
+    // ---- uniform-buffer per-pipeline overrides ---------------------------
+    {
+        Buffer ubo, uout;
+        if (!create_buffer(ctx, 32, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, {},
+                           &ubo) ||
+            !create_buffer(ctx, 512,
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, {}, &uout))
+            return false;
+        std::vector<uint32_t> init = {1, 2, 3, 4, 0x11, 0x22, 0x33, 0x44};
+        seed_buffer_words(ctx, ubo, init);
+        fill_buffer_bytes(ctx, uout, 0);
+        std::vector<VkDescriptorSetLayoutBinding> binds(2);
+        binds[0].binding = 0;
+        binds[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        binds[0].descriptorCount = 1;
+        binds[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        binds[1].binding = 1;
+        binds[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        binds[1].descriptorCount = 1;
+        binds[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        DescResources desc;
+        if (!create_desc_resources(ctx, binds, &desc)) return false;
+        VkDescriptorBufferInfo bi0{ubo.buffer, 0, 20};
+        VkDescriptorBufferInfo bi1{uout.buffer, 0, 512};
+        VkWriteDescriptorSet writes[2]{};
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = desc.set;
+        writes[0].dstBinding = 0;
+        writes[0].descriptorCount = 1;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        writes[0].pBufferInfo = &bi0;
+        writes[1] = writes[0];
+        writes[1].dstBinding = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[1].pBufferInfo = &bi1;
+        vkUpdateDescriptorSets(ctx.device, 2, writes, 0, nullptr);
+        VkShaderModule mod = load_module(ctx, "uniform_robust.spv");
+        if (!mod) return false;
+
+        VkPipelineRobustnessCreateInfoEXT rd = base;
+        rd.uniformBuffers =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+        rd.vertexInputs =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+        VkPipelineRobustnessCreateInfoEXT rb = rd;
+        rb.uniformBuffers =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+        VkPipelineRobustnessCreateInfoEXT r2 = rd;
+        r2.uniformBuffers =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
+        VkPipeline p_disable = VK_NULL_HANDLE;
+        VkPipeline p_basic = VK_NULL_HANDLE;
+        VkPipeline p_access2 = VK_NULL_HANDLE;
+        EXPECT(create_compute_pipeline_pnext(
+                   ctx, mod, desc.pipeline_layout, &rd, &p_disable) ==
+                   VK_SUCCESS,
+               "uniform DISABLED pipeline created");
+        EXPECT(create_compute_pipeline_pnext(
+                   ctx, mod, desc.pipeline_layout, &rb, &p_basic) ==
+                   VK_SUCCESS,
+               "uniform ROBUST pipeline created");
+        EXPECT(create_compute_pipeline_pnext(
+                   ctx, mod, desc.pipeline_layout, &r2, &p_access2) ==
+                   VK_SUCCESS,
+               "uniform ROBUST2 pipeline created");
+        auto check_uniform = [&](VkPipeline pipe, int mode) {
+            fill_buffer_bytes(ctx, uout, 0);
+            if (!run_compute(pipe, desc.pipeline_layout, desc.set)) {
+                EXPECT(false, "uniform robustness dispatch");
+                return;
+            }
+            std::vector<uint32_t> w = read_buffer_words(ctx, uout);
+            bool ok = w.size() >= 128;
+            for (uint32_t lane = 0; lane < 32 && ok; ++lane) {
+                const bool odd = (lane & 1u) != 0;
+                uint32_t want[4] = {1, 2, 3, 4};
+                if (odd) {
+                    if (mode == 0)
+                        want[0] = 0x11u, want[1] = 0x22u, want[2] = 0x33u,
+                        want[3] = 0x44u;
+                    else if (mode == 1)
+                        want[0] = want[1] = want[2] = want[3] = 0;
+                    else
+                        want[0] = 0x11u, want[1] = want[2] = want[3] = 0;
+                }
+                for (int c = 0; c < 4; ++c)
+                    ok = ok && w[lane * 4 + c] == want[c];
+            }
+            EXPECT(ok, "uniform per-pipeline behavior exact");
+        };
+        if (p_disable) check_uniform(p_disable, 0);
+        if (p_basic) check_uniform(p_basic, 1);
+        if (p_access2) check_uniform(p_access2, 2);
+        if (p_disable) vkDestroyPipeline(ctx.device, p_disable, nullptr);
+        if (p_basic) vkDestroyPipeline(ctx.device, p_basic, nullptr);
+        if (p_access2) vkDestroyPipeline(ctx.device, p_access2, nullptr);
+        vkDestroyShaderModule(ctx.device, mod, nullptr);
+        destroy_desc_resources(ctx, &desc);
+        destroy_buffer(ctx, &uout);
+        destroy_buffer(ctx, &ubo);
+    }
+
+    // ---- image per-pipeline behavior -------------------------------------
+    {
+        Image src, dst;
+        if (!create_color_image(ctx, &src, 4, 4, VK_FORMAT_R8G8B8A8_UNORM,
+                                VK_IMAGE_USAGE_STORAGE_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                0xAB, VK_IMAGE_LAYOUT_GENERAL) ||
+            !create_color_image(ctx, &dst, 4, 4, VK_FORMAT_R8G8B8A8_UNORM,
+                                VK_IMAGE_USAGE_STORAGE_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                0xEE, VK_IMAGE_LAYOUT_GENERAL))
+            return false;
+        std::vector<VkDescriptorSetLayoutBinding> binds(2);
+        for (uint32_t i = 0; i < 2; ++i) {
+            binds[i].binding = i;
+            binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            binds[i].descriptorCount = 1;
+            binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        DescResources desc;
+        if (!create_desc_resources(ctx, binds, &desc)) return false;
+        VkDescriptorImageInfo ii[2] = {
+            {VK_NULL_HANDLE, src.view, VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, dst.view, VK_IMAGE_LAYOUT_GENERAL}};
+        VkWriteDescriptorSet writes[2]{};
+        for (uint32_t i = 0; i < 2; ++i) {
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = desc.set;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            writes[i].pImageInfo = &ii[i];
+        }
+        vkUpdateDescriptorSets(ctx.device, 2, writes, 0, nullptr);
+        VkShaderModule mod = load_module(ctx, "storage_image_robust.spv");
+        if (!mod) return false;
+        VkPipelineRobustnessCreateInfoEXT rrob = base;
+        rrob.images =
+            VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_EXT;
+        VkPipelineRobustnessCreateInfoEXT rdef = base;
+        VkPipeline p_rob = VK_NULL_HANDLE;
+        VkPipeline p_def = VK_NULL_HANDLE;
+        EXPECT(create_compute_pipeline_pnext(
+                   ctx, mod, desc.pipeline_layout, &rrob, &p_rob) ==
+                   VK_SUCCESS,
+               "image ROBUST per-pipeline pipeline created");
+        EXPECT(create_compute_pipeline_pnext(
+                   ctx, mod, desc.pipeline_layout, &rdef, &p_def) ==
+                   VK_SUCCESS,
+               "image DEVICE_DEFAULT per-pipeline pipeline created");
+        auto run_image = [&](VkPipeline pipe) {
+            reset_image_bytes(ctx, dst, 0xEE);
+            if (!run_compute(pipe, desc.pipeline_layout, desc.set)) {
+                EXPECT(false, "image robustness dispatch");
+                return;
+            }
+            std::vector<uint8_t> d = read_image(ctx, dst);
+            bool ok = d.size() >= 64;
+            for (size_t i = 0; i < 4 && ok; ++i) ok = ok && d[i] == 0;
+            for (size_t i = 4; i < d.size() && ok; ++i)
+                ok = ok && d[i] == 0xEE;
+            EXPECT(ok,
+                   "image OOB load reads zero and OOB store is discarded "
+                   "under per-pipeline robustness");
+        };
+        if (p_rob) run_image(p_rob);
+        if (p_def) run_image(p_def);
+        if (p_rob) vkDestroyPipeline(ctx.device, p_rob, nullptr);
+        if (p_def) vkDestroyPipeline(ctx.device, p_def, nullptr);
+        vkDestroyShaderModule(ctx.device, mod, nullptr);
+        destroy_desc_resources(ctx, &desc);
+        destroy_image(ctx, &src);
+        destroy_image(ctx, &dst);
+    }
+    return true;
+}
+
+bool test_pipeline_robustness_feature_off() {
+    Ctx off;
+    if (!off.init(true, true, false)) return false;
+    Image src, dst;
+    bool ok = true;
+    if (!create_color_image(off, &src, 4, 4, VK_FORMAT_R8G8B8A8_UNORM,
+                            VK_IMAGE_USAGE_STORAGE_BIT |
+                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            0xAB, VK_IMAGE_LAYOUT_GENERAL) ||
+        !create_color_image(off, &dst, 4, 4, VK_FORMAT_R8G8B8A8_UNORM,
+                            VK_IMAGE_USAGE_STORAGE_BIT |
+                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            0xEE, VK_IMAGE_LAYOUT_GENERAL))
+        ok = false;
+    if (ok) {
+        std::vector<VkDescriptorSetLayoutBinding> binds(2);
+        for (uint32_t i = 0; i < 2; ++i) {
+            binds[i].binding = i;
+            binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            binds[i].descriptorCount = 1;
+            binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        DescResources desc;
+        if (!create_desc_resources(off, binds, &desc)) {
+            ok = false;
+        } else {
+            VkDescriptorImageInfo ii[2] = {
+                {VK_NULL_HANDLE, src.view, VK_IMAGE_LAYOUT_GENERAL},
+                {VK_NULL_HANDLE, dst.view, VK_IMAGE_LAYOUT_GENERAL}};
+            VkWriteDescriptorSet writes[2]{};
+            for (uint32_t i = 0; i < 2; ++i) {
+                writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[i].dstSet = desc.set;
+                writes[i].dstBinding = i;
+                writes[i].descriptorCount = 1;
+                writes[i].descriptorType =
+                    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                writes[i].pImageInfo = &ii[i];
+            }
+            vkUpdateDescriptorSets(off.device, 2, writes, 0, nullptr);
+            VkShaderModule mod =
+                load_module(off, "storage_image_robust.spv");
+            if (!mod) {
+                ok = false;
+            } else {
+                VkPipelineRobustnessCreateInfoEXT r{};
+                r.sType =
+                    VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT;
+                VkPipeline pipe = reinterpret_cast<VkPipeline>(0x1);
+                EXPECT(create_compute_pipeline_pnext(
+                           off, mod, desc.pipeline_layout, &r, &pipe) ==
+                               VK_ERROR_FEATURE_NOT_PRESENT &&
+                           pipe == VK_NULL_HANDLE,
+                       "pipeline robustness struct rejected when feature "
+                       "is disabled");
+                pipe = VK_NULL_HANDLE;
+                EXPECT(create_compute_pipeline_pnext(
+                           off, mod, desc.pipeline_layout, nullptr, &pipe) ==
+                           VK_SUCCESS && pipe != VK_NULL_HANDLE,
+                       "baseline pipeline without robustness struct still "
+                       "accepted when feature is disabled");
+                if (pipe) vkDestroyPipeline(off.device, pipe, nullptr);
+                vkDestroyShaderModule(off.device, mod, nullptr);
+            }
+            destroy_desc_resources(off, &desc);
+        }
+    }
+    destroy_image(off, &src);
+    destroy_image(off, &dst);
+    off.destroy();
+    EXPECT(aurora_icd_live_objects() == 0,
+           "feature-off robustness context leaves no live objects");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
     Ctx robust2;
-    if (!robust2.init(true)) return 1;
+    if (!robust2.init(true, true, true)) return 1;
     VkPhysicalDeviceProperties dev_props{};
     vkGetPhysicalDeviceProperties(robust2.phys, &dev_props);
     std::printf("test_robustness2: physical device: %s\n",
@@ -932,8 +1650,10 @@ int main() {
     ok = test_compute_robust2(robust2) && ok;
     ok = test_compute_image_robust(robust2) && ok;
     ok = test_graphics_robust2(robust2) && ok;
+    ok = test_pipeline_robustness(robust2) && ok;
     robust2.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD has no live objects after destroy");
+    ok = test_pipeline_robustness_feature_off() && ok;
 
     Ctx robust1;
     if (!robust1.init(false)) return 1;

@@ -739,7 +739,8 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                                    const VkPipeline_T* p,
                                    std::vector<uint8_t>* constants,
                                    std::string* error) {
-    if (device->robust_buffer_access || device->null_descriptor) {
+    if (device->robust_buffer_access || device->null_descriptor ||
+        device->pipeline_robustness) {
         if (!ensure_robust_scratch(device, error))
             return VK_ERROR_INITIALIZATION_FAILED;
         const uint64_t load_addr = device->robust_load_addr;

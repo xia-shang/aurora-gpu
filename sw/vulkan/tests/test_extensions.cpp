@@ -216,6 +216,7 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_depth_clip_control",
     "VK_EXT_depth_clip_enable",
     "VK_EXT_robustness2",
+    "VK_EXT_pipeline_robustness",
     "VK_KHR_buffer_device_address",
     "VK_EXT_scalar_block_layout",
     "VK_KHR_uniform_buffer_standard_layout",
@@ -317,6 +318,8 @@ int main(int argc, char** argv) {
         bool rgba10x6_v1 = false;
         bool memory_budget_v1 = false;
         bool tba_v1 = false;
+        bool pipeline_robustness_v1 = false;
+        uint32_t pipeline_robustness_count = 0;
         for (const auto& e : exts) {
             if (std::strcmp(e.extensionName,
                             "VK_EXT_depth_bias_control") == 0)
@@ -336,6 +339,11 @@ int main(int argc, char** argv) {
             if (std::strcmp(e.extensionName,
                             "VK_EXT_texel_buffer_alignment") == 0)
                 tba_v1 = e.specVersion == 1;
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_pipeline_robustness") == 0) {
+                pipeline_robustness_v1 = e.specVersion == 1;
+                ++pipeline_robustness_count;
+            }
         }
         EXPECT(dbc_v1,
                "VK_EXT_depth_bias_control advertised at spec version 1");
@@ -349,6 +357,11 @@ int main(int argc, char** argv) {
                "VK_EXT_memory_budget advertised at spec version 1");
         EXPECT(tba_v1,
                "VK_EXT_texel_buffer_alignment advertised at spec version 1");
+        EXPECT(pipeline_robustness_v1 &&
+                   pipeline_robustness_count == 1,
+               "VK_EXT_pipeline_robustness advertised once at spec version 1");
+        EXPECT(n == exts.size(),
+               "device extension count matches enumerated entries");
         EXPECT(!has_extension(exts, "VK_EXT_transform_feedback"),
                "unsupported transform-feedback extension stays unadvertised");
         std::printf("  device extensions: %u advertised\n", n);
@@ -390,6 +403,9 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT tba{};
         tba.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT;
+        VkPhysicalDevicePipelineRobustnessFeaturesEXT prf{};
+        prf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT;
         f16i8.pNext = &s16;
         s16.pNext = &s8;
         s8.pNext = &dot;
@@ -401,6 +417,7 @@ int main(int argc, char** argv) {
         rob2.pNext = &bda;
         bda.pNext = &plr;
         plr.pNext = &tba;
+        tba.pNext = &prf;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &f16i8;
@@ -471,6 +488,8 @@ int main(int argc, char** argv) {
                "list restart feature advertised true with patch-list false");
         EXPECT(tba.texelBufferAlignment == VK_TRUE,
                "VK_EXT_texel_buffer_alignment feature advertised true");
+        EXPECT(prf.pipelineRobustness == VK_TRUE,
+               "VK_EXT_pipeline_robustness feature advertised true");
     }
     {
         VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{};
@@ -765,12 +784,16 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceTexelBufferAlignmentProperties tba_props{};
         tba_props.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES;
+        VkPhysicalDevicePipelineRobustnessPropertiesEXT pr_props{};
+        pr_props.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_PROPERTIES_EXT;
         fc.pNext = &dp;
         dp.pNext = &tp;
         tp.pNext = &v13;
         v13.pNext = &cmprops;
         cmprops.pNext = &r2props;
-        r2props.pNext = &tba_props;
+        r2props.pNext = &pr_props;
+        pr_props.pNext = &tba_props;
         VkPhysicalDeviceProperties2 p2{};
         p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         p2.pNext = &fc;
@@ -795,6 +818,15 @@ int main(int argc, char** argv) {
         EXPECT(r2props.robustStorageBufferAccessSizeAlignment == 1 &&
                    r2props.robustUniformBufferAccessSizeAlignment == 1,
                "robustness2 properties report byte-granular alignment");
+        EXPECT(pr_props.defaultRobustnessStorageBuffers ==
+                       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT &&
+                   pr_props.defaultRobustnessUniformBuffers ==
+                       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT &&
+                   pr_props.defaultRobustnessVertexInputs ==
+                       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT &&
+                   pr_props.defaultRobustnessImages ==
+                       VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_EXT,
+               "pipeline robustness properties report truthful defaults");
         EXPECT(tba_props.uniformTexelBufferOffsetAlignmentBytes == 16 &&
                    tba_props.uniformTexelBufferOffsetSingleTexelAlignment ==
                        VK_TRUE &&
@@ -994,6 +1026,10 @@ int main(int argc, char** argv) {
     fa2.shaderBufferFloat32AtomicMinMax = VK_TRUE;
     fa2.shaderSharedFloat32AtomicMinMax = VK_TRUE;
     fa2.shaderImageFloat32AtomicMinMax = VK_TRUE;
+    VkPhysicalDevicePipelineRobustnessFeaturesEXT prf_create{};
+    prf_create.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT;
+    prf_create.pipelineRobustness = VK_TRUE;
     base.features.vertexPipelineStoresAndAtomics = VK_TRUE;
     base.pNext = &f16i8;
     f16i8.pNext = &s16;
@@ -1014,7 +1050,8 @@ int main(int argc, char** argv) {
     a64.pNext = &rotate;
     rotate.pNext = &fa;
     fa.pNext = &fa2;
-    fa2.pNext = &plr;
+    fa2.pNext = &prf_create;
+    prf_create.pNext = &plr;
     plr.pNext = &dcc;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -1239,6 +1276,72 @@ int main(int argc, char** argv) {
         EXPECT(vkCreateDevice(phys, &probe, nullptr, &nofeat) == VK_SUCCESS &&
                    nofeat != VK_NULL_HANDLE,
                "VK_EXT_texel_buffer_alignment extension-only device created");
+        if (nofeat) vkDestroyDevice(nofeat, nullptr);
+    }
+    // VK_EXT_pipeline_robustness feature/extension gating: pipelineRobustness
+    // requires the extension, non-boolean values are refused, and direct or
+    // nested feature chains are both accepted.
+    {
+        VkPhysicalDevicePipelineRobustnessFeaturesEXT f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT;
+        f.pipelineRobustness = VK_TRUE;
+        const char* pr_ext[] = {"VK_EXT_pipeline_robustness"};
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested pipelineRobustness feature requires the "
+                            "extension"
+                          : "direct pipelineRobustness feature requires "
+                            "the extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = pr_ext;
+            bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) == VK_SUCCESS &&
+                       bad != VK_NULL_HANDLE,
+                   nested ? "nested extension+pipelineRobustness device "
+                            "created"
+                          : "direct extension+pipelineRobustness device "
+                            "created");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        f.pipelineRobustness = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = pr_ext;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean pipelineRobustness refused"
+                          : "direct non-boolean pipelineRobustness refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        VkDeviceCreateInfo probe = dci;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = pr_ext;
+        probe.pNext = nullptr;
+        VkDevice nofeat = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &nofeat) == VK_SUCCESS &&
+                   nofeat != VK_NULL_HANDLE,
+               "VK_EXT_pipeline_robustness extension-only device created");
         if (nofeat) vkDestroyDevice(nofeat, nullptr);
     }
     // VK_EXT_depth_bias_control feature/extension gating and dependency

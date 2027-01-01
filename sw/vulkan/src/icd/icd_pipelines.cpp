@@ -442,6 +442,131 @@ VkResult validate_pipeline_cache(VkDevice_T* d, VkPipelineCache cache,
     return VK_SUCCESS;
 }
 
+struct ResolvedPipelineRobustness {
+    bool present = false;
+    bool storage_guards = false;
+    bool storage_access2 = false;
+    bool uniform_guards = false;
+    bool uniform_access2 = false;
+};
+
+// Validate and resolve VkPipelineRobustnessCreateInfoEXT into the compiler's
+// per-pipeline buffer robustness policy.  Vertex-input robustness is only
+// supported as DISABLED (robust vertex fetch is outside the subset), and
+// image guards are always enabled so DISABLED/ROBUST_IMAGE_ACCESS_2 are
+// rejected loudly rather than claimed.
+VkResult resolve_pipeline_robustness(
+    const VkDevice_T* d, const VkPipelineRobustnessCreateInfoEXT* info,
+    const char* api, ResolvedPipelineRobustness* out) {
+    *out = ResolvedPipelineRobustness{};
+    if (!info) return VK_SUCCESS;
+    if (!d->pipeline_robustness) {
+        ICD_ERROR("%s: VkPipelineRobustnessCreateInfoEXT requires the "
+                  "pipelineRobustness feature to be enabled", api);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (info->sType !=
+        VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT) {
+        ICD_ERROR("%s: VkPipelineRobustnessCreateInfoEXT has bad sType",
+                  api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    out->present = true;
+    auto resolve_buffer = [&](VkPipelineRobustnessBufferBehaviorEXT v,
+                              const char* field, bool* guards,
+                              bool* access2) -> VkResult {
+        switch (v) {
+            case VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT:
+                *guards = d->robust_buffer_access || d->null_descriptor ||
+                          d->robust_buffer_access2;
+                *access2 = d->robust_buffer_access2;
+                return VK_SUCCESS;
+            case VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT:
+                *guards = false;
+                *access2 = false;
+                return VK_SUCCESS;
+            case VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT:
+                *guards = true;
+                *access2 = false;
+                return VK_SUCCESS;
+            case VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT:
+                *guards = true;
+                *access2 = true;
+                return VK_SUCCESS;
+            default:
+                ICD_ERROR("%s: invalid VkPipelineRobustnessCreateInfoEXT "
+                          "%s value %d", api, field, static_cast<int>(v));
+                return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    };
+    VkResult r = resolve_buffer(
+        info->storageBuffers, "storageBuffers", &out->storage_guards,
+        &out->storage_access2);
+    if (r != VK_SUCCESS) return r;
+    r = resolve_buffer(info->uniformBuffers, "uniformBuffers",
+                       &out->uniform_guards, &out->uniform_access2);
+    if (r != VK_SUCCESS) return r;
+    switch (info->vertexInputs) {
+        case VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT:
+        case VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT:
+            break;
+        case VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT:
+        case VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT:
+            ICD_ERROR("%s: robust vertex-input access (%d) is not supported "
+                      "(vertex input robustness is DISABLED-only in this "
+                      "bounded ICD)", api,
+                      static_cast<int>(info->vertexInputs));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        default:
+            ICD_ERROR("%s: invalid VkPipelineRobustnessCreateInfoEXT "
+                      "vertexInputs value %d", api,
+                      static_cast<int>(info->vertexInputs));
+            return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    switch (info->images) {
+        case VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT:
+        case VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_EXT:
+            // Storage-image guards are always emitted (out-of-range loads
+            // read zero, writes/atomics are discarded), matching the
+            // advertised defaultRobustnessImages.
+            break;
+        case VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT:
+            ICD_ERROR("%s: disabling image robustness is not supported "
+                      "(image bounds guards are always enabled)", api);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        case VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2_EXT:
+            ICD_ERROR("%s: ROBUST_IMAGE_ACCESS_2 image robustness is not "
+                      "supported by this bounded ICD", api);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        default:
+            ICD_ERROR("%s: invalid VkPipelineRobustnessCreateInfoEXT "
+                      "images value %d", api,
+                      static_cast<int>(info->images));
+            return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    return VK_SUCCESS;
+}
+
+void apply_pipeline_robustness_options(
+    const VkDevice_T* d, const ResolvedPipelineRobustness& rr,
+    aurora::CompileOptions* opts) {
+    if (!rr.present) {
+        // Preserve the pre-extension device-level behavior bit-exact.
+        opts->robust_buffer_access =
+            d->robust_buffer_access || d->null_descriptor ||
+            d->robust_buffer_access2;
+        opts->robust_buffer_access2 = d->robust_buffer_access2;
+        return;
+    }
+    opts->pipeline_robustness_override = true;
+    opts->robust_storage_buffer_access = rr.storage_guards;
+    opts->robust_storage_buffer_access2 = rr.storage_access2;
+    opts->robust_uniform_buffer_access = rr.uniform_guards;
+    opts->robust_uniform_buffer_access2 = rr.uniform_access2;
+    opts->robust_buffer_access = rr.storage_guards || rr.uniform_guards;
+    opts->robust_buffer_access2 = rr.storage_access2 || rr.uniform_access2;
+}
+
 }  // namespace aurora_icd
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
@@ -506,6 +631,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             continue;
         }
         const VkPipelineCreationFeedbackCreateInfo* feedback = nullptr;
+        const VkPipelineRobustnessCreateInfoEXT* robustness_info = nullptr;
+        bool robustness_seen = false;
         bool compute_pnext_ok = true;
         for (const VkBaseInStructure* b =
                  reinterpret_cast<const VkBaseInStructure*>(ci.pNext);
@@ -522,6 +649,19 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
                 }
                 feedback = reinterpret_cast<
                     const VkPipelineCreationFeedbackCreateInfo*>(b);
+            } else if (b->sType ==
+                       VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT) {
+                if (robustness_seen) {
+                    ICD_ERROR("vkCreateComputePipelines: duplicate "
+                              "VkPipelineRobustnessCreateInfoEXT pNext");
+                    overall = VK_ERROR_INITIALIZATION_FAILED;
+                    robustness_info = nullptr;
+                    compute_pnext_ok = false;
+                    break;
+                }
+                robustness_seen = true;
+                robustness_info = reinterpret_cast<
+                    const VkPipelineRobustnessCreateInfoEXT*>(b);
             } else {
                 ICD_ERROR("vkCreateComputePipelines: unsupported pipeline "
                           "create pNext structure sType %u",
@@ -536,6 +676,16 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         if (!validate_pipeline_creation_feedback(feedback, 1)) {
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
+        }
+        ResolvedPipelineRobustness robustness;
+        {
+            VkResult rr = resolve_pipeline_robustness(
+                d, robustness_seen ? robustness_info : nullptr,
+                "vkCreateComputePipelines", &robustness);
+            if (rr != VK_SUCCESS) {
+                overall = rr;
+                continue;
+            }
         }
         if (stage.sType !=
                 VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO ||
@@ -585,10 +735,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         const uint32_t layout_reserved_tex_slots =
             pipeline_layout_reserved_tex_slots(layout);
         opts.reserved_tex_slots = layout_reserved_tex_slots;
-        opts.robust_buffer_access =
-            d->robust_buffer_access || d->null_descriptor ||
-            d->robust_buffer_access2;
-        opts.robust_buffer_access2 = d->robust_buffer_access2;
+        apply_pipeline_robustness_options(d, robustness, &opts);
         opts.scalar_block_layout = d->scalar_block_layout;
         opts.uniform_buffer_standard_layout =
             d->uniform_buffer_standard_layout;
@@ -848,6 +995,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         VkFormat pipeline_stencil_format = VK_FORMAT_UNDEFINED;
         bool pipeline_has_depth = false;
         const VkPipelineCreationFeedbackCreateInfo* feedback = nullptr;
+        const VkPipelineRobustnessCreateInfoEXT* robustness_info = nullptr;
+        bool robustness_seen = false;
         uint32_t pipeline_view_mask = 0;
         if (!dynamic_pipeline && rp && ci.subpass < rp->subpasses.size())
             pipeline_view_mask = rp->subpasses[ci.subpass].view_mask;
@@ -879,6 +1028,19 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     }
                     feedback = reinterpret_cast<
                         const VkPipelineCreationFeedbackCreateInfo*>(b);
+                } else if (b->sType ==
+                           VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT) {
+                    if (robustness_seen) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
+                                  "VkPipelineRobustnessCreateInfoEXT pNext");
+                        overall = VK_ERROR_INITIALIZATION_FAILED;
+                        robustness_info = nullptr;
+                        pnext_ok = false;
+                        break;
+                    }
+                    robustness_seen = true;
+                    robustness_info = reinterpret_cast<
+                        const VkPipelineRobustnessCreateInfoEXT*>(b);
                 } else if (b->sType ==
                            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT) {
                     ICD_ERROR("vkCreateGraphicsPipelines: transform feedback "
@@ -1032,6 +1194,19 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     // pNext chain when renderPass is non-null; the structure
                     // is ignored because the render pass defines attachment
                     // formats.
+                } else if (b->sType ==
+                           VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT) {
+                    if (robustness_seen) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
+                                  "VkPipelineRobustnessCreateInfoEXT pNext");
+                        overall = VK_ERROR_INITIALIZATION_FAILED;
+                        robustness_info = nullptr;
+                        pnext_ok = false;
+                        break;
+                    }
+                    robustness_seen = true;
+                    robustness_info = reinterpret_cast<
+                        const VkPipelineRobustnessCreateInfoEXT*>(b);
                 } else {
                     ICD_ERROR("vkCreateGraphicsPipelines: pNext structure "
                               "sType %u is not supported when the pipeline "
@@ -1078,6 +1253,16 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         if (!validate_pipeline_creation_feedback(feedback, ci.stageCount)) {
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
+        }
+        ResolvedPipelineRobustness robustness;
+        {
+            VkResult rr = resolve_pipeline_robustness(
+                d, robustness_seen ? robustness_info : nullptr,
+                "vkCreateGraphicsPipelines", &robustness);
+            if (rr != VK_SUCCESS) {
+                overall = rr;
+                continue;
+            }
         }
         const VkPipelineShaderStageCreateInfo* vs = nullptr;
         const VkPipelineShaderStageCreateInfo* fs = nullptr;
@@ -3015,10 +3200,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         const uint32_t layout_reserved_tex_slots =
             pipeline_layout_reserved_tex_slots(layout);
         opts.reserved_tex_slots = layout_reserved_tex_slots;
-        opts.robust_buffer_access =
-            d->robust_buffer_access || d->null_descriptor ||
-            d->robust_buffer_access2;
-        opts.robust_buffer_access2 = d->robust_buffer_access2;
+        apply_pipeline_robustness_options(d, robustness, &opts);
         opts.scalar_block_layout = d->scalar_block_layout;
         opts.uniform_buffer_standard_layout =
             d->uniform_buffer_standard_layout;

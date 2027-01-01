@@ -1629,6 +1629,14 @@ private:
     bool load_inline_scalar(uint32_t type_id, const Ptr& p, int64_t off,
                             Emitted* out, std::string* error);
 
+    // Effective robust-buffer policy for a SPIR-V buffer storage class.
+    // StorageUniform selects the uniform-buffer policy under
+    // VK_EXT_pipeline_robustness overrides; all other buffer classes use the
+    // storage-buffer policy (or the legacy device-wide flags when no
+    // per-pipeline override is active).
+    bool robust_buffer_access_for(uint32_t storage) const;
+    bool robust_buffer_access2_for(uint32_t storage) const;
+
     // G5.4 robust buffer access: select a valid scratch pointer when the
     // descriptor-relative byte range [offset, offset + size) is outside the
     // descriptor range (or the descriptor is null).  Loads select the

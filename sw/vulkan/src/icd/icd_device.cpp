@@ -189,6 +189,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             ->instance_api_version >= VK_API_VERSION_1_2;
     bool robust_requested = false;
     bool robust_buffer_access2_requested = false;
+    bool pipeline_robustness_requested = false;
     bool robust_image_access_requested = false;
     bool robust_image_access2_requested = false;
     bool null_requested = false;
@@ -517,6 +518,26 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         return VK_SUCCESS;
     };
+    auto capture_pipeline_robustness =
+        [&](const VkPhysicalDevicePipelineRobustnessFeaturesEXT* f)
+        -> VkResult {
+        if (f->pipelineRobustness != VK_FALSE &&
+            f->pipelineRobustness != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: pipelineRobustness must be a boolean "
+                      "value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->pipelineRobustness) {
+            if (enabled_ext_names.count("VK_EXT_pipeline_robustness") == 0) {
+                ICD_ERROR("vkCreateDevice: pipelineRobustness requires the "
+                          "VK_EXT_pipeline_robustness extension to be "
+                          "enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            pipeline_robustness_requested = true;
+        }
+        return VK_SUCCESS;
+    };
     auto capture_depth_bias_control =
         [&](const VkPhysicalDeviceDepthBiasControlFeaturesEXT* f)
         -> VkResult {
@@ -647,6 +668,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT) {
                         VkResult rr = capture_texel_buffer_alignment(
                             reinterpret_cast<const VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT) {
+                        VkResult rr = capture_pipeline_robustness(
+                            reinterpret_cast<const VkPhysicalDevicePipelineRobustnessFeaturesEXT*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     }
@@ -1166,6 +1193,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     if (f->robustImageAccess2)
                         robust_image_access2_requested = true;
                 }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDevicePipelineRobustnessFeaturesEXT*>(s);
+                VkResult rr = capture_pipeline_robustness(f);
+                if (rr != VK_SUCCESS) return rr;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES: {
@@ -2122,6 +2156,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->robust_buffer_access2 = robust_buffer_access2_requested;
     dev->robust_image_access = robust_image_access_requested;
     dev->robust_image_access2 = robust_image_access2_requested;
+    dev->pipeline_robustness = pipeline_robustness_requested;
     dev->inherited_conditional_rendering = inherited_conditional_requested;
     dev->null_descriptor = null_requested;
     dev->buffer_device_address = bda_requested;

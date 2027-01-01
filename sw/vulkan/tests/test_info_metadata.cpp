@@ -583,6 +583,37 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
         }
     }
 
+    // VK_EXT_pipeline_robustness feature/property query is consistent across
+    // the default and forced 1.1 profiles (and exposes standalone without a
+    // Vulkan 1.3 aggregate, as the extension is not promoted there).
+    {
+        VkPhysicalDevicePipelineRobustnessFeaturesEXT prf{};
+        prf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 pr_f2{};
+        pr_f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        pr_f2.pNext = &prf;
+        vkGetPhysicalDeviceFeatures2(phys, &pr_f2);
+        EXPECT(prf.pipelineRobustness == VK_TRUE,
+               "pipelineRobustness feature available in this profile");
+        VkPhysicalDevicePipelineRobustnessPropertiesEXT prp{};
+        prp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 pr_p2{};
+        pr_p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        pr_p2.pNext = &prp;
+        vkGetPhysicalDeviceProperties2(phys, &pr_p2);
+        EXPECT(prp.defaultRobustnessStorageBuffers ==
+                       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT &&
+                   prp.defaultRobustnessUniformBuffers ==
+                       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT &&
+                   prp.defaultRobustnessVertexInputs ==
+                       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT &&
+                   prp.defaultRobustnessImages ==
+                       VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_EXT,
+               "pipeline robustness defaults are consistent in this profile");
+    }
+
     // Sparse image properties core and 2 queries agree (count 0: no sparse).
     VkPhysicalDeviceSparseImageFormatInfo2 sfi{};
     sfi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SPARSE_IMAGE_FORMAT_INFO_2;
@@ -676,6 +707,7 @@ void test_default_api13() {
              "VK_KHR_shader_non_semantic_info", "VK_KHR_driver_properties",
              "VK_KHR_shader_atomic_int64", "VK_KHR_spirv_1_4",
              "VK_EXT_pipeline_protected_access",
+             "VK_EXT_pipeline_robustness",
              "VK_KHR_shader_subgroup_rotate",
              "VK_EXT_depth_bias_control",
              "VK_EXT_memory_budget",
@@ -700,6 +732,10 @@ void test_default_api13() {
     EXPECT(has_ext(dexts, "VK_EXT_texel_buffer_alignment", &tba_ver) &&
                tba_ver == 1,
            "VK_EXT_texel_buffer_alignment advertised at spec version 1");
+    uint32_t pr_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_pipeline_robustness", &pr_ver) &&
+               pr_ver == 1,
+           "VK_EXT_pipeline_robustness advertised at spec version 1");
     EXPECT(!has_ext(dexts, "VK_KHR_cooperative_matrix"),
            "cooperative matrix is not advertised");
     {
@@ -1439,9 +1475,15 @@ void test_profile11() {
                has_ext(dexts, "VK_KHR_shader_atomic_int64") &&
                has_ext(dexts, "VK_KHR_spirv_1_4") &&
                has_ext(dexts, "VK_KHR_shader_subgroup_rotate") &&
-               has_ext(dexts, "VK_EXT_texel_buffer_alignment"),
+               has_ext(dexts, "VK_EXT_texel_buffer_alignment") &&
+               has_ext(dexts, "VK_EXT_pipeline_robustness"),
            "1.1 profile advertises pre-1.2 EXT extensions and promoted KHR "
            "extensions plus subgroup rotate");
+    uint32_t pr11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_pipeline_robustness", &pr11_ver) &&
+               pr11_ver == 1,
+           "1.1 profile advertises VK_EXT_pipeline_robustness at spec "
+           "version 1");
     {
         VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR rot{};
         rot.sType =

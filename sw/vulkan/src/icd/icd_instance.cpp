@@ -1101,6 +1101,19 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->robustImageAccess2 = VK_TRUE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDevicePipelineRobustnessFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT;
+                f->pipelineRobustness =
+                    find_device_extension("VK_EXT_pipeline_robustness") !=
+                            nullptr
+                        ? VK_TRUE
+                        : VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT: {
                 auto* f = reinterpret_cast<
                     VkPhysicalDeviceMultiDrawFeaturesEXT*>(s);
@@ -1691,6 +1704,28 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_EXT;
                 p->robustStorageBufferAccessSizeAlignment = 1;
                 p->robustUniformBufferAccessSizeAlignment = 1;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_PROPERTIES_EXT: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDevicePipelineRobustnessPropertiesEXT*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_PROPERTIES_EXT;
+                // Reported defaults describe out-of-bounds behavior when no
+                // robustness features are enabled: the compiler emits no
+                // buffer or vertex-input guards unless robust features are
+                // requested, while the storage-image path is always guarded
+                // (out-of-range loads read zero and writes are discarded) even
+                // without robustImageAccess/robustImageAccess2.
+                p->defaultRobustnessStorageBuffers =
+                    VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+                p->defaultRobustnessUniformBuffers =
+                    VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+                p->defaultRobustnessVertexInputs =
+                    VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+                p->defaultRobustnessImages =
+                    VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_EXT;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_PROPERTIES_EXT: {
