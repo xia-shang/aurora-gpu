@@ -622,6 +622,12 @@ byte-identical to the same shader without the hints. The compiler records
 the extension declaration on the enabled extension and the capability on the
 enabled feature. The hints are not consumed by LLVM optimization.
 
+`VK_EXT_image_view_min_lod` adds per-binding
+`BindingSlot::uses_image_fetch`/`uses_image_gather` metadata (no AISA change)
+so the ICD rejects fetch/gather bindings whose view `minLodInteger` exceeds
+`baseMipLevel` loudly while ordinary sampling folds the view clamp into the
+existing descriptor `[minLod,maxLod]` fields.
+
 Clustered/partitioned subgroup operations (`OpCapability
 GroupNonUniformClustered`, `ClusteredReduce`, partitioned forms), non-Subgroup
 scopes, subgroup use in vertex/fragment shaders, and 64-bit subgroup

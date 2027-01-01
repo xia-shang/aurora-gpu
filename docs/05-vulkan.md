@@ -2043,6 +2043,26 @@ declaration (`uses_shader_expect_assume_extension`) metadata, and pipeline
 creation gates on the enabled extension/feature. Both backends execute the
 resulting kernels unchanged; no ISA/RTL/MMIO/ABI change is added.
 
+**Image view minimum LOD.** `VK_EXT_image_view_min_lod` (spec version 1;
+dependency metadata `(VK_KHR_get_physical_device_properties2) OR
+(VK_VERSION_1_1)`) is advertised (`docs/06` §137) with standalone
+`minLod = TRUE` feature query and direct/nested gating.
+`VkImageViewMinLodCreateInfoEXT` on `VkImageViewCreateInfo` is validated for
+finite/non-negative values, extension/feature gating for non-zero `minLod`
+(zero remains accepted as the core no-op), duplicate/unknown pNext, the
+last-accessible-mip range `minLod <= baseMipLevel + levelCount - 1`, and
+VUID 06450 rejecting input-attachment writes whose view has non-zero
+`minLod`. Views store `min_lod`; the ICD folds the view-relative clamp into
+the existing shared TEX descriptor Q8.8 `[minLod,maxLod]` fields, raising both
+bounds so the view minimum wins after the sampler clamp, matching
+`d' = max(baseMipLevel + clamp(lambda, 0, levelCount-1), minLod_view)` on
+RefBackend and RTL sampling without ISA/MMIO/ABI/RTL changes. Fractional
+values inherit the existing 1/256-mip quantization; `OpImageQueryLod`
+inherits the existing integer-flags-only clamp limitation. `OpImageFetch` and
+gather bindings whose `minLodInteger` exceeds `baseMipLevel` are rejected
+loudly because the shared TLD path cannot encode the spec zero/poison result
+on both backends.
+
 **8-bit stage interface gating.** Vulkan `VUID-RuntimeSpirv-None-10980`
 unconditionally forbids 8-bit integer (and floating-point) elements in SPIR-V
 `Input`/`Output` storage classes; declaring the `Int8` capability or enabling
@@ -2143,7 +2163,7 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
 `VK_EXT_mesh_shader`,

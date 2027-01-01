@@ -1441,7 +1441,10 @@ clamp (each quantized to an integer mip level 0..15, 15 saturating to
 **bit 28 is the G6.6l volume descriptor**, **bits 29..30 are its W address
 mode (clamp/repeat/mirror/border)**, and bit 31 remains reserved.  The ICD writes `round(clamp(VkSampler
 minLod/maxLod, 0, 15))`; the clamp is applied after the bias and only for
-`TEX.GRAD`.
+`TEX.GRAD`. `VK_EXT_image_view_min_lod` folds the view-relative `minLod` into
+these same Q8.8 bounds (raising both after the sampler clamp so the view
+minimum wins), and rejects fetch/gather bindings whose `minLodInteger`
+exceeds the view `baseMipLevel` loudly without changing RTL fields.
 
 **Fixed-point contract (normative).**  UV is converted to Q16.16 with exact
 integer arithmetic (`FloatToQ16`): clamp saturates to `[0, 0x10000]`, repeat
