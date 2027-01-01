@@ -533,6 +533,11 @@ constexpr uint32_t TEXTURE_FORMAT_INPUT_DEPTH = 1u << TEXTURE_FORMAT_INPUT_ASPEC
 constexpr uint32_t TEXTURE_FORMAT_INPUT_STENCIL = 2u << TEXTURE_FORMAT_INPUT_ASPECT_SHIFT;
 constexpr uint32_t TEXTURE_FORMAT_INPUT_ASPECT_MASK =
     TEXTURE_FORMAT_INPUT_DEPTH | TEXTURE_FORMAT_INPUT_STENCIL;
+// Additive bounded generic-format descriptor IDs 128..153 are defined in
+// aurora/tex_formats.hpp (shared by ICD, RefBackend, SimBackend, emulator and
+// the RTL TMU) for the Vulkan 1.1 generic colour/MSAA formats beyond the
+// legacy RGBA8 IDs and the uncompressed block-texel view formats.  IDs above
+// 153 and the Vulkan-magic encoding remain RefBackend-only.
 // RTL SimBackend descriptor IDs for bounded depth/stencil input-attachment
 // TLD reads (the RTL TMU decodes these directly from the linear image
 // layout; RefBackend keeps the magic FORMAT+aspect encoding above).  IDs

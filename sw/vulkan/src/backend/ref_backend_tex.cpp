@@ -1,6 +1,7 @@
 // RefBackend TEX/TLD host texture-unit instruction execution.
 // (split from sw/vulkan/src/backend/ref_backend.cpp; see ref_backend_internal.hpp.)
 #include "ref_backend_internal.hpp"
+#include <aurora/tex_formats.hpp>
 
 namespace aurora {
 
@@ -77,6 +78,10 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         (address_u_word >> abi::TEXTURE_SWIZZLE_SHIFT) & 0xfffu;
     const uint32_t wrap_v = bank_u32(desc_off + abi::TEXTURE_ADDRESS_V);
     const uint32_t format = bank_u32(desc_off + abi::TEXTURE_FORMAT);
+    const bool generic_id = aurora::texfmt::is_generic_id(format);
+    const VkFormat generic_vkfmt =
+        generic_id ? aurora::texfmt::generic_vkformat(format)
+                   : VK_FORMAT_UNDEFINED;
     if ((address_u_word & 0x0000ff00u) != 0 ||
         (address_u_word & 0xf0000000u) != 0 ||
         !abi::texture_swizzle_valid(swizzle_word) || wrap_u > 4) {
@@ -281,12 +286,17 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 v[c] = in[c];
         }
     };
-    if (abi::texture_format_is_vulkan_magic(format)) {
+    if (abi::texture_format_is_vulkan_magic(format) || generic_id) {
         // Generic sampled-format path for the mandatory Vulkan 1.1 colour
-        // format table.  The descriptor FORMAT word carries the VkFormat;
-        // decoded texels are high-precision float or raw integer values.
-        const VkFormat vkfmt = static_cast<VkFormat>(
-            abi::texture_format_vulkan_payload(format));
+        // format table.  The descriptor FORMAT word carries either the legacy
+        // Vulkan-magic encoding or an additive bounded ID 128..153 (shared
+        // with the emulator and RTL TMU); decoded texels are high-precision
+        // float or raw integer values.
+        const VkFormat vkfmt =
+            generic_id
+                ? generic_vkfmt
+                : static_cast<VkFormat>(
+                      abi::texture_format_vulkan_payload(format));
         const aurora::fmt::FormatDesc* fd = aurora::fmt::find_format(vkfmt);
         if (!fd || !fd->image_supported) {
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,

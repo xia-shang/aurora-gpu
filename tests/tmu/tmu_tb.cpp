@@ -1640,6 +1640,311 @@ static std::array<uint32_t, 4> modelYcbcr(const Desc &d, uint32_t uBits,
   return {out[0], out[1], out[2], out[3]};
 }
 
+static void putBytes(uint64_t a, const uint8_t *b, uint32_t n) {
+  for (uint32_t i = 0; i < n; i++) mem[a + i] = b[i];
+}
+
+static void testGenericFormats() {
+  // Additive generic descriptor IDs 128..153: MSAA sample fetch (4x/8x),
+  // uncompressed block-texel view fetch/sampling and loud bounded negatives.
+  Desc d;
+  d.base = 0x20000;
+  d.width = 2;
+  d.height = 2;
+  d.mipCount = 1;
+  d.wrapU = 0;
+  d.wrapV = 0;
+  d.flags = 0;
+  d.layerCount = 0;
+  d.mipStride = 0;
+
+  // 4x RGBA16F MSAA: pitch = width * 8 * 4 = 64.
+  d.pitch = 64;
+  d.layerCount = 4;
+  d.format = 144;
+  for (uint32_t y = 0; y < 2; y++)
+    for (uint32_t x = 0; x < 2; x++)
+      for (uint32_t sm = 0; sm < 4; sm++) {
+        uint16_t h[4] = {
+            static_cast<uint16_t>(0x3C00u + x),
+            static_cast<uint16_t>(0x4000u + y),
+            static_cast<uint16_t>(0x3800u + sm),
+            static_cast<uint16_t>(0x3C00u + 3u)};
+        putBytes(d.base + y * d.pitch + (x * 4 + sm) * 8,
+                 reinterpret_cast<const uint8_t *>(h), 8);
+      }
+  writeDesc(0x900, d);
+  pulseInvalidate();
+  uint32_t u[32]{}, v[32]{}, lyr[32]{};
+  for (int l = 0; l < 4; l++) {
+    u[l] = 0; v[l] = 0; lyr[l] = static_cast<uint32_t>(l);
+  }
+  Sample ms = runTmu(true, 0x900, 0xf, u, v, 200000, false, nullptr,
+                     nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                     lyr);
+  check(!ms.fault, "generic RGBA16F 4x MSAA TLD accepted");
+  bool ms_ok = true;
+  for (int l = 0; l < 4; l++) {
+    const uint16_t hs[4] = {0x3C00u, 0x4000u, static_cast<uint16_t>(
+                                0x3800u + l), 0x3C03u};
+    const uint32_t want[4] = {
+        aurora::tex::astc_half_to_f32(hs[0]),
+        aurora::tex::astc_half_to_f32(hs[1]),
+        aurora::tex::astc_half_to_f32(hs[2]),
+        aurora::tex::astc_half_to_f32(hs[3])};
+    if (ms.r[l] != want[0] || ms.g[l] != want[1] ||
+        ms.b[l] != want[2] || ms.a[l] != want[3])
+      ms_ok = false;
+  }
+  check(ms_ok, "generic RGBA16F 4x MSAA TLD selects each sample exactly");
+
+  // 4x R32G32_SFLOAT MSAA pixel (1,1) sample 2; B defaults 0, A defaults 1.
+  d.pitch = 64;
+  d.layerCount = 4;
+  d.format = 150;
+  float rf2[2] = {1.5f, -2.25f};
+  putBytes(d.base + 1 * d.pitch + (1 * 4 + 2) * 8,
+           reinterpret_cast<const uint8_t *>(rf2), 8);
+  writeDesc(0x900, d);
+  pulseInvalidate();
+  u[0] = 1; v[0] = 1; lyr[0] = 2;
+  Sample r32 = runTmu(true, 0x900, 0x1, u, v, 200000, false, nullptr,
+                      nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                      lyr);
+  check(!r32.fault && r32.r[0] == f2b(rf2[0]) && r32.g[0] == f2b(rf2[1]) &&
+            r32.b[0] == 0 && r32.a[0] == f2b(1.0f),
+        "generic R32G32_SFLOAT 4x MSAA TLD defaults absent B/A");
+
+  // 4x A2B10G10R10_UNORM MSAA: packed 10/10/10/2 UNORM decode.
+  d.pitch = 32;
+  d.layerCount = 4;
+  d.format = 134;
+  const uint32_t packed = (2u << 30) | (0x155u << 20) | (0x200u << 10) |
+                          0x3FFu;
+  putBytes(d.base + 0 * d.pitch + (1 * 4 + 1) * 4,
+           reinterpret_cast<const uint8_t *>(&packed), 4);
+  writeDesc(0x900, d);
+  pulseInvalidate();
+  u[0] = 1; v[0] = 0; lyr[0] = 1;
+  Sample ap = runTmu(true, 0x900, 0x1, u, v, 200000, false, nullptr,
+                     nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                     lyr);
+  check(!ap.fault && ap.r[0] == f2b(1.0f) &&
+            ap.g[0] == f2b(static_cast<float>(
+                       static_cast<double>(0x200) / 1023.0)) &&
+            ap.b[0] == f2b(static_cast<float>(
+                       static_cast<double>(0x155) / 1023.0)) &&
+            ap.a[0] == f2b(static_cast<float>(
+                       static_cast<double>(2) / 3.0)),
+        "generic A2B10G10R10_UNORM MSAA TLD decode exact");
+
+  // 4x R8G8_SINT MSAA: sign-extended channels and absent defaults.
+  d.pitch = 16;
+  d.layerCount = 4;
+  d.format = 133;
+  uint8_t rg[4] = {0xff, 0x80, 0, 0};
+  putBytes(d.base + 1 * d.pitch + (0 * 4 + 3) * 2, rg, 2);
+  writeDesc(0x900, d);
+  pulseInvalidate();
+  u[0] = 0; v[0] = 1; lyr[0] = 3;
+  Sample si = runTmu(true, 0x900, 0x1, u, v, 200000, false, nullptr,
+                     nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                     lyr);
+  check(!si.fault && si.r[0] == 0xFFFFFFFFu && si.g[0] == 0xFFFFFF80u &&
+            si.b[0] == 0 && si.a[0] == 1,
+        "generic R8G8_SINT MSAA TLD sign-extends channels");
+
+  // Uncompressed block-texel view sampling: 2x2 block grid, 16-byte RGBA32F.
+  d.base = 0x30000;
+  d.width = 2;
+  d.height = 2;
+  d.pitch = 32;
+  d.layerCount = 0;
+  d.mipCount = 1;
+  d.format = 153;
+  for (uint32_t t = 0; t < 4; t++) {
+    float fv[4] = {static_cast<float>(t + 1), static_cast<float>(t) * 0.5f,
+                   1.0f / static_cast<float>(t + 2), 4.0f - t};
+    putBytes(d.base + (t / 2) * d.pitch + (t % 2) * 16,
+             reinterpret_cast<const uint8_t *>(fv), 16);
+  }
+  writeDesc(0x900, d);
+  pulseInvalidate();
+  float uv[4][2] = {{0.25f, 0.25f}, {0.75f, 0.25f},
+                    {0.25f, 0.75f}, {0.75f, 0.75f}};
+  for (int l = 0; l < 4; l++) {
+    u[l] = 0;
+    v[l] = 0;
+    std::memcpy(&u[l], &uv[l][0], 4);
+    std::memcpy(&v[l], &uv[l][1], 4);
+  }
+  Sample bv = runTmu(false, 0x900, 0xf, u, v);
+  bool bv_ok = !bv.fault;
+  for (int l = 0; l < 4 && bv_ok; l++) {
+    float fv[4] = {static_cast<float>(l + 1),
+                   static_cast<float>(l) * 0.5f,
+                   1.0f / static_cast<float>(l + 2), 4.0f - l};
+    if (bv.r[l] != f2b(fv[0]) || bv.g[l] != f2b(fv[1]) ||
+        bv.b[l] != f2b(fv[2]) || bv.a[l] != f2b(fv[3]))
+      bv_ok = false;
+  }
+  check(bv_ok, "generic RGBA32F block-texel TEX nearest exact");
+
+  // Block-texel TLD fetch on R32G32_UINT raw blocks.
+  d.base = 0x31000;
+  d.width = 2;
+  d.height = 2;
+  d.pitch = 16;
+  d.format = 148;
+  uint32_t raw2[2] = {0x11223344u, 0xAABBCCDDu};
+  putBytes(d.base + 1 * d.pitch + 1 * 8,
+           reinterpret_cast<const uint8_t *>(raw2), 8);
+  writeDesc(0x900, d);
+  pulseInvalidate();
+  u[0] = 1; v[0] = 1;
+  Sample tl = runTmu(true, 0x900, 0x1, u, v);
+  check(!tl.fault && tl.r[0] == raw2[0] && tl.g[0] == raw2[1] &&
+            tl.b[0] == 0 && tl.a[0] == 1,
+        "generic R32G32_UINT block-texel TLD fetch exact");
+
+  // CLAMP_TO_BORDER white/transparent on generic float sampling.
+  d.base = 0x30000;
+  d.width = 2; d.height = 2; d.pitch = 32; d.format = 153;
+  d.wrapU = 3; d.wrapV = 3; d.flags = 2u << 2;
+  writeDesc(0x900, d);
+  pulseInvalidate();
+  float outu = -0.25f, outv = 0.5f;
+  u[0] = 0; v[0] = 0;
+  std::memcpy(&u[0], &outu, 4);
+  std::memcpy(&v[0], &outv, 4);
+  Sample bw = runTmu(false, 0x900, 0x1, u, v);
+  check(!bw.fault && bw.r[0] == f2b(1.0f) && bw.g[0] == f2b(1.0f) &&
+            bw.b[0] == f2b(1.0f) && bw.a[0] == f2b(1.0f),
+        "generic float CLAMP_TO_BORDER white returns 1.0 channels");
+  d.flags = 0;
+  writeDesc(0x900, d);
+  pulseInvalidate();
+  Sample bt = runTmu(false, 0x900, 0x1, u, v);
+  check(!bt.fault && bt.r[0] == 0 && bt.g[0] == 0 && bt.b[0] == 0 &&
+            bt.a[0] == 0,
+        "generic float CLAMP_TO_BORDER transparent black returns zero");
+
+  // Bounded negatives: unsupported generic descriptor forms fault code 1.
+  Desc gb = d;
+  gb.wrapU = 0; gb.wrapV = 0; gb.flags = 0;
+  gb.filter = 1;  // linear filtering is RefBackend-only for generic IDs
+  writeDesc(0x900, gb);
+  pulseInvalidate();
+  Sample gn1 = runTmu(false, 0x900, 0x1, u, v);
+  check(gn1.fault && gn1.code == 1, "generic linear filter faults code 1");
+  gb.filter = 0;
+  gb.flags = 1u << 7;
+  gb.layerCount = 4;
+  writeDesc(0x900, gb);
+  pulseInvalidate();
+  Sample gn2 = runTmu(false, 0x900, 0x1, u, v);
+  check(gn2.fault && gn2.code == 1, "generic array flag faults code 1");
+  gb.flags = 0; gb.layerCount = 0; gb.mipCount = 2;
+  writeDesc(0x900, gb);
+  pulseInvalidate();
+  Sample gn3 = runTmu(false, 0x900, 0x1, u, v);
+  check(gn3.fault && gn3.code == 1, "generic multi-mip faults code 1");
+  gb.mipCount = 1; gb.format = 154;
+  writeDesc(0x900, gb);
+  pulseInvalidate();
+  Sample gn4 = runTmu(false, 0x900, 0x1, u, v);
+  check(gn4.fault && gn4.code == 1, "generic format 154 faults code 1");
+  gb.format = 153;
+  gb.pitch = 33;
+  writeDesc(0x900, gb);
+  pulseInvalidate();
+  Sample gn5 = runTmu(false, 0x900, 0x1, u, v);
+  check(gn5.fault && gn5.code == 1, "generic unaligned rowPitch faults code 1");
+  gb.pitch = 32; gb.base = 0x30001;
+  writeDesc(0x900, gb);
+  pulseInvalidate();
+  Sample gn6 = runTmu(false, 0x900, 0x1, u, v);
+  check(gn6.fault && gn6.code == 1, "generic unaligned base faults code 1");
+  // Additional single-texel generic layouts: packed 565/1555, R8/R16/R32.
+  {
+    struct SingleCase {
+      uint32_t fmt, bpp;
+      uint8_t bytes[4];
+      uint32_t want[4];
+    };
+    const SingleCase singles[] = {
+        {128, 2, {0x47, 0xAD, 0, 0},  // R=21 G=42 B=7
+         {f2b(static_cast<float>(21.0 / 31.0)),
+          f2b(static_cast<float>(42.0 / 63.0)),
+          f2b(static_cast<float>(7.0 / 31.0)), f2b(1.0f)}},
+        {129, 2, {0x39, 0xC5, 0, 0},  // A1R5G5B5: A1 R17 G9 B25
+         {f2b(static_cast<float>(17.0 / 31.0)),
+          f2b(static_cast<float>(9.0 / 31.0)),
+          f2b(static_cast<float>(25.0 / 31.0)), f2b(1.0f)}},
+        {130, 1, {0xAB, 0, 0, 0}, {0xABu, 0, 0, 1u}},
+        {138, 2, {0x00, 0x3E, 0, 0},
+         {aurora::tex::astc_half_to_f32(0x3E00u), 0, 0, f2b(1.0f)}},
+        {145, 4, {0xEF, 0xCD, 0xAB, 0x89},
+         {0x89ABCDEFu, 0, 0, 1u}},
+    };
+    for (const SingleCase& sc : singles) {
+      d.base = 0x34000;
+      d.width = 2; d.height = 2; d.pitch = 2 * sc.bpp;
+      d.format = sc.fmt; d.layerCount = 0; d.mipCount = 1;
+      d.wrapU = 0; d.wrapV = 0; d.flags = 0;
+      putBytes(d.base + sc.bpp, sc.bytes, sc.bpp);
+      writeDesc(0x900, d);
+      pulseInvalidate();
+      u[0] = 1; v[0] = 0;
+      Sample s1 = runTmu(true, 0x900, 0x1, u, v);
+      bool ok1 = !s1.fault && s1.r[0] == sc.want[0] &&
+                 s1.g[0] == sc.want[1] && s1.b[0] == sc.want[2] &&
+                 s1.a[0] == sc.want[3];
+      if (!ok1) {
+        std::printf("FAIL generic single fmt %u: got (%08x %08x %08x %08x) "
+                    "want (%08x %08x %08x %08x)\n", sc.fmt,
+                    s1.r[0], s1.g[0], s1.b[0], s1.a[0],
+                    sc.want[0], sc.want[1], sc.want[2], sc.want[3]);
+      }
+      char label[96];
+      std::snprintf(label, sizeof(label),
+                    "generic single-texel format %u decode exact", sc.fmt);
+      check(ok1, label);
+    }
+  }
+
+  // MSAA generic negatives: TEX only, bad sample index, bad pitch/format.
+  d.base = 0x20000; d.width = 2; d.height = 2; d.pitch = 64;
+  d.layerCount = 4; d.format = 144; d.wrapU = 0; d.wrapV = 0; d.flags = 0;
+  writeDesc(0x900, d);
+  pulseInvalidate();
+  for (int l = 0; l < 4; l++) { u[l] = 0; v[l] = 0; lyr[l] = 0; }
+  Sample mt = runTmu(false, 0x900, 0x1, u, v);
+  check(mt.fault && mt.code == 1, "generic MSAA TEX faults code 1");
+  int bad_s = -1;
+  lyr[0] = static_cast<uint32_t>(bad_s);
+  Sample mbad = runTmu(true, 0x900, 0x1, u, v, 200000, false, nullptr,
+                       nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                       lyr);
+  check(mbad.fault && mbad.code == 3,
+        "generic MSAA negative sample index faults code 3");
+  lyr[0] = 4;
+  Sample mbad2 = runTmu(true, 0x900, 0x1, u, v, 200000, false, nullptr,
+                        nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                        lyr);
+  check(mbad2.fault && mbad2.code == 3,
+        "generic MSAA sample index 4 of 4 faults code 3");
+  d.pitch = 32;
+  writeDesc(0x900, d);
+  pulseInvalidate();
+  lyr[0] = 0;
+  Sample mpitch = runTmu(true, 0x900, 0x1, u, v, 200000, false, nullptr,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         lyr);
+  check(mpitch.fault && mpitch.code == 1,
+        "generic MSAA bad rowPitch faults code 1");
+}
+
 int main(int argc, char **argv) {
   Verilated::commandArgs(argc, argv);
   dut = new VTextureUnit;
@@ -3167,11 +3472,11 @@ int main(int argc, char **argv) {
         pulseInvalidate();
         r = runTmu(true, 0x900, 0x1, tx, ty);
         check(r.fault && r.code == 1, "input D16 unaligned row pitch fault");
-        d = base; d.format = 128;
+        d = base; d.format = 154;
         writeDesc(0x900, d);
         pulseInvalidate();
         r = runTmu(true, 0x900, 0x1, tx, ty);
-        check(r.fault && r.code == 1, "format ID above 127 fault");
+        check(r.fault && r.code == 1, "format ID above 153 fault");
       }
     }
 
@@ -5669,12 +5974,12 @@ int main(int argc, char **argv) {
       check(s.fault && s.code == 1, "ycbcr high-bit TLD rejected");
     }
     Desc badFmt = bad;
-    badFmt.format = 128;
+    badFmt.format = 154;
     writeDesc(0x900, badFmt);
     pulseInvalidate();
     {
       Sample s = runTmu(false, 0x900, 0x1, zeroU, zeroV);
-      check(s.fault && s.code == 1, "format ID above 127 rejected");
+      check(s.fault && s.code == 1, "format ID above 153 rejected");
     }
   }
   // ------------------------------------------------------------------
@@ -5789,7 +6094,7 @@ int main(int argc, char **argv) {
       check(r.fault && r.code == 1, b.what);
     }
   }
-
+  testGenericFormats();
   std::printf("tmu-tb summary: cycles=%llu mem=%llu insts=%u tlds=%u "
               "txl=%u texels=%u bilinear=%u trilinear=%u faults=%u hits=%u "
               "misses=%u memReqs=%u\n",

@@ -280,6 +280,67 @@ def _unorm_raw_to_f32_bits(raw: int, bits: int) -> int:
     exp = 127 + msb - bits
     return (exp << 23) | frac
 
+# Bounded additive generic TEX descriptor IDs 128..153 (see
+# sw/vulkan/include/aurora/tex_formats.hpp).  Layout codes enumerate the
+# fixed component widths/offsets; kind 0 UNORM, 1 UINT, 2 SINT, 3 SFLOAT.
+_GENERIC_FORMAT_SPECS = {
+    128: (2, 0, 0), 129: (2, 1, 0),
+    130: (1, 2, 1), 131: (1, 2, 2),
+    132: (2, 3, 1), 133: (2, 3, 2),
+    134: (4, 4, 0), 135: (4, 4, 1),
+    136: (2, 5, 1), 137: (2, 5, 2), 138: (2, 5, 3),
+    139: (4, 6, 1), 140: (4, 6, 2), 141: (4, 6, 3),
+    142: (8, 7, 1), 143: (8, 7, 2), 144: (8, 7, 3),
+    145: (4, 8, 1), 146: (4, 8, 2), 147: (4, 8, 3),
+    148: (8, 9, 1), 149: (8, 9, 2), 150: (8, 9, 3),
+    151: (16, 10, 1), 152: (16, 10, 2), 153: (16, 10, 3),
+}
+# Layout component list: (bits, bit_offset) per channel, None = absent.
+_GENERIC_LAYOUTS = {
+    0: [(5, 11), (6, 5), (5, 0), None],
+    1: [(5, 10), (5, 5), (5, 0), (1, 15)],
+    2: [(8, 0), None, None, None],
+    3: [(8, 0), (8, 8), None, None],
+    4: [(10, 0), (10, 10), (10, 20), (2, 30)],
+    5: [(16, 0), None, None, None],
+    6: [(16, 0), (16, 16), None, None],
+    7: [(16, 0), (16, 16), (16, 32), (16, 48)],
+    8: [(32, 0), None, None, None],
+    9: [(32, 0), (32, 32), None, None],
+    10: [(32, 0), (32, 32), (32, 64), (32, 96)],
+}
+
+
+def _decode_generic_texel(fmt: int, raw_bytes: bytes) -> tuple[int, int, int, int]:
+    """Decode one bounded generic additive-format texel to four output words."""
+    _bpp, layout, kind = _GENERIC_FORMAT_SPECS[fmt]
+    word = int.from_bytes(raw_bytes, "little")
+    out: list[int] = []
+    is_float = kind in (0, 3)
+    for c, spec in enumerate(_GENERIC_LAYOUTS[layout]):
+        if spec is None:
+            if is_float:
+                out.append(_f32_bits(1.0) if c == 3 else 0)
+            else:
+                out.append(1 if c == 3 else 0)
+            continue
+        bits, off = spec
+        raw = (word >> off) & ((1 << bits) - 1)
+        if kind == 0:
+            out.append(_unorm_raw_to_f32_bits(raw, bits))
+        elif kind == 1:
+            out.append(raw & MASK32)
+        elif kind == 2:
+            if bits < 32 and (raw & (1 << (bits - 1))):
+                raw -= 1 << bits
+            out.append(raw & MASK32)
+        else:
+            if bits == 16:
+                out.append(astc.half_to_f32_bits(raw))
+            else:
+                out.append(raw & MASK32)
+    return out[0], out[1], out[2], out[3]
+
 _LOG2_Q16_TABLE = [
     0, 736, 1466, 2190, 2909, 3623, 4331, 5034, 5732, 6425, 7112, 7795,
     8473, 9146, 9814, 10477, 11136, 11791, 12440, 13086, 13727, 14363, 14996, 15624,
@@ -2143,6 +2204,191 @@ class _Sim:
                          f"width={width} "
                          f"height={height} wrapU={wrap_u} wrapV={wrap_v}; "
                          "1..4096, wrap 0..4)")
+        if 128 <= fmt <= 153:
+            # Bounded additive generic-format path (IDs 128..153): unfiltered
+            # single-mip non-arrayed 2D sampling/fetch and sampler2DMS TLD
+            # sample fetches.  Mirrors the RTL TMU texture-wide path exactly;
+            # all other generic forms fault code 1 loudly.
+            _bpp, _layout, kind = _GENERIC_FORMAT_SPECS[fmt]
+            is_float = kind in (0, 3)
+            is_int = not is_float
+            border_mode = (flags >> 2) & 3
+            allowed_flags = 0x07F8FF0C
+            if (flags & ~allowed_flags) != 0 or border_mode > 2:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX generic descriptor flags use unsupported "
+                             "bits (nearest single-mip 2D only: no sRGB/"
+                             "linear/trilinear/aniso/compare/array/cube/"
+                             "volume/min-max/reduction)")
+            if (any_linear or arrayed or cube or volume or
+                    mip_count > 1 or layer_stride_mode or mip_stride != 0):
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX generic descriptor supports nearest "
+                             "single-mip non-arrayed 2D/MSAA only")
+            if pitch < width * _bpp:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"TEX generic row pitch {pitch} is below the "
+                             f"{width * _bpp}-byte row")
+            if base % _bpp != 0 or pitch % _bpp != 0:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX generic base/rowPitch must be aligned to "
+                             "the texel size")
+            min_lod_q8 = (((flags >> 19) & 0xF) << 8) | min_lod_frac
+            max_lod_q8 = (((flags >> 23) & 0xF) << 8) | max_lod_frac
+            if min_lod_q8 > max_lod_q8:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX generic minLod exceeds maxLod")
+            ms_candidate = (not arrayed and not cube and not volume and
+                            layer_count_raw in (4, 8))
+            ms = (ms_candidate and mip_count <= 1 and filter_word == 0 and
+                  pitch == width * _bpp * layer_count_raw)
+            if ms_candidate and not ms:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX generic multisampled descriptor requires "
+                             "one mip, nearest filtering and rowPitch == "
+                             "width * bpp * samples")
+            if not ms and layer_count_raw != 0:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX generic layer count must be 0 for a "
+                             "non-arrayed descriptor")
+            if ms and not tld:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX generic multisampled descriptors support "
+                             "TLD fetches only")
+            if op not in (0, 1, 3, 6):
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX generic descriptor supports TEX/TXL/TLD/"
+                             "TEX.GRAD only")
+            ms_samples = layer_count_raw if ms else 1
+
+            def gen_q16(x: float, mode: int) -> int:
+                if math.isnan(x):
+                    return 0
+                if mode == 3:
+                    if math.isinf(x):
+                        x = 3.0 if x > 0.0 else -2.0
+                    if x < -2.0:
+                        x = -2.0
+                    if x > 3.0:
+                        x = 3.0
+                    return int(math.floor(x * 65536.0))
+                if math.isinf(x):
+                    if mode == 4:
+                        return 65536
+                    if mode == 0 and x > 0.0:
+                        return 65536
+                    return 0
+                if mode == 1:
+                    f = x - math.floor(x)
+                    return int(math.floor(f * 65536.0)) & 0xFFFF
+                if mode == 2:
+                    frac = int(math.floor(
+                        (x - math.floor(x)) * 65536.0)) & 0xFFFF
+                    return frac if (int(math.floor(x)) & 1) == 0 \
+                        else 65536 - frac
+                if mode == 4:
+                    ax = abs(x)
+                    if ax <= 0.0:
+                        return 0
+                    if ax >= 1.0:
+                        return 65536
+                    return int(math.floor(ax * 65536.0))
+                if x <= 0.0:
+                    return 0
+                if x >= 1.0:
+                    return 65536
+                return int(math.floor(x * 65536.0))
+
+            def gen_tap(raw: int, n: int, mode: int) -> tuple[int, bool]:
+                if mode == 1:
+                    return raw % n, False
+                idx = raw
+                if idx < 0:
+                    idx = 0
+                if idx >= n:
+                    idx = n - 1
+                return idx, (mode == 3 and (raw < 0 or raw >= n))
+
+            def gen_border_words() -> tuple[int, int, int, int]:
+                white = border_mode == 2
+                one_v = 1 if is_int else _f32_bits(1.0)
+                vals = []
+                for ch in range(4):
+                    on = white or (ch == 3 and border_mode == 1)
+                    vals.append(one_v if on else 0)
+                return vals[0], vals[1], vals[2], vals[3]
+
+            for lane in _lanes(mask):
+                sample = 0
+                if tld:
+                    lod = 0
+                    if inst.imm18 & 0x20:
+                        lod = isa.sign_extend(
+                            self._read_reg(warp, lane, inst.imm18 & 0x1F,
+                                           False), 32)
+                    if lod != 0:
+                        raise _Fault(FaultCode.PAGE_FAULT,
+                                     f"TLD generic lod {lod} outside 0..0",
+                                     lane)
+                    x = isa.sign_extend(
+                        self._read_reg(warp, lane, inst.ra, inst.ra_uni), 32)
+                    y = isa.sign_extend(
+                        self._read_reg(warp, lane, inst.ra + 1,
+                                       inst.ra_uni), 32)
+                    if x < 0 or y < 0 or x >= width or y >= height:
+                        raise _Fault(FaultCode.PAGE_FAULT,
+                                     f"TLD generic texel ({x},{y}) outside "
+                                     f"{width}x{height}", lane)
+                    if ms:
+                        sample = isa.sign_extend(
+                            self._read_reg(warp, lane, inst.ra + 7,
+                                           inst.ra_uni), 32)
+                        if sample < 0 or sample >= ms_samples:
+                            raise _Fault(FaultCode.PAGE_FAULT,
+                                         f"TLD sample index {sample} outside "
+                                         f"0..{ms_samples - 1}", lane)
+                    addr = (base + y * pitch +
+                            (x * ms_samples + sample if ms else x) * _bpp)
+                    border = False
+                else:
+                    u_bits = self._read_reg(warp, lane, inst.ra,
+                                            inst.ra_uni) & MASK32
+                    v_bits = self._read_reg(warp, lane, inst.ra + 1,
+                                            inst.ra_uni) & MASK32
+                    qu = gen_q16(_f32(u_bits), wrap_u)
+                    qv = gen_q16(_f32(v_bits), wrap_v)
+                    if qu & (1 << 19):
+                        qu -= 1 << 20
+                    if qv & (1 << 19):
+                        qv -= 1 << 20
+                    rx = (qu * width) >> 16
+                    ry = (qv * height) >> 16
+                    x, bx = gen_tap(rx, width, wrap_u)
+                    y, by = gen_tap(ry, height, wrap_v)
+                    border = bx or by
+                    addr = base + y * pitch + x * _bpp
+                if border:
+                    out = list(gen_border_words())
+                else:
+                    if addr < 0 or addr + _bpp > len(self.memory):
+                        raise _Fault(FaultCode.PAGE_FAULT,
+                                     f"TEX generic texel ({x},{y}) is outside "
+                                     "memory", lane)
+                    out = list(_decode_generic_texel(
+                        fmt, bytes(self.memory[addr:addr + _bpp])))
+                swz = [(swizzle_word >> (3 * i)) & 7 for i in range(4)]
+                if swz != [0, 0, 0, 0]:
+                    src = list(out)
+                    for ch, code in enumerate(swz):
+                        if code == 1:
+                            out[ch] = 0
+                        elif code == 2:
+                            out[ch] = 1 if is_int else _f32_bits(1.0)
+                        elif 3 <= code <= 6:
+                            out[ch] = src[code - 3]
+                for n in range(4):
+                    self._write_reg(warp, lane, inst.rd + n, out[n])
+            return
         if (fmt > 91 and not input_ds_fmt) or 60 <= fmt <= 63:
             extra = (" (BC6/BC7 IDs 92..95 are outside the bounded subset)"
                      if 92 <= fmt <= 95 else "")

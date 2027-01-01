@@ -667,10 +667,31 @@ class TextureUnit(c: AuroraConfig) extends Module {
 
   val L = c.lanes
   val addrBits = c.addrBits
-  val sIdle :: sDesc0 :: sDescW0 :: sDesc1 :: sDescW1 :: sDecode :: sLane :: sTapAddr :: sTapWait :: sBlend :: sResp :: sTapXlateReq :: sTapXlateWait :: sTapCache :: Nil = Enum(14)
+  val sIdle :: sDesc0 :: sDescW0 :: sDesc1 :: sDescW1 :: sDecode :: sLane :: sTapAddr :: sTapWait :: sBlend :: sResp :: sTapXlateReq :: sTapXlateWait :: sTapCache :: sGenAddr :: sGenWait :: Nil = Enum(16)
   val state = RegInit(sIdle)
   require(!c.textureMmu || (c.useMmu && c.addrBits == MMU.PA_BITS),
     "textureMmu requires useMmu with 40-bit physical addresses")
+
+  /** Additive generic descriptor format metadata (IDs 128..153, see
+    * sw/vulkan/include/aurora/tex_formats.hpp): packed
+    * {bpp[4:0], layout[3:0], kind[1:0]} where kind is 0 UNORM, 1 UINT,
+    * 2 SINT, 3 SFLOAT and layout selects the fixed component-bit table.
+    * Unmapped/legacy/reserved IDs return zero. */
+  private val genFormatSpecs = Seq(
+    (128, 2, 0, 0), (129, 2, 1, 0),
+    (130, 1, 2, 1), (131, 1, 2, 2),
+    (132, 2, 3, 1), (133, 2, 3, 2),
+    (134, 4, 4, 0), (135, 4, 4, 1),
+    (136, 2, 5, 1), (137, 2, 5, 2), (138, 2, 5, 3),
+    (139, 4, 6, 1), (140, 4, 6, 2), (141, 4, 6, 3),
+    (142, 8, 7, 1), (143, 8, 7, 2), (144, 8, 7, 3),
+    (145, 4, 8, 1), (146, 4, 8, 2), (147, 4, 8, 3),
+    (148, 8, 9, 1), (149, 8, 9, 2), (150, 8, 9, 3),
+    (151, 16, 10, 1), (152, 16, 10, 2), (153, 16, 10, 3))
+  private def genMetaFor(fmt: UInt): UInt =
+    MuxLookup(fmt, 0.U(11.W))(genFormatSpecs.map { case (id, bpp, lay, kind) =>
+      id.U -> Cat(bpp.U(5.W), lay.U(4.W), kind.U(2.W))
+    })
 
   // Cache plumbing wrapper: default builds instantiate the original per-CU
   // 4 KiB cache; sharedL1t builds forward tagged line lookups to the
@@ -826,15 +847,21 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val texIsInt = RegInit(false.B)
   val texSignedInt = RegInit(false.B)
   val texBorderMode = RegInit(0.U(2.W))
-  /** Bytes per texel of the sampled format (1/2/4/8 for the supported
+  /** Bytes per texel of the sampled format (1/2/4/8/16 for the supported
     * uncompressed formats, including the bounded depth/stencil input
-    * layouts). */
-  val texBpp = RegInit(4.U(4.W))
+    * layouts and the additive generic formats 128..153). */
+  val texBpp = RegInit(4.U(5.W))
   /** Bounded RTL depth/stencil input-attachment read (additive format IDs
     * 120..127): TLD-only decode of the selected aspect from the linear
     * depth/stencil image layout, matching the RefBackend semantics. */
   val texDepthInput = RegInit(false.B)
   val texInputStencil = RegInit(false.B)
+  /** Additive generic-format fetch path (descriptor IDs 128..153): bounded
+    * unfiltered single-mip 2D / multisampled TLD decode with 32-bit output
+    * words shared with RefBackend/emulator. */
+  val texGeneric = RegInit(false.B)
+  val texGenLayout = RegInit(0.U(4.W))
+  val texGenKind = RegInit(0.U(2.W))
   val texMips = Reg(UInt(4.W))
   val texMipStride = Reg(UInt(32.W))
   val texLayerStrideMode = RegInit(false.B)
@@ -1582,8 +1609,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
       when(io.req.bits.tld) { stTlds := stTlds + 1.U }
       when(io.req.bits.txl) { stTxl := stTxl + 1.U }
     }
-    when((state === sTapAddr && cacheHitValid) ||
-         (state === sTapWait && cacheRespValid)) {
+    when(((state === sTapAddr || state === sGenAddr) &&
+          cacheHitValid) ||
+         ((state === sTapWait || state === sGenWait) &&
+          cacheRespValid)) {
       stTexels := stTexels + 1.U
     }
     when(state === sResp && io.resp.valid && io.resp.ready && respFault) {
@@ -2538,8 +2567,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
     else None
   val curTapBpp = Mux(texYcbcr,
     Mux(curTapIsChroma,
-      Mux(texYcbcr3Plane, texYcbcrBps.pad(4),
-        (texYcbcrBps << 1).pad(4)), texYcbcrBps.pad(4)), texBpp)
+      Mux(texYcbcr3Plane, texYcbcrBps.pad(5),
+        (texYcbcrBps << 1).pad(5)), texYcbcrBps.pad(5)), texBpp)
   val ycbcrChromaW = Mux(texYcbcrXSub, (texWidth >> 1).pad(32), texWidth)
   val ycbcrChromaGeoPitch = Mux(texYcbcr3Plane, ycbcrChromaW,
     (ycbcrChromaW << 1)(31, 0))
@@ -2769,6 +2798,79 @@ class TextureUnit(c: AuroraConfig) extends Module {
      pick(texSwzB, b0), pick(texSwzA, a0))
   }
 
+  /** Bounded additive generic-format decode (descriptor IDs 128..153):
+    * extracts one 1/2/4/8/16-byte texel from the fetched 64-byte line,
+    * decodes the fixed layout/numeric class to four 32-bit output words
+    * (IEEE F32 bits for UNORM/SFLOAT, raw extended words for UINT/SINT),
+    * applies CLAMP_TO_BORDER and the VkImageView component mapping. */
+  def decodeGenericLine(line: UInt, addr: UInt):
+      (UInt, UInt, UInt, UInt) = {
+    val s = (line >> (addr(5, 0) * 8.U))(127, 0)
+    def unormLut(raw: UInt, bits: Int): UInt = {
+      val maxv = (1 << bits) - 1
+      val tbl = VecInit((0 to maxv).map { i =>
+        val f = (i.toDouble / maxv.toDouble).toFloat
+        (java.lang.Float.floatToRawIntBits(f).toLong & 0xffffffffL).U(32.W)
+      })
+      tbl(raw(bits - 1, 0))
+    }
+    def u16(x: UInt): UInt = x(15, 0).pad(32)
+    def sext8(x: UInt): UInt = Cat(Fill(24, x(7)), x(7, 0))
+    def sext16(x: UInt): UInt = Cat(Fill(16, x(15)), x(15, 0))
+    def h16(x: UInt): UInt = AstcDecode.halfToF32(x(15, 0))
+    val z = 0.U(32.W)
+    val oneF = "h3f800000".U(32.W)
+    val oneI = 1.U(32.W)
+    def fw(id: Int, r: UInt, g: UInt, b: UInt, a: UInt): (UInt, UInt) =
+      id.U -> Cat(r, g, b, a)
+    val packed = MuxLookup(texFormat, 0.U(128.W))(Seq(
+      fw(128, unormLut(s(15, 11), 5), unormLut(s(10, 5), 6),
+        unormLut(s(4, 0), 5), oneF),
+      fw(129, unormLut(s(14, 10), 5), unormLut(s(9, 5), 5),
+        unormLut(s(4, 0), 5), unormLut(s(15), 1)),
+      fw(130, s(7, 0).pad(32), z, z, oneI),
+      fw(131, sext8(s(7, 0)), z, z, oneI),
+      fw(132, s(7, 0).pad(32), s(15, 8).pad(32), z, oneI),
+      fw(133, sext8(s(7, 0)), sext8(s(15, 8)), z, oneI),
+      fw(134, unormLut(s(9, 0), 10), unormLut(s(19, 10), 10),
+        unormLut(s(29, 20), 10), unormLut(s(31, 30), 2)),
+      fw(135, s(9, 0).pad(32), s(19, 10).pad(32),
+        s(29, 20).pad(32), s(31, 30).pad(32)),
+      fw(136, u16(s(15, 0)), z, z, oneI),
+      fw(137, sext16(s(15, 0)), z, z, oneI),
+      fw(138, h16(s(15, 0)), z, z, oneF),
+      fw(139, u16(s(15, 0)), u16(s(31, 16)), z, oneI),
+      fw(140, sext16(s(15, 0)), sext16(s(31, 16)), z, oneI),
+      fw(141, h16(s(15, 0)), h16(s(31, 16)), z, oneF),
+      fw(142, u16(s(15, 0)), u16(s(31, 16)), u16(s(47, 32)),
+        u16(s(63, 48))),
+      fw(143, sext16(s(15, 0)), sext16(s(31, 16)), sext16(s(47, 32)),
+        sext16(s(63, 48))),
+      fw(144, h16(s(15, 0)), h16(s(31, 16)), h16(s(47, 32)),
+        h16(s(63, 48))),
+      fw(145, s(31, 0), z, z, oneI),
+      fw(146, s(31, 0), z, z, oneI),
+      fw(147, s(31, 0), z, z, oneF),
+      fw(148, s(31, 0), s(63, 32), z, oneI),
+      fw(149, s(31, 0), s(63, 32), z, oneI),
+      fw(150, s(31, 0), s(63, 32), z, oneF),
+      fw(151, s(31, 0), s(63, 32), s(95, 64), s(127, 96)),
+      fw(152, s(31, 0), s(63, 32), s(95, 64), s(127, 96)),
+      fw(153, s(31, 0), s(63, 32), s(95, 64), s(127, 96))
+    ))
+    val isIntKind = texGenKind === 1.U || texGenKind === 2.U
+    val borderOne = Mux(isIntKind, oneI, oneF)
+    val borderZero = 0.U(32.W)
+    val white = texBorderMode === 2.U
+    val borderW = Mux(white, borderOne, borderZero)
+    val borderA = Mux(white || texBorderMode === 1.U, borderOne, borderZero)
+    val r0 = Mux(tapBorder(0), borderW, packed(127, 96))
+    val g0 = Mux(tapBorder(0), borderW, packed(95, 64))
+    val b0 = Mux(tapBorder(0), borderW, packed(63, 32))
+    val a0 = Mux(tapBorder(0), borderA, packed(31, 0))
+    swizzleOut(r0, g0, b0, a0)
+  }
+
   // Decode the current tap's block once (shared hit/response path).
   val decodeStateHit = state === sTapAddr || state === sTapCache
   val decodeLine = Mux(decodeStateHit, cacheHitLine, cacheRespLine)
@@ -2897,6 +2999,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val isMagicA4R4G4B4 = format === "hbb9ffa20".U(32.W)
       val isMagicA4B4G4R4 = format === "hbb9ffa21".U(32.W)
       val isMagic4444 = isMagicA4R4G4B4 || isMagicA4B4G4R4
+      val genMeta = genMetaFor(format)
+      val genFmt = genMeta =/= 0.U
+      val genBpp = genMeta(10, 6)
+      val genLayout = genMeta(5, 2)
+      val genKind = genMeta(1, 0)
       val mipCountWord = desc(303, 288)
       val layerStrideMode = mipCountWord(15)
       val mipCountRaw = mipCountWord(14, 0)
@@ -3054,14 +3161,15 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val inputDepthStencilFmt = format >= 120.U && format <= 127.U
       val inputStencilFmt = format === 123.U || format === 125.U ||
         format === 127.U
-      val bpp = Mux(isMagic4444, 2.U(4.W),
-        Mux(ycbcrFormat, ycbcrBps.pad(4),
-          MuxLookup(format, 4.U(4.W))(Seq(
-            12.U -> 1.U(4.W), 13.U -> 2.U(4.W), 14.U -> 2.U(4.W),
-            15.U -> 4.U(4.W),
-            120.U -> 2.U(4.W), 121.U -> 4.U(4.W), 122.U -> 4.U(4.W),
-            123.U -> 1.U(4.W), 124.U -> 4.U(4.W), 125.U -> 4.U(4.W),
-            126.U -> 8.U(4.W), 127.U -> 8.U(4.W)))))
+      val bpp = Mux(isMagic4444, 2.U(5.W),
+        Mux(ycbcrFormat, ycbcrBps.pad(5),
+          Mux(genFmt, genBpp,
+            MuxLookup(format, 4.U(5.W))(Seq(
+              12.U -> 1.U(5.W), 13.U -> 2.U(5.W), 14.U -> 2.U(5.W),
+              15.U -> 4.U(5.W),
+              120.U -> 2.U(5.W), 121.U -> 4.U(5.W), 122.U -> 4.U(5.W),
+              123.U -> 1.U(5.W), 124.U -> 4.U(5.W), 125.U -> 4.U(5.W),
+              126.U -> 8.U(5.W), 127.U -> 8.U(5.W))))))
       val rowBlocks = MuxLookup(blkW, (width + 3.U) >> 2)(Seq(
         4.U -> ((width + 3.U) >> 2),
         5.U -> ((width + 4.U) / 5.U),
@@ -3073,7 +3181,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
         11.U -> ((width + 10.U) / 11.U),
         12.U -> ((width + 11.U) / 12.U)))
       val rowBytes = Mux(compressed,
-        ((rowBlocks.pad(32) * blockBytes.pad(32))(31, 0)), width * bpp)
+        ((rowBlocks.pad(32) * blockBytes.pad(32))(31, 0)),
+        ((width.pad(32) * bpp.pad(32))(31, 0)))
       val msRowBytes =
         (width.pad(32) * bpp.pad(32) * layerCountRaw.pad(32))(31, 0)
       val msOk = msCandidate && mipCountRaw <= 1.U && !compressed &&
@@ -3083,11 +3192,19 @@ class TextureUnit(c: AuroraConfig) extends Module {
         (base & (blockBytes - 1.U).pad(64)) =/= 0.U ||
         (mipStride =/= 0.U && (mipStride(7, 0) & (blockBytes - 1.U)) =/= 0.U)
       val astcHdr = flags(31) && !wrapWMirrorClamp
+      val genMask = bpp.pad(32) - 1.U
+      val genBad = genFmt && (
+        arrayed || cube || volume || mipCountRaw > 1.U || layerStrideMode ||
+          mipStride =/= 0.U || anyLinear || flags(0) || flags(1) ||
+          anisoCode =/= 0.U || flags(6) || reduction =/= 0.U ||
+          reductionReserved ||
+          ((base(4, 0).pad(32) & genMask) =/= 0.U) ||
+          ((rowPitch & genMask) =/= 0.U) ||
+          (if (c.textureMmu) extMode === 1.U else false.B))
       val bad = width === 0.U || height === 0.U || width > 4096.U ||
         height > 4096.U || rowPitch < rowBytes || filterBad ||
         addressUWord(15, 8).orR || addressUWord(31, 28).orR ||
-        swizzleBad || wrapU > 4.U || wrapV > 4.U ||
-        (format > 127.U && !isMagic4444) ||
+        swizzleBad || wrapU > 4.U || wrapV > 4.U || format > 153.U ||
         (isMagic4444 && (flags(0) || rowPitch(0) || base(0))) ||
         (format >= 60.U && format <= 63.U) ||
         (format >= 92.U && format <= 95.U) ||
@@ -3102,7 +3219,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
            swizzleWord =/= 0.U ||
            (rowPitch & (bpp.pad(32) - 1.U)) =/= 0.U ||
            (base(2, 0).pad(32) & (bpp.pad(32) - 1.U)) =/= 0.U)) ||
-        ycbcrBad ||
+        ycbcrBad || genBad ||
         // 0 RGBA8_UNORM, 1 RGBA8_SRGB, 2/3 RGBA8 integer, 4..11 BC1..BC5,
         // 12..15 depth/R formats, 16..43 standard ASTC LDR footprints,
         // 44..59 bounded non-standard ASTC footprints, 60..63 reserved,
@@ -3188,12 +3305,16 @@ class TextureUnit(c: AuroraConfig) extends Module {
       texBlockW := blkW
       texBlockH := blkH
       texBlockBytes := blockBytes
-      texIsInt := integer || (inputDepthStencilFmt && inputStencilFmt)
+      texIsInt := integer || (inputDepthStencilFmt && inputStencilFmt) ||
+        (genFmt && (genKind === 1.U || genKind === 2.U))
       texSignedInt := format === 3.U
       texDepthInput := inputDepthStencilFmt
       texInputStencil := inputStencilFmt
       texBorderMode := flags(3, 2)
       texBpp := bpp
+      texGeneric := genFmt
+      texGenLayout := genLayout
+      texGenKind := genKind
       texMips := mips
       texMipStride := mipStride
       texLayerStrideMode := layerStrideMode
@@ -3442,8 +3563,9 @@ class TextureUnit(c: AuroraConfig) extends Module {
             ellipseOnFinal, effCosFinal, effSinFinal, startQu, startQv,
             startQw)
         }
-        state := (if (c.textureMmu) Mux(texMmuOn, sTapXlateReq, sTapAddr)
-                  else sTapAddr)
+        state := Mux(texGeneric, sGenAddr,
+          if (c.textureMmu) Mux(texMmuOn, sTapXlateReq, sTapAddr)
+          else sTapAddr)
       }
     }
     is(sTapAddr) {
@@ -3525,6 +3647,34 @@ class TextureUnit(c: AuroraConfig) extends Module {
                       else sTapAddr)
           }
         }
+      }
+    }
+    is(sGenAddr) {
+      cacheReqValid := true.B
+      cacheReqAddr := curTapAddr
+      cacheReqPolicy := reqReg.cachePolicy
+      when(cacheHitValid) {
+        val (gr, gg, gb, ga) = decodeGenericLine(cacheHitLine, curTapAddr)
+        outR(laneCur(4, 0)) := gr
+        outG(laneCur(4, 0)) := gg
+        outB(laneCur(4, 0)) := gb
+        outA(laneCur(4, 0)) := ga
+        laneCur := laneCur + 1.U
+        state := sLane
+      }.elsewhen(cacheReqReady) {
+        state := sGenWait
+      }
+    }
+    is(sGenWait) {
+      cacheRespReady := true.B
+      when(cacheRespValid) {
+        val (gr, gg, gb, ga) = decodeGenericLine(cacheRespLine, curTapAddr)
+        outR(laneCur(4, 0)) := gr
+        outG(laneCur(4, 0)) := gg
+        outB(laneCur(4, 0)) := gb
+        outA(laneCur(4, 0)) := ga
+        laneCur := laneCur + 1.U
+        state := sLane
       }
     }
     is(sBlend) {

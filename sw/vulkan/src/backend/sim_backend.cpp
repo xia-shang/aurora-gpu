@@ -49,6 +49,7 @@
 
 #include "aurora/aisa.hpp"
 #include "aurora/backend.hpp"
+#include "aurora/tex_formats.hpp"
 #include "aurora/format_info.hpp"
 
 #if defined(AURORA_VK_SIM_BACKEND) && !AURORA_VK_SIM_BACKEND
@@ -921,10 +922,15 @@ bool SimBackendImpl::relocate_constant_addresses(
         const bool astc_fmt = tex::is_astc_format(format);
         const bool astc_hdr_f16 = tex::is_astc_hdr_f16_format(format);
         const bool astc_any = astc_fmt || astc_hdr_f16;
-        const bool compressed = (format >= 4 && format <= 11) || astc_any;
-        const bool ycbcr_fmt = ycbcr::texture_is_ycbcr_format(format);
+        const bool generic_fmt = aurora::texfmt::is_generic_id(format);
+        const bool compressed = !generic_fmt &&
+            ((format >= 4 && format <= 11) || astc_any);
+        const bool ycbcr_fmt =
+            !generic_fmt && ycbcr::texture_is_ycbcr_format(format);
         uint32_t bw = 4, bh = 4, block_bytes = 0, bpp = 4;
-        if (ycbcr_fmt) {
+        if (generic_fmt) {
+            bpp = aurora::texfmt::generic_bpp(format);
+        } else if (ycbcr_fmt) {
             bpp = ycbcr::texture_ycbcr_bytes_per_sample(format);
         } else if (format >= 4 && format <= 11) {
             block_bytes = (format == 6 || format == 7 || format == 8 ||

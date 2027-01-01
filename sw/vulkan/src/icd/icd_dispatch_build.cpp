@@ -1,6 +1,7 @@
 // Pipeline layout slot assignment and compute dispatch constant-bank construction.
 // (split from sw/vulkan/src/icd/icd.cpp; see icd_internal.hpp for shared declarations.)
 #include "icd_internal.hpp"
+#include <aurora/tex_formats.hpp>
 
 namespace aurora_icd {
 
@@ -780,6 +781,8 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                                   bool image_only) -> VkResult {
             VkImage_T* image = img.view->image;
             const VkFormat view_format = img.view->format;
+            const uint32_t generic_fmt =
+                aurora::texfmt::generic_id(view_format);
             if (format_view_rb_alias_swap(view_format, image->info.format) &&
                 (b.count > 1 || b.runtime_array)) {
                 *error = "sampled image descriptor array for set " +
@@ -1067,6 +1070,39 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                          "sampled image";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            if (device->backend && device->backend->rtl_graphics() &&
+                generic_fmt != 0) {
+                // Bounded RTL TMU generic-format slice (descriptor IDs
+                // 128..153): unfiltered single-mip non-arrayed 2D sampling/
+                // fetch and sampler2DMS TLD fetches only.  Host RefBackend
+                // keeps its wider generic-table path; the RTL rejects these
+                // descriptor forms loudly instead of silently falling back.
+                const bool linear_filter =
+                    !view_ms && img.sampler &&
+                    (img.sampler->min_filter == VK_FILTER_LINEAR ||
+                     img.sampler->mag_filter == VK_FILTER_LINEAR);
+                const bool aniso_filter =
+                    !view_ms && img.sampler &&
+                    img.sampler->max_anisotropy > 1;
+                const bool trilinear_filter =
+                    !view_ms && img.sampler &&
+                    img.sampler->mipmap_mode ==
+                        VK_SAMPLER_MIPMAP_MODE_LINEAR;
+                const uint32_t view_mips =
+                    img.view->mip_levels ? img.view->mip_levels : 1u;
+                if (view_1d || view_cube || view_arrayed || view_volume ||
+                    view_mips != 1u || linear_filter || aniso_filter ||
+                    trilinear_filter ||
+                    reduction_mode !=
+                        VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) {
+                    *error = "bounded RTL TMU generic-format sampling "
+                             "supports nearest single-mip non-arrayed 2D/"
+                             "sampler2DMS fetches only (no linear, "
+                             "anisotropy, trilinear, multi-mip, array, cube, "
+                             "volume or min/max reduction)";
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+            }
             // R8/R16 are mandatory colour formats: compareEnable remains
             // available for the shadow-sampled subset, while normal float
             // sampling without compare is also valid.  True depth formats
@@ -1246,11 +1282,11 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
             if (img.view->block_texel_view &&
-                device->backend->rtl_graphics()) {
-                *error = "uncompressed block-texel image views cannot be "
-                         "sampled on the RTL SimBackend (the TMU has no "
-                         "raw-block descriptor format); use storage/attachment "
-                         "usage or the RefBackend";
+                device->backend->rtl_graphics() && generic_fmt == 0) {
+                *error = "uncompressed block-texel image view format has no "
+                         "bounded RTL TMU generic descriptor encoding; use a "
+                         "size-compatible R16G16B16A16*/R32G32*/"
+                         "R32G32B32A32* view format or the RefBackend";
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
             const bool plane_view = img.view->ycbcr_plane_view;
@@ -1543,9 +1579,14 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     format = astc_hdr_internal_format(view_format);
                     break;
                 default:
-                    if (aurora::fmt::is_implemented_color_format(
-                            view_format) &&
-                        aurora::fmt::has_sampled_feature(view_format)) {
+                    if (generic_fmt != 0) {
+                        // Additive bounded generic descriptor IDs 128..153
+                        // shared by RefBackend, emulator and the RTL TMU.
+                        format = generic_fmt;
+                        srgb = false;
+                    } else if (aurora::fmt::is_implemented_color_format(
+                                   view_format) &&
+                               aurora::fmt::has_sampled_feature(view_format)) {
                         format = aurora::abi::texture_format_vulkan_magic(
                             view_format);
                         srgb = false;

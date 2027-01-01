@@ -133,9 +133,114 @@ VkSampleCountFlagBits sample_bits(uint32_t samples) {
     }
 }
 
+uint32_t test_format_bpp(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_R8G8B8A8_UINT:
+        case VK_FORMAT_R8G8B8A8_SINT:
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        case VK_FORMAT_R16G16_UINT:
+            return 4;
+        case VK_FORMAT_R8G8_SINT:
+        case VK_FORMAT_R5G6B5_UNORM_PACK16:
+            return 2;
+        case VK_FORMAT_R16G16B16A16_SFLOAT:
+            return 8;
+        case VK_FORMAT_R32G32B32A32_SFLOAT:
+            return 16;
+        default:
+            return 4;
+    }
+}
+
+uint32_t test_half_bits(uint16_t h) {
+    const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1fu;
+    uint32_t mant = h & 0x3ffu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            uint32_t e = 127 - 15 + 1;
+            while ((mant & 0x400u) == 0) {
+                mant <<= 1;
+                --e;
+            }
+            mant &= 0x3ffu;
+            bits = sign | (e << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    return bits;
+}
+
+uint32_t test_unorm_bits(uint32_t raw, uint32_t maxv) {
+    float f = static_cast<float>(static_cast<double>(raw) /
+                                 static_cast<double>(maxv));
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, 4);
+    return bits;
+}
+
+struct FetchFormat {
+    VkFormat format;
+    uint32_t bpp;
+    bool integer;
+    const char* spv;
+    void (*decode)(const uint8_t* raw, uint32_t out[4]);
+};
+
+void decode_rgba16f(const uint8_t* raw, uint32_t out[4]) {
+    for (uint32_t c = 0; c < 4; ++c) {
+        uint16_t h = 0;
+        std::memcpy(&h, raw + c * 2, 2);
+        out[c] = test_half_bits(h);
+    }
+}
+void decode_rgba32f(const uint8_t* raw, uint32_t out[4]) {
+    std::memcpy(out, raw, 16);
+}
+void decode_a2b10g10r10(const uint8_t* raw, uint32_t out[4]) {
+    uint32_t w = 0;
+    std::memcpy(&w, raw, 4);
+    out[0] = test_unorm_bits(w & 0x3ffu, 1023);
+    out[1] = test_unorm_bits((w >> 10) & 0x3ffu, 1023);
+    out[2] = test_unorm_bits((w >> 20) & 0x3ffu, 1023);
+    out[3] = test_unorm_bits((w >> 30) & 3u, 3);
+}
+void decode_r8g8sint(const uint8_t* raw, uint32_t out[4]) {
+    out[0] = static_cast<uint32_t>(static_cast<int32_t>(
+        static_cast<int8_t>(raw[0])));
+    out[1] = static_cast<uint32_t>(static_cast<int32_t>(
+        static_cast<int8_t>(raw[1])));
+    out[2] = 0;
+    out[3] = 1;
+}
+void decode_r16g16uint(const uint8_t* raw, uint32_t out[4]) {
+    uint16_t v[2] = {0, 0};
+    std::memcpy(v, raw, 4);
+    out[0] = v[0];
+    out[1] = v[1];
+    out[2] = 0;
+    out[3] = 1;
+}
+void decode_r5g6b5(const uint8_t* raw, uint32_t out[4]) {
+    uint16_t v = 0;
+    std::memcpy(&v, raw, 2);
+    out[0] = test_unorm_bits((v >> 11) & 0x1fu, 31);
+    out[1] = test_unorm_bits((v >> 5) & 0x3fu, 63);
+    out[2] = test_unorm_bits(v & 0x1fu, 31);
+    out[3] = 0x3f800000u;
+}
+
 bool create_image(GfxContext& ctx, Image* out, VkFormat format,
                   uint32_t samples, VkImageUsageFlags usage,
-                  VkImageAspectFlags aspect) {
+                  VkImageAspectFlags aspect,
+                  VkImageTiling tiling = VK_IMAGE_TILING_LINEAR) {
     VkImageCreateInfo ii{};
     ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ii.imageType = VK_IMAGE_TYPE_2D;
@@ -144,16 +249,17 @@ bool create_image(GfxContext& ctx, Image* out, VkFormat format,
     ii.mipLevels = 1;
     ii.arrayLayers = 1;
     ii.samples = sample_bits(samples);
-    ii.tiling = VK_IMAGE_TILING_LINEAR;
+    ii.tiling = tiling;
     ii.usage = usage;
     ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VK_CHECK(vkCreateImage(ctx.device, &ii, nullptr, &out->image));
 
+    const uint32_t bpp = test_format_bpp(format);
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(ctx.device, out->image, &req);
-    EXPECT(req.size == static_cast<VkDeviceSize>(kW) * kH * 4 * samples,
-           "linear MSAA image is tightly packed with N samples per pixel");
+    EXPECT(req.size == static_cast<VkDeviceSize>(kW) * kH * bpp * samples,
+           "MSAA image is tightly packed with N samples per pixel");
     VkMemoryAllocateInfo mai{};
     mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     mai.allocationSize = req.size;
@@ -165,8 +271,8 @@ bool create_image(GfxContext& ctx, Image* out, VkFormat format,
     VkImageSubresource sub{};
     sub.aspectMask = aspect;
     vkGetImageSubresourceLayout(ctx.device, out->image, &sub, &layout);
-    EXPECT(layout.rowPitch == static_cast<VkDeviceSize>(kW) * 4 * samples,
-           "MSAA row pitch is width * 4 * samples");
+    EXPECT(layout.rowPitch == static_cast<VkDeviceSize>(kW) * bpp * samples,
+           "MSAA row pitch is width * bpp * samples");
 
     VkImageViewCreateInfo vi{};
     vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -194,8 +300,8 @@ bool read_image(GfxContext& ctx, const Image& img, std::vector<uint8_t>* out) {
     void* mapped = nullptr;
     VK_CHECK(vkMapMemory(ctx.device, img.memory, 0, VK_WHOLE_SIZE, 0,
                          &mapped));
-    const size_t bytes =
-        static_cast<size_t>(img.width) * img.height * 4 * img.samples;
+    const size_t bytes = static_cast<size_t>(img.width) * img.height *
+                         test_format_bpp(img.format) * img.samples;
     out->assign(static_cast<const uint8_t*>(mapped),
                 static_cast<const uint8_t*>(mapped) + bytes);
     vkUnmapMemory(ctx.device, img.memory);
@@ -689,15 +795,19 @@ bool test_capabilities(GfxContext& ctx) {
 bool run_msaa_fetch_probe(GfxContext& ctx, const Image& img,
                           const char* spv, VkImageLayout old_layout,
                           bool integer, bool is_signed, const char* label,
-                          bool expect_reject = false) {
+                          bool expect_reject = false,
+                          const FetchFormat* ff = nullptr,
+                          uint32_t invocations = 17) {
     std::vector<uint8_t> src;
     if (!read_image(ctx, img, &src)) return false;
     const uint32_t samples = img.samples;
-    const uint32_t invocations = 17;
+    const uint32_t bpp = ff ? ff->bpp : 4u;
+    const bool out_integer = ff ? ff->integer : integer;
+    const char* spv_name = ff ? ff->spv : spv;
     const size_t out_bytes = static_cast<size_t>(invocations) * 9 * 4 * 4;
 
     VkShaderModule mod = make_module(
-        ctx, std::string(AURORA_SPV_DIR) + "/" + spv);
+        ctx, std::string(AURORA_SPV_DIR) + "/" + spv_name);
     if (!mod) return false;
     VkDescriptorSetLayoutBinding binds[2]{};
     binds[0].binding = 0;
@@ -857,18 +967,27 @@ bool run_msaa_fetch_probe(GfxContext& ctx, const Image& img,
                 const uint32_t got = words[(i * 9 + s) * 4 + c];
                 uint32_t want = 0;
                 if (s < samples) {
-                    const uint8_t b =
-                        src[((static_cast<size_t>(py) * img.width + px) * 4 *
-                             samples) +
-                            s * 4 + c];
-                    if (!integer) {
-                        const float f = static_cast<float>(b) / 255.0f;
-                        std::memcpy(&want, &f, 4);
-                    } else if (is_signed) {
-                        want = static_cast<uint32_t>(
-                            static_cast<int32_t>(static_cast<int8_t>(b)));
+                    const uint8_t* texel =
+                        src.data() +
+                        ((static_cast<size_t>(py) * img.width + px) *
+                             samples +
+                         s) * bpp;
+                    if (ff) {
+                        uint32_t words[4] = {0, 0, 0, 0};
+                        ff->decode(texel, words);
+                        want = words[c];
                     } else {
-                        want = b;
+                        const uint8_t b = texel[c];
+                        if (!integer) {
+                            const float f = static_cast<float>(b) / 255.0f;
+                            std::memcpy(&want, &f, 4);
+                        } else if (is_signed) {
+                            want = static_cast<uint32_t>(
+                                static_cast<int32_t>(
+                                    static_cast<int8_t>(b)));
+                        } else {
+                            want = b;
+                        }
                     }
                 }
                 if (got != want) {
@@ -882,7 +1001,7 @@ bool run_msaa_fetch_probe(GfxContext& ctx, const Image& img,
             }
         }
         const uint32_t got_n = words[(i * 9 + 8) * 4];
-        const uint32_t want_n = integer
+        const uint32_t want_n = out_integer
                                     ? samples
                                     : [&]() {
                                           const float f =
@@ -1365,6 +1484,67 @@ bool test_integer_msaa_fetch(GfxContext& ctx) {
 }
 
 
+// Bounded generic-format sampler2DMS fetch probes: the additive descriptor
+// IDs 128..153 cover Vulkan 1.1 generic colour/MSAA formats beyond RGBA8.
+bool test_generic_msaa_fetch(GfxContext& ctx) {
+    bool ok = true;
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                    VK_IMAGE_USAGE_SAMPLED_BIT;
+    const FetchFormat fmts[] = {
+        {VK_FORMAT_R16G16B16A16_SFLOAT, 8, false, "msaa_fetch.spv",
+         decode_rgba16f},
+        {VK_FORMAT_R32G32B32A32_SFLOAT, 16, false, "msaa_fetch.spv",
+         decode_rgba32f},
+        {VK_FORMAT_A2B10G10R10_UNORM_PACK32, 4, false, "msaa_fetch.spv",
+         decode_a2b10g10r10},
+        {VK_FORMAT_R8G8_SINT, 2, true, "msaa_fetch_i.spv",
+         decode_r8g8sint},
+        {VK_FORMAT_R16G16_UINT, 4, true, "msaa_fetch_u.spv",
+         decode_r16g16uint},
+        {VK_FORMAT_R5G6B5_UNORM_PACK16, 2, false, "msaa_fetch.spv",
+         decode_r5g6b5},
+    };
+    for (const FetchFormat& ff : fmts) {
+        Image img{};
+        const VkImageTiling tiling =
+            ff.format == VK_FORMAT_R32G32B32A32_SFLOAT
+                ? VK_IMAGE_TILING_OPTIMAL
+                : VK_IMAGE_TILING_LINEAR;
+        if (!create_image(ctx, &img, ff.format, 4, usage,
+                          VK_IMAGE_ASPECT_COLOR_BIT, tiling))
+            return false;
+        void* mapped = nullptr;
+        if (vkMapMemory(ctx.device, img.memory, 0, VK_WHOLE_SIZE, 0,
+                        &mapped) != VK_SUCCESS)
+            return false;
+        uint8_t* p = static_cast<uint8_t*>(mapped);
+        const size_t bytes = static_cast<size_t>(img.width) * img.height *
+                             ff.bpp * img.samples;
+        for (size_t i = 0; i < bytes; ++i)
+            p[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+        vkUnmapMemory(ctx.device, img.memory);
+        std::string tag = std::string("4x generic MSAA ") +
+                          std::to_string(static_cast<int>(ff.format));
+        ok = ok && run_msaa_fetch_probe(
+                       ctx, img, ff.spv, VK_IMAGE_LAYOUT_UNDEFINED,
+                       ff.integer, false, tag.c_str(), false, &ff, 5);
+        destroy_image(ctx, &img);
+    }
+    // A generic-format image still rejects a 1x sampler2DMS binding.
+    {
+        Image one{};
+        if (!create_image(ctx, &one, VK_FORMAT_R16G16B16A16_SFLOAT, 1,
+                          usage, VK_IMAGE_ASPECT_COLOR_BIT))
+            return false;
+        ok = ok && run_msaa_fetch_probe(
+                       ctx, one, "msaa_fetch.spv", VK_IMAGE_LAYOUT_UNDEFINED,
+                       false, false,
+                       "1x generic image bound to sampler2DMS", true);
+        destroy_image(ctx, &one);
+    }
+    return ok;
+}
+
 // Host-filled colour MSAA images exercise the sampler2DMS compute fetch path
 // without relying on a rendered attachment (fast host + RTL fetch coverage).
 bool test_float_msaa_fetch(GfxContext& ctx) {
@@ -1662,6 +1842,7 @@ int main() {
     if (fetch_only) {
         ok = ok && test_float_msaa_fetch(ctx);
         ok = ok && test_integer_msaa_fetch(ctx);
+        ok = ok && test_generic_msaa_fetch(ctx);
         ok = ok && test_validation(ctx);
     } else {
         ok = ok && test_edge_and_average(ctx);
@@ -1672,6 +1853,7 @@ int main() {
         }
         ok = ok && test_float_msaa_fetch(ctx);
         ok = ok && test_integer_msaa_fetch(ctx);
+        ok = ok && test_generic_msaa_fetch(ctx);
         ok = ok && test_validation(ctx);
     }
 

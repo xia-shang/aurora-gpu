@@ -2039,8 +2039,8 @@ def main() -> int:
          dict(fmt=120, pitch=6), False),
         ("input D32S8 unaligned base rejected",
          dict(fmt=127, pitch=32, base=ds_base + 4), False),
-        ("format 128 rejected",
-         dict(fmt=128, pitch=8), False),
+        ("format 154 rejected",
+         dict(fmt=154, pitch=8), False),
     ]
     for name, desc, use_tex in ds_bad:
         prog_i = prog if use_tex else tld_raw_prog

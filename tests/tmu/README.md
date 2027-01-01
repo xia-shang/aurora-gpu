@@ -283,3 +283,25 @@ bounded HDR RGBA16F directed/random matrix (143 random blocks: 39 valid / 104
 rejected) and the loud f16 descriptor/flag/dual-plane negatives for the final
 65,008-cycle summary above while the cache (91 cycles / 12 checks) and
 shared-cache (6,659 cycles / 78 checks) benches stay unchanged.
+
+**Bounded generic-format fetch slice (descriptor IDs 128..153).**  The
+additive IDs defined in `sw/vulkan/include/aurora/tex_formats.hpp` cover the
+Vulkan 1.1 generic colour/MSAA formats beyond the legacy RGBA8 IDs:
+`R5G6B5`/`A1R5G5B5`, `R8`/`R8G8` integer, `A2B10G10R10`, `R16*`/`R16G16*`,
+`R16G16B16A16*`, `R32*`, `R32G32*` and `R32G32B32A32*` in UNORM/UINT/SINT/
+SFLOAT combinations.  `TextureUnit`, `sw/aurora_asm/emu.py` and RefBackend
+decode the same layouts/types: 32-bit output words (IEEE F32 for UNORM/SFLOAT,
+zero-/sign-extended raw words for UINT/SINT), absent components default to
+(0,0,0,1), CLAMP_TO_BORDER and component swizzle apply, and multisampled TLD
+uses the interleaved `(x * samples + sample) * bpp` layout.  The RTL/emulator
+slice is bounded to nearest single-mip non-arrayed 2D sampling/fetch and
+multisampled TLD fetches (4x/8x); linear/aniso/trilinear/multi-mip/array/
+cube/volume/min-max descriptors fault code 1 (the ICD rejects them on the RTL
+backend with `VK_ERROR_FEATURE_NOT_PRESENT`) while RefBackend retains its wider
+generic-table filtering path.  IDs above 153 and the legacy Vulkan-magic
+encoding remain RefBackend-only and fault code 1 on RTL/emulator.  The
+standalone `tmu_tb` now covers RGBA16F/R32G32_SFLOAT/A2B10G10R10_UNORM/
+R8G8_SINT MSAA fetches, RGBA32F/R32G32_UINT block-texel fetch/sampling,
+CLAMP_TO_BORDER and descriptor negatives; `test_msaa` covers generic
+`sampler2DMS` formats and `test_maintenance123` covers R32G32*/RGBA32*
+block-texel view fetch/sampling on both RefBackend and RTL.

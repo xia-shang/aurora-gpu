@@ -1378,9 +1378,10 @@ bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
         // Bounded RGBA32F render-target images accept the combined usage set
         // CTS attachment helpers create (colour attachment plus transfer/
         // sampled/storage/input bits) only when COLOR_ATTACHMENT is present.
-        // The actual sampled/storage/input descriptor paths reject RGBA32F
-        // loudly; transfer copies, clears and both host/RTL rendering are
-        // implemented.
+        // Sampled RGBA32F uses bounded generic descriptor ID 153 (nearest
+        // single-mip 2D/MSAA fetch on host and RTL); storage/input descriptor
+        // paths still reject RGBA32F loudly; transfer copies, clears and both
+        // host/RTL rendering are implemented.
         const VkImageUsageFlags allowed =
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |

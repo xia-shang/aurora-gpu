@@ -286,6 +286,92 @@ class EmulatorMinMaxTests(unittest.TestCase):
                 self.assertEqual(got, want,
                                  f"int {int_fmt} lane {lane}")
 
+        # Additive bounded generic descriptor IDs 128..153: RGBA32F
+        # block-texel-style nearest TEX/TLD on the 8x8 raw kernel.
+        image = bytearray(base_image)
+        bank = bytearray(base_bank)
+        gen_base = 0x2600
+        if len(image) < gen_base + 64 * 16:
+            image.extend(b"\0" * (gen_base + 64 * 16 - len(image)))
+        exp_texels = []
+        for t in range(64):
+            vals = (float(t + 1), float(t) * 0.5, 1.0 / float(t + 2),
+                    4.0 - float(t % 4))
+            exp_texels.append(tuple(f32_bits(v) for v in vals))
+            struct.pack_into("<4f", image, gen_base + t * 16, *vals)
+        rts.put_desc(image, bank, filt=0, wu=0, wv=0, width=8, height=8,
+                     pitch=8 * 16, fmt=153, base=gen_base, mip_count=1)
+        ref = self._run(prog, bytes(image), bank)
+        for lane in range(32):
+            ub, vb = struct.unpack_from("<II", image, 0x1100 + lane * 8)
+            ub = bits_f32(ub)
+            vb = bits_f32(vb)
+            def g16(x):
+                return min(max(int(math.floor(x * 8.0)), 0), 7)
+            tx, ty = g16(ub), g16(vb)
+            # Python floor vs fixed-point clamp at 1.0 boundary matches 8x8.
+            if ub >= 1.0:
+                tx = 7
+            if vb >= 1.0:
+                ty = 7
+            if ub <= 0.0:
+                tx = 0
+            if vb <= 0.0:
+                ty = 0
+            got = struct.unpack_from("<IIII", ref.memory,
+                                     rts.OUT_TEX + lane * 16)
+            self.assertEqual(got, exp_texels[ty * 8 + tx],
+                             f"generic RGBA32F TEX lane {lane}")
+            x, y = struct.unpack_from("<ii", image, 0x1200 + lane * 8)
+            got_tld = struct.unpack_from("<IIII", ref.memory,
+                                         rts.OUT_TLD + lane * 16)
+            self.assertEqual(got_tld, exp_texels[y * 8 + x],
+                             f"generic RGBA32F TLD lane {lane}")
+
+        # Additive generic MSAA sample fetch: 4x RGBA16F via the unpatched
+        # TLD-Lod kernel (0x1300 supplies the ra+7 sample index).
+        msprog = rts.assembler.assemble_file(
+            os.path.join(str(ROOT), "tests/programs/tex_tld_lod.s"))
+        msimg = bytearray(msprog.image())
+        if len(msimg) < 0x1600:
+            msimg.extend(b"\0" * (0x1600 - len(msimg)))
+        msbase = 0x1400
+        for y in range(2):
+            for x in range(2):
+                for sm in range(4):
+                    hs = (0x3C00 + x, 0x4000 + y, 0x3800 + sm, 0x3C03)
+                    struct.pack_into("<4H", msimg,
+                                     msbase + y * 64 + (x * 4 + sm) * 8, *hs)
+        for lane in range(32):
+            struct.pack_into("<ii", msimg, 0x1100 + lane * 8,
+                             lane % 2, (lane // 2) % 2)
+            struct.pack_into("<i", msimg, 0x1300 + lane * 4, lane % 4)
+        msbank = bytearray(0x10000)
+        struct.pack_into("<III", msbank, 0x00, 1, 1, 1)
+        rts.put_desc(msimg, msbank, filt=0, wu=0, wv=0, width=2, height=2,
+                     pitch=64, fmt=144, base=msbase, layer_count=4,
+                     mip_count=1)
+        msref = self._run(msprog, bytes(msimg), msbank)
+        for lane in range(32):
+            x, y, sm = lane % 2, (lane // 2) % 2, lane % 4
+            hs = (0x3C00 + x, 0x4000 + y, 0x3800 + sm, 0x3C03)
+            want = tuple(rts.astc.half_to_f32_bits(h) for h in hs)
+            got = struct.unpack_from("<IIII", msref.memory,
+                                     rts.OUT_TLD + lane * 16)
+            self.assertEqual(got, want, f"generic MSAA RGBA16F lane {lane}")
+        # Bounded generic negatives fault code 1 (linear filter, unsupported
+        # format ID, unaligned pitch).
+        for desc in (dict(filt=1), dict(fmt=154), dict(pitch=33)):
+            nimg = bytearray(msimg)
+            nbank = bytearray(msbank)
+            kw = dict(filt=0, wu=0, wv=0, width=2, height=2, pitch=64,
+                      fmt=144, base=msbase, layer_count=4, mip_count=1)
+            kw.update(desc)
+            rts.put_desc(nimg, nbank, **kw)
+            res = rts.run_emulator(msprog, bytes(nimg), nbank,
+                                   expect_fault=True, tld_oob=False)
+            self.assertEqual(res.fault.code, 1, f"generic negative {desc}")
+
     def test_mip_trilinear_min_max_matches_reference(self):
         prog, base_image, base_bank = rts.build_mip_data()
         tex = RefTex(base_image, rts.TEX_ADDR, 8, 8, 32, mips=4)

@@ -1941,14 +1941,10 @@ void test_maintenance2_block_texel(Ctx& c) {
 
     // Sampling and texelFetch through uncompressed block-texel views of BC1:
     // the view grid is 8x8 compressed blocks of a 32x32 image, and each block
-    // is read with the uncompressed view format encoding.  The RTL SimBackend
-    // TMU has no raw-block uncompressed format encoding, so this RefBackend
-    // sampling contract is skipped on the simulator (the ICD rejects it
-    // loudly there).
-    const bool sim_backend =
-        std::getenv("AURORA_VK_BACKEND") != nullptr &&
-        std::strcmp(std::getenv("AURORA_VK_BACKEND"), "sim") == 0;
-    if (!sim_backend) {
+    // is read with the uncompressed view format encoding.  Both RefBackend
+    // and the RTL SimBackend execute the additive generic descriptor IDs
+    // 128..153 (R16G16B16A16*/R32G32*/R32G32B32A32* view formats).
+    {
         Image big = c.make_image(
             VK_IMAGE_TYPE_2D, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, {32, 32, 1}, 1,
             1,
@@ -2083,6 +2079,158 @@ void test_maintenance2_block_texel(Ctx& c) {
         c.destroy_buffer(fout);
         vkDestroyPipeline(c.device, fpipe, nullptr);
         vkDestroyImageView(c.device, fview, nullptr);
+
+        // R32G32_UINT block-texel texelFetch (8-byte view over BC1).
+        std::vector<uint8_t> raw32(64 * 8);
+        for (size_t b = 0; b < 64; ++b) {
+            uint32_t vals[2] = {
+                static_cast<uint32_t>(0x12340000u + b),
+                static_cast<uint32_t>(0xA5A50000u + b * 3u)};
+            std::memcpy(raw32.data() + b * 8, vals, 8);
+        }
+        c.fill_image(big, raw32);
+        VkImageView rv = c.make_view(
+            big.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32G32_UINT,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, nullptr, &r);
+        EXPECT(r == VK_SUCCESS, "R32G32_UINT block-texel texelFetch view");
+        VkPipeline upipe = make_compute(c, pl, "integer_fetch_u.spv");
+        VkDescriptorImageInfo ri{};
+        ri.sampler = isamp;
+        ri.imageView = rv;
+        ri.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        Buffer rout = c.make_buffer(64 * 16,
+                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        VkDescriptorBufferInfo rbi{rout.buffer, 0, rout.size};
+        writes[0].pImageInfo = &ri;
+        writes[1].pBufferInfo = &rbi;
+        vkUpdateDescriptorSets(c.device, 2, writes, 0, nullptr);
+        c.begin();
+        vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, upipe);
+        vkCmdBindDescriptorSets(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0,
+                                1, &set, 0, nullptr);
+        vkCmdDispatch(c.cb, 1, 1, 1);
+        c.submit();
+        std::vector<uint8_t> rgot = c.read_buffer(rout, 64 * 16);
+        write_dump("maint_block_r32g32_fetch.bin", rgot);
+        const uint32_t* rw = reinterpret_cast<const uint32_t*>(rgot.data());
+        bool rok = true;
+        for (size_t b = 0; b < 64; ++b) {
+            uint32_t vals[2];
+            std::memcpy(vals, raw32.data() + b * 8, 8);
+            if (rw[b * 4 + 0] != vals[0] || rw[b * 4 + 1] != vals[1] ||
+                rw[b * 4 + 2] != 0 || rw[b * 4 + 3] != 1)
+                rok = false;
+        }
+        EXPECT(rok, "R32G32_UINT block-texel texelFetch reads raw blocks");
+        c.destroy_buffer(rout);
+        vkDestroyPipeline(c.device, upipe, nullptr);
+        vkDestroyImageView(c.device, rv, nullptr);
+
+        // R32G32_SFLOAT block-texel sampling (8-byte view over BC1).
+        std::vector<uint8_t> rawf(64 * 8, 0);
+        for (size_t b = 0; b < 64; ++b) {
+            float vals[2] = {static_cast<float>(b + 1),
+                             static_cast<float>(b) * 0.5f};
+            std::memcpy(rawf.data() + b * 8, vals, 8);
+        }
+        c.fill_image(big, rawf);
+        VkImageView rfview = c.make_view(
+            big.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32G32_SFLOAT,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, nullptr, &r);
+        EXPECT(r == VK_SUCCESS, "R32G32_SFLOAT block-texel sampled view");
+        VkPipeline rpipe = make_compute(c, pl, "format_list_sample.spv");
+        VkDescriptorImageInfo rfi{};
+        rfi.sampler = isamp;
+        rfi.imageView = rfview;
+        rfi.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        Buffer rfout = c.make_buffer(64 * 16,
+                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        VkDescriptorBufferInfo rfbi{rfout.buffer, 0, rfout.size};
+        writes[0].pImageInfo = &rfi;
+        writes[1].pBufferInfo = &rfbi;
+        vkUpdateDescriptorSets(c.device, 2, writes, 0, nullptr);
+        c.begin();
+        vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, rpipe);
+        vkCmdBindDescriptorSets(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0,
+                                1, &set, 0, nullptr);
+        vkCmdDispatch(c.cb, 1, 1, 1);
+        c.submit();
+        std::vector<uint8_t> rfgot = c.read_buffer(rfout, 64 * 16);
+        write_dump("maint_block_r32g32_sample.bin", rfgot);
+        const float* rfw = reinterpret_cast<const float*>(rfgot.data());
+        bool rfok = true;
+        for (size_t b = 0; b < 64; ++b) {
+            if (std::fabs(rfw[b * 4 + 0] - static_cast<float>(b + 1)) >
+                    1e-5f ||
+                std::fabs(rfw[b * 4 + 1] - static_cast<float>(b) * 0.5f) >
+                    1e-5f ||
+                std::fabs(rfw[b * 4 + 2]) > 1e-6f ||
+                std::fabs(rfw[b * 4 + 3] - 1.0f) > 1e-6f)
+                rfok = false;
+        }
+        EXPECT(rfok, "R32G32_SFLOAT block-texel sampling decodes raw floats");
+        c.destroy_buffer(rfout);
+        vkDestroyPipeline(c.device, rpipe, nullptr);
+        vkDestroyImageView(c.device, rfview, nullptr);
+
+        // R32G32B32A32_SFLOAT block-texel sampling over 16-byte BC2 blocks.
+        Image big16 = c.make_image(
+            VK_IMAGE_TYPE_2D, VK_FORMAT_BC2_UNORM_BLOCK, {32, 32, 1}, 1, 1,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+                VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+        std::vector<uint8_t> raw16(64 * 16, 0);
+        for (size_t b = 0; b < 64; ++b) {
+            float vals[4] = {static_cast<float>(b), static_cast<float>(b) + 1.0f,
+                             static_cast<float>(b) + 2.0f,
+                             static_cast<float>(b) + 3.0f};
+            std::memcpy(raw16.data() + b * 16, vals, 16);
+        }
+        c.fill_image(big16, raw16);
+        c.transition(big16.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                     VK_IMAGE_LAYOUT_UNDEFINED,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        VkImageView rf16 = c.make_view(
+            big16.image, VK_IMAGE_VIEW_TYPE_2D,
+            VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+            0, 1, nullptr, &r);
+        EXPECT(r == VK_SUCCESS,
+               "R32G32B32A32_SFLOAT block-texel sampled view");
+        VkPipeline r16pipe = make_compute(c, pl, "format_list_sample.spv");
+        VkDescriptorImageInfo r16fi{};
+        r16fi.sampler = isamp;
+        r16fi.imageView = rf16;
+        r16fi.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        Buffer r16out = c.make_buffer(64 * 16,
+                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        VkDescriptorBufferInfo r16bi{r16out.buffer, 0, r16out.size};
+        writes[0].pImageInfo = &r16fi;
+        writes[1].pBufferInfo = &r16bi;
+        vkUpdateDescriptorSets(c.device, 2, writes, 0, nullptr);
+        c.begin();
+        vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, r16pipe);
+        vkCmdBindDescriptorSets(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0,
+                                1, &set, 0, nullptr);
+        vkCmdDispatch(c.cb, 1, 1, 1);
+        c.submit();
+        std::vector<uint8_t> r16got = c.read_buffer(r16out, 64 * 16);
+        write_dump("maint_block_rgba32_sample.bin", r16got);
+        const float* r16w = reinterpret_cast<const float*>(r16got.data());
+        bool r16ok = true;
+        for (size_t b = 0; b < 64; ++b)
+            for (int k = 0; k < 4; ++k)
+                if (std::fabs(r16w[b * 4 + k] -
+                              (static_cast<float>(b) +
+                               static_cast<float>(k))) > 1e-5f)
+                    r16ok = false;
+        EXPECT(r16ok,
+               "R32G32B32A32_SFLOAT block-texel sampling decodes raw floats");
+        c.destroy_buffer(r16out);
+        vkDestroyPipeline(c.device, r16pipe, nullptr);
+        vkDestroyImageView(c.device, rf16, nullptr);
+        c.destroy_image(big16);
+
         vkDestroySampler(c.device, isamp, nullptr);
         vkDestroyDescriptorPool(c.device, dp, nullptr);
         vkDestroyPipelineLayout(c.device, pl, nullptr);

@@ -35,6 +35,11 @@ CASES = {
     "maint_block_storage_img.bin": 32,
     "maint_block_attach_clear.bin": 32,
     "maint_block_attach_draw.bin": 32,
+    "maint_block_fetch.bin": 64 * 16,
+    "maint_block_sample.bin": 64 * 16,
+    "maint_block_r32g32_fetch.bin": 64 * 16,
+    "maint_block_r32g32_sample.bin": 64 * 16,
+    "maint_block_rgba32_sample.bin": 64 * 16,
 }
 MARKERS = (
     "maintenance1 copy/trim contract PASS",
