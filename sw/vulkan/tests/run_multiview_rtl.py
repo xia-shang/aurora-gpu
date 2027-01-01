@@ -5,10 +5,13 @@ Runs ``test_multiview`` once on each backend.  The test renders render-pass
 (legacy and RP2, single and multi-subpass), dynamic-rendering viewMask and
 loadOp-CLEAR broadcasts into four-layer 2D-array colour/depth attachments with
 gl_ViewIndex in the vertex and fragment stages and gl_Layer in the fragment
-stage, a multiview input-attachment pass, and 4x RGBA32F multiview MSAA with
-render-pass and explicit array resolves, dumping every layer of each scenario.
-Each dump must be byte-identical between the two backends, and the RTL run must
-execute through the RTL rasterizer/ROP (never a host fallback).
+stage, a multiview input-attachment pass, 4x RGBA32F multiview MSAA with
+render-pass and explicit array resolves, non-multiview layered render-pass/
+dynamic rendering with vertex BuiltIn Layer routing and fragment gl_Layer
+input, and inline==secondary layered dynamic/render-pass command buffers,
+dumping every layer of each scenario.  Each dump must be byte-identical
+between the two backends, and the RTL run must execute through the RTL
+rasterizer/ROP (never a host fallback).
 
 Usage: run_multiview_rtl.py <test_multiview> <icd.json> <outdir>
 Exit: 0 pass, 1 failure, 77 skip (no simulator).
@@ -83,8 +86,8 @@ def main() -> int:
 
     ref_files = sorted(os.path.basename(p) for p in glob.glob(ref_dir + "/*.bin"))
     rtl_files = sorted(os.path.basename(p) for p in glob.glob(rtl_dir + "/*.bin"))
-    if len(ref_files) != 11:
-        failures.append(f"ref run wrote {len(ref_files)} dumps, expected 11")
+    if len(ref_files) != 16:
+        failures.append(f"ref run wrote {len(ref_files)} dumps, expected 16")
     if ref_files != rtl_files:
         failures.append(f"dump sets differ: {ref_files} vs {rtl_files}")
     total = 0

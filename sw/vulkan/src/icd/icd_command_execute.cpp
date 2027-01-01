@@ -1874,7 +1874,39 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
         const std::vector<VkImageView_T*>& fb_atts =
             cc.dynamic_rendering ? cc.color_views
                                  : fb_views_arg.attachments;
+        // The active render pass instance owns the rendered layer count:
+        // dynamic rendering uses the primary's layerCount carried on the
+        // ExecuteCommands command (or the inline command), while render-pass
+        // commands use the active framebuffer layers.  A render-pass
+        // secondary that inherited a null framebuffer is validated here.
+        uint32_t render_layers = 1;
+        if (cc.dynamic_rendering) {
+            render_layers =
+                view_mask != 0 ? 1u : (cc.layer_count ? cc.layer_count : 1u);
+        } else {
+            render_layers = fb_arg && fb_arg->layers ? fb_arg->layers : 1u;
+        }
         for (const ClearAttachmentRecord& rec : cc.clear_attachments) {
+            for (uint32_t r = 0; r < rec.rects.size(); ++r) {
+                const VkClearRect& cr = rec.rects[r];
+                if (view_mask != 0 &&
+                    (cr.baseArrayLayer != 0 || cr.layerCount != 1)) {
+                    *error = "vkCmdClearAttachments: multiview requires "
+                             "baseArrayLayer=0 and layerCount=1";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (cr.layerCount == 0 ||
+                    cr.baseArrayLayer >= render_layers ||
+                    cr.layerCount > render_layers - cr.baseArrayLayer) {
+                    *error = "vkCmdClearAttachments: rect layer range " +
+                             std::to_string(cr.baseArrayLayer) + "+" +
+                             std::to_string(cr.layerCount) +
+                             " is outside the " +
+                             std::to_string(render_layers) +
+                             " active rendered layer(s)";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+            }
             const VkClearAttachment& a = rec.attachment;
             const bool color_aspect =
                 (a.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
@@ -3183,6 +3215,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                 eff.has_depth = c.has_depth;
                                 eff.has_stencil = c.has_stencil;
                                 eff.view_mask = c.view_mask;
+                                eff.layer_count = c.layer_count;
                                 if (c.has_render_area) {
                                     eff.has_render_area = true;
                                     eff.render_area = c.render_area;
@@ -3253,6 +3286,16 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         *error = "vkCmdExecuteCommands: secondary command "
                                  "buffer inheritance does not match the "
                                  "active render pass";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    if (sec->inherited_framebuffer &&
+                        exec_framebuffer &&
+                        sec->inherited_framebuffer->layers !=
+                            exec_framebuffer->layers) {
+                        *error = "vkCmdExecuteCommands: secondary command "
+                                 "buffer inherited framebuffer layer count "
+                                 "does not match the active framebuffer "
+                                 "layer count";
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
                     if (sec->inherited_framebuffer &&
@@ -3337,6 +3380,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                             eff.subpass = exec_subpass;
                             eff.fb_views = exec_fb_views;
                             eff.has_fb_views = true;
+                            eff.layer_count =
+                                exec_framebuffer ? exec_framebuffer->layers
+                                                 : 1u;
                             if (c.has_render_area) {
                                 eff.has_render_area = true;
                                 eff.render_area = c.render_area;

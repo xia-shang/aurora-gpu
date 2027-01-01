@@ -1473,7 +1473,8 @@ bool run_layered_non_multiview_cases(Ctx& ctx, VkShaderModule vs,
                              VK_FORMAT_R8G8B8A8_UNORM, true));
 
     auto dynamic_run = [&](VkAttachmentLoadOp color_load, uint8_t seed,
-                           const char* dump_name) -> bool {
+                           const char* dump_name,
+                           std::vector<uint8_t>* out_data) -> bool {
         CHECK_BOOL(fill_image(ctx, color, seed));
         CHECK_BOOL(fill_image(ctx, depth, 0xE7));
         CHECK_BOOL(begin_cb(ctx));
@@ -1514,13 +1515,105 @@ bool run_layered_non_multiview_cases(Ctx& ctx, VkShaderModule vs,
                 data, base_layer,
                 color_load == VK_ATTACHMENT_LOAD_OP_CLEAR, seed))
             return false;
+        if (out_data) *out_data = data;
         return dump_file("AURORA_VK_MULTIVIEW_OUT", dump_name, data);
     };
+    std::vector<uint8_t> layered_inline_clear;
     if (!dynamic_run(VK_ATTACHMENT_LOAD_OP_CLEAR, 0xEE,
-                     "layered_dynamic_clear.bin") ||
+                     "layered_dynamic_clear.bin", &layered_inline_clear) ||
         !dynamic_run(VK_ATTACHMENT_LOAD_OP_LOAD, 0x77,
-                     "layered_dynamic_load.bin"))
+                     "layered_dynamic_load.bin", nullptr))
         return false;
+
+    // Layered non-multiview dynamic rendering with
+    // VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT: the secondary
+    // records a layered ClearAttachments and a default layer-0 draw, and the
+    // primary layerCount governs execution.  Output must match inline exactly.
+    {
+        VkCommandBuffer sec = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = ctx.pool;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+        cbai.commandBufferCount = 1;
+        CHECK_BOOL(vkAllocateCommandBuffers(ctx.device, &cbai, &sec) ==
+                   VK_SUCCESS);
+        VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+        VkCommandBufferInheritanceRenderingInfo iri{};
+        iri.sType =
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO;
+        iri.colorAttachmentCount = 1;
+        iri.pColorAttachmentFormats = &fmt;
+        iri.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+        iri.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkCommandBufferInheritanceInfo ih{};
+        ih.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+        ih.renderPass = VK_NULL_HANDLE;
+        ih.framebuffer = VK_NULL_HANDLE;
+        ih.pNext = &iri;
+        VkCommandBufferBeginInfo sbi{};
+        sbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        sbi.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+        sbi.pInheritanceInfo = &ih;
+        CHECK_BOOL(vkBeginCommandBuffer(sec, &sbi) == VK_SUCCESS);
+        VkClearAttachment catt{};
+        catt.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        catt.colorAttachment = 0;
+        catt.clearValue.color.float32[0] = 0.25f;
+        catt.clearValue.color.float32[1] = 0.5f;
+        catt.clearValue.color.float32[2] = 0.75f;
+        catt.clearValue.color.float32[3] = 1.0f;
+        VkClearRect crect{};
+        crect.rect = {{0, 0}, {kW, kH}};
+        crect.baseArrayLayer = 0;
+        crect.layerCount = layer_count;
+        vkCmdClearAttachments(sec, 1, &catt, 1, &crect);
+        vkCmdBindPipeline(sec, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          b.pipelines[0]);
+        vkCmdDraw(sec, 3, 1, 0, 0);
+        CHECK_BOOL(vkEndCommandBuffer(sec) == VK_SUCCESS);
+        CHECK_BOOL(fill_image(ctx, color, 0xEE));
+        CHECK_BOOL(fill_image(ctx, depth, 0xE7));
+        CHECK_BOOL(begin_cb(ctx));
+        VkRenderingAttachmentInfo ca{};
+        ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        ca.imageView = color_base;
+        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ca.clearValue.color.float32[0] = 0.25f;
+        ca.clearValue.color.float32[1] = 0.5f;
+        ca.clearValue.color.float32[2] = 0.75f;
+        ca.clearValue.color.float32[3] = 1.0f;
+        VkRenderingAttachmentInfo da{};
+        da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        da.imageView = depth_base;
+        da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.clearValue.depthStencil.depth = 1.0f;
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+        ri.renderArea = {{0, 0}, {kW, kH}};
+        ri.layerCount = layer_count;
+        ri.viewMask = 0;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca;
+        ri.pDepthAttachment = &da;
+        vkCmdBeginRendering(ctx.cb, &ri);
+        vkCmdExecuteCommands(ctx.cb, 1, &sec);
+        vkCmdEndRendering(ctx.cb);
+        CHECK_BOOL(submit(ctx));
+        std::vector<uint8_t> data;
+        CHECK_BOOL(read_layers(ctx, color, &data));
+        CHECK_BOOL(check_layered_color(data, base_layer, true, 0xEE));
+        EXPECT(data == layered_inline_clear,
+               "layered dynamic secondary clear/draw matches inline "
+               "byte-for-byte");
+        CHECK_BOOL(dump_file("AURORA_VK_MULTIVIEW_OUT",
+                             "layered_dynamic_secondary.bin", data));
+    }
 
     // Render-pass layered non-multiview clear + default layer-0 draw.
     {
@@ -1586,6 +1679,157 @@ bool run_layered_non_multiview_cases(Ctx& ctx, VkShaderModule vs,
             if (!dump_file("AURORA_VK_MULTIVIEW_OUT",
                            "layered_renderpass.bin", data))
                 return false;
+            const std::vector<uint8_t> renderpass_inline = data;
+
+            // Layered render-pass secondary command buffers: an inherited
+            // framebuffer secondary and a null-framebuffer secondary that
+            // records a layered ClearAttachments both execute identically to
+            // inline.
+            {
+                VkCommandBuffer sec_fb = VK_NULL_HANDLE;
+                VkCommandBuffer sec_null = VK_NULL_HANDLE;
+                VkCommandBufferAllocateInfo cbai{};
+                cbai.sType =
+                    VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+                cbai.commandPool = ctx.pool;
+                cbai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+                cbai.commandBufferCount = 1;
+                CHECK_BOOL(vkAllocateCommandBuffers(ctx.device, &cbai,
+                                                    &sec_fb) == VK_SUCCESS);
+                CHECK_BOOL(vkAllocateCommandBuffers(ctx.device, &cbai,
+                                                    &sec_null) ==
+                           VK_SUCCESS);
+                auto begin_rp_sec = [&](VkCommandBuffer s,
+                                        VkFramebuffer ifb) {
+                    VkCommandBufferInheritanceInfo ih{};
+                    ih.sType =
+                        VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+                    ih.renderPass = rp;
+                    ih.subpass = 0;
+                    ih.framebuffer = ifb;
+                    VkCommandBufferBeginInfo sbi{};
+                    sbi.sType =
+                        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                    sbi.flags =
+                        VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+                    sbi.pInheritanceInfo = &ih;
+                    return vkBeginCommandBuffer(s, &sbi) == VK_SUCCESS;
+                };
+                CHECK_BOOL(begin_rp_sec(sec_fb, fb));
+                vkCmdBindPipeline(sec_fb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  rb.pipelines[0]);
+                vkCmdDraw(sec_fb, 3, 1, 0, 0);
+                CHECK_BOOL(vkEndCommandBuffer(sec_fb) == VK_SUCCESS);
+                CHECK_BOOL(begin_rp_sec(sec_null, VK_NULL_HANDLE));
+                VkClearAttachment catt{};
+                catt.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                catt.colorAttachment = 0;
+                catt.clearValue.color.float32[0] = 0.25f;
+                catt.clearValue.color.float32[1] = 0.5f;
+                catt.clearValue.color.float32[2] = 0.75f;
+                catt.clearValue.color.float32[3] = 1.0f;
+                VkClearRect crect{};
+                crect.rect = {{0, 0}, {kW, kH}};
+                crect.baseArrayLayer = 0;
+                crect.layerCount = layer_count;
+                vkCmdClearAttachments(sec_null, 1, &catt, 1, &crect);
+                vkCmdBindPipeline(sec_null, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  rb.pipelines[0]);
+                vkCmdDraw(sec_null, 3, 1, 0, 0);
+                CHECK_BOOL(vkEndCommandBuffer(sec_null) == VK_SUCCESS);
+                CHECK_BOOL(fill_image(ctx, color, 0xEE));
+                CHECK_BOOL(fill_image(ctx, depth, 0xE7));
+                CHECK_BOOL(begin_cb(ctx));
+                vkCmdBeginRenderPass(
+                    ctx.cb, &rbi,
+                    VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+                VkCommandBuffer secs[2] = {sec_null, sec_fb};
+                vkCmdExecuteCommands(ctx.cb, 2, secs);
+                vkCmdEndRenderPass(ctx.cb);
+                CHECK_BOOL(submit(ctx));
+                std::vector<uint8_t> sdata;
+                CHECK_BOOL(read_layers(ctx, color, &sdata));
+                CHECK_BOOL(check_layered_color(sdata, base_layer, true,
+                                               0xEE));
+                EXPECT(sdata == renderpass_inline,
+                       "layered render-pass secondary clear/draw matches "
+                       "inline byte-for-byte");
+                CHECK_BOOL(dump_file("AURORA_VK_MULTIVIEW_OUT",
+                                     "layered_renderpass_secondary.bin",
+                                     sdata));
+            }
+
+            // Mismatched inherited framebuffer layer count is rejected loudly
+            // at vkCmdExecuteCommands and records no draw.
+            {
+                VkFramebuffer fb_alt = VK_NULL_HANDLE;
+                VkFramebufferCreateInfo alt_fbi = fbi;
+                alt_fbi.layers = layer_count - 1;
+                CHECK_BOOL(vkCreateFramebuffer(ctx.device, &alt_fbi, nullptr,
+                                               &fb_alt) == VK_SUCCESS);
+                VkCommandBuffer sec_mismatch = VK_NULL_HANDLE;
+                VkCommandBufferAllocateInfo cbai{};
+                cbai.sType =
+                    VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+                cbai.commandPool = ctx.pool;
+                cbai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+                cbai.commandBufferCount = 1;
+                CHECK_BOOL(vkAllocateCommandBuffers(ctx.device, &cbai,
+                                                    &sec_mismatch) ==
+                           VK_SUCCESS);
+                VkCommandBufferInheritanceInfo ih{};
+                ih.sType =
+                    VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+                ih.renderPass = rp;
+                ih.subpass = 0;
+                ih.framebuffer = fb_alt;
+                VkCommandBufferBeginInfo sbi{};
+                sbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                sbi.flags =
+                    VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+                sbi.pInheritanceInfo = &ih;
+                CHECK_BOOL(vkBeginCommandBuffer(sec_mismatch, &sbi) ==
+                           VK_SUCCESS);
+                vkCmdBindPipeline(sec_mismatch,
+                                  VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  rb.pipelines[0]);
+                vkCmdDraw(sec_mismatch, 3, 1, 0, 0);
+                CHECK_BOOL(vkEndCommandBuffer(sec_mismatch) == VK_SUCCESS);
+                CHECK_BOOL(fill_image(ctx, color, 0xEE));
+                CHECK_BOOL(fill_image(ctx, depth, 0xE7));
+                CHECK_BOOL(begin_cb(ctx));
+                vkCmdBeginRenderPass(
+                    ctx.cb, &rbi,
+                    VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+                vkCmdExecuteCommands(ctx.cb, 1, &sec_mismatch);
+                vkCmdEndRenderPass(ctx.cb);
+                CHECK_BOOL(submit(ctx));
+                std::vector<uint8_t> mdata;
+                CHECK_BOOL(read_layers(ctx, color, &mdata));
+                // Only the render-pass CLEAR colour remains in every relative
+                // layer; the mismatched secondary draw was not recorded.
+                const uint8_t clear_px[4] = {64, 128, 191, 255};
+                for (uint32_t l = base_layer;
+                     l < base_layer + layer_count; ++l) {
+                    for (uint32_t i = 0; i < kW * kH; ++i) {
+                        const uint8_t* q =
+                            mdata.data() + l * kLayerBytes + i * 4;
+                        if (std::abs(int(q[0]) - int(clear_px[0])) > 1 ||
+                            std::abs(int(q[1]) - int(clear_px[1])) > 1 ||
+                            std::abs(int(q[2]) - int(clear_px[2])) > 1 ||
+                            std::abs(int(q[3]) - int(clear_px[3])) > 1) {
+                            ++g_failures;
+                            std::fprintf(
+                                stderr,
+                                "FAIL: mismatched inherited framebuffer "
+                                "layers drew into layer %u\n",
+                                l);
+                            return false;
+                        }
+                    }
+                }
+                vkDestroyFramebuffer(ctx.device, fb_alt, nullptr);
+            }
             destroy_pipeline_bundle(ctx, &rb);
         }
         if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
@@ -1615,6 +1859,23 @@ bool run_layered_non_multiview_cases(Ctx& ctx, VkShaderModule vs,
             vkCmdBeginRendering(ctx.cb, &ri);
             vkCmdEndRendering(ctx.cb);
         }
+        // Invalid layered dynamic rendering with the secondary contents bit
+        // is rejected at vkCmdBeginRendering as well.
+        ri.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+        for (uint32_t bad_layers :
+             {0u, layer_count + 1, 257u}) {
+            ri.layerCount = bad_layers;
+            vkCmdBeginRendering(ctx.cb, &ri);
+            vkCmdEndRendering(ctx.cb);
+        }
+        // Multiview dynamic rendering with secondary contents remains a loud
+        // begin-time rejection in the bounded subset.
+        ri.viewMask = 0x3;
+        ri.layerCount = 1;
+        vkCmdBeginRendering(ctx.cb, &ri);
+        vkCmdEndRendering(ctx.cb);
+        ri.viewMask = 0;
+        ri.flags = 0;
         if (!submit(ctx)) return false;
         std::vector<uint8_t> data;
         if (!read_layers(ctx, color, &data)) return false;
@@ -1766,6 +2027,7 @@ bool run_shader_layer_cases(Ctx& ctx) {
     if (ok)
         ok = dump_file("AURORA_VK_MULTIVIEW_OUT", "layer_renderpass.bin",
                        data);
+    const std::vector<uint8_t> renderpass_inline_data = data;
 
     // Dynamic-rendering case with layerCount=4 on the same base-layer view.
     if (ok) ok = fill_image(ctx, color, 0xEE);
@@ -1799,7 +2061,325 @@ bool run_shader_layer_cases(Ctx& ctx) {
     if (ok) ok = check_shader_layer_pixels(data, "dynamic");
     if (ok)
         ok = dump_file("AURORA_VK_MULTIVIEW_OUT", "layer_dynamic.bin", data);
+    const std::vector<uint8_t> dynamic_inline_data = data;
 
+    // Shader Layer output through layered dynamic and render-pass secondary
+    // command buffers: vertex Layer routing, out-of-range discard, fragment
+    // gl_Layer input and base-layer attachment offsets must match inline
+    // byte-for-byte.  VkCommandBufferInheritanceRenderingInfo has no
+    // layerCount field, so the primary render pass instance's layerCount
+    // governs the same secondary at execution.
+    VkFramebuffer fb_layers2 = VK_NULL_HANDLE;
+    VkCommandBuffer sec_dyn = VK_NULL_HANDLE;
+    VkCommandBuffer sec_rp_fb = VK_NULL_HANDLE;
+    VkCommandBuffer sec_rp_null = VK_NULL_HANDLE;
+    VkCommandBuffer sec_rp_mismatch = VK_NULL_HANDLE;
+    VkCommandBuffer sec_bad = VK_NULL_HANDLE;
+    if (ok) {
+        VkFramebufferCreateInfo fbi{};
+        fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbi.renderPass = rp;
+        fbi.attachmentCount = 1;
+        fbi.pAttachments = &base_view;
+        fbi.width = kW;
+        fbi.height = kH;
+        fbi.layers = 2;
+        ok = vkCreateFramebuffer(ctx.device, &fbi, nullptr, &fb_layers2) ==
+             VK_SUCCESS;
+    }
+    auto alloc_sec = [&](VkCommandBuffer* out) -> bool {
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = ctx.pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+        ai.commandBufferCount = 1;
+        return vkAllocateCommandBuffers(ctx.device, &ai, out) == VK_SUCCESS;
+    };
+    if (ok)
+        ok = alloc_sec(&sec_dyn) && alloc_sec(&sec_rp_fb) &&
+             alloc_sec(&sec_rp_null) && alloc_sec(&sec_rp_mismatch) &&
+             alloc_sec(&sec_bad);
+    auto begin_dyn_sec = [&](VkCommandBuffer s,
+                             uint32_t view_mask) -> VkResult {
+        VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+        VkCommandBufferInheritanceRenderingInfo iri{};
+        iri.sType =
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO;
+        iri.viewMask = view_mask;
+        iri.colorAttachmentCount = 1;
+        iri.pColorAttachmentFormats = &fmt;
+        iri.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkCommandBufferInheritanceInfo ih{};
+        ih.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+        ih.renderPass = VK_NULL_HANDLE;
+        ih.framebuffer = VK_NULL_HANDLE;
+        ih.pNext = &iri;
+        VkCommandBufferBeginInfo sbi{};
+        sbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        sbi.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+        sbi.pInheritanceInfo = &ih;
+        return vkBeginCommandBuffer(s, &sbi);
+    };
+    auto begin_rp_sec = [&](VkCommandBuffer s, VkFramebuffer ifb) -> bool {
+        VkCommandBufferInheritanceInfo ih{};
+        ih.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+        ih.renderPass = rp;
+        ih.subpass = 0;
+        ih.framebuffer = ifb;
+        VkCommandBufferBeginInfo sbi{};
+        sbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        sbi.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+        sbi.pInheritanceInfo = &ih;
+        return vkBeginCommandBuffer(s, &sbi) == VK_SUCCESS;
+    };
+    if (ok) ok = begin_dyn_sec(sec_dyn, 0) == VK_SUCCESS;
+    if (ok) {
+        vkCmdBindPipeline(sec_dyn, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_dyn);
+        vkCmdDraw(sec_dyn, 36, 1, 0, 0);
+        ok = vkEndCommandBuffer(sec_dyn) == VK_SUCCESS;
+    }
+    if (ok) ok = begin_rp_sec(sec_rp_fb, fb);
+    if (ok) {
+        vkCmdBindPipeline(sec_rp_fb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          pipe_rp);
+        vkCmdDraw(sec_rp_fb, 36, 1, 0, 0);
+        ok = vkEndCommandBuffer(sec_rp_fb) == VK_SUCCESS;
+    }
+    if (ok) ok = begin_rp_sec(sec_rp_null, VK_NULL_HANDLE);
+    if (ok) {
+        VkClearAttachment catt{};
+        catt.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        catt.colorAttachment = 0;
+        catt.clearValue.color.float32[0] = 0.25f;
+        catt.clearValue.color.float32[1] = 0.5f;
+        catt.clearValue.color.float32[2] = 0.75f;
+        catt.clearValue.color.float32[3] = 1.0f;
+        VkClearRect crect{};
+        crect.rect = {{0, 0}, {kW, kH}};
+        crect.baseArrayLayer = 0;
+        crect.layerCount = 4;
+        vkCmdClearAttachments(sec_rp_null, 1, &catt, 1, &crect);
+        vkCmdBindPipeline(sec_rp_null, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          pipe_rp);
+        vkCmdDraw(sec_rp_null, 36, 1, 0, 0);
+        ok = vkEndCommandBuffer(sec_rp_null) == VK_SUCCESS;
+    }
+    if (ok) ok = begin_rp_sec(sec_rp_mismatch, fb_layers2);
+    if (ok) {
+        vkCmdBindPipeline(sec_rp_mismatch, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          pipe_rp);
+        vkCmdDraw(sec_rp_mismatch, 36, 1, 0, 0);
+        ok = vkEndCommandBuffer(sec_rp_mismatch) == VK_SUCCESS;
+    }
+    // Dynamic secondary inheritance viewMask remains loudly rejected.
+    if (ok) {
+        EXPECT(begin_dyn_sec(sec_bad, 1) != VK_SUCCESS,
+               "layered dynamic secondary with inherited multiview viewMask "
+               "rejected");
+    }
+
+    // Dynamic-rendering secondary with the primary layerCount=4.
+    if (ok) ok = fill_image(ctx, color, 0xEE);
+    if (ok) ok = begin_cb(ctx);
+    if (ok) {
+        VkRenderingAttachmentInfo ca{};
+        ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        ca.imageView = base_view;
+        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ca.clearValue.color.float32[0] = 0.25f;
+        ca.clearValue.color.float32[1] = 0.5f;
+        ca.clearValue.color.float32[2] = 0.75f;
+        ca.clearValue.color.float32[3] = 1.0f;
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+        ri.renderArea = {{0, 0}, {kW, kH}};
+        ri.layerCount = 4;
+        ri.viewMask = 0;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca;
+        vkCmdBeginRendering(ctx.cb, &ri);
+        vkCmdExecuteCommands(ctx.cb, 1, &sec_dyn);
+        vkCmdEndRendering(ctx.cb);
+        ok = submit(ctx);
+    }
+    if (ok) {
+        data.clear();
+        ok = read_layers(ctx, color, &data);
+    }
+    if (ok) ok = check_shader_layer_pixels(data, "dynamic_secondary");
+    if (ok) {
+        EXPECT(data == dynamic_inline_data,
+               "shader Layer dynamic secondary matches inline byte-for-byte");
+        ok = dump_file("AURORA_VK_MULTIVIEW_OUT",
+                       "layer_dynamic_secondary.bin", data);
+    }
+
+    // The same secondary under layerCount=2: rel layers 0/1 draw, rel layers
+    // 2/3 and the out-of-range primitives are discarded, outside-view layer 0
+    // keeps its seed.
+    if (ok) ok = fill_image(ctx, color, 0xEE);
+    if (ok) ok = begin_cb(ctx);
+    if (ok) {
+        VkRenderingAttachmentInfo ca{};
+        ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        ca.imageView = base_view;
+        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ca.clearValue.color.float32[0] = 0.25f;
+        ca.clearValue.color.float32[1] = 0.5f;
+        ca.clearValue.color.float32[2] = 0.75f;
+        ca.clearValue.color.float32[3] = 1.0f;
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+        ri.renderArea = {{0, 0}, {kW, kH}};
+        ri.layerCount = 2;
+        ri.viewMask = 0;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca;
+        vkCmdBeginRendering(ctx.cb, &ri);
+        vkCmdExecuteCommands(ctx.cb, 1, &sec_dyn);
+        vkCmdEndRendering(ctx.cb);
+        ok = submit(ctx);
+    }
+    if (ok) {
+        data.clear();
+        ok = read_layers(ctx, color, &data);
+    }
+    if (ok) {
+        bool pixels_ok = true;
+        for (uint32_t img_layer = 0; img_layer < 5 && pixels_ok;
+             ++img_layer) {
+            uint8_t want[4];
+            if (img_layer == 0) {
+                want[0] = want[1] = want[2] = want[3] = 0xEE;
+            } else if (img_layer == 1) {
+                want[0] = 0;
+                want[1] = 128;
+                want[2] = 0;
+                want[3] = 255;
+            } else if (img_layer == 2) {
+                want[0] = 64;
+                want[1] = 128;
+                want[2] = 32;
+                want[3] = 255;
+            } else {
+                // Layers outside the primary layerCount=2 are neither cleared
+                // nor drawn; the out-of-range primitives are discarded.
+                want[0] = want[1] = want[2] = want[3] = 0xEE;
+            }
+            for (uint32_t i = 0; i < kW * kH && pixels_ok; ++i) {
+                const uint8_t* q =
+                    data.data() + img_layer * kLayerBytes + i * 4;
+                if (std::abs(int(q[0]) - int(want[0])) > 1 ||
+                    std::abs(int(q[1]) - int(want[1])) > 1 ||
+                    std::abs(int(q[2]) - int(want[2])) > 1 ||
+                    std::abs(int(q[3]) - int(want[3])) > 1) {
+                    ++g_failures;
+                    std::fprintf(
+                        stderr,
+                        "FAIL: shader Layer dynamic secondary layerCount=2 "
+                        "layer %u px %u = %u,%u,%u,%u expected "
+                        "%u,%u,%u,%u\n",
+                        img_layer, i, q[0], q[1], q[2], q[3], want[0],
+                        want[1], want[2], want[3]);
+                    pixels_ok = false;
+                }
+            }
+        }
+        ok = pixels_ok;
+        if (ok)
+            ok = dump_file("AURORA_VK_MULTIVIEW_OUT",
+                           "layer_dynamic_secondary_2.bin", data);
+    }
+
+    // Render-pass secondary: inherited-framebuffer draw and null-framebuffer
+    // layered ClearAttachments + draw.
+    if (ok) ok = fill_image(ctx, color, 0xEE);
+    if (ok) ok = begin_cb(ctx);
+    if (ok) {
+        VkClearValue cv{};
+        cv.color.float32[0] = 0.25f;
+        cv.color.float32[1] = 0.5f;
+        cv.color.float32[2] = 0.75f;
+        cv.color.float32[3] = 1.0f;
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rp;
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, {kW, kH}};
+        rbi.clearValueCount = 1;
+        rbi.pClearValues = &cv;
+        vkCmdBeginRenderPass(ctx.cb, &rbi,
+                            VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+        VkCommandBuffer secs[2] = {sec_rp_null, sec_rp_fb};
+        vkCmdExecuteCommands(ctx.cb, 2, secs);
+        vkCmdEndRenderPass(ctx.cb);
+        ok = submit(ctx);
+    }
+    if (ok) {
+        data.clear();
+        ok = read_layers(ctx, color, &data);
+    }
+    if (ok) ok = check_shader_layer_pixels(data, "renderpass_secondary");
+    if (ok) {
+        EXPECT(data == renderpass_inline_data,
+               "shader Layer render-pass secondary matches inline "
+               "byte-for-byte");
+        ok = dump_file("AURORA_VK_MULTIVIEW_OUT",
+                       "layer_renderpass_secondary.bin", data);
+    }
+
+    // Mismatched inherited framebuffer layer count (2 vs active 4) rejects
+    // the secondary draw loudly and leaves only the render-pass clear.
+    if (ok) ok = fill_image(ctx, color, 0xEE);
+    if (ok) ok = begin_cb(ctx);
+    if (ok) {
+        VkClearValue cv{};
+        cv.color.float32[0] = 0.25f;
+        cv.color.float32[1] = 0.5f;
+        cv.color.float32[2] = 0.75f;
+        cv.color.float32[3] = 1.0f;
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rp;
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, {kW, kH}};
+        rbi.clearValueCount = 1;
+        rbi.pClearValues = &cv;
+        vkCmdBeginRenderPass(ctx.cb, &rbi,
+                            VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+        vkCmdExecuteCommands(ctx.cb, 1, &sec_rp_mismatch);
+        vkCmdEndRenderPass(ctx.cb);
+        ok = submit(ctx);
+    }
+    if (ok) {
+        data.clear();
+        ok = read_layers(ctx, color, &data);
+    }
+    if (ok) {
+        bool untouched = true;
+        for (uint32_t img_layer = 1; img_layer < 5 && untouched;
+             ++img_layer) {
+            for (uint32_t i = 0; i < kW * kH && untouched; ++i) {
+                const uint8_t* q =
+                    data.data() + img_layer * kLayerBytes + i * 4;
+                if (std::abs(int(q[0]) - 64) > 1 ||
+                    std::abs(int(q[1]) - 128) > 1 ||
+                    std::abs(int(q[2]) - 191) > 1 ||
+                    std::abs(int(q[3]) - 255) > 1)
+                    untouched = false;
+            }
+        }
+        EXPECT(untouched,
+               "mismatched inherited framebuffer layers record no draw");
+    }
+
+    if (fb_layers2) vkDestroyFramebuffer(ctx.device, fb_layers2, nullptr);
     if (pipe_dyn) vkDestroyPipeline(ctx.device, pipe_dyn, nullptr);
     if (pipe_rp) vkDestroyPipeline(ctx.device, pipe_rp, nullptr);
     if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);

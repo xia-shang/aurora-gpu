@@ -1279,10 +1279,30 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
         // valid no-op.
     }
     const VkRect2D active_area = commandBuffer->active_render_area;
-    const uint32_t render_layers =
-        dynamic
-            ? (view_mask ? 1u : commandBuffer->active_layer_count)
-            : (fb ? fb->layers : 1u);
+    // Dynamic rendering secondaries have no inherited layerCount
+    // (VkCommandBufferInheritanceRenderingInfo has no such field), and
+    // render-pass secondaries may inherit a null framebuffer.  Defer the
+    // layer-range bound to execution against the primary render pass
+    // instance while still rejecting ranges beyond maxFramebufferLayers.
+    uint32_t render_layers = 0;
+    bool render_layers_known = true;
+    if (dynamic) {
+        if (view_mask != 0) {
+            render_layers = 1;
+        } else if (commandBuffer->active_dynamic_rendering) {
+            render_layers = commandBuffer->active_layer_count;
+        } else {
+            render_layers_known = false;
+        }
+    } else if (commandBuffer->active_render_pass) {
+        render_layers = fb ? fb->layers : 1u;
+    } else if (fb) {
+        render_layers = fb->layers;
+    } else {
+        render_layers_known = false;
+    }
+    const uint32_t bounded_layers =
+        render_layers_known ? render_layers : kMaxImageArrayLayers;
     for (uint32_t r = 0; r < rectCount; ++r) {
         const VkClearRect& cr = pRects[r];
         if (cr.rect.offset.x < 0 || cr.rect.offset.y < 0 ||
@@ -1317,11 +1337,18 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
                       cr.baseArrayLayer, cr.layerCount);
             return;
         }
-        if (cr.baseArrayLayer >= render_layers ||
-            cr.layerCount > render_layers - cr.baseArrayLayer) {
-            ICD_ERROR("vkCmdClearAttachments: rect %u layer range %u+%u is "
-                      "outside the %u rendered layer(s)", r,
-                      cr.baseArrayLayer, cr.layerCount, render_layers);
+        if (cr.baseArrayLayer >= bounded_layers ||
+            cr.layerCount > bounded_layers - cr.baseArrayLayer) {
+            if (render_layers_known) {
+                ICD_ERROR("vkCmdClearAttachments: rect %u layer range %u+%u "
+                          "is outside the %u rendered layer(s)", r,
+                          cr.baseArrayLayer, cr.layerCount, render_layers);
+            } else {
+                ICD_ERROR("vkCmdClearAttachments: rect %u layer range %u+%u "
+                          "exceeds maxFramebufferLayers %u", r,
+                          cr.baseArrayLayer, cr.layerCount,
+                          kMaxImageArrayLayers);
+            }
             return;
         }
     }
@@ -1332,6 +1359,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
     c.subpass = recording_subpass(commandBuffer);
     c.dynamic_rendering = dynamic;
     c.view_mask = view_mask;
+    c.layer_count = render_layers_known ? render_layers : 0u;
     for (uint32_t i = 0; i < attachmentCount; ++i) {
         ClearAttachmentRecord rec;
         rec.attachment = pAttachments[i];

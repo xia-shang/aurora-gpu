@@ -540,7 +540,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
                               "multiview feature", iri->viewMask);
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
-                inherited_view_mask = iri->viewMask;
+                // Multiview dynamic-rendering secondaries are outside the
+                // bounded subset: the primary rejects viewMask with secondary
+                // contents, so reject the inheritance loudly here as well.
+                ICD_ERROR("vkBeginCommandBuffer: inherited dynamic rendering "
+                          "viewMask 0x%x is not supported (dynamic secondary "
+                          "multiview is outside the bounded subset; use "
+                          "viewMask=0)", iri->viewMask);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
             }
             if (iri->colorAttachmentCount > 4 ||
                 (iri->colorAttachmentCount > 0 &&

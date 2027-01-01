@@ -748,6 +748,17 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                 return;
             }
             if (sec->inherited_framebuffer &&
+                cb->active_framebuffer &&
+                sec->inherited_framebuffer->layers !=
+                    cb->active_framebuffer->layers) {
+                ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u "
+                          "inherited a framebuffer with %u layer(s) but the "
+                          "active render pass framebuffer has %u layer(s)",
+                          i, sec->inherited_framebuffer->layers,
+                          cb->active_framebuffer->layers);
+                return;
+            }
+            if (sec->inherited_framebuffer &&
                 sec->inherited_framebuffer != cb->active_framebuffer) {
                 ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u "
                           "inherited a different framebuffer than the active "
@@ -907,6 +918,9 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
     // attachment view must provide at least layerCount layers from its
     // baseArrayLayer.  Multiview broadcasts through the view mask.
     const uint32_t requested_layer_count = pRenderingInfo->layerCount;
+    const bool secondary_contents =
+        (pRenderingInfo->flags &
+         VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) != 0;
     if (requested_layer_count > kMaxImageArrayLayers) {
         ICD_ERROR("vkCmdBeginRendering: layerCount %u exceeds "
                   "maxFramebufferLayers %u", requested_layer_count,
@@ -917,16 +931,21 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
         ICD_ERROR("vkCmdBeginRendering: layerCount must not be 0");
         return;
     }
-    // Dynamic-rendering secondaries inherit no layerCount, so the bounded
-    // subset keeps layerCount>1 inline-only and rejects it loudly here.
-    if (dynamic_view_mask == 0 && requested_layer_count > 1 &&
-        (pRenderingInfo->flags &
-         VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) != 0) {
-        ICD_ERROR("vkCmdBeginRendering: layered non-multiview layerCount %u "
-                  "with secondary command buffers is not supported (inline "
-                  "layered dynamic rendering only)", requested_layer_count);
+    // Multiview dynamic-rendering secondaries are outside the bounded
+    // subset because VkCommandBufferInheritanceRenderingInfo viewMask
+    // inheritance is rejected at vkBeginCommandBuffer.  Reject the primary
+    // combination loudly at begin instead of deferring to execution.
+    if (dynamic_view_mask != 0 && secondary_contents) {
+        ICD_ERROR("vkCmdBeginRendering: multiview viewMask 0x%x with "
+                  "secondary command buffers is not supported (dynamic "
+                  "secondary inheritance viewMask must be 0)",
+                  dynamic_view_mask);
         return;
     }
+    // Non-multiview layerCount>1 with secondary command buffers is allowed:
+    // VkCommandBufferInheritanceRenderingInfo has no layerCount field, so the
+    // primary render pass instance's layerCount governs shader Layer routing,
+    // out-of-range discard and ClearAttachments bounds at execution.
     auto dynamic_view_mask_layers = [](uint32_t mask) -> uint32_t {
         uint32_t layers = 0;
         while (mask) {
