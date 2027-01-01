@@ -417,6 +417,16 @@ Executed and tested (all through the LLVM path):
   coordinates use the additive `ra+7` slot, cube direction z `ra+6`, and
   volume W derivatives the optional `rc` pair of `TEX.GRAD`; integer sampled
   images stay nearest/fetch with constant Lod 0 only (single-mip MinLod clamps to level 0);
+- 8-bit stage interfaces and `shaderInt8` gating: SPIR-V `Input`/`Output`
+  variables containing 8-bit integer elements (scalar/vector/array/struct/
+  builtin, vertex or fragment) are rejected unconditionally with
+  `VUID-RuntimeSpirv-None-10980` even when `Int8`/8-bit storage capabilities
+  are declared; the front end records `uses_int8_capability` and the ICD
+  requires the enabled `shaderInt8` feature at compute/graphics pipeline
+  creation for legal Int8-capability shaders (captured from both
+  `VkPhysicalDeviceShaderFloat16Int8Features` and
+  `VkPhysicalDeviceVulkan12Features`). Existing 32/16-bit stage I/O is
+  unchanged.
 - image gather: `OpImageGather` (96) and `OpImageDrefGather` (97) for 2D,
   2D-array, Cube and CubeArray sampled images (float, single-mip integer, and
   D32 shadow DrefGather) lower to four TLD calls.  2D/2D-array use
