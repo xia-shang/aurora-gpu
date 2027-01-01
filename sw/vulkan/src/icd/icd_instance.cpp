@@ -1559,6 +1559,23 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 p->dynamicPrimitiveTopologyUnrestricted = VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+                // VK_EXT_memory_budget on the single 256 MiB UMA heap.  The
+                // budget is the full heap size and usage is the exact live
+                // VkDeviceMemory total, bounded by heap size.  Unsupported
+                // heap indices remain zero.
+                p->heapBudget[0] = kHeapSize;
+                const uint64_t live =
+                    g_device_memory_live_bytes.load(std::memory_order_relaxed);
+                p->heapUsage[0] = static_cast<VkDeviceSize>(
+                    live <= kHeapSize ? live : kHeapSize);
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT: {
                 auto* p = reinterpret_cast<
                     VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT*>(s);

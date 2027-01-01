@@ -28,6 +28,14 @@ vkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
                  d->memory.live_allocations());
     }
     {
+        const uint64_t leaked_vk_bytes =
+            d->device_memory_live_bytes.exchange(0, std::memory_order_relaxed);
+        if (leaked_vk_bytes != 0) {
+            g_device_memory_live_bytes.fetch_sub(
+                leaked_vk_bytes, std::memory_order_relaxed);
+        }
+    }
+    {
         std::lock_guard<std::recursive_mutex> lock(d->descriptor_mutex);
         for (VkDescriptorUpdateTemplate_T* t :
              d->descriptor_update_templates) {

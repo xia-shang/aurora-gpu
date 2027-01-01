@@ -142,8 +142,9 @@ struct Ctx {
         const char* exts[] = {"VK_EXT_descriptor_indexing",
                               "VK_KHR_buffer_device_address",
                               "VK_EXT_rgba10x6_formats",
-                              "VK_EXT_depth_bias_control"};
-        dci.enabledExtensionCount = 4;
+                              "VK_EXT_depth_bias_control",
+                              "VK_EXT_memory_budget"};
+        dci.enabledExtensionCount = 5;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -236,6 +237,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_KHR_spirv_1_4",
         "VK_EXT_shader_atomic_float",
         "VK_EXT_shader_atomic_float2",
+        "VK_EXT_memory_budget",
     };
     for (const char* name : required) {
         const bool found = has_extension(exts, name);
@@ -1683,6 +1685,225 @@ bool test_rgba10x6_formats(Ctx& ctx) {
         }
     }
     std::printf("conformance: VK_EXT_rgba10x6_formats feature/format/gating "
+                "verified\n");
+    return true;
+}
+
+bool test_memory_budget(Ctx& ctx) {
+    // VK_EXT_memory_budget on the single 256 MiB UMA heap: truthful live
+    // VkDeviceMemory tracking across unbound/bound buffer and image
+    // allocations, failures, and multiple live allocations.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    bool found = false, spec1 = false;
+    for (const VkExtensionProperties& e : exts)
+        if (std::strcmp(e.extensionName, "VK_EXT_memory_budget") == 0) {
+            found = true;
+            spec1 = e.specVersion == 1;
+        }
+    EXPECT(found && spec1,
+           "VK_EXT_memory_budget advertised at spec version 1");
+
+    const uint64_t kHeap = 256ull * 1024 * 1024;
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(ctx.phys, &mp);
+    EXPECT(mp.memoryHeapCount == 1 && mp.memoryTypeCount == 2 &&
+               mp.memoryHeaps[0].size == kHeap &&
+               (mp.memoryHeaps[0].flags &
+                VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 &&
+               mp.memoryTypes[0].heapIndex == 0 &&
+               mp.memoryTypes[1].heapIndex == 0 &&
+               mp.memoryTypes[0].propertyFlags ==
+                   (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
+               mp.memoryTypes[1].propertyFlags ==
+                   (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                    VK_MEMORY_PROPERTY_PROTECTED_BIT),
+           "existing single heap and memory type properties unchanged");
+
+    auto query = [](VkPhysicalDevice phys) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT b{};
+        b.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        for (uint32_t i = 0; i < VK_MAX_MEMORY_HEAPS; ++i) {
+            b.heapBudget[i] = ~static_cast<VkDeviceSize>(0);
+            b.heapUsage[i] = ~static_cast<VkDeviceSize>(0);
+        }
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &b;
+        vkGetPhysicalDeviceProperties2(phys, &p2);
+        return b;
+    };
+    auto unused_heaps_zero = [](const VkPhysicalDeviceMemoryBudgetPropertiesEXT& b) {
+        for (uint32_t i = 1; i < VK_MAX_MEMORY_HEAPS; ++i)
+            if (b.heapBudget[i] != 0 || b.heapUsage[i] != 0) return false;
+        return true;
+    };
+    auto alloc = [&](VkDeviceSize size, VkDeviceMemory* out) {
+        VkMemoryAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = size;
+        ai.memoryTypeIndex = 0;
+        return vkAllocateMemory(ctx.device, &ai, nullptr, out);
+    };
+
+    {
+        const auto b = query(ctx.phys);
+        EXPECT(b.heapBudget[0] == kHeap && b.heapUsage[0] == 0 &&
+                   b.heapUsage[0] <= b.heapBudget[0] &&
+                   unused_heaps_zero(b),
+               "initial memory budget reports full heap and zero usage");
+    }
+
+    // Unbound allocation counts immediately and decreases on free.
+    {
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        EXPECT(alloc(4096, &mem) == VK_SUCCESS && mem != VK_NULL_HANDLE,
+               "unbound memory allocation succeeds");
+        const auto b = query(ctx.phys);
+        EXPECT(b.heapUsage[0] == 4096 && b.heapUsage[0] <= b.heapBudget[0] &&
+                   b.heapBudget[0] <= kHeap && unused_heaps_zero(b),
+               "unbound allocation increases heap usage exactly");
+        vkFreeMemory(ctx.device, mem, nullptr);
+        const auto b2 = query(ctx.phys);
+        EXPECT(b2.heapUsage[0] == 0 && b2.heapBudget[0] == kHeap,
+               "freeing unbound allocation restores heap usage");
+    }
+
+    // Buffer-backed allocation: counted before binding and unchanged on bind.
+    {
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = 1024;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkBuffer buf = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateBuffer(ctx.device, &bci, nullptr, &buf));
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(ctx.device, buf, &req);
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        EXPECT(alloc(req.size, &mem) == VK_SUCCESS && mem != VK_NULL_HANDLE,
+               "buffer memory allocation succeeds");
+        auto b = query(ctx.phys);
+        EXPECT(b.heapUsage[0] == req.size &&
+                   b.heapUsage[0] <= b.heapBudget[0],
+               "unbound buffer memory increases heap usage exactly");
+        VK_CHECK(vkBindBufferMemory(ctx.device, buf, mem, 0));
+        b = query(ctx.phys);
+        EXPECT(b.heapUsage[0] == req.size,
+               "binding buffer memory does not double count heap usage");
+        vkDestroyBuffer(ctx.device, buf, nullptr);
+        vkFreeMemory(ctx.device, mem, nullptr);
+        b = query(ctx.phys);
+        EXPECT(b.heapUsage[0] == 0,
+               "freeing buffer memory restores heap usage");
+    }
+
+    // Image-backed allocation: counted before binding and released on free.
+    {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {16, 16, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage img = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateImage(ctx.device, &ii, nullptr, &img));
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(ctx.device, img, &req);
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        EXPECT(alloc(req.size, &mem) == VK_SUCCESS && mem != VK_NULL_HANDLE,
+               "image memory allocation succeeds");
+        auto b = query(ctx.phys);
+        EXPECT(b.heapUsage[0] == req.size &&
+                   b.heapUsage[0] <= b.heapBudget[0],
+               "unbound image memory increases heap usage exactly");
+        VK_CHECK(vkBindImageMemory(ctx.device, img, mem, 0));
+        b = query(ctx.phys);
+        EXPECT(b.heapUsage[0] == req.size,
+               "binding image memory does not double count heap usage");
+        vkDestroyImage(ctx.device, img, nullptr);
+        vkFreeMemory(ctx.device, mem, nullptr);
+        b = query(ctx.phys);
+        EXPECT(b.heapUsage[0] == 0,
+               "freeing image memory restores heap usage");
+    }
+
+    // Multiple live allocations track the exact sum across frees.
+    {
+        const VkDeviceSize sizes[3] = {4096, 8192, 16384};
+        VkDeviceMemory mems[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+        for (int i = 0; i < 3; ++i) {
+            EXPECT(alloc(sizes[i], &mems[i]) == VK_SUCCESS &&
+                       mems[i] != VK_NULL_HANDLE,
+                   "multiple live allocation succeeds");
+        }
+        auto b = query(ctx.phys);
+        EXPECT(b.heapUsage[0] == sizes[0] + sizes[1] + sizes[2] &&
+                   b.heapUsage[0] <= b.heapBudget[0],
+               "multiple live allocations sum exactly in heap usage");
+        vkFreeMemory(ctx.device, mems[1], nullptr);
+        mems[1] = VK_NULL_HANDLE;
+        b = query(ctx.phys);
+        EXPECT(b.heapUsage[0] == sizes[0] + sizes[2],
+               "freeing one live allocation decreases usage by exact size");
+        for (int i = 0; i < 3; ++i)
+            if (mems[i]) vkFreeMemory(ctx.device, mems[i], nullptr);
+        b = query(ctx.phys);
+        EXPECT(b.heapUsage[0] == 0 && b.heapBudget[0] == kHeap,
+               "freeing all live allocations returns usage to zero");
+    }
+
+    // Failed allocations leave heap usage unchanged (oversized heap request
+    // and an import that fails after the budget reservation).
+    {
+        const auto before = query(ctx.phys);
+        VkMemoryAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = 1ull << 29;  // 512 MiB > 256 MiB heap
+        ai.memoryTypeIndex = 0;
+        VkDeviceMemory bad = VK_NULL_HANDLE;
+        EXPECT(vkAllocateMemory(ctx.device, &ai, nullptr, &bad) ==
+                       VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+                   bad == VK_NULL_HANDLE,
+               "allocation exceeding 256 MiB heap rejected");
+        auto after = query(ctx.phys);
+        EXPECT(after.heapUsage[0] == before.heapUsage[0],
+               "failed oversized allocation leaves heap usage unchanged");
+
+        VkImportMemoryFdInfoKHR imp{};
+        imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+        imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        imp.fd = -1;
+        VkMemoryAllocateInfo iai{};
+        iai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        iai.pNext = &imp;
+        iai.allocationSize = 4096;
+        iai.memoryTypeIndex = 0;
+        VkDeviceMemory bad_import = VK_NULL_HANDLE;
+        EXPECT(vkAllocateMemory(ctx.device, &iai, nullptr, &bad_import) ==
+                       VK_ERROR_INVALID_EXTERNAL_HANDLE &&
+                   bad_import == VK_NULL_HANDLE,
+               "invalid imported fd allocation rejected");
+        after = query(ctx.phys);
+        EXPECT(after.heapUsage[0] == before.heapUsage[0],
+               "failed import allocation leaves heap usage unchanged");
+    }
+
+    std::printf("conformance: VK_EXT_memory_budget heap budget/usage "
                 "verified\n");
     return true;
 }
@@ -3792,6 +4013,7 @@ int main() {
         return 1;
     }
     std::vector<uint32_t> dump;
+    if (!test_memory_budget(ctx)) ++g_failures;
     if (!query_matrix(ctx, &dump)) ++g_failures;
     bool ok = test_limits_and_features(ctx) && test_format_matrix(ctx) &&
               test_image_query_matrix(ctx) && test_create_negative_matrix(ctx) &&

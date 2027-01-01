@@ -40,6 +40,17 @@ std::vector<uint8_t> read_file(const std::string& path) {
                                 std::istreambuf_iterator<char>());
 }
 
+VkPhysicalDeviceMemoryBudgetPropertiesEXT query_budget(VkPhysicalDevice phys) {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+    budget.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+    VkPhysicalDeviceProperties2 props2{};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props2.pNext = &budget;
+    vkGetPhysicalDeviceProperties2(phys, &props2);
+    return budget;
+}
+
 }  // namespace
 
 int main() {
@@ -81,6 +92,26 @@ int main() {
     VkDevice dev = VK_NULL_HANDLE;
     VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &dev));
     EXPECT(dev != VK_NULL_HANDLE, "device created");
+
+    // Initial VK_EXT_memory_budget state on the single 256 MiB UMA heap.
+    const VkDeviceSize kExpectedHeapSize = 256ull * 1024 * 1024;
+    VkPhysicalDeviceMemoryProperties mem_props{};
+    vkGetPhysicalDeviceMemoryProperties(phys, &mem_props);
+    EXPECT(mem_props.memoryHeapCount == 1 &&
+               mem_props.memoryHeaps[0].size == kExpectedHeapSize &&
+               mem_props.memoryTypeCount == 2 &&
+               mem_props.memoryTypes[0].heapIndex == 0 &&
+               mem_props.memoryTypes[1].heapIndex == 0,
+           "single 256 MiB UMA heap and two memory types unchanged");
+    {
+        const VkPhysicalDeviceMemoryBudgetPropertiesEXT b = query_budget(phys);
+        EXPECT(b.heapBudget[0] == kExpectedHeapSize && b.heapUsage[0] == 0,
+               "initial memory budget advertises full heap and zero usage");
+        bool unused_zero = true;
+        for (uint32_t i = 1; i < VK_MAX_MEMORY_HEAPS; ++i)
+            if (b.heapBudget[i] != 0 || b.heapUsage[i] != 0) unused_zero = false;
+        EXPECT(unused_zero, "unsupported heap indices report zero");
+    }
 
     // Optimal tiling is accepted as an alias of the linear device layout.
     {
@@ -130,6 +161,12 @@ int main() {
     mai.memoryTypeIndex = 0;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &mem));
+    {
+        const VkPhysicalDeviceMemoryBudgetPropertiesEXT b = query_budget(phys);
+        EXPECT(b.heapUsage[0] == req.size &&
+                   b.heapUsage[0] <= b.heapBudget[0],
+               "vkAllocateMemory increases reported heap usage exactly");
+    }
     VK_CHECK(vkBindBufferMemory(dev, buf, mem, 0));
     void* mapped = nullptr;
     VK_CHECK(vkMapMemory(dev, mem, 0, VK_WHOLE_SIZE, 0, &mapped));
@@ -270,6 +307,11 @@ int main() {
     vkDestroyFence(dev, fence, nullptr);
     vkDestroyBuffer(dev, buf, nullptr);
     vkFreeMemory(dev, mem, nullptr);
+    {
+        const VkPhysicalDeviceMemoryBudgetPropertiesEXT b = query_budget(phys);
+        EXPECT(b.heapUsage[0] == 0,
+               "vkFreeMemory returns reported heap usage to zero");
+    }
     vkDestroyDevice(dev, nullptr);
     vkDestroyInstance(inst, nullptr);
 

@@ -7,6 +7,35 @@
 // Memory
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// Reserve live VkDeviceMemory bytes against the single 256 MiB UMA heap.
+// The reservation is committed to the global budget before backing memory is
+// allocated and rolled back on every failure path so failed vkAllocateMemory
+// calls never change heapUsage.
+bool reserve_device_memory(VkDeviceSize bytes, VkDevice_T* d) {
+    if (bytes > kHeapSize) return false;
+    const uint64_t add = static_cast<uint64_t>(bytes);
+    uint64_t cur = g_device_memory_live_bytes.load(std::memory_order_relaxed);
+    for (;;) {
+        if (cur > kHeapSize - add) return false;
+        if (g_device_memory_live_bytes.compare_exchange_weak(
+                cur, cur + add, std::memory_order_relaxed)) {
+            if (d) d->device_memory_live_bytes.fetch_add(
+                add, std::memory_order_relaxed);
+            return true;
+        }
+    }
+}
+
+void release_device_memory(VkDeviceSize bytes, VkDevice_T* d) {
+    const uint64_t sub = static_cast<uint64_t>(bytes);
+    if (d) d->device_memory_live_bytes.fetch_sub(sub, std::memory_order_relaxed);
+    g_device_memory_live_bytes.fetch_sub(sub, std::memory_order_relaxed);
+}
+
+}  // namespace
+
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
                  const VkAllocationCallbacks* pAllocator,
@@ -273,6 +302,16 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
                   static_cast<unsigned long long>(kHeapSize));
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
+    if (!reserve_device_memory(pAllocateInfo->allocationSize, d)) {
+        ICD_ERROR("vkAllocateMemory: out of device memory (heap usage %llu + "
+                  "%llu > %llu)",
+                  static_cast<unsigned long long>(
+                      g_device_memory_live_bytes.load(
+                          std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(pAllocateInfo->allocationSize),
+                  static_cast<unsigned long long>(kHeapSize));
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     std::string err;
     uint64_t base = 0;
     if (has_import) {
@@ -282,6 +321,7 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
         if (!base) {
             ICD_ERROR("vkAllocateMemory: external memory import failed: %s",
                       err.c_str());
+            release_device_memory(pAllocateInfo->allocationSize, d);
             return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         }
     } else if (has_export && export_handle_types != 0) {
@@ -289,6 +329,7 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
             static_cast<size_t>(pAllocateInfo->allocationSize), 4096, &err);
         if (!base) {
             ICD_ERROR("vkAllocateMemory: %s", err.c_str());
+            release_device_memory(pAllocateInfo->allocationSize, d);
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
     } else {
@@ -297,6 +338,7 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
             protected_alloc, false);
         if (!base) {
             ICD_ERROR("vkAllocateMemory: %s", err.c_str());
+            release_device_memory(pAllocateInfo->allocationSize, d);
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
     }
@@ -304,6 +346,7 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
     if (!m) {
         std::string release_err;
         d->memory.release(base, &release_err);
+        release_device_memory(pAllocateInfo->allocationSize, d);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     m->h.type = ObjType::DeviceMemory;
@@ -338,6 +381,7 @@ vkFreeMemory(VkDevice device, VkDeviceMemory memory,
     std::string err;
     if (!m->device->memory.release(m->base, &err))
         ICD_ERROR("vkFreeMemory: %s", err.c_str());
+    release_device_memory(m->size, m->device);
     free_obj(m);
 }
 

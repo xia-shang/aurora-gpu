@@ -212,6 +212,7 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_descriptor_update_template",
     "VK_EXT_descriptor_indexing",
     "VK_EXT_depth_bias_control",
+    "VK_EXT_memory_budget",
     "VK_EXT_depth_clip_control",
     "VK_EXT_depth_clip_enable",
     "VK_EXT_robustness2",
@@ -313,6 +314,7 @@ int main(int argc, char** argv) {
         bool dcc_v1 = false;
         bool dce_v1 = false;
         bool rgba10x6_v1 = false;
+        bool memory_budget_v1 = false;
         for (const auto& e : exts) {
             if (std::strcmp(e.extensionName,
                             "VK_EXT_depth_bias_control") == 0)
@@ -326,6 +328,9 @@ int main(int argc, char** argv) {
             if (std::strcmp(e.extensionName,
                             "VK_EXT_rgba10x6_formats") == 0)
                 rgba10x6_v1 = e.specVersion == 1;
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_memory_budget") == 0)
+                memory_budget_v1 = e.specVersion == 1;
         }
         EXPECT(dbc_v1,
                "VK_EXT_depth_bias_control advertised at spec version 1");
@@ -335,6 +340,8 @@ int main(int argc, char** argv) {
                "VK_EXT_depth_clip_enable advertised at spec version 1");
         EXPECT(rgba10x6_v1,
                "VK_EXT_rgba10x6_formats advertised at spec version 1");
+        EXPECT(memory_budget_v1,
+               "VK_EXT_memory_budget advertised at spec version 1");
         EXPECT(!has_extension(exts, "VK_EXT_transform_feedback"),
                "unsupported transform-feedback extension stays unadvertised");
         std::printf("  device extensions: %u advertised\n", n);
@@ -790,6 +797,38 @@ int main(int argc, char** argv) {
                    dip.maxDescriptorSetUpdateAfterBindUniformBuffersDynamic ==
                        16,
                "update-after-bind dynamic buffer limits reported");
+    }
+
+    // VK_EXT_memory_budget properties chain: the budget struct is filled via
+    // vkGetPhysicalDeviceProperties2 without disturbing following structs.
+    {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT mb{};
+        mb.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        for (uint32_t i = 0; i < VK_MAX_MEMORY_HEAPS; ++i) {
+            mb.heapBudget[i] = 123;
+            mb.heapUsage[i] = 456;
+        }
+        VkPhysicalDeviceSubgroupProperties sg{};
+        sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+        mb.pNext = &sg;
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &mb;
+        vkGetPhysicalDeviceProperties2(phys, &p2);
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(phys, &mp);
+        EXPECT(mp.memoryHeapCount == 1 && mp.memoryHeaps[0].size > 0 &&
+                   mb.heapBudget[0] == mp.memoryHeaps[0].size &&
+                   mb.heapUsage[0] <= mb.heapBudget[0],
+               "memory budget reports full UMA heap budget and bounded usage");
+        bool unused_zero = true;
+        for (uint32_t i = 1; i < VK_MAX_MEMORY_HEAPS; ++i)
+            if (mb.heapBudget[i] != 0 || mb.heapUsage[i] != 0)
+                unused_zero = false;
+        EXPECT(unused_zero, "memory budget zeroes unsupported heap indices");
+        EXPECT(sg.subgroupSize == 32,
+               "memory budget properties chain preserves chained structs");
     }
 
     // ---- create a device with the advertised extensions ------------------

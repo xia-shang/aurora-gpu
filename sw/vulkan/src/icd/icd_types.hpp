@@ -293,6 +293,10 @@ struct ObjHeader {
 
 inline std::atomic<int> g_live_objects{0};
 inline std::atomic<uint64_t> g_next_object_id{1};
+// Process-wide live VkDeviceMemory bytes charged to the single 256 MiB UMA
+// heap.  VK_EXT_memory_budget reports this as heapUsage[0]; internal
+// implementation staging is not exposed as VkDeviceMemory and is excluded.
+inline std::atomic<uint64_t> g_device_memory_live_bytes{0};
 
 // Set of live object identities.  Descriptor storage snapshots resource
 // object_ids when descriptors are written; at command execution time a
@@ -2095,6 +2099,9 @@ struct VkDevice_T {
     VkInstance_T* instance = nullptr;
     VkPhysicalDevice_T* phys = nullptr;
     aurora::Memory memory;
+    // Live VkDeviceMemory bytes owned by this device, used to release the
+    // process-wide heap usage if the device is destroyed with leaked memory.
+    std::atomic<uint64_t> device_memory_live_bytes{0};
     std::unique_ptr<aurora::AuroraBackend> backend;
     bool lost = false;
     // Serializes queue progress/execution and protects event/queue/device

@@ -86,6 +86,21 @@ bool has_extension(const std::vector<VkExtensionProperties>& exts,
     return false;
 }
 
+struct BudgetSnapshot {
+    VkDeviceSize budget = 0;
+    VkDeviceSize usage = 0;
+};
+
+BudgetSnapshot query_budget(VkPhysicalDevice phys) {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT b{};
+    b.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+    VkPhysicalDeviceProperties2 p2{};
+    p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    p2.pNext = &b;
+    vkGetPhysicalDeviceProperties2(phys, &p2);
+    return BudgetSnapshot{b.heapBudget[0], b.heapUsage[0]};
+}
+
 std::vector<uint8_t> read_file(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)),
@@ -872,9 +887,16 @@ bool test_queries_and_host(VkInstance inst, VkPhysicalDevice phys,
 
     // External allocation/export/import validation.
     const VkDeviceSize kSize = 4096;
+    const BudgetSnapshot base_budget = query_budget(phys);
+    EXPECT(base_budget.budget > 0 && base_budget.usage == 0,
+           "external memory test starts with zero heap usage");
     VkDeviceMemory non_export = VK_NULL_HANDLE;
     VK_CHECK(allocate_normal(devA.device, kSize, &non_export));
     {
+        const BudgetSnapshot b = query_budget(phys);
+        EXPECT(b.usage == base_budget.usage + kSize &&
+                   b.usage <= b.budget && b.budget <= base_budget.budget,
+               "normal external-path allocation counts in heap usage");
         int fd = -1;
         EXPECT_RESULT(
             export_fd(devA.device, non_export,
@@ -883,6 +905,8 @@ bool test_queries_and_host(VkInstance inst, VkPhysicalDevice phys,
             "export of non-exportable memory rejected");
     }
     vkFreeMemory(devA.device, non_export, nullptr);
+    EXPECT(query_budget(phys).usage == base_budget.usage,
+           "freeing normal allocation restores heap usage");
 
     VkDeviceMemory exported = VK_NULL_HANDLE;
     EXPECT_RESULT(
@@ -890,6 +914,12 @@ bool test_queries_and_host(VkInstance inst, VkPhysicalDevice phys,
                             VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, 0,
                             0, &exported),
         VK_SUCCESS, "exportable memory allocated");
+    {
+        const BudgetSnapshot b = query_budget(phys);
+        EXPECT(b.usage == base_budget.usage + kSize &&
+                   b.usage <= b.budget,
+               "exportable allocation counts in heap usage");
+    }
     VK_CHECK(vkBindBufferMemory(devA.device, bufA, exported, 0));
     void* mapA = nullptr;
     VK_CHECK(vkMapMemory(devA.device, exported, 0, VK_WHOLE_SIZE, 0, &mapA));
@@ -924,6 +954,11 @@ bool test_queries_and_host(VkInstance inst, VkPhysicalDevice phys,
                               0, &dup_import),
                           VK_SUCCESS, "duplicated fd imported");
             if (dup_import) {
+                const BudgetSnapshot b = query_budget(phys);
+                EXPECT(b.usage == base_budget.usage + 2 * kSize &&
+                           b.usage <= b.budget,
+                       "exported and imported allocations both count in heap "
+                       "usage");
                 void* p = nullptr;
                 EXPECT_RESULT(vkMapMemory(devA.device, dup_import, 0,
                                           VK_WHOLE_SIZE, 0, &p),
@@ -932,6 +967,9 @@ bool test_queries_and_host(VkInstance inst, VkPhysicalDevice phys,
                        "duplicated import observes shared bytes");
                 if (p) vkUnmapMemory(devA.device, dup_import);
                 vkFreeMemory(devA.device, dup_import, nullptr);
+                EXPECT(query_budget(phys).usage ==
+                           base_budget.usage + kSize,
+                       "freeing imported allocation decreases heap usage");
             }
         }
     }
@@ -1818,8 +1856,34 @@ int main() {
 #else
     spv_path = "vecadd.spv";
 #endif
+    if (phys && devA.device && devB.device) {
+        // Process-wide heap usage aggregates live VkDeviceMemory across
+        // devices sharing the single physical-device UMA heap.
+        EXPECT(query_budget(phys).usage == 0,
+               "multi-device budget check starts at zero usage");
+        VkDeviceMemory ma = VK_NULL_HANDLE, mb = VK_NULL_HANDLE;
+        EXPECT_RESULT(allocate_normal(devA.device, 4096, &ma), VK_SUCCESS,
+                      "device A heap-budget allocation succeeds");
+        BudgetSnapshot b = query_budget(phys);
+        EXPECT(b.usage == 4096 && b.usage <= b.budget,
+               "device A allocation counted in heap usage");
+        EXPECT_RESULT(allocate_normal(devB.device, 8192, &mb), VK_SUCCESS,
+                      "device B heap-budget allocation succeeds");
+        b = query_budget(phys);
+        EXPECT(b.usage == 4096 + 8192 && b.usage <= b.budget,
+               "multi-device live allocations aggregate in heap usage");
+        vkFreeMemory(devA.device, ma, nullptr);
+        b = query_budget(phys);
+        EXPECT(b.usage == 8192, "freeing device A allocation updates usage");
+        vkFreeMemory(devB.device, mb, nullptr);
+        b = query_budget(phys);
+        EXPECT(b.usage == 0, "freeing device B allocation returns usage to 0");
+    }
     if (devA.device && devB.device)
         test_queries_and_host(inst, phys, devA, devB, spv_path, &dump);
+    if (phys)
+        EXPECT(query_budget(phys).usage == 0,
+               "external memory test leaves zero live heap usage");
     devB.destroy();
     devA.destroy();
     if (inst) vkDestroyInstance(inst, nullptr);

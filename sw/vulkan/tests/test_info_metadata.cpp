@@ -480,6 +480,61 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
            "Vulkan12 driver/integer-sample properties consistent and no "
            "conformance claim");
 
+    {
+        // VK_EXT_memory_budget Properties2 chain with duplicate budget
+        // structs, another known struct and an unknown struct: known structs
+        // are filled, unknown ones are untouched and the chain is preserved.
+        struct UnknownProperty {
+            VkStructureType sType;
+            void* pNext;
+            uint64_t sentinel;
+        };
+        UnknownProperty unknown{static_cast<VkStructureType>(0x7fff0100), nullptr,
+                                0x1122334455667788ull};
+        VkPhysicalDeviceSubgroupProperties sub2{};
+        sub2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT b1{};
+        b1.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT b2{};
+        b2.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        for (uint32_t i = 0; i < VK_MAX_MEMORY_HEAPS; ++i) {
+            b1.heapBudget[i] = 111;
+            b1.heapUsage[i] = 222;
+            b2.heapBudget[i] = 333;
+            b2.heapUsage[i] = 444;
+        }
+        b1.pNext = &b2;
+        b2.pNext = &sub2;
+        sub2.pNext = &unknown;
+        VkPhysicalDeviceProperties2 bp2{};
+        bp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        bp2.pNext = &b1;
+        vkGetPhysicalDeviceProperties2(phys, &bp2);
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(phys, &mp);
+        EXPECT(mp.memoryHeapCount == 1 && mp.memoryHeaps[0].size > 0 &&
+                   b1.heapBudget[0] == mp.memoryHeaps[0].size &&
+                   b1.heapUsage[0] <= b1.heapBudget[0],
+               "memory budget Properties2 chain reports heap budget/usage");
+        EXPECT(b2.heapBudget[0] == b1.heapBudget[0] &&
+                   b2.heapUsage[0] == b1.heapUsage[0],
+               "duplicate budget property structs agree");
+        bool unused_zero = true;
+        for (uint32_t i = 1; i < VK_MAX_MEMORY_HEAPS; ++i)
+            if (b1.heapBudget[i] != 0 || b1.heapUsage[i] != 0 ||
+                b2.heapBudget[i] != 0 || b2.heapUsage[i] != 0)
+                unused_zero = false;
+        EXPECT(unused_zero,
+               "unsupported heap indices in budget struct report zero");
+        EXPECT(sub2.subgroupSize == 32,
+               "budget chain still fills following property structs");
+        EXPECT(unknown.sType == static_cast<VkStructureType>(0x7fff0100) &&
+                   unknown.sentinel == 0x1122334455667788ull,
+               "unknown property struct in budget chain is untouched");
+    }
+
     // Sparse image properties core and 2 queries agree (count 0: no sparse).
     VkPhysicalDeviceSparseImageFormatInfo2 sfi{};
     sfi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SPARSE_IMAGE_FORMAT_INFO_2;
@@ -575,6 +630,7 @@ void test_default_api13() {
              "VK_EXT_pipeline_protected_access",
              "VK_KHR_shader_subgroup_rotate",
              "VK_EXT_depth_bias_control",
+             "VK_EXT_memory_budget",
              "VK_EXT_depth_clip_control",
              "VK_EXT_primitive_topology_list_restart",
              "VK_EXT_rgba10x6_formats"})
@@ -587,6 +643,10 @@ void test_default_api13() {
     EXPECT(has_ext(dexts, "VK_EXT_depth_bias_control", &dbc_ver) &&
                dbc_ver == 1,
            "VK_EXT_depth_bias_control advertised at spec version 1");
+    uint32_t mem_budget_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_memory_budget", &mem_budget_ver) &&
+               mem_budget_ver == 1,
+           "VK_EXT_memory_budget advertised at spec version 1");
     EXPECT(!has_ext(dexts, "VK_KHR_cooperative_matrix"),
            "cooperative matrix is not advertised");
     {
@@ -962,6 +1022,64 @@ void test_default_api13() {
         }
     }
 
+    // VK_EXT_memory_budget dependency: properties2 or Vulkan 1.1.  The
+    // extension adds no feature struct or command; Properties2 and the KHR
+    // alias both expose the budget struct on a 1.0+properties2 instance.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10, {"VK_EXT_memory_budget"}, nullptr, &dmiss),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 memory-budget extension requires properties2 or "
+                          "Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10p));
+        if (i10p) {
+            VkPhysicalDevice p10 = get_single_phys(i10p);
+            auto get_props2_khr =
+                reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2KHR>(
+                    vkGetInstanceProcAddr(
+                        i10p, "vkGetPhysicalDeviceProperties2KHR"));
+            EXPECT(get_props2_khr != nullptr,
+                   "1.0 properties2 KHR alias resolves for memory budget");
+            if (get_props2_khr) {
+                VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+                budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+                VkPhysicalDeviceProperties2 p2{};
+                p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                p2.pNext = &budget;
+                get_props2_khr(p10, &p2);
+                VkPhysicalDeviceMemoryProperties mp{};
+                vkGetPhysicalDeviceMemoryProperties(p10, &mp);
+                EXPECT(mp.memoryHeapCount == 1 &&
+                           budget.heapBudget[0] == mp.memoryHeaps[0].size &&
+                           budget.heapUsage[0] <= budget.heapBudget[0],
+                       "KHR properties2 alias fills memory budget struct");
+                bool unused_zero = true;
+                for (uint32_t i = 1; i < VK_MAX_MEMORY_HEAPS; ++i)
+                    if (budget.heapBudget[i] != 0 ||
+                        budget.heapUsage[i] != 0)
+                        unused_zero = false;
+                EXPECT(unused_zero,
+                       "KHR memory budget query zeroes unsupported heaps");
+            }
+            VkDevice d = VK_NULL_HANDLE;
+            VK_CHECK(create_device(p10, {"VK_EXT_memory_budget"}, nullptr,
+                                   &d));
+            if (d) vkDestroyDevice(d, nullptr);
+            vkDestroyInstance(i10p, nullptr);
+        }
+    }
+
     // ---- Limits, object-count semantics, Features2/Properties2 ----------
     VkInstance inst3 = VK_NULL_HANDLE;
     VK_CHECK(create_instance(VK_API_VERSION_1_3, {}, &inst3));
@@ -1224,6 +1342,10 @@ void test_profile11() {
         EXPECT(!has_ext(dexts, hidden), hidden);
     EXPECT(!has_ext(dexts, "VK_KHR_cooperative_matrix"),
            "cooperative matrix is never advertised");
+    uint32_t mem_budget_11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_memory_budget", &mem_budget_11_ver) &&
+               mem_budget_11_ver == 1,
+           "1.1 profile advertises VK_EXT_memory_budget at spec version 1");
     EXPECT(has_ext(dexts, "VK_EXT_index_type_uint8") &&
                has_ext(dexts, "VK_EXT_host_query_reset") &&
                has_ext(dexts, "VK_EXT_inline_uniform_block") &&
