@@ -142,7 +142,10 @@ integers, 16/32-bit floats and bool, including compile-time-constant
 non-zero power-of-two `ClusterSize`, lowered to the existing `SHFL.IDX` register
 form on both RefBackend and RTL; `ClusterSize` values above wave32 are SPIR-V
 undefined behavior but compile over the full subgroup so unreachable switch
-arms are accepted). **Descriptor arrays**
+arms are accepted; `VK_KHR_shader_subgroup_uniform_control_flow` spec 1 is
+advertised with `shaderSubgroupUniformControlFlow` and accepts
+`SubgroupUniformControlFlowKHR` on compute entry points with pipeline feature
+gating and no AISA change). **Descriptor arrays**
 (`VK_EXT_descriptor_indexing`, bounded fixed or variable count) are implemented
 for storage buffers and execute on both the RefBackend and the RTL SimBackend.
 **Buffer device address** (`VK_KHR_buffer_device_address`) is implemented for
@@ -1898,6 +1901,24 @@ TLD) on the RTL TMU; generic RTL linear/aniso/trilinear/multi-mip/volume
 forms reject loudly.
 No new MMIO/ISA opcode or block port is added.
 
+**Subgroup uniform control flow.** `VK_KHR_shader_subgroup_uniform_control_flow`
+(spec version 1; dependency metadata `VK_VERSION_1_1`, hidden below the
+Vulkan 1.1 profile) is advertised with `shaderSubgroupUniformControlFlow = TRUE`
+through `vkGetPhysicalDeviceFeatures2` and direct/nested device gating with
+extension/boolean validation (`docs/06` §130). The SPIR-V front end accepts
+`OpExtension "SPV_KHR_subgroup_uniform_control_flow"` and execution mode
+`SubgroupUniformControlFlowKHR` (4421) on compute entry points (SPIR-V 1.3+,
+`Shader` capability, extension declaration present, no extra operands,
+duplicate/non-entry/`OpExecutionModeId` misuse rejected) and records
+`CompileResult::uses_subgroup_uniform_control_flow`; compute pipeline creation
+gates on the enabled feature (`VK_ERROR_FEATURE_NOT_PRESENT` otherwise).
+The mode is a shader declaration/feature requirement: it leaves AISA words
+byte-identical to the same shader without the mode and adds no runtime
+reconvergence enforcement, ISA opcode, RTL source, MMIO or ABI change.
+Compute-only execution follows the advertised `subgroupSupportedStages =
+VK_SHADER_STAGE_COMPUTE_BIT`; vertex/fragment use rejects loudly per VUID
+06379, and SPIR-V below 1.3 with the mode is rejected.
+
 **8-bit stage interface gating.** Vulkan `VUID-RuntimeSpirv-None-10980`
 unconditionally forbids 8-bit integer (and floating-point) elements in SPIR-V
 `Input`/`Output` storage classes; declaring the `Int8` capability or enabling
@@ -1998,7 +2019,7 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
 `VK_EXT_mesh_shader`,

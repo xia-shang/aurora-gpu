@@ -582,6 +582,17 @@ rule.  The Vulkan properties advertise `BASIC`, `VOTE`, `ARITHMETIC`, `BALLOT`,
 32, with dynamic broadcast ids enabled and quad operations not claimed in all
 stages.
 
+`VK_KHR_shader_subgroup_uniform_control_flow` (spec 1, Vulkan 1.1 dependency)
+is advertised with `shaderSubgroupUniformControlFlow`; the front end accepts
+`SPV_KHR_subgroup_uniform_control_flow` and execution mode
+`SubgroupUniformControlFlowKHR` (4421) on compute entry points (SPIR-V 1.3+,
+`Shader` capability, extension declaration present, no extra operands,
+duplicate/non-entry/`OpExecutionModeId` rejected), records
+`CompileResult::uses_subgroup_uniform_control_flow`, and compute pipeline
+creation gates on the enabled feature (`VK_ERROR_FEATURE_NOT_PRESENT`
+otherwise).  The mode is a declaration/feature requirement and leaves AISA
+words byte-identical to the same shader without it; vertex/fragment use is
+rejected per VUID 06379 (compute-only `subgroupSupportedStages`).
 Clustered/partitioned subgroup operations (`OpCapability
 GroupNonUniformClustered`, `ClusteredReduce`, partitioned forms), non-Subgroup
 scopes, subgroup use in vertex/fragment shaders, and 64-bit subgroup
