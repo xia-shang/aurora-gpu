@@ -53,6 +53,7 @@ constexpr const char* kExtEd = "VK_EXT_extended_dynamic_state";
 constexpr const char* kExtEd2 = "VK_EXT_extended_dynamic_state2";
 constexpr const char* kExtEd3 = "VK_EXT_extended_dynamic_state3";
 constexpr const char* kExtCw = "VK_EXT_color_write_enable";
+constexpr const char* kExtVi = "VK_EXT_vertex_input_dynamic_state";
 
 std::vector<uint8_t> read_file(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
@@ -203,11 +204,16 @@ struct Ctx {
         cw.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT;
         cw.colorWriteEnable = VK_TRUE;
+        VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vi{};
+        vi.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT;
+        vi.vertexInputDynamicState = VK_TRUE;
         std::vector<const char*> exts;
         if (eds_ext) exts.push_back(kExtEd);
         if (eds2_ext) exts.push_back(kExtEd2);
         exts.push_back(kExtEd3);
         exts.push_back(kExtCw);
+        exts.push_back(kExtVi);
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
@@ -216,6 +222,7 @@ struct Ctx {
         dci.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
         ed2.pNext = &ed3;
         ed3.pNext = &cw;
+        cw.pNext = &vi;
         if (direct_chain) {
             if (eds1_feature) {
                 ed.pNext = &ed2;
@@ -269,7 +276,8 @@ VkResult probe_device(VkPhysicalDevice phys, const std::vector<const char*>& ext
                       bool eds1_feature, bool eds2_feature,
                       bool eds2_logic, bool eds2_patch,
                       bool direct_chain = false,
-                      bool features2_wrapper = true) {
+                      bool features2_wrapper = true,
+                      bool vi_feature = false) {
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{};
     qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -287,6 +295,10 @@ VkResult probe_device(VkPhysicalDevice phys, const std::vector<const char*>& ext
     ed2.extendedDynamicState2LogicOp = eds2_logic ? VK_TRUE : VK_FALSE;
     ed2.extendedDynamicState2PatchControlPoints =
         eds2_patch ? VK_TRUE : VK_FALSE;
+    VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vi{};
+    vi.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT;
+    vi.vertexInputDynamicState = vi_feature ? VK_TRUE : VK_FALSE;
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     VkDeviceCreateInfo dci{};
@@ -299,19 +311,37 @@ VkResult probe_device(VkPhysicalDevice phys, const std::vector<const char*>& ext
     const bool want_ed2 = eds2_feature || eds2_logic || eds2_patch;
     if (features2_wrapper) {
         ed.pNext = &ed2;
+        ed2.pNext = vi_feature ? &vi : nullptr;
         f2.pNext = &ed;
-        dci.pNext = (want_ed || want_ed2) ? static_cast<void*>(&f2) : nullptr;
+        dci.pNext = (want_ed || want_ed2 || vi_feature)
+                        ? static_cast<void*>(&f2)
+                        : nullptr;
     } else if (direct_chain) {
         if (want_ed) {
-            ed.pNext = want_ed2 ? &ed2 : nullptr;
+            if (want_ed2) ed2.pNext = vi_feature ? &vi : nullptr;
+            ed.pNext = want_ed2
+                           ? static_cast<void*>(&ed2)
+                           : (vi_feature ? static_cast<void*>(&vi) : nullptr);
             dci.pNext = &ed;
         } else if (want_ed2) {
+            ed2.pNext = vi_feature ? &vi : nullptr;
             dci.pNext = &ed2;
+        } else if (vi_feature) {
+            dci.pNext = &vi;
         }
-    } else if (want_ed || want_ed2) {
+    } else if (want_ed || want_ed2 || vi_feature) {
         // Feature struct with all false bits is still a valid chain entry.
-        dci.pNext = want_ed ? static_cast<void*>(&ed)
-                            : static_cast<void*>(&ed2);
+        if (want_ed) {
+            ed.pNext = want_ed2
+                           ? static_cast<void*>(&ed2)
+                           : (vi_feature ? static_cast<void*>(&vi) : nullptr);
+            dci.pNext = &ed;
+        } else if (want_ed2) {
+            ed2.pNext = vi_feature ? &vi : nullptr;
+            dci.pNext = &ed2;
+        } else {
+            dci.pNext = &vi;
+        }
     }
     VkDevice dev = VK_NULL_HANDLE;
     VkResult r = vkCreateDevice(phys, &dci, nullptr, &dev);
@@ -663,6 +693,8 @@ struct PipeSpec {
     float depth_bias_clamp = 0.0f;
     bool logic_op_enable = false;
     VkLogicOp logic_op = VK_LOGIC_OP_COPY;
+    bool null_vertex_input = false;
+    bool conflicting_vertex_input = false;
     bool blend_enable = false;
     VkBlendOp blend_op = VK_BLEND_OP_ADD;
     VkBlendFactor src_color = VK_BLEND_FACTOR_ONE;
@@ -729,6 +761,11 @@ VkResult create_pipe(Ctx& ctx, const PipeSpec& spec, VkRenderPass rp,
     VkPipelineMultisampleStateCreateInfo ms{};
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    if (spec.conflicting_vertex_input) {
+        // Valid static layout that reads the position float3 as the colour
+        // attribute; dynamic vertex input state must override it.
+        attrs[1].offset = 0;
+    }
     VkPipelineColorBlendAttachmentState cba{};
     cba.blendEnable = spec.blend_enable ? VK_TRUE : VK_FALSE;
     cba.colorBlendOp = spec.blend_op;
@@ -763,7 +800,7 @@ VkResult create_pipe(Ctx& ctx, const PipeSpec& spec, VkRenderPass rp,
     ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     ci.stageCount = 2;
     ci.pStages = st;
-    ci.pVertexInputState = &vis;
+    ci.pVertexInputState = spec.null_vertex_input ? nullptr : &vis;
     ci.pInputAssemblyState = &ias;
     ci.pViewportState = &vps;
     ci.pRasterizationState = &rs;
@@ -824,11 +861,14 @@ bool test_contract(Ctx& ctx) {
     const auto* e2 = find_ext(kExtEd2);
     const auto* e3 = find_ext(kExtEd3);
     const auto* ecw = find_ext(kExtCw);
+    const auto* evi = find_ext(kExtVi);
     EXPECT(e1 && e1->specVersion == 1, "VK_EXT_extended_dynamic_state spec 1");
     EXPECT(e2 && e2->specVersion == 1, "VK_EXT_extended_dynamic_state2 spec 1");
     EXPECT(e3 && e3->specVersion == 2, "VK_EXT_extended_dynamic_state3 spec 2");
     EXPECT(ecw && ecw->specVersion == 1,
            "VK_EXT_color_write_enable spec 1");
+    EXPECT(evi && evi->specVersion == 2,
+           "VK_EXT_vertex_input_dynamic_state spec 2");
 
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT f1{};
     f1.sType =
@@ -846,11 +886,15 @@ bool test_contract(Ctx& ctx) {
     VkPhysicalDeviceColorWriteEnableFeaturesEXT fcw{};
     fcw.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT;
+    VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT fvi{};
+    fvi.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT;
     VkPhysicalDeviceFeatures2 q{};
     q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f1.pNext = &f2;
     f2.pNext = &f3;
     f3.pNext = &fcw;
+    fcw.pNext = &fvi;
     q.pNext = &f1;
     vkGetPhysicalDeviceFeatures2(ctx.phys, &q);
     EXPECT(f1.extendedDynamicState == VK_TRUE,
@@ -882,6 +926,8 @@ bool test_contract(Ctx& ctx) {
            "unsupported EDS3 features advertised false");
     EXPECT(fcw.colorWriteEnable == VK_TRUE,
            "colorWriteEnable feature advertised truthfully");
+    EXPECT(fvi.vertexInputDynamicState == VK_TRUE,
+           "vertexInputDynamicState feature advertised truthfully");
 
     // All core and EXT entry points are resolvable, including the loud-reject
     // patch-control-points setter; unsupported EDS3/color-write commands are
@@ -923,13 +969,13 @@ bool test_contract(Ctx& ctx) {
         "vkCmdSetExtraPrimitiveOverestimationSizeEXT",
         "vkCmdSetDepthClipEnableEXT",
         "vkCmdSetColorBlendAdvancedEXT",
+        "vkCmdSetVertexInputEXT",
     };
     for (const char* name : present) {
         EXPECT(vkGetDeviceProcAddr(ctx.device, name) != nullptr,
                (std::string("present entry point: ") + name).c_str());
     }
     const char* absent_fns[] = {
-        "vkCmdSetVertexInputEXT",
         "vkCmdSetViewportWScalingEnableNV",
     };
     for (const char* name : absent_fns) {
@@ -982,6 +1028,15 @@ bool test_contract(Ctx& ctx) {
     EXPECT(probe_device(ctx.phys, {kExtEd, kExtEd2}, true, true, true, false,
                         false, true) == VK_SUCCESS,
            "both EDS feature structs through Vulkan12-free chain accepted");
+    EXPECT(probe_device(ctx.phys, {}, false, false, false, false, false, true,
+                        true) == VK_ERROR_FEATURE_NOT_PRESENT,
+           "vertexInputDynamicState requires its extension");
+    EXPECT(probe_device(ctx.phys, {kExtVi}, false, false, false, false, false,
+                        true, true) == VK_SUCCESS,
+           "vertexInputDynamicState with extension accepted");
+    EXPECT(probe_device(ctx.phys, {kExtVi}, false, false, false, false) ==
+               VK_SUCCESS,
+           "vertex input extension with feature absent accepted");
     {
         // Unsupported extensions must be refused loudly.
         float prio = 1.0f;
@@ -990,8 +1045,7 @@ bool test_contract(Ctx& ctx) {
         qci.queueFamilyIndex = 0;
         qci.queueCount = 1;
         qci.pQueuePriorities = &prio;
-        const char* bad[] = {"VK_EXT_vertex_input_dynamic_state",
-                             "VK_EXT_conservative_rasterization"};
+        const char* bad[] = {"VK_EXT_conservative_rasterization"};
         for (const char* ext : bad) {
             VkDeviceCreateInfo dci{};
             dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -1046,6 +1100,7 @@ const std::vector<VkDynamicState> kAllDynamicStates = {
     VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT,
     VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT,
     VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT,
+    VK_DYNAMIC_STATE_VERTEX_INPUT_EXT,
 };
 
 bool test_pipeline_matrix(Ctx& ctx) {
@@ -1124,7 +1179,6 @@ bool test_pipeline_matrix(Ctx& ctx) {
         VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT,
         VK_DYNAMIC_STATE_TESSELLATION_DOMAIN_ORIGIN_EXT,
         VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT,
-        VK_DYNAMIC_STATE_VERTEX_INPUT_EXT,
         VK_DYNAMIC_STATE_CONSERVATIVE_RASTERIZATION_MODE_EXT,
         VK_DYNAMIC_STATE_EXTRA_PRIMITIVE_OVERESTIMATION_SIZE_EXT,
         VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT,
@@ -1430,6 +1484,26 @@ void set_equivalence_dynamic_state(Ctx& ctx, Buffer& vb) {
     vkCmdSetColorWriteMaskEXT(cb, 0, 1, &write_mask);
     VkBool32 write_enable = VK_TRUE;
     vkCmdSetColorWriteEnableEXT(cb, 1, &write_enable);
+    VkVertexInputBindingDescription2EXT vib{};
+    vib.sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT;
+    vib.binding = 0;
+    vib.stride = sizeof(Vertex3);
+    vib.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+    vib.divisor = 1;
+    VkVertexInputAttributeDescription2EXT via[2]{};
+    via[0].sType =
+        VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
+    via[0].location = 0;
+    via[0].binding = 0;
+    via[0].format = VK_FORMAT_R32G32B32_SFLOAT;
+    via[0].offset = 0;
+    via[1].sType =
+        VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
+    via[1].location = 1;
+    via[1].binding = 0;
+    via[1].format = VK_FORMAT_R32G32B32_SFLOAT;
+    via[1].offset = 12;
+    vkCmdSetVertexInputEXT(cb, 1, &vib, 2, via);
 }
 
 void inject_invalid_setters(Ctx& ctx, Buffer& vb) {
@@ -2223,6 +2297,241 @@ bool test_topology_restart_stride(Ctx& ctx, Mode mode) {
 }
 
 // -----------------------------------------------------------------------------
+// VK_EXT_vertex_input_dynamic_state
+// -----------------------------------------------------------------------------
+bool test_vertex_input_dynamic(Ctx& ctx, Mode mode) {
+    Buffer vb;
+    if (!make_quad(ctx, 0.5f, 0.0f, 1.0f, 0.0f, &vb)) return false;
+    Target t;
+    if (!create_target(ctx, mode, VK_FORMAT_UNDEFINED, false, &t)) {
+        destroy_buffer(ctx, &vb);
+        return false;
+    }
+    PipeSpec spec;
+    spec.dyn = {VK_DYNAMIC_STATE_VERTEX_INPUT_EXT};
+    spec.null_vertex_input = true;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (create_pipe(ctx, spec, t.rp, &pipe) != VK_SUCCESS) {
+        EXPECT(false, "dynamic vertex input pipeline with null static state "
+                      "created");
+        destroy_target(ctx, &t);
+        destroy_buffer(ctx, &vb);
+        return false;
+    }
+    auto set_vi = [&](bool wrong_color_offset) {
+        VkVertexInputBindingDescription2EXT b{};
+        b.sType =
+            VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT;
+        b.binding = 0;
+        b.stride = sizeof(Vertex3);
+        b.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+        b.divisor = 1;
+        VkVertexInputAttributeDescription2EXT a[2]{};
+        a[0].sType =
+            VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
+        a[0].location = 0;
+        a[0].binding = 0;
+        a[0].format = VK_FORMAT_R32G32B32_SFLOAT;
+        a[0].offset = 0;
+        a[1].sType =
+            VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
+        a[1].location = 1;
+        a[1].binding = 0;
+        a[1].format = VK_FORMAT_R32G32B32_SFLOAT;
+        a[1].offset = wrong_color_offset ? 0 : 12;
+        vkCmdSetVertexInputEXT(ctx.cb, 1, &b, 2, a);
+    };
+    auto draw = [&](VkPipeline p, bool set_state, bool wrong_offset,
+                    std::vector<uint8_t>* out) -> bool {
+        if (!begin_cb(ctx)) return false;
+        VkRenderingAttachmentInfo ca{}, da{}, sa{};
+        VkRenderingInfo ri{};
+        begin_rendering_mode(ctx, t, mode, false, 1.0f, 0, &ca, &da, &sa, &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+        if (set_state) set_vi(wrong_offset);
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        end_rendering_mode(ctx, mode);
+        if (!submit(ctx)) return false;
+        *out = read_image(ctx, t.color);
+        return true;
+    };
+    std::vector<uint8_t> green;
+    if (!draw(pipe, true, false, &green)) {
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        destroy_target(ctx, &t);
+        destroy_buffer(ctx, &vb);
+        return false;
+    }
+    dump_image("vertex_input_dynamic.bin", green);
+    EXPECT(all_pixels_are(green, 0, 255, 0, 255),
+           "dynamic vertex input state renders the green quad with null "
+           "static pVertexInputState");
+    if (!rtl_subset()) {
+        std::vector<uint8_t> missing;
+        if (!draw(pipe, false, false, &missing)) return false;
+        EXPECT(missing == clear_bytes(),
+               "missing dynamic vertex input state rejects the draw");
+        std::vector<uint8_t> changed;
+        if (!draw(pipe, true, true, &changed)) return false;
+        EXPECT(changed != green,
+               "dynamic vertex attribute offset changes the rendered output");
+        // A conflicting valid static vertex-input layout must be ignored
+        // when VK_DYNAMIC_STATE_VERTEX_INPUT_EXT is declared.
+        PipeSpec conflict = spec;
+        conflict.null_vertex_input = false;
+        conflict.conflicting_vertex_input = true;
+        VkPipeline cpipe = VK_NULL_HANDLE;
+        EXPECT(create_pipe(ctx, conflict, t.rp, &cpipe) == VK_SUCCESS &&
+                   cpipe != VK_NULL_HANDLE,
+               "dynamic vertex input ignores conflicting static layout");
+        if (cpipe) {
+            std::vector<uint8_t> cgreen;
+            if (!draw(cpipe, true, false, &cgreen)) return false;
+            EXPECT(all_pixels_are(cgreen, 0, 255, 0, 255),
+                   "dynamic vertex input overrides conflicting static "
+                   "layout");
+            vkDestroyPipeline(ctx.device, cpipe, nullptr);
+        }
+        // Multiple dynamic vertex bindings/attributes (same backing buffer
+        // bound on bindings 0 and 1 with per-binding attribute selection).
+        {
+            VkPipeline mp = VK_NULL_HANDLE;
+            if (create_pipe(ctx, spec, t.rp, &mp) == VK_SUCCESS) {
+                if (!begin_cb(ctx)) return false;
+                VkRenderingAttachmentInfo ca{}, da{}, sa{};
+                VkRenderingInfo ri{};
+                begin_rendering_mode(ctx, t, mode, false, 1.0f, 0, &ca, &da,
+                                     &sa, &ri);
+                vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  mp);
+                VkBuffer bufs[2] = {vb.buffer, vb.buffer};
+                VkDeviceSize offs[2] = {0, 0};
+                vkCmdBindVertexBuffers(ctx.cb, 0, 2, bufs, offs);
+                VkVertexInputBindingDescription2EXT b[2]{};
+                for (int i = 0; i < 2; ++i) {
+                    b[i].sType =
+                        VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT;
+                    b[i].binding = static_cast<uint32_t>(i);
+                    b[i].stride = sizeof(Vertex3);
+                    b[i].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+                    b[i].divisor = 1;
+                }
+                VkVertexInputAttributeDescription2EXT ma[2]{};
+                ma[0].sType =
+                    VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
+                ma[0].location = 0;
+                ma[0].binding = 0;
+                ma[0].format = VK_FORMAT_R32G32B32_SFLOAT;
+                ma[0].offset = 0;
+                ma[1].sType =
+                    VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
+                ma[1].location = 1;
+                ma[1].binding = 1;
+                ma[1].format = VK_FORMAT_R32G32B32_SFLOAT;
+                ma[1].offset = 12;
+                vkCmdSetVertexInputEXT(ctx.cb, 2, b, 2, ma);
+                vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+                end_rendering_mode(ctx, mode);
+                if (!submit(ctx)) return false;
+                EXPECT(all_pixels_are(read_image(ctx, t.color), 0, 255, 0,
+                                      255),
+                       "dynamic vertex input supports multiple bindings");
+                vkDestroyPipeline(ctx.device, mp, nullptr);
+            } else {
+                EXPECT(false, "multiple-binding dynamic pipeline created");
+            }
+        }
+        // Invalid setter arguments are atomic and preserve prior dynamic
+        // vertex input state.
+        if (!begin_cb(ctx)) return false;
+        VkRenderingAttachmentInfo ca{}, da{}, sa{};
+        VkRenderingInfo ri{};
+        begin_rendering_mode(ctx, t, mode, false, 1.0f, 0, &ca, &da, &sa, &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+        set_vi(false);
+        VkVertexInputBindingDescription2EXT bad_b{};
+        bad_b.sType =
+            VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT;
+        bad_b.binding = 0;
+        bad_b.stride = sizeof(Vertex3);
+        bad_b.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+        bad_b.divisor = 1;
+        VkVertexInputAttributeDescription2EXT valid_a[2]{};
+        valid_a[0].sType =
+            VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
+        valid_a[0].location = 0;
+        valid_a[0].binding = 0;
+        valid_a[0].format = VK_FORMAT_R32G32B32_SFLOAT;
+        valid_a[0].offset = 0;
+        valid_a[1].sType =
+            VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
+        valid_a[1].location = 1;
+        valid_a[1].binding = 0;
+        valid_a[1].format = VK_FORMAT_R32G32B32_SFLOAT;
+        valid_a[1].offset = 12;
+        vkCmdSetVertexInputEXT(ctx.cb, 1, nullptr, 2, valid_a);
+        vkCmdSetVertexInputEXT(ctx.cb, 1, &bad_b, 2, nullptr);
+        vkCmdSetVertexInputEXT(ctx.cb, 17, &bad_b, 0, nullptr);
+        VkVertexInputBindingDescription2EXT bad_st = bad_b;
+        bad_st.stride = 2049;
+        vkCmdSetVertexInputEXT(ctx.cb, 1, &bad_st, 2, valid_a);
+        VkVertexInputBindingDescription2EXT zero_b = bad_b;
+        zero_b.stride = 0;
+        vkCmdSetVertexInputEXT(ctx.cb, 1, &zero_b, 2, valid_a);
+        VkVertexInputBindingDescription2EXT dup_b[2] = {bad_b, bad_b};
+        vkCmdSetVertexInputEXT(ctx.cb, 2, dup_b, 2, valid_a);
+        VkVertexInputBindingDescription2EXT bad_rate = bad_b;
+        bad_rate.inputRate = static_cast<VkVertexInputRate>(7);
+        vkCmdSetVertexInputEXT(ctx.cb, 1, &bad_rate, 2, valid_a);
+        VkVertexInputBindingDescription2EXT bad_div = bad_b;
+        bad_div.inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
+        bad_div.divisor = 2;
+        vkCmdSetVertexInputEXT(ctx.cb, 1, &bad_div, 2, valid_a);
+        VkVertexInputBindingDescription2EXT bad_stype = bad_b;
+        bad_stype.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        vkCmdSetVertexInputEXT(ctx.cb, 1, &bad_stype, 2, valid_a);
+        VkVertexInputBindingDescription2EXT bad_pnext = bad_b;
+        bad_pnext.pNext = &bad_b;
+        vkCmdSetVertexInputEXT(ctx.cb, 1, &bad_pnext, 2, valid_a);
+        VkVertexInputAttributeDescription2EXT bad_a[2] = {valid_a[0],
+                                                          valid_a[1]};
+        bad_a[1].binding = 7;
+        vkCmdSetVertexInputEXT(ctx.cb, 1, &bad_b, 2, bad_a);
+        bad_a[1] = valid_a[1];
+        bad_a[1].location = 16;
+        vkCmdSetVertexInputEXT(ctx.cb, 1, &bad_b, 2, bad_a);
+        bad_a[1] = valid_a[1];
+        bad_a[1].format = VK_FORMAT_UNDEFINED;
+        vkCmdSetVertexInputEXT(ctx.cb, 1, &bad_b, 2, bad_a);
+        bad_a[1] = valid_a[1];
+        bad_a[1].offset = 2048;
+        vkCmdSetVertexInputEXT(ctx.cb, 1, &bad_b, 2, bad_a);
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        end_rendering_mode(ctx, mode);
+        if (!submit(ctx)) return false;
+        EXPECT(all_pixels_are(read_image(ctx, t.color), 0, 255, 0, 255),
+               "invalid vkCmdSetVertexInputEXT calls are ignored atomically");
+        // Reset clears recorded dynamic vertex input state.
+        if (!begin_cb(ctx)) return false;
+        set_vi(false);
+        VK_CHECK(vkEndCommandBuffer(ctx.cb));
+        VK_CHECK(vkResetCommandBuffer(ctx.cb, 0));
+        std::vector<uint8_t> after_reset;
+        if (!draw(pipe, false, false, &after_reset)) return false;
+        EXPECT(after_reset == clear_bytes(),
+               "command buffer reset clears dynamic vertex input state");
+    }
+    vkDestroyPipeline(ctx.device, pipe, nullptr);
+    destroy_target(ctx, &t);
+    destroy_buffer(ctx, &vb);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
 // Unsupported EDS3 dynamic states remain loud
 // -----------------------------------------------------------------------------
 bool test_eds3_boundary(Ctx& ctx) {
@@ -2248,7 +2557,6 @@ bool test_eds3_boundary(Ctx& ctx) {
     for (VkDynamicState state :
          {VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT,
           VK_DYNAMIC_STATE_TESSELLATION_DOMAIN_ORIGIN_EXT,
-          VK_DYNAMIC_STATE_VERTEX_INPUT_EXT,
           VK_DYNAMIC_STATE_CONSERVATIVE_RASTERIZATION_MODE_EXT,
           VK_DYNAMIC_STATE_EXTRA_PRIMITIVE_OVERESTIMATION_SIZE_EXT,
           VK_DYNAMIC_STATE_COLOR_BLEND_ADVANCED_EXT}) {
@@ -2293,6 +2601,8 @@ int main() {
         ok = test_logic_op_dynamic(ctx, Mode::RenderPass, true) && ok;
         ok = test_logic_op_dynamic(ctx, Mode::DynamicRendering, true) && ok;
         ok = test_topology_restart_stride(ctx, Mode::RenderPass) && ok;
+        ok = test_vertex_input_dynamic(ctx, Mode::RenderPass) && ok;
+        ok = test_vertex_input_dynamic(ctx, Mode::DynamicRendering) && ok;
         ok = test_eds3_boundary(ctx) && ok;
     } else {
         // Compact RefBackend-vs-RTL differential subset: meaningful state
@@ -2302,6 +2612,7 @@ int main() {
         ok = test_depth_dynamic(ctx, Mode::DynamicRendering, true) && ok;
         ok = test_logic_op_dynamic(ctx, Mode::DynamicRendering, true) && ok;
         ok = test_topology_restart_stride(ctx, Mode::DynamicRendering) && ok;
+        ok = test_vertex_input_dynamic(ctx, Mode::DynamicRendering) && ok;
         ok = test_eds3_boundary(ctx) && ok;
     }
 

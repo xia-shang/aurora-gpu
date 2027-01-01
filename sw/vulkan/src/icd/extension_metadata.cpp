@@ -61,6 +61,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_extended_dynamic_state2", 1},
     {"VK_EXT_extended_dynamic_state3", 2},
     {"VK_EXT_color_write_enable", 1},
+    {"VK_EXT_vertex_input_dynamic_state", 2},
     {"VK_EXT_provoking_vertex", 1},
     {"VK_KHR_push_descriptor", 2},
     {"VK_KHR_separate_depth_stencil_layouts", 1},
@@ -254,6 +255,9 @@ const DepAtom kDepAtoms[] = {
     // VK_EXT_ycbcr_2plane_444_formats: (VK_KHR_sampler_ycbcr_conversion) OR (VK_VERSION_1_1)
     {"VK_KHR_sampler_ycbcr_conversion", 0u, false},
     {"VK_VERSION_1_1", 0x00401000u, false},
+    // VK_EXT_vertex_input_dynamic_state: (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_KHR_get_physical_device_properties2", 0u, true},
+    {"VK_VERSION_1_1", 0x00401000u, false},
 };
 const DepTerm kDepTerms[] = {
     {0, 1},  // VK_KHR_get_physical_device_properties2
@@ -370,6 +374,8 @@ const DepTerm kDepTerms[] = {
     {126, 1},  // VK_EXT_shader_atomic_float
     {127, 1},  // VK_KHR_sampler_ycbcr_conversion
     {128, 1},  // VK_VERSION_1_1
+    {129, 1},  // VK_KHR_get_physical_device_properties2
+    {130, 1},  // VK_VERSION_1_1
 };
 const DepExtension kDepExtensions[] = {
     {"VK_EXT_color_write_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
@@ -433,6 +439,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_EXT_shader_atomic_float", 109, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_shader_atomic_float2", 111, 1},  // VK_EXT_shader_atomic_float
     {"VK_EXT_ycbcr_2plane_444_formats", 112, 2},  // (VK_KHR_sampler_ycbcr_conversion) OR (VK_VERSION_1_1)
+    {"VK_EXT_vertex_input_dynamic_state", 114, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
 };
 
 struct CommandEntry {
@@ -655,6 +662,8 @@ const char* const kOwners_315[] = {"VK_KHR_timeline_semaphore"};
 const bool kOwnerIsInstance_315[] = {false};
 const char* const kOwners_316[] = {"VK_KHR_create_renderpass2"};
 const bool kOwnerIsInstance_316[] = {false};
+const char* const kOwners_317[] = {"VK_EXT_vertex_input_dynamic_state"};
+const bool kOwnerIsInstance_317[] = {false};
 
 const CommandEntry kCommands[] = {
     {"vkAllocateCommandBuffers", 0x00400000u, nullptr, nullptr, 0},
@@ -799,6 +808,7 @@ const CommandEntry kCommands[] = {
     {"vkCmdSetStencilTestEnableEXT", 0u, kOwners_136, kOwnerIsInstance_136, 2},
     {"vkCmdSetStencilWriteMask", 0x00400000u, nullptr, nullptr, 0},
     {"vkCmdSetTessellationDomainOriginEXT", 0u, kOwners_138, kOwnerIsInstance_138, 2},
+    {"vkCmdSetVertexInputEXT", 0u, kOwners_317, kOwnerIsInstance_317, 1},
     {"vkCmdSetViewport", 0x00400000u, nullptr, nullptr, 0},
     {"vkCmdSetViewportWithCount", 0x00403000u, nullptr, nullptr, 0},
     {"vkCmdSetViewportWithCountEXT", 0u, kOwners_141, kOwnerIsInstance_141, 2},

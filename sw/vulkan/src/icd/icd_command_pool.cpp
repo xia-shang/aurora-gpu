@@ -126,6 +126,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(
         cb->dyn_has_color_blend_equation = false;
         cb->dyn_has_color_write_mask = false;
         cb->dyn_has_color_write_enable = false;
+        cb->dyn_has_vertex_input = false;
+        cb->dyn_vertex_bindings.clear();
+        cb->dyn_vertex_attributes.clear();
+        cb->dyn_vertex_divisors.clear();
         for (int di = 0; di < 4; ++di) {
             cb->dyn_color_blend_enables[di] = false;
             cb->dyn_color_blend_enable_set[di] = false;
@@ -728,6 +732,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->dyn_has_color_blend_equation = false;
     cb->dyn_has_color_write_mask = false;
     cb->dyn_has_color_write_enable = false;
+    cb->dyn_has_vertex_input = false;
+    cb->dyn_vertex_bindings.clear();
+    cb->dyn_vertex_attributes.clear();
+    cb->dyn_vertex_divisors.clear();
     for (int di = 0; di < 4; ++di) {
         cb->dyn_color_blend_enables[di] = false;
         cb->dyn_color_blend_enable_set[di] = false;
@@ -915,6 +923,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->dyn_has_color_blend_equation = false;
     cb->dyn_has_color_write_mask = false;
     cb->dyn_has_color_write_enable = false;
+    cb->dyn_has_vertex_input = false;
+    cb->dyn_vertex_bindings.clear();
+    cb->dyn_vertex_attributes.clear();
+    cb->dyn_vertex_divisors.clear();
     for (int di = 0; di < 4; ++di) {
         cb->dyn_color_blend_enables[di] = false;
         cb->dyn_color_blend_enable_set[di] = false;

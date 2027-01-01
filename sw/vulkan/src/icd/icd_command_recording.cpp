@@ -1335,6 +1335,68 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
                           "primitiveTopologyListRestart feature from "
                           "VK_EXT_primitive_topology_list_restart");
     }
+    if (gs->dyn_vertex_input) {
+        if (!cb->device ||
+            !cb->device->enabled_extensions.count(
+                "VK_EXT_vertex_input_dynamic_state") ||
+            !cb->device->vertex_input_dynamic_state)
+            return reject("dynamic vertex input state requires the "
+                          "VK_EXT_vertex_input_dynamic_state extension and "
+                          "vertexInputDynamicState feature");
+        if (!cb->dyn_has_vertex_input)
+            return reject("dynamic vertex input state was not set before "
+                          "draw");
+        gs->bindings = cb->dyn_vertex_bindings;
+        gs->attributes = cb->dyn_vertex_attributes;
+        gs->divisors = cb->dyn_vertex_divisors;
+        std::set<uint32_t> binding_ids;
+        for (const VkVertexInputBindingDescription& bd : gs->bindings) {
+            if (!binding_ids.insert(bd.binding).second)
+                return reject("dynamic vertex input has duplicate binding " +
+                              std::to_string(bd.binding));
+            if ((bd.inputRate != VK_VERTEX_INPUT_RATE_VERTEX &&
+                 bd.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE) ||
+                bd.stride > 2048u ||
+                (bd.stride == 0 &&
+                 bd.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE))
+                return reject("dynamic vertex binding " +
+                              std::to_string(bd.binding) +
+                              " has an invalid rate/stride");
+        }
+        std::set<uint32_t> attribute_locations;
+        for (const VkVertexInputAttributeDescription& ad : gs->attributes) {
+            if (ad.location >= 16u ||
+                !attribute_locations.insert(ad.location).second)
+                return reject("dynamic vertex attribute location " +
+                              std::to_string(ad.location) +
+                              " is invalid or duplicated");
+            if (binding_ids.find(ad.binding) == binding_ids.end())
+                return reject("dynamic vertex attribute location " +
+                              std::to_string(ad.location) +
+                              " refers to missing binding " +
+                              std::to_string(ad.binding));
+            if (vertex_format_components(ad.format) == 0)
+                return reject("dynamic vertex attribute location " +
+                              std::to_string(ad.location) +
+                              " has an unsupported format");
+            if (ad.offset > 2047u)
+                return reject("dynamic vertex attribute location " +
+                              std::to_string(ad.location) +
+                              " offset exceeds 2047");
+        }
+        if (p) {
+            for (uint32_t loc : p->vertex_info.input_locations) {
+                bool found = false;
+                for (const VkVertexInputAttributeDescription& ad :
+                     gs->attributes)
+                    if (ad.location == loc) found = true;
+                if (!found)
+                    return reject("vertex shader input location " +
+                                  std::to_string(loc) +
+                                  " has no dynamic vertex attribute");
+            }
+        }
+    }
     if (gs->dyn_vertex_stride) {
         if (!cb->dyn_has_vertex_strides)
             return reject("dynamic vertex binding stride was not set before "

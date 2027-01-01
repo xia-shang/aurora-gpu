@@ -690,6 +690,10 @@ VKAPI_ATTR void VKAPI_CALL vkCmdSetLineStippleEnableEXT(VkCommandBuffer,
                                                         VkBool32);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthClipNegativeOneToOneEXT(
     VkCommandBuffer, VkBool32);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetVertexInputEXT(
+    VkCommandBuffer, uint32_t,
+    const VkVertexInputBindingDescription2EXT*, uint32_t,
+    const VkVertexInputAttributeDescription2EXT*);
 VKAPI_ATTR void VKAPI_CALL vkGetDeviceBufferMemoryRequirements(
     VkDevice, const VkDeviceBufferMemoryRequirements*,
     VkMemoryRequirements2*);

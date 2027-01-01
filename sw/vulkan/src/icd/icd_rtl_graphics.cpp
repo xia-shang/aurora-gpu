@@ -712,7 +712,15 @@ VkResult fetch_vertex_input_range(VkDevice_T* device, VkPipeline_T* p,
                                     " (divisor " +
                                     std::to_string(divisor) + ")") +
                          " attribute " + std::to_string(ad.location) +
-                         " is outside the bound vertex buffer";
+                         " binding " + std::to_string(ad.binding) +
+                         " is outside the bound vertex buffer" +
+                         " (element_offset " +
+                         std::to_string(element_offset) + ", attribute bytes " +
+                         std::to_string(attr_bytes) + ", binding stride " +
+                         std::to_string(bd->stride) + ", attribute offset " +
+                         std::to_string(ad.offset) + ", buffer size " +
+                         std::to_string(buf->size) + ", base offset " +
+                         std::to_string(base_offset) + ")";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const void* src = device->memory.host_pointer(

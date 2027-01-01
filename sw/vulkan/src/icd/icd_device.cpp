@@ -224,6 +224,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool extended_dynamic_state_requested = false;
     bool extended_dynamic_state2_requested = false;
     bool extended_dynamic_state2_logic_op_requested = false;
+    bool vertex_input_dynamic_state_requested = false;
     bool eds3_depth_clamp_enable_requested = false;
     bool eds3_polygon_mode_requested = false;
     bool eds3_sample_mask_requested = false;
@@ -1667,6 +1668,29 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 }
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT*>(
+                    s);
+                if (f->vertexInputDynamicState != VK_FALSE &&
+                    f->vertexInputDynamicState != VK_TRUE) {
+                    ICD_ERROR("vkCreateDevice: vertexInputDynamicState must "
+                              "be a boolean value");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->vertexInputDynamicState) {
+                    if (enabled_ext_names.count(
+                            "VK_EXT_vertex_input_dynamic_state") == 0) {
+                        ICD_ERROR("vkCreateDevice: vertexInputDynamicState "
+                                  "requires the "
+                                  "VK_EXT_vertex_input_dynamic_state "
+                                  "extension to be enabled");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    vertex_input_dynamic_state_requested = true;
+                }
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceProvokingVertexFeaturesEXT*>(s);
@@ -1953,6 +1977,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->extended_dynamic_state2 = extended_dynamic_state2_requested;
     dev->extended_dynamic_state2_logic_op =
         extended_dynamic_state2_logic_op_requested;
+    dev->vertex_input_dynamic_state = vertex_input_dynamic_state_requested;
     dev->eds3_depth_clamp_enable = eds3_depth_clamp_enable_requested;
     dev->eds3_polygon_mode = eds3_polygon_mode_requested;
     dev->eds3_sample_mask = eds3_sample_mask_requested;

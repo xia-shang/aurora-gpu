@@ -1163,6 +1163,7 @@ struct GraphicsPipelineState {
     bool dyn_topology = false;
     bool dyn_primitive_restart = false;
     bool dyn_vertex_stride = false;
+    bool dyn_vertex_input = false;
     bool dyn_viewport_count = false;
     bool dyn_scissor_count = false;
     bool dyn_rasterizer_discard = false;
@@ -1819,6 +1820,13 @@ struct VkCommandBuffer_T {
     bool dyn_primitive_restart = false;
     bool dyn_has_vertex_strides = false;
     std::map<uint32_t, uint32_t> dyn_vertex_strides;
+    // VK_EXT_vertex_input_dynamic_state: the latest vkCmdSetVertexInputEXT
+    // snapshot.  The per-binding divisor map preserves the same default/rate
+    // semantics as static pipeline vertex input state.
+    bool dyn_has_vertex_input = false;
+    std::vector<VkVertexInputBindingDescription> dyn_vertex_bindings;
+    std::vector<VkVertexInputAttributeDescription> dyn_vertex_attributes;
+    std::map<uint32_t, uint32_t> dyn_vertex_divisors;
     bool dyn_has_viewport_count = false;
     VkViewport dyn_viewport_count{};
     uint32_t dyn_viewport_count_value = 0;
@@ -2197,6 +2205,9 @@ struct VkDevice_T {
     bool extended_dynamic_state = false;
     bool extended_dynamic_state2 = false;
     bool extended_dynamic_state2_logic_op = false;
+    // VK_EXT_vertex_input_dynamic_state bounded feature bit.  Enables
+    // VK_DYNAMIC_STATE_VERTEX_INPUT_EXT and vkCmdSetVertexInputEXT.
+    bool vertex_input_dynamic_state = false;
     // Core/VK_KHR_imageless_framebuffer feature.  Imageless framebuffer
     // creation and vkCmdBeginRenderPass attachment-view resolution require the
     // feature (and its VK_KHR_imageless_framebuffer extension) to be enabled.

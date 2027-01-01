@@ -27,6 +27,7 @@ CASES = (
     "depth_dynamic.bin",
     "logic_op_xor.bin",
     "restart.bin",
+    "vertex_input_dynamic.bin",
 )
 
 

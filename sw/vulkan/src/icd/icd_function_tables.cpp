@@ -460,6 +460,7 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdSetLineRasterizationModeEXT),
     AURORA_FN(vkCmdSetLineStippleEnableEXT),
     AURORA_FN(vkCmdSetDepthClipNegativeOneToOneEXT),
+    AURORA_FN(vkCmdSetVertexInputEXT),
     AURORA_FN(vkGetDeviceBufferMemoryRequirements),
     AURORA_FN(vkGetDeviceBufferMemoryRequirementsKHR),
     AURORA_FN(vkGetDeviceImageMemoryRequirements),

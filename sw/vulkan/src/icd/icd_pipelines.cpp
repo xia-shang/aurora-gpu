@@ -1171,6 +1171,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         bool dyn_depth_bias_enable = false, dyn_depth_bias = false;
         bool dyn_topology = false, dyn_primitive_restart = false;
         bool dyn_vertex_stride = false;
+        bool dyn_vertex_input = false;
         bool dyn_viewport_count = false, dyn_scissor_count = false;
         bool dyn_rasterizer_discard = false;
         bool dyn_depth_clamp = false;
@@ -1317,6 +1318,29 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                         if (dyn_vertex_stride) { dyn_ok = false; break; }
                         dyn_vertex_stride = true;
                         flag = &dyn_vertex_stride; break;
+                    case VK_DYNAMIC_STATE_VERTEX_INPUT_EXT:
+                        if (dyn_vertex_input) { dyn_ok = false; break; }
+                        if (!d ||
+                            !d->enabled_extensions.count(
+                                "VK_EXT_vertex_input_dynamic_state")) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "VK_DYNAMIC_STATE_VERTEX_INPUT_EXT "
+                                      "requires the "
+                                      "VK_EXT_vertex_input_dynamic_state "
+                                      "extension to be enabled");
+                            dyn_ok = false;
+                            break;
+                        }
+                        if (!d->vertex_input_dynamic_state) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "VK_DYNAMIC_STATE_VERTEX_INPUT_EXT "
+                                      "requires the vertexInputDynamicState "
+                                      "feature to be enabled");
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_vertex_input = true;
+                        flag = &dyn_vertex_input; break;
                     case VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT:
                         if (dyn_viewport_count || dyn_viewport) {
                             dyn_ok = false; break;
@@ -1542,13 +1566,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             (static_rasterizer_discard && subpass_omits_blend_state)
                 ? nullptr
                 : ci.pColorBlendState;
-        if (!ci.pVertexInputState || !ci.pInputAssemblyState ||
-            !ci.pRasterizationState ||
+        if ((!ci.pVertexInputState && !dyn_vertex_input) ||
+            !ci.pInputAssemblyState || !ci.pRasterizationState ||
             (!viewport_state_ci && !discard_omits_viewport_state) ||
             (!multisample_state_ci && !discard_omits_multisample_state) ||
             (!color_blend_state_ci && !subpass_omits_blend_state)) {
-            ICD_ERROR("vkCreateGraphicsPipelines: vertex input, input "
-                      "assembly, rasterization state are required, as are "
+            ICD_ERROR("vkCreateGraphicsPipelines: vertex input (unless "
+                      "VK_DYNAMIC_STATE_VERTEX_INPUT_EXT is declared), input "
+                      "assembly and rasterization state are required, as are "
                       "viewport/multisample/colour blend state unless "
                       "omitted by static rasterizer discard and a colourless "
                       "subpass");
@@ -1721,11 +1746,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             (void)stype;
             return true;
         };
-        if (ci.pVertexInputState->sType !=
-                VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO ||
-            !state_type_ok(ci.pVertexInputState->pNext,
-                           VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-                           "vertex input", true) ||
+        if ((ci.pVertexInputState &&
+             (ci.pVertexInputState->sType !=
+                  VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO ||
+              !state_type_ok(ci.pVertexInputState->pNext,
+                             VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+                             "vertex input", true))) ||
             ci.pInputAssemblyState->sType !=
                 VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO ||
             !state_type_ok(ci.pInputAssemblyState->pNext,
@@ -1751,8 +1777,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
               !state_type_ok(color_blend_state_ci->pNext,
                              VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                              "colour blend", false, false, true)))) {
-            if (ci.pVertexInputState->sType !=
-                    VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO ||
+            if ((ci.pVertexInputState &&
+                 ci.pVertexInputState->sType !=
+                     VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO) ||
                 ci.pInputAssemblyState->sType !=
                     VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO ||
                 ci.pRasterizationState->sType !=
@@ -1771,11 +1798,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
+        VkPipelineVertexInputStateCreateInfo empty_vis{};
+        empty_vis.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
         const VkPipelineVertexInputStateCreateInfo& vis =
-            *ci.pVertexInputState;
+            ci.pVertexInputState ? *ci.pVertexInputState : empty_vis;
         bool vertex_state_ok = true;
         std::map<uint32_t, uint32_t> binding_divisors;
         std::set<uint32_t> explicit_divisors;
+        if (!dyn_vertex_input) {
         for (uint32_t b = 0; b < vis.vertexBindingDescriptionCount; ++b)
             if (vis.pVertexBindingDescriptions)
                 binding_divisors[vis.pVertexBindingDescriptions[b].binding] = 0;
@@ -1936,6 +1967,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             // subset); fetch bounds are checked per draw against the bound
             // buffer.
         }
+        }  // !dyn_vertex_input
         if (!vertex_state_ok) {
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
@@ -3028,18 +3060,25 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
-        // Every shader vertex input location must be supplied by an attribute.
+        // Every shader vertex input location must be supplied by a static
+        // attribute unless VK_DYNAMIC_STATE_VERTEX_INPUT_EXT defers the
+        // vertex input layout to vkCmdSetVertexInputEXT; the draw-time
+        // snapshot validation enforces the same coverage then.
         bool inputs_ok = true;
-        for (uint32_t loc : vcr.graphics.input_locations) {
-            bool found = false;
-            for (uint32_t a = 0; a < vis.vertexAttributeDescriptionCount; ++a)
-                if (vis.pVertexAttributeDescriptions[a].location == loc)
-                    found = true;
-            if (!found) {
-                ICD_ERROR("vkCreateGraphicsPipelines: vertex shader input "
-                          "location %u has no VkVertexInputAttributeDescription",
-                          loc);
-                inputs_ok = false;
+        if (!dyn_vertex_input) {
+            for (uint32_t loc : vcr.graphics.input_locations) {
+                bool found = false;
+                for (uint32_t a = 0;
+                     a < vis.vertexAttributeDescriptionCount; ++a)
+                    if (vis.pVertexAttributeDescriptions[a].location == loc)
+                        found = true;
+                if (!found) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: vertex shader input "
+                              "location %u has no "
+                              "VkVertexInputAttributeDescription",
+                              loc);
+                    inputs_ok = false;
+                }
             }
         }
         if (!inputs_ok) {
@@ -3138,13 +3177,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->dynamic_samples = pipeline_samples;
         p->has_fragment = has_fragment;
         p->dynamic_view_mask = pipeline_view_mask;
-        p->graphics.bindings.assign(vis.pVertexBindingDescriptions,
-                                    vis.pVertexBindingDescriptions +
-                                        vis.vertexBindingDescriptionCount);
-        p->graphics.attributes.assign(vis.pVertexAttributeDescriptions,
-                                      vis.pVertexAttributeDescriptions +
-                                          vis.vertexAttributeDescriptionCount);
-        p->graphics.divisors = binding_divisors;
+        if (!dyn_vertex_input) {
+            p->graphics.bindings.assign(
+                vis.pVertexBindingDescriptions,
+                vis.pVertexBindingDescriptions +
+                    vis.vertexBindingDescriptionCount);
+            p->graphics.attributes.assign(
+                vis.pVertexAttributeDescriptions,
+                vis.pVertexAttributeDescriptions +
+                    vis.vertexAttributeDescriptionCount);
+            p->graphics.divisors = binding_divisors;
+        }
         p->graphics.topology = ias.topology;
         p->graphics.primitive_restart =
             ias.primitiveRestartEnable != VK_FALSE;
@@ -3202,6 +3245,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->graphics.dyn_topology = dyn_topology;
         p->graphics.dyn_primitive_restart = dyn_primitive_restart;
         p->graphics.dyn_vertex_stride = dyn_vertex_stride;
+        p->graphics.dyn_vertex_input = dyn_vertex_input;
         p->graphics.dyn_viewport_count = dyn_viewport_count;
         p->graphics.dyn_scissor_count = dyn_scissor_count;
         p->graphics.dyn_rasterizer_discard = dyn_rasterizer_discard;

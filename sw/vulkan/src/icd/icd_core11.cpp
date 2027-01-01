@@ -2290,6 +2290,169 @@ AURORA_EDS3_UNSUPPORTED(vkCmdSetDepthClipNegativeOneToOneEXT,
                         "dynamic depth clip negative-one-to-one")
 #undef AURORA_EDS3_UNSUPPORTED
 
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetVertexInputEXT(
+    VkCommandBuffer commandBuffer, uint32_t vertexBindingDescriptionCount,
+    const VkVertexInputBindingDescription2EXT* pVertexBindingDescriptions,
+    uint32_t vertexAttributeDescriptionCount,
+    const VkVertexInputAttributeDescription2EXT* pVertexAttributeDescriptions) {
+    if (!check_recording(commandBuffer, "vkCmdSetVertexInputEXT")) return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!cb->device ||
+        !cb->device->enabled_extensions.count(
+            "VK_EXT_vertex_input_dynamic_state")) {
+        ICD_ERROR("vkCmdSetVertexInputEXT: requires the "
+                  "VK_EXT_vertex_input_dynamic_state extension to be enabled");
+        return;
+    }
+    if (!cb->device->vertex_input_dynamic_state) {
+        ICD_ERROR("vkCmdSetVertexInputEXT: requires the "
+                  "vertexInputDynamicState feature to be enabled");
+        return;
+    }
+    if (vertexBindingDescriptionCount > kMaxVertexInputBindings) {
+        ICD_ERROR("vkCmdSetVertexInputEXT: vertexBindingDescriptionCount %u "
+                  "exceeds maxVertexInputBindings %u",
+                  vertexBindingDescriptionCount, kMaxVertexInputBindings);
+        return;
+    }
+    if (vertexBindingDescriptionCount && !pVertexBindingDescriptions) {
+        ICD_ERROR("vkCmdSetVertexInputEXT: pVertexBindingDescriptions is null");
+        return;
+    }
+    if (vertexAttributeDescriptionCount > 16u) {
+        ICD_ERROR("vkCmdSetVertexInputEXT: vertexAttributeDescriptionCount "
+                  "%u exceeds maxVertexInputAttributes 16",
+                  vertexAttributeDescriptionCount);
+        return;
+    }
+    if (vertexAttributeDescriptionCount && !pVertexAttributeDescriptions) {
+        ICD_ERROR(
+            "vkCmdSetVertexInputEXT: pVertexAttributeDescriptions is null");
+        return;
+    }
+    // Validate the complete argument set before mutating the command buffer
+    // so an invalid call is atomic and preserves the previous dynamic state.
+    std::vector<VkVertexInputBindingDescription> bindings;
+    std::map<uint32_t, uint32_t> divisors;
+    std::set<uint32_t> binding_ids;
+    bindings.reserve(vertexBindingDescriptionCount);
+    for (uint32_t i = 0; i < vertexBindingDescriptionCount; ++i) {
+        const VkVertexInputBindingDescription2EXT& bd =
+            pVertexBindingDescriptions[i];
+        if (bd.sType !=
+                VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT ||
+            bd.pNext != nullptr) {
+            ICD_ERROR("vkCmdSetVertexInputEXT: binding %u has invalid sType "
+                      "or non-null pNext", i);
+            return;
+        }
+        if (bd.binding >= kMaxVertexInputBindings) {
+            ICD_ERROR("vkCmdSetVertexInputEXT: binding %u exceeds "
+                      "maxVertexInputBindings %u", bd.binding,
+                      kMaxVertexInputBindings);
+            return;
+        }
+        if (!binding_ids.insert(bd.binding).second) {
+            ICD_ERROR("vkCmdSetVertexInputEXT: duplicate binding %u",
+                      bd.binding);
+            return;
+        }
+        if (bd.inputRate != VK_VERTEX_INPUT_RATE_VERTEX &&
+            bd.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE) {
+            ICD_ERROR("vkCmdSetVertexInputEXT: binding %u has invalid "
+                      "inputRate %d", bd.binding,
+                      static_cast<int>(bd.inputRate));
+            return;
+        }
+        if (bd.stride > 2048u ||
+            (bd.stride == 0 &&
+             bd.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE)) {
+            ICD_ERROR("vkCmdSetVertexInputEXT: binding %u must have VERTEX "
+                      "rate with stride 1..2048 or INSTANCE rate with stride "
+                      "0..2048 (got stride %u)", bd.binding, bd.stride);
+            return;
+        }
+        if (bd.divisor > kMaxVertexAttribDivisor) {
+            ICD_ERROR("vkCmdSetVertexInputEXT: binding %u divisor %u "
+                      "exceeds maxVertexAttribDivisor %u", bd.binding,
+                      bd.divisor, kMaxVertexAttribDivisor);
+            return;
+        }
+        if (bd.divisor != 1u &&
+            bd.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE) {
+            ICD_ERROR("vkCmdSetVertexInputEXT: binding %u divisor %u "
+                      "requires VK_VERTEX_INPUT_RATE_INSTANCE", bd.binding,
+                      bd.divisor);
+            return;
+        }
+        if (bd.divisor != 1u && !cb->device->vertex_attribute_divisor) {
+            ICD_ERROR("vkCmdSetVertexInputEXT: binding %u divisor %u "
+                      "requires the vertexAttributeInstanceRateDivisor "
+                      "feature", bd.binding, bd.divisor);
+            return;
+        }
+        if (bd.divisor == 0u &&
+            !cb->device->vertex_attribute_zero_divisor) {
+            ICD_ERROR("vkCmdSetVertexInputEXT: binding %u divisor 0 "
+                      "requires the vertexAttributeInstanceRateZeroDivisor "
+                      "feature", bd.binding);
+            return;
+        }
+        bindings.push_back(VkVertexInputBindingDescription{
+            bd.binding, bd.stride, bd.inputRate});
+        divisors[bd.binding] =
+            bd.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE ? bd.divisor : 0u;
+    }
+    std::vector<VkVertexInputAttributeDescription> attributes;
+    std::set<uint32_t> locations;
+    attributes.reserve(vertexAttributeDescriptionCount);
+    for (uint32_t i = 0; i < vertexAttributeDescriptionCount; ++i) {
+        const VkVertexInputAttributeDescription2EXT& ad =
+            pVertexAttributeDescriptions[i];
+        if (ad.sType !=
+                VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT ||
+            ad.pNext != nullptr) {
+            ICD_ERROR("vkCmdSetVertexInputEXT: attribute %u has invalid "
+                      "sType or non-null pNext", i);
+            return;
+        }
+        if (ad.location >= 16u) {
+            ICD_ERROR("vkCmdSetVertexInputEXT: attribute location %u is "
+                      "outside the 0..15 subset", ad.location);
+            return;
+        }
+        if (!locations.insert(ad.location).second) {
+            ICD_ERROR("vkCmdSetVertexInputEXT: duplicate vertex attribute "
+                      "location %u", ad.location);
+            return;
+        }
+        if (binding_ids.find(ad.binding) == binding_ids.end()) {
+            ICD_ERROR("vkCmdSetVertexInputEXT: attribute location %u refers "
+                      "to missing dynamic binding %u", ad.location, ad.binding);
+            return;
+        }
+        if (vertex_format_components(ad.format) == 0) {
+            ICD_ERROR("vkCmdSetVertexInputEXT: attribute location %u format "
+                      "%d is not supported (32-bit float/uint/sint vertex "
+                      "formats only)", ad.location,
+                      static_cast<int>(ad.format));
+            return;
+        }
+        if (ad.offset > 2047u) {
+            ICD_ERROR("vkCmdSetVertexInputEXT: attribute location %u offset "
+                      "%u exceeds maxVertexInputAttributeOffset 2047",
+                      ad.location, ad.offset);
+            return;
+        }
+        attributes.push_back(VkVertexInputAttributeDescription{
+            ad.location, ad.binding, ad.format, ad.offset});
+    }
+    cb->dyn_vertex_bindings = std::move(bindings);
+    cb->dyn_vertex_attributes = std::move(attributes);
+    cb->dyn_vertex_divisors = std::move(divisors);
+    cb->dyn_has_vertex_input = true;
+}
+
 // VK_EXT_extended_dynamic_state / VK_EXT_extended_dynamic_state2 entry point
 // aliases.  Vulkan 1.3 keeps the core spellings; the extension spellings are
 // the same bounded setters.
