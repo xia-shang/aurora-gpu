@@ -5089,6 +5089,156 @@ int main(int argc, char **argv) {
           "cube implicit-LOD compare with anisotropy accepted");
   }
   // ------------------------------------------------------------------
+  // G6.6q: cube / cube-array explicit-Lod shadow compare through TEX.CUBE
+  // (synthesized isotropic LOD footprint in ra+2..ra+5, reference in rc).
+  // Covers per-lane Lod 0/1/2, nearest/linear PCF, trilinear mip and
+  // anisotropy descriptors, cube-array layers, and exact mip selection.
+  // ------------------------------------------------------------------
+  {
+    const uint32_t kMask = 0x3f;
+    uint32_t cu[32]{}, cv[32]{}, cz[32]{}, cl[32]{}, cref[32]{};
+    uint32_t cgx[32]{}, cgy[32]{}, cgzero[32]{};
+    const float dirs[16][3] = {
+        {1.0f, 0.0f, 0.0f}, {-1.0f, 0.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f}, {0.0f, -1.0f, 0.0f},
+        {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, -1.0f},
+        {1.0f, 1.0f, 0.0f}, {1.0f, -1.0f, 0.0f},
+        {-1.0f, 1.0f, 0.0f}, {-1.0f, -1.0f, 0.0f},
+        {1.0f, 1.0f, 1.0f}, {1.0f, 1.0f, -1.0f},
+        {1.0f, -1.0f, 1.0f}, {-1.0f, 1.0f, 1.0f},
+        {0.5f, 0.5f, 0.25f}, {0.25f, 0.5f, 0.5f}};
+    auto cubeDepth = [](uint32_t layer, uint32_t mip, uint32_t x,
+                        uint32_t y) -> uint8_t {
+      return static_cast<uint8_t>(
+          (17u + layer * 43u + mip * 67u + x * 17u + y * 31u) & 0xffu);
+    };
+    Desc dc;
+    dc.base = 0xb0000; dc.width = 8; dc.height = 8; dc.pitch = 8;
+    dc.mipCount = 3; dc.layerCount = 6; dc.format = 12;
+    dc.flags = (1u << 27) | (1u << 6) | (3u << 16) | (15u << 23);
+    for (uint32_t layer = 0; layer < 6; layer++)
+      for (uint32_t mip = 0; mip < 3; mip++) {
+        Level l = levelOf(dc, mip, layer);
+        for (uint32_t y = 0; y < l.h; y++)
+          for (uint32_t x = 0; x < l.w; x++)
+            mem[l.base + y * l.pitch + x] = cubeDepth(layer, mip, x, y);
+      }
+    for (int l = 0; l < 32; l++) {
+      const auto &dv = dirs[l & 15];
+      const uint32_t mip = static_cast<uint32_t>(l % 3);
+      const float rho = static_cast<float>(1u << mip);
+      cu[l] = f2b(dv[0]); cv[l] = f2b(dv[1]); cz[l] = f2b(dv[2]);
+      cl[l] = f2b(0.0f);
+      cref[l] = f2b((l % 3 == 0) ? 0.25f : (l % 3 == 1 ? 0.5f : 0.75f));
+      cgx[l] = f2b(rho / 8.0f);   // ra+2 (ddx_u): target_rho / width
+      cgy[l] = f2b(rho / 8.0f);   // ra+5 (ddy_v): target_rho / height
+    }
+    // gdx = ra+2, gdxv = ra+3, gdyu = ra+4, gdyv = ra+5.
+    // Reuse cgx for ra+2/ra+5 and the zero array for the off-diagonal terms.
+    writeDesc(0x900, dc);
+    pulseInvalidate();
+    runModelCase("cube explicit-Lod compare nearest", dc, false, false,
+                 kMask, cu, cv, false, nullptr, cref, true, cgx, cgzero,
+                 cgzero, cgy, cl, cz, true);
+    Desc dcl = dc;
+    dcl.filter = 1;
+    writeDesc(0x900, dcl);
+    pulseInvalidate();
+    runModelCase("cube explicit-Lod compare linear PCF", dcl, false, true,
+                 kMask, cu, cv, false, nullptr, cref, true, cgx, cgzero,
+                 cgzero, cgy, cl, cz, true);
+    Desc dct = dcl;
+    dct.flags |= 2u;  // trilinear mip descriptor
+    writeDesc(0x900, dct);
+    pulseInvalidate();
+    runModelCase("cube explicit-Lod compare trilinear", dct, false, true,
+                 kMask, cu, cv, false, nullptr, cref, true, cgx, cgzero,
+                 cgzero, cgy, cl, cz, true);
+    Desc dca = dcl;
+    dca.flags |= (3u << 4);  // 8x anisotropy with isotropic footprint
+    writeDesc(0x900, dca);
+    pulseInvalidate();
+    runModelCase("cube explicit-Lod compare aniso linear", dca, false, true,
+                 kMask, cu, cv, false, nullptr, cref, true, cgx, cgzero,
+                 cgzero, cgy, cl, cz, true);
+
+    // Cube array: 2 cubes (12 face layers), F32 cube index 0/1 in ra+7.
+    Desc da;
+    da.base = 0xb2000; da.width = 8; da.height = 8; da.pitch = 8;
+    da.mipCount = 3; da.layerCount = 12; da.format = 12;
+    da.filter = 1;
+    da.flags = (1u << 27) | (1u << 7) | (1u << 6) | (3u << 16) |
+               (15u << 23);
+    for (uint32_t layer = 0; layer < 12; layer++)
+      for (uint32_t mip = 0; mip < 3; mip++) {
+        Level l = levelOf(da, mip, layer);
+        for (uint32_t y = 0; y < l.h; y++)
+          for (uint32_t x = 0; x < l.w; x++)
+            mem[l.base + y * l.pitch + x] = cubeDepth(layer, mip, x, y);
+      }
+    for (int l = 0; l < 32; l++) cl[l] = f2b((l & 1) ? 1.0f : 0.0f);
+    writeDesc(0x900, da);
+    pulseInvalidate();
+    runModelCase("cube array explicit-Lod compare linear", da, false, true,
+                 kMask, cu, cv, false, nullptr, cref, true, cgx, cgzero,
+                 cgzero, cgy, cl, cz, true);
+    Desc dat = da;
+    dat.flags |= 2u;
+    writeDesc(0x900, dat);
+    pulseInvalidate();
+    runModelCase("cube array explicit-Lod compare trilinear", dat, false,
+                 true, kMask, cu, cv, false, nullptr, cref, true, cgx,
+                 cgzero, cgzero, cgy, cl, cz, true);
+
+    // Independent exact check: uniform depth per mip makes the compare result
+    // depend only on the selected mip level (mip0=40 fail, mip1=140 pass,
+    // mip2=240 pass for LEQUAL against ref 0.5 => 128).
+    {
+      Desc du = dc;
+      du.base = 0xb4000;
+      for (uint32_t layer = 0; layer < 6; layer++)
+        for (uint32_t mip = 0; mip < 3; mip++) {
+          Level l = levelOf(du, mip, layer);
+          const uint8_t val = (mip == 0) ? 40u : (mip == 1 ? 140u : 240u);
+          std::memset(&mem[l.base], val, l.pitch * l.h);
+        }
+      writeDesc(0x900, du);
+      pulseInvalidate();
+      uint32_t su[32]{}, sv[32]{}, sz[32]{}, sl[32]{}, sref[32]{};
+      uint32_t sgx[32]{}, sgy[32]{};
+      for (int l = 0; l < 32; l++) {
+        su[l] = f2b(1.0f);
+        sv[l] = f2b(0.0f);
+        sz[l] = f2b(0.0f);
+        sl[l] = f2b(0.0f);
+        sref[l] = f2b(0.5f);
+        const uint32_t mip = static_cast<uint32_t>(l % 3);
+        sgx[l] = f2b(static_cast<float>(1u << mip) / 8.0f);
+        sgy[l] = f2b(static_cast<float>(1u << mip) / 8.0f);
+      }
+      Sample got = runTmu(false, 0x900, kMask, su, sv, 200000, false,
+                          nullptr, sref, true, sgx, cgzero, cgzero, sgy,
+                          sl, sz, true);
+      check(!got.fault, "cube explicit-Lod exact mip dispatch");
+      bool exact = true;
+      for (int l = 0; l < 32; l++) {
+        if (!(kMask & (1u << l))) continue;
+        const uint32_t mip = static_cast<uint32_t>(l % 3);
+        const uint32_t want = f2b(mip == 0 ? 0.0f : 1.0f);
+        if (got.r[l] != want || got.g[l] != want || got.b[l] != want ||
+            got.a[l] != want) {
+          if (exact)
+            std::printf("FAIL cube explicit-Lod exact lane %d mip %u: "
+                        "got (%08x %08x %08x %08x) want %08x\n",
+                        l, mip, got.r[l], got.g[l], got.b[l], got.a[l],
+                        want);
+          exact = false;
+        }
+      }
+      check(exact, "cube explicit-Lod selects mip 0/1/2 exactly");
+    }
+  }
+  // ------------------------------------------------------------------
   // G6.6l: bounded 3D/volume sampling (flag bit 28, depth in MIP_COUNT high
   // 16 bits, W in ra+7, W address mode in flags bits 29..30).
   // ------------------------------------------------------------------

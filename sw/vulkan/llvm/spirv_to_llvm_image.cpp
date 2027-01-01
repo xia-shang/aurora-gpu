@@ -1616,13 +1616,11 @@ namespace spirv_detail {
             uint32_t bits = 0;
             if (!constant_u32(opinfo.lod_id, &bits) || bits != 0u) {
                 use_txl_dref = true;
-                if (cube)
-                    return fail(error,
-                                "explicit nonzero/dynamic Lod Dref sampling "
-                                "on cube/cube-array images is not supported "
-                                "by the bounded subset (compare+TXL is "
-                                "rejected loudly; use textureGrad or "
-                                "implicit LOD)");
+                // Compare+TXL is not an AISA/TMU opcode.  Nonzero/dynamic
+                // explicit Lod Dref sampling lowers through the bounded
+                // compare TEX.GRAD (2D/array/3D) or TEX.CUBE (cube/cube-array)
+                // per-level synthesized-LOD footprint below, reusing the
+                // existing instruction encodings with bounded mip selection.
             }
         }
         if (use_explicit_grad) {

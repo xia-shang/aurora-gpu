@@ -9644,6 +9644,7 @@ struct ImageFixtureOpts {
     uint32_t mask = 0;          // 0 omits the Image Operands operand
     uint32_t offset_comps = 2;
     uint32_t lod_bits = 0;      // float constant for the Lod operand
+    bool dynamic_lod = false;   // load Lod from fragment input location 1
     uint32_t minlod_bits = 0x40a00000u;  // float 5.0 for MinLod
 };
 
@@ -9667,6 +9668,8 @@ std::vector<uint8_t> make_image_sample_fixture(const ImageFixtureOpts& o) {
     const uint32_t tex_var = nid();
     const uint32_t in_var = nid();
     const uint32_t out_var = nid();
+    const uint32_t ptr_lod_t = nid();
+    const uint32_t lod_in_var = nid();
     const uint32_t c_float0 = nid();
     const uint32_t c_float05 = nid();
     const uint32_t c_lod = nid();
@@ -9687,10 +9690,13 @@ std::vector<uint8_t> make_image_sample_fixture(const ImageFixtureOpts& o) {
     m.ins(17, {1});
     if (o.mask & 0x80u) m.ins(17, {42});  // MinLod capability
     m.ins(14, {0, 1});
-    m.entry_point(4, mainf, "main", {out_var, in_var});
+    std::vector<uint32_t> ifaces = {out_var, in_var};
+    if (o.dynamic_lod) ifaces.push_back(lod_in_var);
+    m.entry_point_vec(4, mainf, "main", ifaces);
     m.ins(16, {mainf, 7});  // OriginUpperLeft
     m.ins(71, {out_var, 30, 0});
     m.ins(71, {in_var, 30, 0});
+    if (o.dynamic_lod) m.ins(71, {lod_in_var, 30, 1});
     m.ins(71, {tex_var, 34, 0});
     m.ins(71, {tex_var, 33, 0});
 
@@ -9714,6 +9720,7 @@ std::vector<uint8_t> make_image_sample_fixture(const ImageFixtureOpts& o) {
     m.ins(32, {ptr_samp_t, 0, samp_t});
     m.ins(32, {ptr_in_t, 1, coord_t});
     m.ins(32, {ptr_out_t, 3, out_t});
+    if (o.dynamic_lod) m.ins(32, {ptr_lod_t, 1, float_t});
     m.ins(43, {float_t, c_float0, 0u});
     m.ins(43, {float_t, c_float05, 0x3f000000u});
     m.ins(43, {float_t, c_lod, o.lod_bits});
@@ -9747,16 +9754,23 @@ std::vector<uint8_t> make_image_sample_fixture(const ImageFixtureOpts& o) {
     m.ins(59, {ptr_samp_t, tex_var, 0});
     m.ins(59, {ptr_in_t, in_var, 1});
     m.ins(59, {ptr_out_t, out_var, 3});
+    if (o.dynamic_lod) m.ins(59, {ptr_lod_t, lod_in_var, 1});
     m.ins(54, {void_t, mainf, 0, fn_t});
     m.ins(248, {label});
     m.ins(61, {samp_t, sampv, tex_var});
     m.ins(61, {coord_t, coordv, in_var});
+    uint32_t lod_id = c_lod;
+    if (o.dynamic_lod) {
+        const uint32_t lodv = nid();
+        m.ins(61, {float_t, lodv, lod_in_var});
+        lod_id = lodv;
+    }
 
     std::vector<uint32_t> a = {out_t, res, sampv, coordv};
     if (o.dref) a.push_back(c_float05);
     if (o.mask != 0) {
         a.push_back(o.mask);
-        if (o.mask & 0x2u) a.push_back(c_lod);
+        if (o.mask & 0x2u) a.push_back(lod_id);
         if (o.mask & 0x4u) {
             a.push_back(grad0);
             a.push_back(grad_val);
@@ -14418,6 +14432,129 @@ void test_image_offsets_and_projection() {
                       std::string::npos,
                   "dref nonzero Lod lowers to compare TEX.GRAD");
     }
+    // Cube/CubeArray explicit Lod Dref sampling reuses the bounded compare
+    // TEX.CUBE encoding (opcode 9, reference in rc) with per-level
+    // synthesized gradients; constant Lod 0 keeps the legacy TEX path.
+    {
+        ImageFixtureOpts o;
+        o.opcode = 90;  // OpImageSampleDrefExplicitLod
+        o.dref = true;
+        o.dim = 3;  // Cube
+        o.coord_comps = 3;
+        o.mask = 0x2u;  // Lod
+        o.lod_bits = 0x3f800000u;  // 1.0f
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(lr.result.ok, ("cube dref explicit Lod 1: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.spirv_ir.find(
+                      "@aurora.texture_sample_dref_grad_cube") !=
+                      std::string::npos,
+                  "cube dref nonzero Lod emits compare TEX.CUBE intrinsic");
+            CHECK(lr.result.listing.find("TEX.CUBE") != std::string::npos,
+                  "cube dref nonzero Lod lowers to TEX.CUBE");
+            CHECK(lr.result.listing.find("FDIV") == std::string::npos,
+                  "cube dref synthesized LOD avoids RTL-absent FDIV");
+        }
+    }
+    {
+        ImageFixtureOpts o;
+        o.opcode = 90;
+        o.dref = true;
+        o.dim = 3;
+        o.arrayed = true;
+        o.coord_comps = 4;
+        o.mask = 0x2u;
+        o.lod_bits = 0x3f800000u;
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(lr.result.ok, ("cube array dref explicit Lod 1: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.spirv_ir.find(
+                      "@aurora.texture_sample_dref_grad_cube_array") !=
+                      std::string::npos,
+                  "cube-array dref nonzero Lod emits compare TEX.CUBE");
+            CHECK(lr.result.listing.find("TEX.CUBE") != std::string::npos,
+                  "cube-array dref nonzero Lod lowers to TEX.CUBE");
+            CHECK(lr.spirv_ir.find("@aurora.texture_layers") !=
+                      std::string::npos,
+                  "cube-array dref clamps the cube index from layer count");
+        }
+    }
+    {
+        ImageFixtureOpts o;
+        o.opcode = 90;
+        o.dref = true;
+        o.dim = 3;
+        o.coord_comps = 3;
+        o.mask = 0x2u;
+        o.dynamic_lod = true;
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(lr.result.ok, ("cube dref dynamic Lod: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok)
+            CHECK(lr.spirv_ir.find(
+                      "@aurora.texture_sample_dref_grad_cube") !=
+                      std::string::npos,
+                  "cube dref dynamic Lod emits compare TEX.CUBE");
+    }
+    {
+        ImageFixtureOpts o;
+        o.opcode = 90;
+        o.dref = true;
+        o.dim = 3;
+        o.arrayed = true;
+        o.coord_comps = 4;
+        o.mask = 0x2u;
+        o.dynamic_lod = true;
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(lr.result.ok, ("cube array dref dynamic Lod: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok)
+            CHECK(lr.spirv_ir.find(
+                      "@aurora.texture_sample_dref_grad_cube_array") !=
+                      std::string::npos,
+                  "cube-array dref dynamic Lod emits compare TEX.CUBE");
+    }
+    {
+        ImageFixtureOpts o;
+        o.opcode = 90;
+        o.dref = true;
+        o.dim = 3;
+        o.coord_comps = 3;
+        o.mask = 0x2u;
+        o.lod_bits = 0u;  // constant +0 Lod keeps the legacy TEX encoding
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(lr.result.ok, ("cube dref explicit Lod 0: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.spirv_ir.find("@aurora.texture_sample_dref_cube") !=
+                      std::string::npos,
+                  "cube dref Lod 0 keeps legacy TEX intrinsic");
+            CHECK(lr.result.listing.find("TEX.CUBE") == std::string::npos,
+                  "cube dref Lod 0 does not emit TEX.CUBE");
+        }
+    }
+    {
+        ImageFixtureOpts o;
+        o.opcode = 90;
+        o.dref = true;
+        o.dim = 3;
+        o.coord_comps = 3;
+        o.mask = 0x2u | 0x80u;  // Lod | MinLod
+        o.lod_bits = 0x3f800000u;
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(lr.result.ok, ("cube dref explicit Lod + MinLod: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.result.uses_min_lod,
+                  "cube dref explicit Lod + MinLod records metadata");
+            CHECK(lr.spirv_ir.find(
+                      "@aurora.texture_sample_dref_grad_cube") !=
+                      std::string::npos,
+                  "cube dref explicit Lod + MinLod uses TEX.CUBE path");
+        }
+    }
     // Arrayed sampling clamps the normalized layer coordinate to [0, N-1]
     // before calling the TMU (whose raw layer conversion still faults on
     // out-of-range descriptor coordinates).
@@ -14439,16 +14576,44 @@ void test_image_offsets_and_projection() {
     // Loud negative matrix.
     {
         ImageFixtureOpts o;
-        o.opcode = 90;  // explicit Lod Dref on cube
+        o.opcode = 90;  // explicit Lod Dref on cube + ConstOffset
         o.dref = true;
         o.dim = 3;
         o.coord_comps = 3;
+        o.mask = 0x2u | 0x8u;
+        o.lod_bits = 0x3f800000u;
+        o.offset_comps = 2;
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("Cube") != std::string::npos,
+              "cube explicit nonzero Lod Dref + offset rejected loudly");
+    }
+    {
+        ImageFixtureOpts o;
+        o.opcode = 90;  // explicit Lod Dref on cube + Sample operand
+        o.dref = true;
+        o.dim = 3;
+        o.coord_comps = 3;
+        o.mask = 0x2u | 0x40u;
+        o.lod_bits = 0x3f800000u;
+        auto lr = llvm_compile_blob(make_image_sample_fixture(o));
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("Sample") != std::string::npos,
+              "cube explicit Lod Dref + Sample operand rejected loudly");
+    }
+    {
+        ImageFixtureOpts o;
+        o.opcode = 94;  // OpImageSampleProjDrefExplicitLod on cube array
+        o.dref = true;
+        o.dim = 3;
+        o.arrayed = true;
+        o.coord_comps = 4;
         o.mask = 0x2u;
         o.lod_bits = 0x3f800000u;
         auto lr = llvm_compile_blob(make_image_sample_fixture(o));
         CHECK(!lr.result.ok &&
-                  lr.result.error.find("cube") != std::string::npos,
-              "cube explicit nonzero Lod Dref rejected loudly");
+                  lr.result.error.find("Arrayed/Cube") != std::string::npos,
+              "cube-array explicit Lod Dref projection rejected loudly");
     }
     {
         ImageFixtureOpts o;

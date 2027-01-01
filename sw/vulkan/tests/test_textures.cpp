@@ -10774,6 +10774,8 @@ bool test_cube(Ctx& ctx, const char* out_path) {
     ok = ok && create_framebuffer(ctx, rp, target, &fb, kSize);
     Pipeline p_cube{}, p_array{}, p_lod{}, p_shadow{}, p_shadow_imp{}, p_2d{};
     Pipeline p_shadow_iso{}, p_cube_grad{};
+    Pipeline p_shadow_lod{}, p_shadow_dynlod{}, p_shadow_array_lod{},
+        p_shadow_array_dynlod{};
     ok = ok && create_texture_pipeline(ctx, rp, "cube_sample", &p_cube, kSize);
     ok = ok && create_texture_pipeline(ctx, rp, "cube_array_sample",
                                        &p_array, kSize);
@@ -10784,6 +10786,14 @@ bool test_cube(Ctx& ctx, const char* out_path) {
                                        &p_shadow_imp, kSize);
     ok = ok && create_texture_pipeline(ctx, rp, "cube_shadow_aniso",
                                        &p_shadow_iso, kSize);
+    ok = ok && create_texture_pipeline(ctx, rp, "cube_shadow_lod",
+                                       &p_shadow_lod, kSize);
+    ok = ok && create_texture_pipeline(ctx, rp, "cube_shadow_dynlod",
+                                       &p_shadow_dynlod, kSize);
+    ok = ok && create_texture_pipeline(ctx, rp, "cube_array_shadow_lod",
+                                       &p_shadow_array_lod, kSize);
+    ok = ok && create_texture_pipeline(ctx, rp, "cube_array_shadow_dynlod",
+                                       &p_shadow_array_dynlod, kSize);
     ok = ok && create_texture_pipeline(ctx, rp, "cube_grad", &p_cube_grad,
                                        kSize);
     ok = ok && create_texture_pipeline(ctx, rp, "texture_sample", &p_2d,
@@ -10952,6 +10962,260 @@ bool test_cube(Ctx& ctx, const char* out_path) {
             out_all.insert(out_all.end(), got.begin(), got.end());
         }
         if (sampler) vkDestroySampler(ctx.device, sampler, nullptr);
+    }
+
+    // ---- cube/cube-array shadow explicit Lod (constant/dynamic/Lod 0) -----
+    {
+        const VkImageUsageFlags sh_usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                                           VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        auto sh_depth = [](uint32_t layer, uint32_t mip, uint32_t x,
+                           uint32_t y) -> uint8_t {
+            return static_cast<uint8_t>(
+                (29u + layer * 43u + mip * 67u + x * 17u + y * 31u) & 0xFFu);
+        };
+        auto sh_dim = [](uint32_t mip) {
+            return std::max(1u, kTexDim >> mip);
+        };
+        auto upload_sh = [&](Image& img, uint32_t layers) -> bool {
+            std::vector<uint8_t> staging;
+            std::vector<uint32_t> offs(kMips, 0);
+            for (uint32_t m = 0; m < kMips; ++m) {
+                offs[m] = static_cast<uint32_t>(staging.size());
+                const uint32_t w = sh_dim(m);
+                for (uint32_t l = 0; l < layers; ++l)
+                    for (uint32_t y = 0; y < w; ++y)
+                        for (uint32_t x = 0; x < w; ++x)
+                            staging.push_back(sh_depth(l, m, x, y));
+            }
+            VkDeviceMemory sm = VK_NULL_HANDLE;
+            VkBuffer sb = make_buffer(ctx, staging.size(),
+                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sm);
+            if (!sb) return false;
+            void* map = nullptr;
+            VK_CHECK(vkMapMemory(ctx.device, sm, 0, VK_WHOLE_SIZE, 0, &map));
+            std::memcpy(map, staging.data(), staging.size());
+            vkUnmapMemory(ctx.device, sm);
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+            for (uint32_t m = 0; m < kMips; ++m) {
+                const uint32_t w = sh_dim(m);
+                VkBufferImageCopy r{};
+                r.bufferOffset = offs[m];
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, layers};
+                r.imageExtent = {w, w, 1};
+                vkCmdCopyBufferToImage(ctx.cb, sb, img.image,
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                       1, &r);
+            }
+            VkImageMemoryBarrier bar{};
+            bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex =
+                VK_QUEUE_FAMILY_IGNORED;
+            bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            bar.image = img.image;
+            bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, kMips, 0,
+                                    layers};
+            vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &bar);
+            const bool sub = submit_cb("cube shadow Lod upload submit");
+            destroy_buffer(ctx, sb, sm);
+            return sub;
+        };
+        Image shcube{}, shcarray{};
+        bool sok =
+            create_image_array(ctx, &shcube, kTexDim, kTexDim, kMips,
+                               kCubeLayers, VK_FORMAT_R8_UNORM, sh_usage,
+                               VK_IMAGE_VIEW_TYPE_CUBE, 0, kCubeLayers,
+                               VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
+            create_image_array(ctx, &shcarray, kTexDim, kTexDim, kMips,
+                               kArrayLayers, VK_FORMAT_R8_UNORM, sh_usage,
+                               VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0,
+                               kArrayLayers,
+                               VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT);
+        sok = sok && upload_sh(shcube, kCubeLayers) &&
+              upload_sh(shcarray, kArrayLayers);
+        EXPECT(sok, "cube shadow multi-mip upload");
+        if (sok) {
+            auto sh_compare = [](VkCompareOp op, uint32_t ref,
+                                 uint32_t raw) -> bool {
+                switch (op) {
+                    case VK_COMPARE_OP_NEVER: return false;
+                    case VK_COMPARE_OP_LESS: return ref < raw;
+                    case VK_COMPARE_OP_EQUAL: return ref == raw;
+                    case VK_COMPARE_OP_LESS_OR_EQUAL: return ref <= raw;
+                    case VK_COMPARE_OP_GREATER: return ref > raw;
+                    case VK_COMPARE_OP_NOT_EQUAL: return ref != raw;
+                    case VK_COMPARE_OP_GREATER_OR_EQUAL: return ref >= raw;
+                    case VK_COMPARE_OP_ALWAYS: return true;
+                    default: return false;
+                }
+            };
+            auto sh_cpu = [&](uint32_t cube_idx, float u, float v, int mip,
+                              bool linear, VkCompareOp op) -> uint8_t {
+                const float dx = u * 8.0f - 4.0f;
+                const float dy = v * 8.0f - 4.0f;
+                const float dz = (9.0f - u * 8.0f) - v * 8.0f;
+                uint32_t xb = 0, yb = 0, zb = 0;
+                std::memcpy(&xb, &dx, 4);
+                std::memcpy(&yb, &dy, 4);
+                std::memcpy(&zb, &dz, 4);
+                aurora::abi::TextureCubeCoord cc{};
+                if (!aurora::abi::texture_cube_map(xb, yb, zb, &cc))
+                    return 0;
+                const uint32_t m = static_cast<uint32_t>(
+                    std::min<int>(std::max<int>(mip, 0), kMips - 1));
+                const uint32_t mw = sh_dim(m);
+                const uint32_t layer =
+                    cc.face + cube_idx * aurora::abi::TEXTURE_CUBE_FACES;
+                const uint32_t refi = 128u;  // 0.5 quantized to R8 UNORM
+                auto bit = [&](uint32_t l, uint32_t x, uint32_t y) -> uint8_t {
+                    return sh_compare(op, refi, sh_depth(l, m, x, y)) ? 255u
+                                                                      : 0u;
+                };
+                const int64_t sx = static_cast<int64_t>(cc.s_q16) * mw;
+                const int64_t sy = static_cast<int64_t>(cc.t_q16) * mw;
+                if (!linear) {
+                    auto clamp_i = [](int64_t i, uint32_t n) -> uint32_t {
+                        if (i < 0) i = 0;
+                        if (static_cast<uint64_t>(i) >= n)
+                            i = static_cast<int64_t>(n) - 1;
+                        return static_cast<uint32_t>(i);
+                    };
+                    return bit(layer, clamp_i(sx >> 16, mw),
+                               clamp_i(sy >> 16, mw));
+                }
+                const int64_t fxs = sx - 32768, fys = sy - 32768;
+                const int64_t x0 = fxs >> 16, y0 = fys >> 16;
+                const uint32_t tx = static_cast<uint32_t>(fxs) & 0xffffu;
+                const uint32_t ty = static_cast<uint32_t>(fys) & 0xffffu;
+                const uint32_t cube_base = layer - cc.face;
+                auto tap = [&](int64_t qx, int64_t qy) -> uint8_t {
+                    const auto ct = aurora::abi::texture_cube_seamless_tap(
+                        cc.face, qx, qy, mw);
+                    return bit(cube_base + ct.face, ct.x, ct.y);
+                };
+                const uint32_t invx = 65536u - tx, invy = 65536u - ty;
+                const auto c00 = tap(x0, y0), c10 = tap(x0 + 1, y0);
+                const auto c01 = tap(x0, y0 + 1), c11 = tap(x0 + 1, y0 + 1);
+                const uint64_t h0 = static_cast<uint64_t>(c00) * invx +
+                                    static_cast<uint64_t>(c10) * tx;
+                const uint64_t h1 = static_cast<uint64_t>(c01) * invx +
+                                    static_cast<uint64_t>(c11) * tx;
+                const uint64_t val = h0 * invy + h1 * ty;
+                return static_cast<uint8_t>((val + (1ull << 31)) >> 32);
+            };
+            auto make_sh_sampler = [&](VkFilter filter,
+                                       VkSamplerMipmapMode mipmode,
+                                       VkCompareOp op,
+                                       VkSampler* out) -> bool {
+                VkSamplerCreateInfo si{};
+                si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+                si.magFilter = filter;
+                si.minFilter = filter;
+                si.mipmapMode = mipmode;
+                si.addressModeU = si.addressModeV = si.addressModeW =
+                    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                si.minLod = 0.0f;
+                si.maxLod = 2.0f;
+                si.compareEnable = VK_TRUE;
+                si.compareOp = op;
+                return vkCreateSampler(ctx.device, &si, nullptr, out) ==
+                       VK_SUCCESS;
+            };
+            struct ShCase {
+                const char* name;
+                Pipeline* pipe;
+                const Image* img;
+                bool array;
+                bool dynamic_lod;
+                bool dynamic_cube;
+                int fixed_lod;
+                uint32_t fixed_cube;
+                VkFilter filter;
+                VkSamplerMipmapMode mipmode;
+                VkCompareOp op;
+            };
+            const ShCase cases[] = {
+                {"cube shadow explicit Lod1 nearest", &p_shadow_lod,
+                 &shcube, false, false, false, 1, 0, VK_FILTER_NEAREST,
+                 VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_COMPARE_OP_LESS_OR_EQUAL},
+                {"cube shadow explicit Lod1 linear PCF", &p_shadow_lod,
+                 &shcube, false, false, false, 1, 0, VK_FILTER_LINEAR,
+                 VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_COMPARE_OP_GREATER},
+                {"cube shadow explicit Lod1 linear mipmap", &p_shadow_lod,
+                 &shcube, false, false, false, 1, 0, VK_FILTER_LINEAR,
+                 VK_SAMPLER_MIPMAP_MODE_LINEAR, VK_COMPARE_OP_LESS_OR_EQUAL},
+                {"cube shadow dynamic Lod nearest", &p_shadow_dynlod,
+                 &shcube, false, true, false, 0, 0, VK_FILTER_NEAREST,
+                 VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_COMPARE_OP_LESS_OR_EQUAL},
+                {"cube shadow dynamic Lod linear PCF", &p_shadow_dynlod,
+                 &shcube, false, true, false, 0, 0, VK_FILTER_LINEAR,
+                 VK_SAMPLER_MIPMAP_MODE_LINEAR, VK_COMPARE_OP_GREATER},
+                {"cube shadow explicit Lod0 nearest", &p_shadow, &shcube,
+                 false, false, false, 0, 0, VK_FILTER_NEAREST,
+                 VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_COMPARE_OP_LESS_OR_EQUAL},
+                {"cube array shadow explicit Lod1 cube1",
+                 &p_shadow_array_lod, &shcarray, true, false, false, 1, 1,
+                 VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                 VK_COMPARE_OP_LESS_OR_EQUAL},
+                {"cube array shadow dynamic Lod linear",
+                 &p_shadow_array_dynlod, &shcarray, true, true, true, 0, 0,
+                 VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR,
+                 VK_COMPARE_OP_GREATER},
+            };
+            for (const ShCase& sc : cases) {
+                VkSampler sampler = VK_NULL_HANDLE;
+                bool gok = make_sh_sampler(sc.filter, sc.mipmode, sc.op,
+                                           &sampler);
+                std::vector<uint8_t> got;
+                if (gok)
+                    gok = draw_textured(ctx, sc.pipe, rp, fb, target, *sc.img,
+                                        sampler, vb, rb, rb_mem, &got,
+                                        nullptr, kSize);
+                std::vector<uint8_t> want(kSize * kSize * 4, 0);
+                for (uint32_t py = 0; py < kSize; ++py) {
+                    for (uint32_t px = 0; px < kSize; ++px) {
+                        const UV uv = interp_uv(px, py, kSize, 1.0f, 1.0f);
+                        const int mip = sc.dynamic_lod
+                                            ? static_cast<int>(
+                                                  std::floor(uv.u * 3.0f))
+                                            : sc.fixed_lod;
+                        const uint32_t cube_idx =
+                            sc.dynamic_cube
+                                ? static_cast<uint32_t>(
+                                      std::floor(uv.v * 2.0f))
+                                : sc.fixed_cube;
+                        const uint8_t v = sh_cpu(
+                            cube_idx, uv.u, uv.v, mip,
+                            sc.filter == VK_FILTER_LINEAR, sc.op);
+                        const size_t off =
+                            (static_cast<size_t>(py) * kSize + px) * 4;
+                        want[off] = want[off + 1] = want[off + 2] =
+                            want[off + 3] = v;
+                    }
+                }
+                uint32_t mm = 0;
+                if (gok)
+                    gok = compare_images(got, want, 0, sc.name, &mm) &&
+                          mm == 0;
+                EXPECT(gok && mm == 0, sc.name);
+                if (gok && mm == 0) {
+                    std::printf("ok   %s: %u/%u pixels match the exact CPU "
+                                "reference\n", sc.name, kSize * kSize,
+                                kSize * kSize);
+                    out_all.insert(out_all.end(), got.begin(), got.end());
+                }
+                ok = ok && gok && mm == 0;
+                if (sampler) vkDestroySampler(ctx.device, sampler, nullptr);
+            }
+        }
+        destroy_image(ctx, &shcube);
+        destroy_image(ctx, &shcarray);
     }
 
     // ---- sampled cube/cube-array views with baseMipLevel > 0 ------------
@@ -11766,6 +12030,10 @@ bool test_cube(Ctx& ctx, const char* out_path) {
     destroy_pipeline(ctx, &p_shadow_imp);
     destroy_pipeline(ctx, &p_shadow_iso);
     destroy_pipeline(ctx, &p_cube_grad);
+    destroy_pipeline(ctx, &p_shadow_lod);
+    destroy_pipeline(ctx, &p_shadow_dynlod);
+    destroy_pipeline(ctx, &p_shadow_array_lod);
+    destroy_pipeline(ctx, &p_shadow_array_dynlod);
     destroy_pipeline(ctx, &p_2d);
     destroy_buffer(ctx, vb, vb_mem);
     destroy_buffer(ctx, rb, rb_mem);

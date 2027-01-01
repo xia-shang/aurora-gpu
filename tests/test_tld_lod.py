@@ -6,6 +6,11 @@ mip-0 encoding unchanged.  The raw kernel tests/tex_tld_lod.s loads x/y/lod
 per lane and stores the RGBA result; this test patches the TLD imm18 field and
 checks emulator mip selection, bounds, out-of-range faults and the legacy
 compatibility path.
+
+The cube/cube-array sections cover bounded cube OpImageFetch (TLD selector 4)
+and explicit-Lod cube shadow compare through the class-5 TEX.CUBE encoding
+(isotropic synthesized gradients in ra+2..ra+5, compare reference in rc,
+cube-array layer selection, nearest/2x2-PCF compare filtering and faults).
 """
 
 from __future__ import annotations
@@ -428,3 +433,271 @@ class CubeFetchEmulatorTests(unittest.TestCase):
                                    flags=(1 << 27) | (1 << 7))
         bad = list(base); bad[0] = (0, 0, 12, 0)
         self.assertEqual(fault_code(bad, d=da), 3)
+
+
+CUBE_SHADOW_SRC = ROOT / "tests/programs/tex_cube_shadow.s"
+SH_DESC_BANK = 0x900
+SH_DESC_IMAGE = 0x1000
+SH_XY_ADDR = 0x1100
+SH_Z_ADDR = 0x1200
+SH_LAYER_ADDR = 0x1300
+SH_DDX_ADDR = 0x1500
+SH_DDY_ADDR = 0x1600
+SH_REF_ADDR = 0x1700
+SH_OUT_ADDR = 0x2000
+SH_TEX_ADDR = 0x5000
+
+
+def build_shadow_cube_descriptor(width=8, height=8, pitch=8, mip_count=3,
+                                 layers=6, flags=0, filt=0):
+    d = bytearray(48)
+    struct.pack_into("<QIIIIIII", d, 0, SH_TEX_ADDR, width, height, pitch,
+                     filt, 0, 0, 12)
+    struct.pack_into("<I", d, 36, mip_count | (layers << 16))
+    struct.pack_into("<I", d, 40, 0)
+    struct.pack_into("<I", d, 44, flags)
+    return d
+
+
+class CubeShadowLodEmulatorTests(unittest.TestCase):
+    """Cube/CubeArray explicit-Lod depth compare through TEX.CUBE.
+
+    The compiler lowers nonzero/dynamic OpImageSampleDrefExplicitLod on cube
+    and cube-array shadow samplers to compare TEX.CUBE (opcode 9) with a
+    synthesized isotropic LOD footprint in ra+2..ra+5 and the compare
+    reference in rc.  tex_cube_shadow.s drives that encoding; these tests
+    cover per-lane Lod 0/1/2, cube-array cube-index layers, all six faces,
+    nearest and 2x2-PCF compare filtering, compare ops, and loud faults.
+    The directions are the six face axes so face-local S/T is 0.5 and linear
+    PCF stays inside one face (no cross-face seam dependency here; the TMU
+    bench covers the shared seamless path).
+    """
+
+    M32 = 0xFFFFFFFF
+    DIRS = [(1.0, 0.0, 0.0), (-1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0), (0.0, -1.0, 0.0),
+            (0.0, 0.0, 1.0), (0.0, 0.0, -1.0)]
+
+    def _depth(self, layer, mip, x, y):
+        return (17 + layer * 43 + mip * 67 + x * 17 + y * 31) & 0xFF
+
+    def _make_image(self, layers, mips=3):
+        out = bytearray(layers * (64 + 16 + 4))
+        off = 0
+        for layer in range(layers):
+            for mip in range(mips):
+                w = 8 >> mip
+                for y in range(w):
+                    for x in range(w):
+                        out[off + y * w + x] = self._depth(layer, mip, x, y)
+                off += w * w
+        return out
+
+    def _ref_quant(self, ref):
+        q = (0 if ref <= 0.0 else
+             65536 if ref >= 1.0 else int(ref * 65536.0))
+        return (q * 255 + 32768) >> 16
+
+    def _compare(self, op, refi, raw):
+        if op == 1:
+            return refi < raw
+        if op == 2:
+            return refi == raw
+        if op == 3:
+            return refi <= raw
+        if op == 4:
+            return refi > raw
+        if op == 5:
+            return refi != raw
+        if op == 6:
+            return refi >= raw
+        if op == 7:
+            return True
+        return False
+
+    def _expected(self, layer, mip, ref, linear, op):
+        w = 8 >> mip
+        refi = self._ref_quant(ref)
+        if not linear:
+            x = (32768 * w) >> 16
+            y = x
+            bit = 255 if self._compare(
+                op, refi, self._depth(layer, mip, x, y)) else 0
+            return tuple(f32_bits(bit / 255.0) for _ in range(4))
+        # Face-axis direction => q16 s=t=32768.  For even mip widths 8/4/2
+        # the centered bilinear footprint is x0=y0=w/2-1 with 0.5 weights.
+        x0 = (32768 * w - 32768) >> 16
+        y0 = x0
+        tx = ty = 32768
+        inv = 65536 - tx
+        c00 = 255 if self._compare(
+            op, refi, self._depth(layer, mip, x0, y0)) else 0
+        c10 = 255 if self._compare(
+            op, refi, self._depth(layer, mip, x0 + 1, y0)) else 0
+        c01 = 255 if self._compare(
+            op, refi, self._depth(layer, mip, x0, y0 + 1)) else 0
+        c11 = 255 if self._compare(
+            op, refi, self._depth(layer, mip, x0 + 1, y0 + 1)) else 0
+        invy = 65536 - ty
+        h0 = c00 * inv + c10 * tx
+        h1 = c01 * inv + c11 * tx
+        val = h0 * invy + h1 * ty
+        blended = (val + (1 << 31)) >> 32
+        return tuple(f32_bits(blended / 255.0) for _ in range(4))
+
+    def _run(self, desc, lanes, image):
+        prog = assembler.assemble_file(CUBE_SHADOW_SRC)
+        mem = bytearray(0x10000)
+        prog.write_image(mem)
+        bank = bytearray(0x10000)
+        struct.pack_into("<III", bank, 0x00, 1, 1, 1)
+        struct.pack_into("<III", bank, 0x0C, 32, 1, 1)
+        struct.pack_into("<I", bank, 0x20, 1024)
+        mem[SH_DESC_IMAGE:SH_DESC_IMAGE + 48] = desc
+        bank[SH_DESC_BANK:SH_DESC_BANK + 48] = desc
+        mem[SH_TEX_ADDR:SH_TEX_ADDR + len(image)] = image
+        for lane, rec in enumerate(lanes):
+            x, y, z, layer, mip, ref = rec[:6]
+            ddx = rec[6] if len(rec) > 6 else (2.0 ** mip) / 8.0
+            struct.pack_into("<I", mem, SH_XY_ADDR + lane * 8, f32_bits(x))
+            struct.pack_into("<I", mem, SH_XY_ADDR + lane * 8 + 4,
+                             f32_bits(y))
+            struct.pack_into("<I", mem, SH_Z_ADDR + lane * 4, f32_bits(z))
+            struct.pack_into("<I", mem, SH_LAYER_ADDR + lane * 4,
+                             f32_bits(layer))
+            struct.pack_into("<I", mem, SH_DDX_ADDR + lane * 8,
+                             f32_bits(ddx))
+            struct.pack_into("<I", mem, SH_DDX_ADDR + lane * 8 + 4,
+                             f32_bits(0.0))
+            struct.pack_into("<I", mem, SH_DDY_ADDR + lane * 8,
+                             f32_bits(0.0))
+            struct.pack_into("<I", mem, SH_DDY_ADDR + lane * 8 + 4,
+                             f32_bits(ddx))
+            struct.pack_into("<I", mem, SH_REF_ADDR + lane * 4,
+                             f32_bits(ref))
+        res = emu.run(prog, grid=(1, 1, 1), block=(32, 1, 1), memory=mem,
+                      const=bytes(bank), load_image=False)
+        return res
+
+    def _run_expect(self, arrayed, linear, cmp_op=3, trilinear=False,
+                    layers=6):
+        desc = build_shadow_cube_descriptor(
+            layers=layers,
+            flags=((1 << 27) | (1 << 6) | (cmp_op << 16) | (15 << 23) |
+                   (1 << 7 if arrayed else 0) |
+                   (2 if trilinear else 0)),
+            filt=(1 if linear else 0))
+        image = self._make_image(layers)
+        lanes = []
+        for lane in range(32):
+            face = lane % 6
+            mip = (lane // 6) % 3
+            cube_idx = ((lane // 2) & 1) if arrayed else 0
+            layer_f = float(cube_idx) if arrayed else 0.0
+            ref = (0.25, 0.5, 0.75)[lane % 3]
+            dx, dy, dz = self.DIRS[face]
+            lanes.append((dx, dy, dz, layer_f, mip, ref))
+        res = self._run(desc, lanes, image)
+        self.assertTrue(res.ok, str(res.fault) if res.fault else "")
+        for lane, rec in enumerate(lanes):
+            face = lane % 6
+            mip = (lane // 6) % 3
+            cube_idx = ((lane // 2) & 1) if arrayed else 0
+            ref = rec[5]
+            got = struct.unpack_from("<IIII", res.memory,
+                                     SH_OUT_ADDR + lane * 16)
+            layer = face + cube_idx * 6
+            want = self._expected(layer, mip, ref, linear, cmp_op)
+            self.assertEqual(got, want,
+                             f"array={arrayed} lin={linear} tri={trilinear} "
+                             f"op={cmp_op} face={face} mip={mip} "
+                             f"cube={cube_idx} ref={ref}")
+
+    def test_cube_explicit_lod_compare_nearest(self):
+        self._run_expect(arrayed=False, linear=False, cmp_op=3)
+
+    def test_cube_explicit_lod_compare_linear_pcf(self):
+        self._run_expect(arrayed=False, linear=True, cmp_op=3)
+
+    def test_cube_explicit_lod_compare_trilinear_mip_nearest(self):
+        self._run_expect(arrayed=False, linear=False, cmp_op=4,
+                         trilinear=True)
+
+    def test_cube_array_explicit_lod_compare_nearest_and_linear(self):
+        self._run_expect(arrayed=True, linear=False, cmp_op=3, layers=12)
+        self._run_expect(arrayed=True, linear=True, cmp_op=4, layers=12)
+        self._run_expect(arrayed=True, linear=True, cmp_op=3, layers=12,
+                         trilinear=True)
+
+    def test_cube_explicit_lod_zero_and_nonzero_match_registry(self):
+        # Direct value check: uniform face-per-mip depth makes the result
+        # depend only on the selected mip level, isolating synthesized Lod
+        # 0/1/2 selection from the face/texel patterning above.
+        layers = 6
+        desc = build_shadow_cube_descriptor(
+            layers=layers,
+            flags=(1 << 27) | (1 << 6) | (3 << 16) | (15 << 23))
+        image = bytearray(layers * (64 + 16 + 4))
+        off = 0
+        for layer in range(layers):
+            for mip in range(3):
+                w = 8 >> mip
+                val = (40, 140, 240)[mip]
+                for i in range(w * w):
+                    image[off + i] = val
+                off += w * w
+        lanes = []
+        for lane in range(32):
+            mip = lane % 3
+            ref = 0.5 if (lane & 1) == 0 else 0.75
+            lanes.append((1.0, 0.0, 0.0, 0.0, mip, ref))
+        res = self._run(desc, lanes, image)
+        self.assertTrue(res.ok, str(res.fault) if res.fault else "")
+        for lane, rec in enumerate(lanes):
+            mip = lane % 3
+            ref = rec[5]
+            refi = self._ref_quant(ref)
+            raw = (40, 140, 240)[mip]
+            pass_ = self._compare(3, refi, raw)
+            want = tuple(f32_bits(1.0 if pass_ else 0.0) for _ in range(4))
+            got = struct.unpack_from("<IIII", res.memory,
+                                     SH_OUT_ADDR + lane * 16)
+            self.assertEqual(got, want, f"lane {lane} mip {mip} ref {ref}")
+
+    def test_cube_shadow_negative_faults(self):
+        desc = build_shadow_cube_descriptor(
+            layers=6,
+            flags=(1 << 27) | (1 << 6) | (3 << 16) | (15 << 23))
+        image = self._make_image(6)
+        base = (1.0, 0.0, 0.0, 0.0, 0, 0.5)
+        lanes = [base] * 32
+
+        def fault_code(d, ls, img=image):
+            res = self._run(d, ls, img)
+            self.assertFalse(res.ok, "expected TEX.CUBE fault")
+            return res.fault.code
+
+        # Zero direction faults code 3.
+        bad = list(lanes)
+        bad[0] = (0.0, 0.0, 0.0, 0.0, 0, 0.5)
+        self.assertEqual(fault_code(desc, bad), 3)
+        # TEX.CUBE on a non-cube descriptor faults code 1.
+        dnocube = bytearray(desc)
+        struct.pack_into("<I", dnocube, 44,
+                         (1 << 6) | (3 << 16) | (15 << 23))
+        self.assertEqual(fault_code(dnocube, lanes), 1)
+        # TEX.CUBE on a cube descriptor without compareEnable faults code 1.
+        dnocmp = bytearray(desc)
+        struct.pack_into("<I", dnocmp, 44,
+                         (1 << 27) | (3 << 16) | (15 << 23))
+        self.assertEqual(fault_code(dnocmp, lanes), 1)
+        # Cube-array out-of-range/NaN/inf cube index faults code 3.
+        darr = build_shadow_cube_descriptor(
+            layers=12,
+            flags=(1 << 27) | (1 << 7) | (1 << 6) | (3 << 16) |
+                  (15 << 23))
+        img12 = self._make_image(12)
+        for bad_layer in (2.0, -1.0, float("nan"), float("inf")):
+            bad = [(1.0, 0.0, 0.0, bad_layer, 0, 0.5)] + [lanes[0]] * 31
+            self.assertEqual(fault_code(darr, bad, img12), 3,
+                             f"cube array layer {bad_layer}")
