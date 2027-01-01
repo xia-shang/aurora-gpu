@@ -915,6 +915,8 @@ add_custom_command(
 add_custom_target(shader_query_lod_vert ALL
   DEPENDS "${DEMO_SPV_DIR}/query_lod.vert.spv")
 foreach(shader texture_sample texture_wrap texture_fetch shadow shadow_aniso
+               sep_sampler sep_multi sep_shadow sep_sampler_array sep_array
+               sep_cube sep_volume sep_query sep_fetch
                discard frontfacing rop_style texture_lod_bad shadow_lod_bad occ_discard
                query_lod_1d query_lod_1darray query_lod_2d query_lod_2darray
                query_lod_3d query_lod_cube query_lod_cubearray
@@ -957,7 +959,7 @@ foreach(shader cube_sample cube_array_sample cube_lod cube_grad cube_shadow cube
     DEPENDS "${DEMO_SPV_DIR}/${shader}.frag.spv")
 endforeach()
 foreach(shader array_fetch array_fetch_i array_bad_storage
-               view_base_mip_array
+               view_base_mip_array sep_integer sep_minlod
                filter_minmax_2d filter_minmax_mip filter_minmax_aniso
                filter_minmax_array filter_minmax_cube filter_minmax_volume
                mirror_clamp_2d mirror_clamp_mip mirror_clamp_aniso
@@ -1918,6 +1920,11 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_depth_tri_frag shader_gemv_int8 shader_gemv_fp16
   shader_coopmat_gemm_int8 shader_coopmat_gemm_fp16 shader_texture_vert
   shader_texture_sample_frag shader_texture_wrap_frag shader_shadow_frag
+  shader_sep_sampler_frag shader_sep_multi_frag shader_sep_shadow_frag
+  shader_sep_sampler_array_frag shader_sep_array_frag shader_sep_cube_frag
+  shader_sep_volume_frag shader_sep_query_frag shader_sep_fetch_frag
+  shader_sep_integer
+  shader_sep_minlod
   shader_texture_fetch_frag shader_divergent_nested shader_divergent_loop
   shader_discard_frag shader_frontfacing_frag shader_flat_varying_vert
   shader_flat_varying_frag
@@ -2762,7 +2769,8 @@ target_link_libraries(test_descriptor_update_template PRIVATE vulkan_aurora)
 target_compile_definitions(test_descriptor_update_template PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_descriptor_update_template shader_conformance_update
-  shader_storage_image shader_integer_sample_u shader_texel_buffer_uniform)
+  shader_storage_image shader_integer_sample_u shader_texel_buffer_uniform
+  shader_sep_integer)
 add_test(NAME descriptor_update_template_host
   COMMAND test_descriptor_update_template)
 # Vulkan 1.1 descriptor spec slice: immutable samplers, push descriptor update
@@ -2973,6 +2981,9 @@ add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
   shader_integer_fetch_u shader_integer_fetch_i shader_integer_sample_u
   shader_integer_sample_i shader_integer_mip_u shader_integer_mip_i
   shader_integer_implicit
+  shader_sep_sampler_frag shader_sep_multi_frag shader_sep_shadow_frag
+  shader_sep_sampler_array_frag shader_sep_array_frag shader_sep_cube_frag
+  shader_sep_volume_frag shader_sep_query_frag shader_sep_integer
   shader_array_sample_frag shader_array_fetch shader_array_fetch_i
   shader_view_base_mip_array
   shader_filter_minmax_2d shader_filter_minmax_mip
@@ -3555,7 +3566,7 @@ target_link_libraries(test_push_descriptors PRIVATE vulkan_aurora)
 target_compile_definitions(test_push_descriptors PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_push_descriptors shader_push_descriptors
-  shader_texture_vert shader_texture_sample_frag)
+  shader_texture_vert shader_texture_sample_frag shader_sep_integer)
 add_test(NAME push_descriptors_host COMMAND test_push_descriptors)
 add_test(NAME push_descriptors_rtl
   COMMAND Python3::Interpreter

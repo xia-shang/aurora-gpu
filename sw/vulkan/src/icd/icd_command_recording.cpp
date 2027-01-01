@@ -65,6 +65,7 @@ bool pushed_binding_present(const PushedDescriptorSet& data,
             case aurora::BindingSlot::Kind::SampledImage:
             case aurora::BindingSlot::Kind::StorageImage:
             case aurora::BindingSlot::Kind::InputAttachment:
+            case aurora::BindingSlot::Kind::Sampler:
                 if (data.images.count(key) == 0) return false;
                 break;
             case aurora::BindingSlot::Kind::UniformTexelBuffer:

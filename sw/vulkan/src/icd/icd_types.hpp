@@ -1196,6 +1196,9 @@ struct VkPipeline_T {
     VkPipelineLayout_T* layout = nullptr;
     aurora::Kernel kernel;  // code/smem template; constants filled at dispatch
     std::vector<aurora::BindingSlot> used_bindings;
+    // Merged separate image+sampler TEX descriptor pairings (empty for
+    // combined-image-sampler pipelines, preserving their encodings).
+    std::vector<aurora::SampledImagePair> sampled_image_pairs;
     uint32_t local_size[3] = {1, 1, 1};
     // Compiled with DISPATCH_BASE base-group offsets in the kernel.
     bool dispatch_base = false;

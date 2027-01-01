@@ -1806,6 +1806,117 @@ bool test_image_and_texel_execution(Ctx& ctx) {
         vkDestroyDescriptorSetLayout(ctx.device, layout, nullptr);
     }
 
+    // ---- separate sampled image + sampler pairing (integer usampler2D) ----
+    {
+        VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+        VK_CHECK(create_layout(
+            ctx.device,
+            {{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1,
+              VK_SHADER_STAGE_COMPUTE_BIT, 0},
+             {1, VK_DESCRIPTOR_TYPE_SAMPLER, 1,
+              VK_SHADER_STAGE_COMPUTE_BIT, 0},
+             {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+              VK_SHADER_STAGE_COMPUTE_BIT, 0}},
+            0, &layout));
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        VK_CHECK(create_pool(ctx.device, 0,
+                             {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4},
+                              {VK_DESCRIPTOR_TYPE_SAMPLER, 4},
+                              {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4}},
+                             2, 0, 0, &pool));
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VkDescriptorSetAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = pool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &layout;
+        VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &set));
+        VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        BOOL_CHECK(make_compute_pipeline(ctx, layout, "sep_integer.spv",
+                                       &pipe_layout, &pipeline));
+        Image img{};
+        BOOL_CHECK(make_image(ctx, 8, 8, VK_FORMAT_R8G8B8A8_UINT,
+                            VK_IMAGE_USAGE_SAMPLED_BIT |
+                                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            &img));
+        std::vector<uint8_t> texels(8 * 8 * 4);
+        for (uint32_t y = 0; y < 8; ++y)
+            for (uint32_t x = 0; x < 8; ++x)
+                for (uint32_t c = 0; c < 4; ++c)
+                    texels[(y * 8 + x) * 4 + c] =
+                        static_cast<uint8_t>((x * 23u + y * 47u + c * 61u +
+                                              7u) &
+                                             0xffu);
+        BOOL_CHECK(upload_image(ctx, &img, texels,
+                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+        VkSampler sampler = VK_NULL_HANDLE;
+        BOOL_CHECK(make_sampler(ctx, &sampler,
+                                VK_BORDER_COLOR_INT_TRANSPARENT_BLACK));
+        Buffer out{};
+        BOOL_CHECK(make_buffer(ctx, 8 * 8 * 16,
+                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &out));
+        std::vector<uint8_t> data(192, 0);
+        put_at(data, 8, VkDescriptorImageInfo{
+                            VK_NULL_HANDLE, img.view,
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+        put_at(data, 64, VkDescriptorImageInfo{
+                             sampler, VK_NULL_HANDLE,
+                             VK_IMAGE_LAYOUT_UNDEFINED});
+        put_at(data, 128,
+               VkDescriptorBufferInfo{out.buffer, 0, VK_WHOLE_SIZE});
+        std::vector<VkDescriptorUpdateTemplateEntry> entries = {
+            {0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8, 0},
+            {1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, 64, 0},
+            {2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 128, 0},
+        };
+        VkDescriptorUpdateTemplate tmpl = VK_NULL_HANDLE;
+        VK_CHECK(create_template(ctx.device, layout, entries, &tmpl));
+        vkUpdateDescriptorSetWithTemplate(ctx.device, set, tmpl, data.data());
+        BOOL_CHECK(dispatch_compute(ctx, pipeline, pipe_layout, set, 1, 1, 1));
+        const uint8_t* got = static_cast<const uint8_t*>(out.mapped);
+        std::vector<uint8_t> want(8 * 8 * 16, 0);
+        for (uint32_t i = 0; i < 64; ++i) {
+            const uint32_t x = i & 7u, y = i >> 3;
+            for (uint32_t c = 0; c < 4; ++c) {
+                uint32_t v = texels[(y * 8 + x) * 4 + c];
+                std::memcpy(want.data() + i * 16 + c * 4, &v, 4);
+            }
+        }
+        EXPECT(std::memcmp(got, want.data(), want.size()) == 0,
+               "separate image/sampler template update sample exact");
+        // Copy the separate image, sampler and output descriptors into a
+        // second set and execute the same pairing through the copy path.
+        VkDescriptorSet set2 = VK_NULL_HANDLE;
+        ai.pSetLayouts = &layout;
+        VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &set2));
+        VkCopyDescriptorSet copies[3]{};
+        for (uint32_t b = 0; b < 3; ++b) {
+            copies[b].sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+            copies[b].srcSet = set;
+            copies[b].srcBinding = b;
+            copies[b].srcArrayElement = 0;
+            copies[b].dstSet = set2;
+            copies[b].dstBinding = b;
+            copies[b].dstArrayElement = 0;
+            copies[b].descriptorCount = 1;
+        }
+        vkUpdateDescriptorSets(ctx.device, 0, nullptr, 3, copies);
+        std::memset(out.mapped, 0, 8 * 8 * 16);
+        BOOL_CHECK(dispatch_compute(ctx, pipeline, pipe_layout, set2, 1, 1, 1));
+        const uint8_t* got2 = static_cast<const uint8_t*>(out.mapped);
+        EXPECT(std::memcmp(got2, want.data(), want.size()) == 0,
+               "copied separate image/sampler descriptors sample exact");
+        vkDestroyDescriptorUpdateTemplate(ctx.device, tmpl, nullptr);
+        destroy_buffer(ctx, &out);
+        vkDestroySampler(ctx.device, sampler, nullptr);
+        destroy_image(ctx, &img);
+        vkDestroyPipeline(ctx.device, pipeline, nullptr);
+        vkDestroyPipelineLayout(ctx.device, pipe_layout, nullptr);
+        vkDestroyDescriptorPool(ctx.device, pool, nullptr);
+        vkDestroyDescriptorSetLayout(ctx.device, layout, nullptr);
+    }
+
     // ---- uniform texel buffers (R32 float/uint/sint) ----------------------
     {
         VkDescriptorSetLayout layout = VK_NULL_HANDLE;

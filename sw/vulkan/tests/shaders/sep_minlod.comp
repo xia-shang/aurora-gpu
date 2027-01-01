@@ -1,0 +1,11 @@
+#version 450
+// Separate image/sampler with the bounded MinLod image operand.
+#extension GL_ARB_sparse_texture_clamp : require
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform texture2D uTex;
+layout(set = 0, binding = 1) uniform sampler uSamp;
+layout(set = 0, binding = 2) buffer Out { vec4 v; } o;
+void main() {
+    o.v = textureGradClampARB(sampler2D(uTex, uSamp), vec2(0.5),
+                              vec2(0.1), vec2(0.0), 5.0);
+}

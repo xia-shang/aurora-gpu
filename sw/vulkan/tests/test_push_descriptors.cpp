@@ -1505,6 +1505,119 @@ void test_graphics_push(Ctx& ctx) {
     destroy_image(ctx, &tex_img);
 }
 
+// ---------------------------------------------------------------------------
+// Pushed separate sampled image + sampler pairing: both descriptors are
+// supplied only by vkCmdPushDescriptorSetKHR and merged at dispatch.
+// ---------------------------------------------------------------------------
+void test_separate_sampler_push(Ctx& ctx) {
+    VkDescriptorSetLayout push_layout = VK_NULL_HANDLE;
+    std::vector<VkDescriptorSetLayoutBinding> binds = {
+        binding(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1,
+                VK_SHADER_STAGE_COMPUTE_BIT),
+        binding(1, VK_DESCRIPTOR_TYPE_SAMPLER, 1,
+                VK_SHADER_STAGE_COMPUTE_BIT),
+        binding(2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                VK_SHADER_STAGE_COMPUTE_BIT)};
+    VK_CHECK(create_descriptor_layout(
+        ctx.device, binds,
+        VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+        &push_layout));
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &push_layout;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+    const std::vector<uint8_t> spv =
+        read_file(std::string(AURORA_SPV_DIR) + "/sep_integer.spv");
+    EXPECT(!spv.empty(), "separate sampler push shader present");
+    if (spv.empty()) return;
+    VkShaderModuleCreateInfo smi{};
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi.codeSize = spv.size();
+    smi.pCode = reinterpret_cast<const uint32_t*>(spv.data());
+    VkShaderModule module = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateShaderModule(ctx.device, &smi, nullptr, &module));
+    VkComputePipelineCreateInfo cpi{};
+    cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = module;
+    cpi.stage.pName = "main";
+    cpi.layout = layout;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &cpi,
+                                      nullptr, &pipeline));
+    vkDestroyShaderModule(ctx.device, module, nullptr);
+
+    Image img{};
+    EXPECT(make_image(ctx, 8, 8, VK_FORMAT_R8G8B8A8_UINT,
+                      VK_IMAGE_USAGE_SAMPLED_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                      VK_IMAGE_LAYOUT_UNDEFINED, &img),
+           "separate sampler push image created");
+    std::vector<uint8_t> texels(8 * 8 * 4);
+    for (uint32_t y = 0; y < 8; ++y)
+        for (uint32_t x = 0; x < 8; ++x)
+            for (uint32_t c = 0; c < 4; ++c)
+                texels[(y * 8 + x) * 4 + c] =
+                    static_cast<uint8_t>((x * 19u + y * 31u + c * 43u + 3u) &
+                                         0xffu);
+    EXPECT(upload_image(ctx, img, texels,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+           "separate sampler push image uploaded");
+    VkSamplerCreateInfo sci{};
+    sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    sci.magFilter = VK_FILTER_NEAREST;
+    sci.minFilter = VK_FILTER_NEAREST;
+    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.borderColor = VK_BORDER_COLOR_INT_TRANSPARENT_BLACK;
+    VkSampler sampler = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateSampler(ctx.device, &sci, nullptr, &sampler));
+    Buffer out{};
+    EXPECT(make_buffer(ctx, 64 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                       &out),
+           "separate sampler push output buffer created");
+
+    EXPECT(begin_cb(ctx), "separate sampler push command begins");
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    VkDescriptorImageInfo ii{VK_NULL_HANDLE, img.view,
+                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo si{sampler, VK_NULL_HANDLE,
+                             VK_IMAGE_LAYOUT_UNDEFINED};
+    VkDescriptorBufferInfo bi{out.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet writes[3] = {
+        make_image_write(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii),
+        make_image_write(1, VK_DESCRIPTOR_TYPE_SAMPLER, &si),
+        make_buffer_write(2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi)};
+    push_writes(ctx, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 3, writes);
+    vkCmdDispatch(ctx.cb, 1, 1, 1);
+    EXPECT(vkEndCommandBuffer(ctx.cb) == VK_SUCCESS,
+           "separate sampler push command ends");
+    EXPECT(submit_cb(ctx), "separate sampler push command submits");
+    const uint8_t* got = static_cast<const uint8_t*>(out.mapped);
+    std::vector<uint8_t> want(64 * 16, 0);
+    for (uint32_t i = 0; i < 64; ++i) {
+        const uint32_t x = i & 7u, y = i >> 3;
+        for (uint32_t c = 0; c < 4; ++c) {
+            const uint32_t v = texels[(y * 8 + x) * 4 + c];
+            std::memcpy(want.data() + i * 16 + c * 4, &v, 4);
+        }
+    }
+    EXPECT(std::memcmp(got, want.data(), want.size()) == 0,
+           "pushed separate image/sampler pairing sample exact");
+    std::printf("  push descriptors: separate image+sampler pairing exact\n");
+    destroy_buffer(ctx, &out);
+    vkDestroySampler(ctx.device, sampler, nullptr);
+    destroy_image(ctx, &img);
+    vkDestroyPipeline(ctx.device, pipeline, nullptr);
+    vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    vkDestroyDescriptorSetLayout(ctx.device, push_layout, nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -1520,6 +1633,7 @@ int main() {
     }
     test_compute_push(ctx);
     test_graphics_push(ctx);
+    test_separate_sampler_push(ctx);
     const bool sim_backend = ctx.sim;
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0,

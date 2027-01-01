@@ -1511,6 +1511,20 @@ bool validate_used_binding_kinds(const VkPipelineLayout_T* layout,
                                  const std::vector<aurora::BindingSlot>& used,
                                  std::string* error);
 
+// Bitmask of descriptor-table slot indices (0..31) whose TEX descriptor
+// table entry is reserved by a sampled-image/combined/input-attachment
+// binding in the pipeline layout.
+uint32_t pipeline_layout_reserved_tex_slots(const VkPipelineLayout_T* layout);
+
+// Validate compiled OpSampledImage separate image/sampler pair metadata
+// against pipeline bindings: unique free TEX table slots, SAMPLED_IMAGE image
+// binding and SAMPLER sampler binding, single-element static bindings.
+bool validate_sampled_image_pairs(
+    const VkPipelineLayout_T* layout,
+    const std::vector<aurora::BindingSlot>& bindings,
+    const std::vector<aurora::SampledImagePair>& pairs,
+    const uint32_t reserved_tex_slots, std::string* error);
+
 bool resolve_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
                         uint32_t element, ResolvedDescriptor* out,
                         bool* has_dynamic_offset = nullptr,

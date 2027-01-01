@@ -582,6 +582,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         }
         opts.binding_offsets = layout->slot_offsets;
         collect_binding_counts(layout, &opts);
+        const uint32_t layout_reserved_tex_slots =
+            pipeline_layout_reserved_tex_slots(layout);
+        opts.reserved_tex_slots = layout_reserved_tex_slots;
         opts.robust_buffer_access =
             d->robust_buffer_access || d->null_descriptor ||
             d->robust_buffer_access2;
@@ -700,7 +703,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         }
         std::string binding_error;
         if (!validate_used_binding_kinds(layout, cr.bindings,
-                                         &binding_error)) {
+                                         &binding_error) ||
+            !validate_sampled_image_pairs(
+                layout, cr.bindings, cr.sampled_image_pairs,
+                layout_reserved_tex_slots, &binding_error)) {
             ICD_ERROR("compute pipeline for '%s' rejected: %s",
                       stage.pName, binding_error.c_str());
             overall = VK_ERROR_INITIALIZATION_FAILED;
@@ -724,6 +730,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         p->kernel.lanes = cr.num_lanes;
         p->kernel.max_instructions = 100'000'000;
         p->used_bindings = cr.bindings;
+        p->sampled_image_pairs = cr.sampled_image_pairs;
         p->local_size[0] = cr.local_size[0];
         p->local_size[1] = cr.local_size[1];
         p->local_size[2] = cr.local_size[2];
@@ -2668,6 +2675,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         opts.narrow_addresses = d->backend->requires_narrow_addresses();
         opts.binding_offsets = layout->slot_offsets;
         collect_binding_counts(layout, &opts);
+        const uint32_t layout_reserved_tex_slots =
+            pipeline_layout_reserved_tex_slots(layout);
+        opts.reserved_tex_slots = layout_reserved_tex_slots;
         opts.robust_buffer_access =
             d->robust_buffer_access || d->null_descriptor ||
             d->robust_buffer_access2;
@@ -2715,6 +2725,26 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         if (!compile_stage(vs, &vcr, &stage_err)) {
             overall = stage_err;
             continue;
+        }
+        if (has_fragment) {
+            // Reserve the vertex stage's merged separate image/sampler TEX
+            // descriptor slots before compiling the fragment stage so both
+            // stages never write the same constant-bank table entry.
+            for (const aurora::SampledImagePair& pair :
+                 vcr.sampled_image_pairs) {
+                if (pair.tex_descriptor_offset >=
+                        aurora::abi::TEXTURE_DESCRIPTOR_TABLE &&
+                    pair.tex_descriptor_offset <
+                        aurora::abi::TEXTURE_DESCRIPTOR_TABLE +
+                            aurora::abi::TEXTURE_DESCRIPTOR_MAX *
+                                aurora::abi::TEXTURE_DESCRIPTOR_BYTES) {
+                    const uint32_t slot =
+                        (pair.tex_descriptor_offset -
+                         aurora::abi::TEXTURE_DESCRIPTOR_TABLE) /
+                        aurora::abi::TEXTURE_DESCRIPTOR_BYTES;
+                    opts.reserved_tex_slots |= 1u << slot;
+                }
+            }
         }
         if (has_fragment && !compile_stage(fs, &fcr, &stage_err)) {
             overall = stage_err;
@@ -3310,12 +3340,53 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             for (const aurora::BindingSlot& b : fcr.bindings) add_binding(b);
         std::string binding_error;
         if (!validate_used_binding_kinds(layout, p->used_bindings,
-                                         &binding_error)) {
+                                         &binding_error) ||
+            !validate_sampled_image_pairs(
+                layout, vcr.bindings, vcr.sampled_image_pairs,
+                layout_reserved_tex_slots, &binding_error) ||
+            (has_fragment &&
+             !validate_sampled_image_pairs(
+                 layout, fcr.bindings, fcr.sampled_image_pairs,
+                 layout_reserved_tex_slots, &binding_error))) {
             ICD_ERROR("graphics pipeline rejected: %s",
                       binding_error.c_str());
             free_obj(p);
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
+        }
+        // Merge separate image/sampler pair metadata across stages, rejecting
+        // cross-stage TEX descriptor slot collisions while preserving each
+        // stage's own merged descriptor slot.
+        {
+            std::map<uint32_t, std::pair<uint64_t, uint64_t>> pair_slots;
+            auto add_pair = [&](const aurora::SampledImagePair& pair) {
+                const std::pair<uint64_t, uint64_t> key = {
+                    (static_cast<uint64_t>(pair.image_set) << 32) |
+                        pair.image_binding,
+                    (static_cast<uint64_t>(pair.sampler_set) << 32) |
+                        pair.sampler_binding};
+                auto it = pair_slots.find(pair.tex_descriptor_offset);
+                if (it != pair_slots.end()) return it->second == key;
+                pair_slots[pair.tex_descriptor_offset] = key;
+                p->sampled_image_pairs.push_back(pair);
+                return true;
+            };
+            bool pairs_ok = true;
+            for (const aurora::SampledImagePair& pair :
+                 vcr.sampled_image_pairs)
+                if (!add_pair(pair)) pairs_ok = false;
+            if (has_fragment)
+                for (const aurora::SampledImagePair& pair :
+                     fcr.sampled_image_pairs)
+                    if (!add_pair(pair)) pairs_ok = false;
+            if (!pairs_ok) {
+                ICD_ERROR("graphics pipeline rejected: separate "
+                          "image/sampler TEX descriptor slot collision "
+                          "between stages");
+                free_obj(p);
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
         }
         if (!dynamic_pipeline) {
             const bool input_ok = [&]() {

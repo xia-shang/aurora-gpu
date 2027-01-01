@@ -533,10 +533,17 @@ namespace spirv_detail {
                     break;
                 case StorageUniformConstant: {
                     if (pt->kind == Type::Sampler)
-                        return fail(error,
-                                    "separate sampler objects are not "
-                                    "supported; declare a combined "
-                                    "`sampler2D`");
+                        break;
+                    if (pt->kind == Type::Array ||
+                        pt->kind == Type::RuntimeArray) {
+                        const Type* pe = type_of(pt->elem);
+                        if (pe && pe->kind == Type::Sampler)
+                            return fail(error,
+                                        "separate sampler descriptor arrays "
+                                        "are not supported (dynamic "
+                                        "separate-sampler arrays); declare "
+                                        "individual OpTypeSampler bindings");
+                    }
                     const Type* elem = pt;
                     bool is_array = false;
                     uint32_t array_count = 1;
@@ -1066,6 +1073,7 @@ namespace spirv_detail {
             bool storage_arrayed = false;
             bool image_array = false;
             bool runtime_array = false;
+            bool separate_image = false;
             uint32_t count;
             uint32_t input_attachment_index = 0;
         };
@@ -1093,6 +1101,7 @@ namespace spirv_detail {
             bool storage_arrayed = false;
             bool image_array = false;
             bool runtime_array = false;
+            bool separate_image = false;
             uint32_t count = 1;
             uint32_t input_attachment_index = 0;
             if (v.storage == StorageUniformConstant) {
@@ -1103,10 +1112,35 @@ namespace spirv_detail {
                 if (!pt)
                     return fail(error, "sampled-image variable has a bad "
                                        "type");
-                if (pt->kind == Type::Sampler)
-                    return fail(error,
-                                "separate sampler objects are not supported; "
-                                "declare a combined `sampler2D`");
+                if (pt->kind == Type::Sampler) {
+                    // Bounded separate sampler object: a single non-arrayed
+                    // OpTypeSampler uniform constant bound to SAMPLER.
+                    kind = aurora::BindingSlot::Kind::Sampler;
+                    auto dit = decorations_.find(kv.first);
+                    if (dit == decorations_.end() ||
+                        !dit->second.has_binding || !dit->second.has_set)
+                        return fail(error,
+                                    "separate sampler variable '" + v.name +
+                                        "' is missing DescriptorSet/Binding");
+                    descs.push_back({dit->second.set, dit->second.binding,
+                                     kv.first, kind, sampled, storage_format,
+                                     sampled_arrayed, sampled_cube,
+                                     sampled_volume, sampled_1d, sampled_depth,
+                                     sampled_ms, storage_1d, storage_arrayed,
+                                     image_array, runtime_array, separate_image,
+                                     count, input_attachment_index});
+                    continue;
+                }
+                if (pt->kind == Type::Array ||
+                    pt->kind == Type::RuntimeArray) {
+                    const Type* pe = type_of(pt->elem);
+                    if (pe && pe->kind == Type::Sampler)
+                        return fail(error,
+                                    "separate sampler descriptor arrays are "
+                                    "not supported (dynamic separate-sampler "
+                                    "arrays); declare individual OpTypeSampler "
+                                    "bindings");
+                }
                 const Type* elem = pt;
                 if (pt->kind == Type::RuntimeArray) {
                     auto dit0 = decorations_.find(kv.first);
@@ -1524,6 +1558,7 @@ namespace spirv_detail {
                     kind = aurora::BindingSlot::Kind::StorageImage;
                 } else {
                     kind = aurora::BindingSlot::Kind::SampledImage;
+                    separate_image = elem->kind == Type::Image;
                     bool is_int = false, is_signed = false;
                     if (!sampled_type_info(
                             image, &is_int, &is_signed,
@@ -1615,7 +1650,7 @@ namespace spirv_detail {
                              sampled_cube, sampled_volume, sampled_1d,
                              sampled_depth, sampled_ms, storage_1d,
                              storage_arrayed, image_array, runtime_array,
-                             count, input_attachment_index});
+                             separate_image, count, input_attachment_index});
         }
         std::sort(descs.begin(), descs.end(), [](const D& a, const D& b) {
             if (a.set != b.set) return a.set < b.set;
@@ -1636,6 +1671,7 @@ namespace spirv_detail {
             slot.sampled_ms = descs[i].sampled_ms;
             slot.storage_1d = descs[i].storage_1d;
             slot.storage_arrayed = descs[i].storage_arrayed;
+            slot.separate_image = descs[i].separate_image;
             slot.input_attachment_index =
                 descs[i].input_attachment_index;
             slot.count = descs[i].count;
@@ -1732,9 +1768,12 @@ namespace spirv_detail {
                             "storage-image/texel-buffer descriptor array "
                             "exceeds the constant-bank storage-image table");
             bindings_.push_back(slot);
+            descriptor_binding_keys_[descs[i].id] = {slot.set, slot.binding};
             if (inline_kind) {
                 // Inline uniform block data lives in its own constant-bank
                 // table slot; it is not a descriptor-pair slot.
+            } else if (descs[i].kind == aurora::BindingSlot::Kind::Sampler) {
+                sampler_slots_[descs[i].id] = {slot.set, slot.binding};
             } else if (descs[i].kind == aurora::BindingSlot::Kind::SampledImage ||
                        descs[i].kind ==
                            aurora::BindingSlot::Kind::InputAttachment)
@@ -1762,6 +1801,28 @@ namespace spirv_detail {
                 descriptor_counts_[descs[i].id] = descs[i].count;
             }
             descriptor_counts_[descs[i].id] = descs[i].count;
+        }
+        // Reserve constant-bank TEX descriptor table indices already used by
+        // sampled/input-attachment bindings (and any layout-declared
+        // reservations supplied by the ICD).  Merged separate image+sampler
+        // descriptors are allocated from the remaining indices.
+        pair_reserved_tex_slots_ = opts_.reserved_tex_slots;
+        sampled_image_pairs_.clear();
+        pair_tex_slots_.clear();
+        for (const aurora::BindingSlot& slot : bindings_) {
+            if (slot.kind != aurora::BindingSlot::Kind::SampledImage &&
+                slot.kind != aurora::BindingSlot::Kind::InputAttachment)
+                continue;
+            if (slot.const_bank_offset < abi::DESCRIPTOR_TABLE) continue;
+            const uint32_t slot_index =
+                (slot.const_bank_offset - abi::DESCRIPTOR_TABLE) /
+                abi::DESCRIPTOR_SLOT_BYTES;
+            uint32_t span = slot.count ? slot.count : 1u;
+            if (slot.kind == aurora::BindingSlot::Kind::SampledImage &&
+                slot.count > 1)
+                span += 1u;  // trailing null descriptor slot
+            for (uint32_t k = 0; k < span && slot_index + k < 32; ++k)
+                pair_reserved_tex_slots_ |= 1u << (slot_index + k);
         }
         return true;
     }

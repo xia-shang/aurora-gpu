@@ -51,6 +51,11 @@ struct BindingSlot {
         // and the RTL SimBackend.
         UniformTexelBuffer = 6,
         StorageTexelBuffer = 7,
+        // Bounded separate sampler object (OpTypeSampler UniformConstant
+        // variable bound to VK_DESCRIPTOR_TYPE_SAMPLER).  The ICD validates
+        // the separate sampler state and merges it with the paired sampled
+        // image descriptor at dispatch using SampledImagePair metadata.
+        Sampler = 8,
     };
     // SPIR-V sampled-image component type for a SampledImage binding.  The
     // ICD checks it against the bound VkImageView format so a usampler2D
@@ -155,8 +160,27 @@ struct BindingSlot {
     // VK_IMAGE_TYPE_1D image; non-1D storage images stay 2D.
     bool storage_1d = false;
     bool storage_arrayed = false;
+    // Bounded separate image object (OpTypeImage UniformConstant variable
+    // loaded directly and bound to VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE instead
+    // of a combined OpTypeSampledImage variable).  The ICD requires the
+    // layout binding to be VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE.
+    bool separate_image = false;
     // G6.9g.2: InputAttachmentIndex decoration for InputAttachment bindings.
     uint32_t input_attachment_index = 0;
+};
+
+// One unique (separate sampled image, separate sampler) pairing used by
+// OpSampledImage.  The ICD merges the bound image descriptor's geometry with
+// the bound sampler descriptor's state into the 48-byte TEX descriptor at
+// `tex_descriptor_offset` (a slot in the constant-bank TEX descriptor table
+// allocated by the compiler from unused table indices).  Multiple pairings
+// of the same image or sampler get distinct TEX descriptor slots.
+struct SampledImagePair {
+    uint32_t image_set = 0;
+    uint32_t image_binding = 0;
+    uint32_t sampler_set = 0;
+    uint32_t sampler_binding = 0;
+    uint32_t tex_descriptor_offset = 0;
 };
 
 // Exact specialization-constant override bytes.  `size` is the byte width
@@ -181,6 +205,14 @@ struct CompileOptions {
     // populates this from VkPipelineLayout; standalone compilation without a
     // layout bound rejects runtime descriptor arrays loudly.
     std::map<std::pair<uint32_t, uint32_t>, uint32_t> binding_counts;
+    // Bit i (descriptor-table slot index 0..31) is set when the pipeline
+    // layout reserves the TEX descriptor table entry for a sampled-image or
+    // input-attachment binding.  The compiler allocates merged separate
+    // image+sampler TEX descriptors (OpSampledImage) only from indices whose
+    // bit is clear (and from indices not used by this shader's own sampled
+    // bindings).  The ICD populates this from VkPipelineLayout; standalone
+    // compilation derives it from the shader's own bindings.
+    uint32_t reserved_tex_slots = 0;
     // Legacy shorthand specialization-constant overrides: maps SPIR-V
     // specialization constant IDs to 32-bit scalar values (equivalent to a
     // 4-byte SpecConstantOverride).
@@ -516,6 +548,9 @@ struct CompileResult {
     uint32_t num_lanes = 32;      // 32 default or opt-in 64 wave64 target
     uint32_t local_size[3] = {1, 1, 1};
     std::vector<BindingSlot> bindings;
+    // Unique separate image+sampler pairings lowered through OpSampledImage.
+    // Empty for combined-image-sampler shaders, preserving their encodings.
+    std::vector<SampledImagePair> sampled_image_pairs;
     GraphicsInfo graphics;
     // G5.xb: the shader uses PhysicalStorageBuffer / buffer_reference pointers
     // (OpConvertUToPtr / OpConvertPtrToU).  The ICD gates pipeline creation on

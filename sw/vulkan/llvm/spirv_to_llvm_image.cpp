@@ -3242,7 +3242,142 @@ namespace spirv_detail {
             return fail(error, "OpImage operand is not a sampled image");
         Emitted e = s;
         e.image_only = true;
+        if (!s.source_image_tex_desc.empty()) {
+            // Separate image/sampler OpSampledImage result: OpImage strips the
+            // sampler pairing and yields the image binding's own descriptor
+            // for texelFetch/query operations.
+            e.tex_desc = s.source_image_tex_desc;
+            e.source_image_tex_desc.clear();
+            e.separate_image = true;
+        }
         values_[ins.args[1]] = e;
+        return true;
+    }
+
+    // Bounded separate image/sampler support: SPIR-V OpSampledImage pairs an
+    // Image operand (loaded OpTypeImage UniformConstant, bound as
+    // VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) with a separate Sampler operand
+    // (loaded OpTypeSampler, bound as VK_DESCRIPTOR_TYPE_SAMPLER).  Each
+    // unique (image, sampler) binding pair gets a dedicated constant-bank TEX
+    // descriptor slot that the ICD fills by merging the bound image geometry
+    // and sampler state at dispatch.  No new ISA/TMU word is introduced.
+    bool Frontend::sampled_image_combine(const Insn& ins, std::string* error) {
+        if (ins.args.size() != 4)
+            return fail(error, "malformed OpSampledImage");
+        Emitted image, sampler;
+        if (!operand(ins.args[2], &image, error) ||
+            !operand(ins.args[3], &sampler, error))
+            return false;
+        if (!image.sampled_image || !image.image_only ||
+            !image.separate_image || image.texel_buffer ||
+            image.storage_image || image.sampled_subpass)
+            return fail(error,
+                        "OpSampledImage requires a separate sampled texture "
+                        "operand (a loaded OpTypeImage variable bound as "
+                        "SAMPLED_IMAGE); combined image samplers sample the "
+                        "loaded OpTypeSampledImage directly");
+        if (!sampler.sampler)
+            return fail(error,
+                        "OpSampledImage sampler operand is not a loaded "
+                        "separate OpTypeSampler variable");
+        const Type* result_type = type_of(ins.args[0]);
+        const Type* result_image =
+            result_type && result_type->kind == Type::SampledImage &&
+                    result_type->elem
+                ? type_of(result_type->elem)
+                : nullptr;
+        if (!result_type || result_type->kind != Type::SampledImage ||
+            !result_image || result_image->kind != Type::Image)
+            return fail(error,
+                        "OpSampledImage result must have OpTypeSampledImage "
+                        "over an OpTypeImage");
+        bool tex_static = !image.tex_desc.empty();
+        if (tex_static) {
+            for (char ch : image.tex_desc)
+                if (ch < '0' || ch > '9') {
+                    tex_static = false;
+                    break;
+                }
+        }
+        if (!tex_static)
+            return fail(error,
+                        "separate sampler OpSampledImage requires a "
+                        "non-arrayed static sampled texture binding (separate "
+                        "image descriptor arrays are not supported)");
+        const uint32_t image_set = image.binding_set;
+        const uint32_t image_binding = image.binding_binding;
+        const uint32_t sampler_set = sampler.binding_set;
+        const uint32_t sampler_binding = sampler.binding_binding;
+        const aurora::BindingSlot* image_slot = nullptr;
+        const aurora::BindingSlot* sampler_slot = nullptr;
+        for (const aurora::BindingSlot& b : bindings_) {
+            if (b.set == image_set && b.binding == image_binding &&
+                b.kind == aurora::BindingSlot::Kind::SampledImage)
+                image_slot = &b;
+            if (b.set == sampler_set && b.binding == sampler_binding &&
+                b.kind == aurora::BindingSlot::Kind::Sampler)
+                sampler_slot = &b;
+        }
+        if (!image_slot || !image_slot->separate_image)
+            return fail(error,
+                        "OpSampledImage image operand has no separate "
+                        "SAMPLED_IMAGE binding metadata");
+        if (!sampler_slot)
+            return fail(error,
+                        "OpSampledImage sampler operand has no SAMPLER "
+                        "binding metadata");
+        if (image_slot->count != 1 || image_slot->runtime_array ||
+            sampler_slot->count != 1 || sampler_slot->runtime_array)
+            return fail(error,
+                        "separate sample/image descriptor arrays are not "
+                        "supported by OpSampledImage (single descriptor "
+                        "bindings only)");
+        const std::pair<uint64_t, uint64_t> key = {
+            (static_cast<uint64_t>(image_set) << 32) | image_binding,
+            (static_cast<uint64_t>(sampler_set) << 32) | sampler_binding};
+        uint32_t tex_offset = 0;
+        auto pit = pair_tex_slots_.find(key);
+        if (pit != pair_tex_slots_.end()) {
+            tex_offset = pit->second;
+        } else {
+            uint32_t slot = UINT32_MAX;
+            for (uint32_t i = 0; i < aurora::abi::TEXTURE_DESCRIPTOR_MAX;
+                 ++i) {
+                if ((pair_reserved_tex_slots_ & (1u << i)) == 0) {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot == UINT32_MAX)
+                return fail(error,
+                            "separate image/sampler pairing requires an "
+                            "unused TEX descriptor slot (all " +
+                                std::to_string(
+                                    aurora::abi::TEXTURE_DESCRIPTOR_MAX) +
+                                " slots are occupied); reduce separate "
+                                "image/sampler bindings or use combined "
+                                "image samplers");
+            pair_reserved_tex_slots_ |= 1u << slot;
+            tex_offset = aurora::abi::texture_descriptor_offset(
+                aurora::abi::DESCRIPTOR_TABLE +
+                slot * aurora::abi::DESCRIPTOR_SLOT_BYTES);
+            pair_tex_slots_[key] = tex_offset;
+            aurora::SampledImagePair pair;
+            pair.image_set = image_set;
+            pair.image_binding = image_binding;
+            pair.sampler_set = sampler_set;
+            pair.sampler_binding = sampler_binding;
+            pair.tex_descriptor_offset = tex_offset;
+            sampled_image_pairs_.push_back(pair);
+        }
+        Emitted out = image;
+        out.image_only = false;
+        out.separate_image = false;
+        out.sampler = false;
+        out.source_image_tex_desc = image.tex_desc;
+        out.tex_desc = std::to_string(tex_offset);
+        out.uniform = true;
+        values_[ins.args[1]] = out;
         return true;
     }
 

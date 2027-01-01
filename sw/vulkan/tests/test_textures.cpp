@@ -654,6 +654,120 @@ bool create_query_lod_pipeline(Ctx& ctx, VkRenderPass rp,
     return true;
 }
 
+bool create_separate_pipeline(
+    Ctx& ctx, VkRenderPass rp, const std::string& frag_name, Pipeline* out,
+    const std::vector<VkDescriptorSetLayoutBinding>& bindings, uint32_t size,
+    VkResult* create_result = nullptr) {
+    out->vs = make_module(ctx,
+                          std::string(AURORA_SPV_DIR) + "/texture.vert.spv");
+    out->fs = make_module(ctx, std::string(AURORA_SPV_DIR) + "/" +
+                                   frag_name + ".frag.spv");
+    if (!out->vs || !out->fs) return false;
+    VkDescriptorSetLayoutCreateInfo sli{};
+    sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.bindingCount = static_cast<uint32_t>(bindings.size());
+    sli.pBindings = bindings.data();
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr,
+                                         &out->set_layout));
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &out->set_layout;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &out->layout));
+    std::map<VkDescriptorType, uint32_t> type_counts;
+    for (const VkDescriptorSetLayoutBinding& b : bindings)
+        type_counts[b.descriptorType] += b.descriptorCount;
+    std::vector<VkDescriptorPoolSize> sizes;
+    for (const auto& kv : type_counts)
+        sizes.push_back({kv.first, kv.second});
+    VkDescriptorPoolCreateInfo dpi{};
+    dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpi.maxSets = 1;
+    dpi.poolSizeCount = static_cast<uint32_t>(sizes.size());
+    dpi.pPoolSizes = sizes.data();
+    VK_CHECK(vkCreateDescriptorPool(ctx.device, &dpi, nullptr,
+                                    &out->desc_pool));
+    VkDescriptorSetAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = out->desc_pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &out->set_layout;
+    VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &out->set));
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = out->vs;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = out->fs;
+    stages[1].pName = "main";
+    VkVertexInputBindingDescription binding{0, sizeof(Vertex),
+                                            VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attrs[2]{};
+    attrs[0] = {0, 0, VK_FORMAT_R32G32_SFLOAT,
+                static_cast<uint32_t>(offsetof(Vertex, pos))};
+    attrs[1] = {1, 0, VK_FORMAT_R32G32_SFLOAT,
+                static_cast<uint32_t>(offsetof(Vertex, uv))};
+    VkPipelineVertexInputStateCreateInfo vis{};
+    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &binding;
+    vis.vertexAttributeDescriptionCount = 2;
+    vis.pVertexAttributeDescriptions = attrs;
+    VkPipelineInputAssemblyStateCreateInfo ias{};
+    ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkViewport vp{0.0f, 0.0f, static_cast<float>(size),
+                  static_cast<float>(size), 0.0f, 1.0f};
+    VkRect2D sc{{0, 0}, {size, size}};
+    VkPipelineViewportStateCreateInfo vps{};
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = 1;
+    vps.pViewports = &vp;
+    vps.scissorCount = 1;
+    vps.pScissors = &sc;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.blendEnable = VK_FALSE;
+    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT |
+                         VK_COLOR_COMPONENT_G_BIT |
+                         VK_COLOR_COMPONENT_B_BIT |
+                         VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cbs{};
+    cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbs.attachmentCount = 1;
+    cbs.pAttachments = &cba;
+    VkGraphicsPipelineCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    ci.stageCount = 2;
+    ci.pStages = stages;
+    ci.pVertexInputState = &vis;
+    ci.pInputAssemblyState = &ias;
+    ci.pViewportState = &vps;
+    ci.pRasterizationState = &rs;
+    ci.pMultisampleState = &ms;
+    ci.pColorBlendState = &cbs;
+    ci.layout = out->layout;
+    ci.renderPass = rp;
+    const VkResult pr = vkCreateGraphicsPipelines(
+        ctx.device, VK_NULL_HANDLE, 1, &ci, nullptr, &out->pipeline);
+    if (create_result) {
+        *create_result = pr;
+        return pr == VK_SUCCESS;
+    }
+    VK_CHECK(pr);
+    return true;
+}
+
 void destroy_pipeline(Ctx& ctx, Pipeline* p) {
     if (p->desc_pool) vkDestroyDescriptorPool(ctx.device, p->desc_pool, nullptr);
     if (p->layout) vkDestroyPipelineLayout(ctx.device, p->layout, nullptr);
@@ -815,6 +929,55 @@ bool draw_textured(Ctx& ctx, Pipeline* p, VkRenderPass rp, VkFramebuffer fb,
                 static_cast<const uint8_t*>(mapped) +
                     static_cast<size_t>(size) * draw_h * 4ull);
     vkUnmapMemory(ctx.device, readback_mem);
+    return true;
+}
+
+bool draw_separate(Ctx& ctx, Pipeline* p, VkRenderPass rp, VkFramebuffer fb,
+                   const Image& target, VkBuffer vb, VkBuffer rb,
+                   VkDeviceMemory rb_mem, uint32_t size,
+                   std::vector<uint8_t>* out,
+                   VkResult* submit_result = nullptr) {
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+    VkClearValue clear{};
+    clear.color = {{0.05f, 0.10f, 0.15f, 1.0f}};
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {size, size}};
+    rbi.clearValueCount = 1;
+    rbi.pClearValues = &clear;
+    vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipeline);
+    vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout,
+                            0, 1, &p->set, 0, nullptr);
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+    vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+    vkCmdEndRenderPass(ctx.cb);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {size, size, 1};
+    vkCmdCopyImageToBuffer(ctx.cb, target.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1,
+                           &region);
+    VK_CHECK(vkEndCommandBuffer(ctx.cb));
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &ctx.cb;
+    VkResult r = vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
+    if (submit_result) *submit_result = r;
+    if (r != VK_SUCCESS) return true;
+    VK_CHECK(vkQueueWaitIdle(ctx.queue));
+    void* mapped = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, rb_mem, 0, VK_WHOLE_SIZE, 0, &mapped));
+    out->assign(static_cast<const uint8_t*>(mapped),
+                static_cast<const uint8_t*>(mapped) +
+                    static_cast<size_t>(size) * size * 4ull);
+    vkUnmapMemory(ctx.device, rb_mem);
     return true;
 }
 
@@ -13539,6 +13702,451 @@ bool test_volume(Ctx& ctx, const char* out_path) {
     return ok;
 }
 
+// ---------------------------------------------------------------------------
+// Bounded separate image + sampler objects (SAMPLED_IMAGE + SAMPLER pair
+// through OpSampledImage).  Covers positive RefBackend/RTL draws (nearest /
+// linear, two samplers on one texture, immutable sampler binding and shadow
+// depth-compare differential against the combined-image-sampler shader),
+// descriptor/layout validation, and loud rejection of mismatched layout types
+// / views and separate-sampler arrays.
+// ---------------------------------------------------------------------------
+bool test_separate_sampler(Ctx& ctx) {
+    constexpr uint32_t kS = 16;
+    const char* be = std::getenv("AURORA_VK_BACKEND");
+    const bool sim_backend = be && std::string(be) == "sim";
+    bool ok = true;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    ok = ok && create_render_pass(ctx, &rp);
+    Image target{}, tex{};
+    ok = ok && create_image_format(ctx, &target, kS, kS,
+                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    ok = ok && create_image_format(ctx, &tex, kTex, kTex,
+                                   VK_IMAGE_USAGE_SAMPLED_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    ok = ok && upload_texture(ctx, tex);
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    ok = ok && create_framebuffer(ctx, rp, target, &fb, kS);
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE, rb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof kQuad, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                              &vb_mem);
+    VkBuffer rb = make_buffer(ctx, kS * kS * 4ull,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb_mem);
+    ok = ok && vb && rb;
+    if (vb && vb_mem) {
+        void* mapped = nullptr;
+        if (vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &mapped) ==
+            VK_SUCCESS) {
+            std::memcpy(mapped, kQuad, sizeof kQuad);
+            vkUnmapMemory(ctx.device, vb_mem);
+        }
+    }
+    VkSampler s_nearest = VK_NULL_HANDLE;
+    VkSampler s_lin_repeat = VK_NULL_HANDLE;
+    ok = ok && create_sampler(ctx, VK_FILTER_NEAREST,
+                              VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                              &s_nearest);
+    ok = ok && create_sampler(ctx, VK_FILTER_LINEAR,
+                              VK_SAMPLER_ADDRESS_MODE_REPEAT,
+                              &s_lin_repeat);
+    if (!ok) {
+        if (s_nearest) vkDestroySampler(ctx.device, s_nearest, nullptr);
+        if (s_lin_repeat) vkDestroySampler(ctx.device, s_lin_repeat, nullptr);
+        if (vb) destroy_buffer(ctx, vb, vb_mem);
+        if (rb) destroy_buffer(ctx, rb, rb_mem);
+        if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        destroy_image(ctx, &tex);
+        destroy_image(ctx, &target);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        return false;
+    }
+    auto make_bindings = [](bool multi, bool immutable,
+                            const VkSampler* imm) {
+        std::vector<VkDescriptorSetLayoutBinding> b;
+        VkDescriptorSetLayoutBinding img{};
+        img.binding = 0;
+        img.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        img.descriptorCount = 1;
+        img.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        b.push_back(img);
+        VkDescriptorSetLayoutBinding s0{};
+        s0.binding = 1;
+        s0.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+        s0.descriptorCount = 1;
+        s0.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        if (immutable) s0.pImmutableSamplers = imm;
+        b.push_back(s0);
+        if (multi) {
+            VkDescriptorSetLayoutBinding s1{};
+            s1.binding = 2;
+            s1.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+            s1.descriptorCount = 1;
+            s1.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+            b.push_back(s1);
+        }
+        return b;
+    };
+    auto update_pair = [&](Pipeline& p, VkImageView view, VkSampler a,
+                           VkSampler b, bool write_sampler_a) {
+        VkDescriptorImageInfo img_info{};
+        img_info.sampler = VK_NULL_HANDLE;
+        img_info.imageView = view;
+        img_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkDescriptorImageInfo sa_info{};
+        sa_info.sampler = a;
+        sa_info.imageView = VK_NULL_HANDLE;
+        sa_info.imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkDescriptorImageInfo sb_info{};
+        sb_info.sampler = b;
+        sb_info.imageView = VK_NULL_HANDLE;
+        sb_info.imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        std::vector<VkWriteDescriptorSet> ws;
+        VkWriteDescriptorSet w0{};
+        w0.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w0.dstSet = p.set;
+        w0.dstBinding = 0;
+        w0.descriptorCount = 1;
+        w0.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        w0.pImageInfo = &img_info;
+        ws.push_back(w0);
+        if (write_sampler_a) {
+            VkWriteDescriptorSet w1 = w0;
+            w1.dstBinding = 1;
+            w1.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+            w1.pImageInfo = &sa_info;
+            ws.push_back(w1);
+        }
+        if (b != VK_NULL_HANDLE) {
+            VkWriteDescriptorSet w2 = w0;
+            w2.dstBinding = 2;
+            w2.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+            w2.pImageInfo = &sb_info;
+            ws.push_back(w2);
+        }
+        vkUpdateDescriptorSets(ctx.device, static_cast<uint32_t>(ws.size()),
+                               ws.data(), 0, nullptr);
+    };
+    auto scale_ref = [&](bool linearA, int wrapA, bool linearB, int wrapB,
+                         bool multi) {
+        std::vector<uint8_t> out(static_cast<size_t>(kS) * kS * 4, 0);
+        for (uint32_t y = 0; y < kS; ++y) {
+            for (uint32_t x = 0; x < kS; ++x) {
+                const UV uv = interp_uv(x, y, kS);
+                uint8_t a[4] = {0, 0, 0, 0};
+                uint8_t b[4] = {0, 0, 0, 0};
+                cpu_sample(uv.u, uv.v, linearA, wrapA, a);
+                if (!multi) {
+                    std::memcpy(out.data() + (static_cast<size_t>(y) * kS + x) * 4,
+                                a, 4);
+                    continue;
+                }
+                cpu_sample(uv.u, uv.v, linearB, wrapB, b);
+                const size_t off =
+                    (static_cast<size_t>(y) * kS + x) * 4;
+                out[off + 0] = a[0];
+                out[off + 1] = b[1];
+                out[off + 2] = a[2];
+                out[off + 3] = 255;
+            }
+        }
+        return out;
+    };
+    auto fetch_ref = [&]() {
+        std::vector<uint8_t> out(static_cast<size_t>(kS) * kS * 4, 0);
+        for (uint32_t y = 0; y < kS; ++y) {
+            for (uint32_t x = 0; x < kS; ++x) {
+                const UV uv = interp_uv(x, y, kS);
+                uint8_t px[4] = {0, 0, 0, 0};
+                cpu_fetch(uv.u, uv.v, px);
+                std::memcpy(out.data() + (static_cast<size_t>(y) * kS + x) * 4,
+                            px, 4);
+            }
+        }
+        return out;
+    };
+    auto run_positive = [&](const char* name, Pipeline& p, bool linearA,
+                            int wrapA, bool linearB, int wrapB,
+                            bool multi) {
+        std::vector<uint8_t> got;
+        VkResult submit = VK_SUCCESS;
+        const bool drew =
+            draw_separate(ctx, &p, rp, fb, target, vb, rb, rb_mem, kS, &got,
+                          &submit);
+        const std::vector<uint8_t> want =
+            scale_ref(linearA, wrapA, linearB, wrapB, multi);
+        uint32_t mm = 0;
+        bool g = drew && submit == VK_SUCCESS &&
+                 compare_images(got, want, 0, name, &mm) && mm == 0;
+        EXPECT(g, name);
+        if (g)
+            std::printf("ok   %s: %u/%u pixels exact\n", name, kS * kS,
+                        kS * kS);
+        ok = ok && g;
+    };
+
+    // 1. Separate texture + sampler nearest and linear draws.
+    Pipeline p_sep{};
+    ok = ok && create_separate_pipeline(ctx, rp, "sep_sampler", &p_sep,
+                                        make_bindings(false, false,
+                                                      nullptr),
+                                        kS);
+    if (ok) {
+        update_pair(p_sep, tex.view, s_nearest, VK_NULL_HANDLE, true);
+        run_positive("separate sampler nearest/clamp", p_sep, false, 0, false,
+                     0, false);
+        update_pair(p_sep, tex.view, s_lin_repeat, VK_NULL_HANDLE, true);
+        run_positive("separate sampler linear/repeat", p_sep, true, 1, false,
+                     0, false);
+    }
+
+    // 1b. OpImageFetch through OpSampledImage/OpImage extraction: the fetch
+    //     uses the separate image binding's own descriptor.
+    Pipeline p_fetch{};
+    ok = ok && create_separate_pipeline(ctx, rp, "sep_fetch", &p_fetch,
+                                        make_bindings(false, false, nullptr),
+                                        kS);
+    if (ok) {
+        update_pair(p_fetch, tex.view, s_nearest, VK_NULL_HANDLE, true);
+        std::vector<uint8_t> got;
+        VkResult submit = VK_SUCCESS;
+        const bool drew =
+            draw_separate(ctx, &p_fetch, rp, fb, target, vb, rb, rb_mem, kS,
+                          &got, &submit);
+        const std::vector<uint8_t> want = fetch_ref();
+        uint32_t mm = 0;
+        const bool g = drew && submit == VK_SUCCESS &&
+                       compare_images(got, want, 0,
+                                      "separate texelFetch", &mm) &&
+                       mm == 0;
+        EXPECT(g, "separate texelFetch via OpImage extraction");
+        if (g)
+            std::printf("ok   separate texelFetch: %u/%u pixels exact\n",
+                        kS * kS, kS * kS);
+        ok = ok && g;
+    }
+
+    // 2. Same texture bound with two distinct sampler objects in one shader.
+    Pipeline p_multi{};
+    ok = ok && create_separate_pipeline(
+                   ctx, rp, "sep_multi", &p_multi,
+                   make_bindings(true, false, nullptr), kS);
+    if (ok) {
+        update_pair(p_multi, tex.view, s_nearest, s_lin_repeat, true);
+        run_positive("separate two-sampler pairing", p_multi, false, 0, true,
+                     1, true);
+        if (!sim_backend) {
+            update_pair(p_multi, tex.view, s_lin_repeat, s_nearest, true);
+            run_positive("separate two-sampler swapped", p_multi, true, 1,
+                         false, 0, true);
+        }
+    }
+
+    // 3. Immutable sampler binding: only the image descriptor is updated.
+    Pipeline p_imm{};
+    VkSampler imm = s_nearest;
+    ok = ok && create_separate_pipeline(
+                   ctx, rp, "sep_sampler", &p_imm,
+                   make_bindings(false, true, &imm), kS);
+    if (ok) {
+        update_pair(p_imm, tex.view, s_nearest, VK_NULL_HANDLE, false);
+        run_positive("separate immutable sampler", p_imm, false, 0, false, 0,
+                     false);
+    }
+
+    // 4. Separate shadow texture + compare sampler differential against the
+    //    existing combined-image-sampler shadow pipeline.
+    Image shadow{};
+    ok = ok && create_image_format(ctx, &shadow, kTex, kTex,
+                                   VK_IMAGE_USAGE_SAMPLED_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                   VK_FORMAT_R8_UNORM);
+    std::vector<uint8_t> raw8(kTex * kTex);
+    for (uint32_t y = 0; y < kTex; ++y)
+        for (uint32_t x = 0; x < kTex; ++x)
+            raw8[y * kTex + x] =
+                static_cast<uint8_t>(20 + 20 * x + 5 * y);
+    ok = ok && shadow.image && upload_scalar(ctx, shadow, VK_FORMAT_R8_UNORM,
+                                             raw8, kTex, kTex);
+    Pipeline p_shadow_comb{}, p_shadow_sep{};
+    VkSampler s_less = VK_NULL_HANDLE, s_greater = VK_NULL_HANDLE;
+    ok = ok && create_sampler(ctx, VK_FILTER_NEAREST,
+                              VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &s_less,
+                              VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, true,
+                              VK_COMPARE_OP_LESS);
+    ok = ok && create_sampler(ctx, VK_FILTER_NEAREST,
+                              VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                              &s_greater,
+                              VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, true,
+                              VK_COMPARE_OP_GREATER);
+    ok = ok && create_texture_pipeline(ctx, rp, "shadow", &p_shadow_comb, kS);
+    ok = ok && create_separate_pipeline(
+                   ctx, rp, "sep_shadow", &p_shadow_sep,
+                   make_bindings(false, false, nullptr), kS);
+    if (ok) {
+        auto run_shadow_diff = [&](const char* name, VkSampler smp) {
+            std::vector<uint8_t> got_comb, got_sep;
+            VkResult sr = VK_SUCCESS;
+            const bool drew_c =
+                draw_textured(ctx, &p_shadow_comb, rp, fb, target, shadow, smp,
+                              vb, rb, rb_mem, &got_comb, &sr, kS) &&
+                sr == VK_SUCCESS;
+            update_pair(p_shadow_sep, shadow.view, smp, VK_NULL_HANDLE, true);
+            VkResult sr2 = VK_SUCCESS;
+            const bool drew_s =
+                draw_separate(ctx, &p_shadow_sep, rp, fb, target, vb, rb,
+                              rb_mem, kS, &got_sep, &sr2) &&
+                sr2 == VK_SUCCESS;
+            uint32_t mm = 0;
+            bool g = drew_c && drew_s &&
+                     compare_images(got_comb, got_sep, 0, name, &mm) &&
+                     mm == 0;
+            EXPECT(g, name);
+            if (g)
+                std::printf("ok   %s: byte-exact vs combined sampler\n",
+                            name);
+            ok = ok && g;
+        };
+        run_shadow_diff("separate shadow compare LESS", s_less);
+        if (!sim_backend)
+            run_shadow_diff("separate shadow compare GREATER", s_greater);
+    }
+
+    // 5. Negative pipeline layout/type cases: loud rejection.
+    auto expect_pipeline_reject = [&](const char* name,
+                                      const std::string& frag, bool multi,
+                                      bool bad_image_combined,
+                                      bool bad_sampler_type,
+                                      bool omit_sampler) {
+        std::vector<VkDescriptorSetLayoutBinding> b =
+            make_bindings(multi, false, nullptr);
+        if (bad_image_combined)
+            b[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        if (bad_sampler_type)
+            b[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        if (omit_sampler) b.resize(1);
+        Pipeline p{};
+        VkResult r = VK_SUCCESS;
+        create_separate_pipeline(ctx, rp, frag, &p, b, kS, &r);
+        EXPECT(r == VK_ERROR_INITIALIZATION_FAILED,
+               (std::string(name) + " rejected").c_str());
+        destroy_pipeline(ctx, &p);
+    };
+    expect_pipeline_reject("separate image on COMBINED layout", "sep_sampler",
+                           false, true, false, false);
+    expect_pipeline_reject("separate sampler on SAMPLED_IMAGE layout",
+                           "sep_sampler", false, false, true, false);
+    expect_pipeline_reject("separate sampler binding missing", "sep_sampler",
+                           false, false, false, true);
+    expect_pipeline_reject("separate sampler array shader", "sep_sampler_array",
+                           false, false, false, false);
+
+    // 6. Mismatched view dimension (3D view bound to a 2D separate image):
+    //    descriptor update succeeds (format/usage match) and dispatch rejects
+    //    loudly.  Run last because a failed submit may poison the synchronous
+    //    device.
+    if (kS != 0 && ok) {
+        Image vol{};
+        bool vol_ok = true;
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_3D;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {kTex, kTex, 2};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(ctx.device, &ii, nullptr, &vol.image) != VK_SUCCESS)
+            vol_ok = false;
+        if (vol_ok) {
+            VkMemoryRequirements req{};
+            vkGetImageMemoryRequirements(ctx.device, vol.image, &req);
+            VkMemoryAllocateInfo mai{};
+            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = 0;
+            if (vkAllocateMemory(ctx.device, &mai, nullptr, &vol.memory) !=
+                    VK_SUCCESS ||
+                vkBindImageMemory(ctx.device, vol.image, vol.memory, 0) !=
+                    VK_SUCCESS)
+                vol_ok = false;
+        }
+        if (vol_ok) {
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = vol.image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_3D;
+            vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (vkCreateImageView(ctx.device, &vi, nullptr, &vol.view) !=
+                VK_SUCCESS)
+                vol_ok = false;
+        }
+        if (vol_ok) {
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            vkBeginCommandBuffer(ctx.cb, &bi);
+            VkImageMemoryBarrier bar{};
+            bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex =
+                VK_QUEUE_FAMILY_IGNORED;
+            bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            bar.srcAccessMask = 0;
+            bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            bar.image = vol.image;
+            bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &bar);
+            vkEndCommandBuffer(ctx.cb);
+            VkSubmitInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &ctx.cb;
+            if (vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE) !=
+                VK_SUCCESS)
+                vol_ok = false;
+            vkQueueWaitIdle(ctx.queue);
+        }
+        EXPECT(vol_ok, "3D mismatch image created and transitioned");
+        if (vol_ok && ok) {
+            update_pair(p_sep, vol.view, s_nearest, VK_NULL_HANDLE, true);
+            std::vector<uint8_t> got;
+            VkResult submit = VK_SUCCESS;
+            draw_separate(ctx, &p_sep, rp, fb, target, vb, rb, rb_mem, kS,
+                          &got, &submit);
+            EXPECT(submit != VK_SUCCESS,
+                   "separate 2D image sampling a 3D view rejected loudly");
+        }
+        if (vol.view) vkDestroyImageView(ctx.device, vol.view, nullptr);
+        destroy_image(ctx, &vol);
+    }
+
+    if (s_less) vkDestroySampler(ctx.device, s_less, nullptr);
+    if (s_greater) vkDestroySampler(ctx.device, s_greater, nullptr);
+    destroy_pipeline(ctx, &p_sep);
+    destroy_pipeline(ctx, &p_fetch);
+    destroy_pipeline(ctx, &p_multi);
+    destroy_pipeline(ctx, &p_imm);
+    destroy_pipeline(ctx, &p_shadow_comb);
+    destroy_pipeline(ctx, &p_shadow_sep);
+    destroy_image(ctx, &shadow);
+    if (s_nearest) vkDestroySampler(ctx.device, s_nearest, nullptr);
+    if (s_lin_repeat) vkDestroySampler(ctx.device, s_lin_repeat, nullptr);
+    destroy_buffer(ctx, vb, vb_mem);
+    destroy_buffer(ctx, rb, rb_mem);
+    if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    destroy_image(ctx, &tex);
+    destroy_image(ctx, &target);
+    if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+    return ok;
+}
+
 int main() {
     const bool minmax_mode =
         std::getenv("AURORA_VK_FILTER_MINMAX_ONLY") ||
@@ -13801,6 +14409,21 @@ int main() {
             return 1;
         }
         std::printf("test_textures astc: PASS\n");
+        return 0;
+    }
+
+    // Bounded separate image/sampler targeted row (host and RTL).
+    if (std::getenv("AURORA_VK_SEP_SAMPLER_ONLY")) {
+        const bool sep_ok = test_separate_sampler(ctx);
+        ctx.destroy();
+        EXPECT(aurora_icd_live_objects() == 0,
+               "separate sampler test leaves no live ICD objects");
+        if (!sep_ok || g_failures) {
+            std::fprintf(stderr, "test_textures sep_sampler: %d failure(s)\n",
+                         g_failures);
+            return 1;
+        }
+        std::printf("test_textures sep_sampler: PASS\n");
         return 0;
     }
 
@@ -14768,6 +15391,20 @@ int main() {
         if (!int_rtl_sim) {
             const bool int_ok = test_integer(ctx, nullptr);
             ok = ok && int_ok;
+        }
+
+        // Bounded separate image + sampler objects (positive draws and
+        // loud layout/view negatives; negative submits stay after positives).
+        // The tracked RTL texture_sampling_sim row keeps its historical
+        // duration; RTL coverage runs through AURORA_VK_SEP_SAMPLER_ONLY.
+        {
+            const char* be = std::getenv("AURORA_VK_BACKEND");
+            const bool sim_backend = be && std::string(be) == "sim";
+            if (!sim_backend) {
+                const bool sep_ok = test_separate_sampler(ctx);
+                EXPECT(sep_ok, "separate image/sampler objects");
+                ok = ok && sep_ok;
+            }
         }
 
         // 8. An image that was never transitioned to SHADER_READ_ONLY must

@@ -1314,6 +1314,22 @@ namespace spirv_detail {
             return true;
         }
         if (p.space == Ptr::Space::SampledImage) {
+            auto bkit = descriptor_binding_keys_.find(p.var_id);
+            if (rt->kind == Type::Sampler) {
+                auto smit = sampler_slots_.find(p.var_id);
+                if (smit == sampler_slots_.end() ||
+                    bkit == descriptor_binding_keys_.end())
+                    return fail(error,
+                                "OpLoad of a separate sampler variable has no "
+                                "sampler binding metadata");
+                Emitted e;
+                e.sampler = true;
+                e.binding_set = smit->second.first;
+                e.binding_binding = smit->second.second;
+                e.uniform = true;
+                values_[result_id] = e;
+                return true;
+            }
             if (rt->kind != Type::SampledImage && rt->kind != Type::Image)
                 return fail(error,
                             "OpLoad of a sampled image must produce an image "
@@ -1328,6 +1344,11 @@ namespace spirv_detail {
             Emitted e;
             e.sampled_image = true;
             e.image_only = rt->kind == Type::Image;
+            e.separate_image = rt->kind == Type::Image;
+            if (bkit != descriptor_binding_keys_.end()) {
+                e.binding_set = bkit->second.first;
+                e.binding_binding = bkit->second.second;
+            }
             e.sampled_int = sampled_int;
             e.sampled_signed = sampled_signed;
             e.sampled_arrayed = img && img->image_arrayed != 0;

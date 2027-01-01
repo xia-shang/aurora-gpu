@@ -99,6 +99,7 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
     r.local_size[1] = fe.local_size[1];
     r.local_size[2] = fe.local_size[2];
     r.bindings = fe.bindings;
+    r.sampled_image_pairs = fe.sampled_image_pairs;
     r.graphics = fe.graphics;
     r.uses_bda = fe.uses_bda;
     r.uses_variable_pointers_storage_buffer =

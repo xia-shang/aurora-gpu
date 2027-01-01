@@ -26,6 +26,7 @@ struct FrontendResult {
     std::string error;
     std::string ir;                 // textual LLVM IR
     std::vector<BindingSlot> bindings;
+    std::vector<SampledImagePair> sampled_image_pairs;
     uint32_t local_size[3] = {1, 1, 1};
     std::string entry_name;         // SPIR-V entry point name
     uint32_t smem_bytes = 0;        // workgroup + cooperative-matrix tiles

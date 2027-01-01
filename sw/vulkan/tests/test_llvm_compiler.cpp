@@ -2628,6 +2628,182 @@ void test_pressure_vector_store_scalarize() {
     CHECK(stg32 == 16, "pressure block emits 16 scalar STG.U32 stores");
 }
 
+void test_separate_samplers() {
+    // Bounded separate image+sampler support: OpTypeImage loaded directly
+    // (SAMPLED_IMAGE) combined with OpTypeSampler (SAMPLER) through
+    // OpSampledImage emits pair metadata with a compiler-allocated merged
+    // TEX descriptor slot while preserving the existing sampled-image
+    // metadata fields for every supported shape.
+    {
+        aurora::LlvmCompileResult lr = llvm_compile(shader("sep_sampler.frag.spv"));
+        CHECK(lr.result.ok, ("sep_sampler.frag: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.result.bindings.size() == 2,
+                  "separate 2D shader reports image+sampler bindings");
+            if (lr.result.bindings.size() == 2) {
+                const auto& ib = lr.result.bindings[0];
+                const auto& sb = lr.result.bindings[1];
+                CHECK(ib.kind == aurora::BindingSlot::Kind::SampledImage &&
+                          ib.separate_image && ib.set == 0 && ib.binding == 0,
+                      "separate image binding metadata");
+                CHECK(!ib.sampled_arrayed && !ib.sampled_cube &&
+                          !ib.sampled_volume && !ib.sampled_depth &&
+                          ib.sampled ==
+                              aurora::BindingSlot::SampledType::Float,
+                      "separate 2D image shape/sampled-type metadata");
+                CHECK(sb.kind == aurora::BindingSlot::Kind::Sampler &&
+                          sb.set == 0 && sb.binding == 1 && sb.count == 1 &&
+                          !sb.runtime_array,
+                      "separate sampler binding metadata");
+            }
+            CHECK(lr.result.sampled_image_pairs.size() == 1,
+                  "separate 2D shader reports one image/sampler pairing");
+            if (lr.result.sampled_image_pairs.size() == 1) {
+                const auto& pair = lr.result.sampled_image_pairs[0];
+                const uint32_t base = aurora::abi::TEXTURE_DESCRIPTOR_TABLE;
+                CHECK(pair.image_set == 0 && pair.image_binding == 0 &&
+                          pair.sampler_set == 0 && pair.sampler_binding == 1,
+                      "separate pair binding identity");
+                CHECK(pair.tex_descriptor_offset >= base &&
+                          pair.tex_descriptor_offset <
+                              base + aurora::abi::TEXTURE_DESCRIPTOR_MAX *
+                                         aurora::abi::TEXTURE_DESCRIPTOR_BYTES &&
+                          (pair.tex_descriptor_offset - base) %
+                                  aurora::abi::TEXTURE_DESCRIPTOR_BYTES == 0,
+                      "merged TEX descriptor offset inside the TEX table");
+                CHECK(lr.spirv_ir.find(std::to_string(
+                          pair.tex_descriptor_offset)) != std::string::npos,
+                      "shader sampling intrinsic uses the merged TEX offset");
+            }
+        }
+    }
+    {
+        aurora::LlvmCompileResult lr = llvm_compile(shader("sep_multi.frag.spv"));
+        CHECK(lr.result.ok, ("sep_multi.frag: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.result.bindings.size() == 3,
+                  "multi-sampler shader reports image + two sampler bindings");
+            CHECK(lr.result.sampled_image_pairs.size() == 2,
+                  "same texture with two samplers yields two pairings");
+            if (lr.result.sampled_image_pairs.size() == 2) {
+                const auto& p0 = lr.result.sampled_image_pairs[0];
+                const auto& p1 = lr.result.sampled_image_pairs[1];
+                CHECK(p0.image_binding == 0 && p1.image_binding == 0 &&
+                          p0.sampler_binding == 1 && p1.sampler_binding == 2,
+                      "two samplers pair with the same image binding");
+                CHECK(p0.tex_descriptor_offset != p1.tex_descriptor_offset,
+                      "distinct samplers get distinct merged TEX slots");
+            }
+        }
+    }
+    struct ShapeCase {
+        const char* spv;
+        bool arrayed;
+        bool cube;
+        bool volume;
+        bool depth;
+        aurora::BindingSlot::SampledType sampled;
+        const char* opcode;
+    } shapes[] = {
+        {"sep_array.frag.spv", true, false, false, false,
+         aurora::BindingSlot::SampledType::Float, "TEX"},
+        {"sep_cube.frag.spv", false, true, false, false,
+         aurora::BindingSlot::SampledType::Float, "TEX"},
+        {"sep_volume.frag.spv", false, false, true, false,
+         aurora::BindingSlot::SampledType::Float, "TEX.GRAD"},
+        {"sep_shadow.frag.spv", false, false, false, true,
+         aurora::BindingSlot::SampledType::Float, "TEX.GRAD"},
+        {"sep_query.frag.spv", false, false, false, false,
+         aurora::BindingSlot::SampledType::Float, ""},
+        {"sep_integer.spv", false, false, false, false,
+         aurora::BindingSlot::SampledType::Uint, "TEX"},
+        {"sep_minlod.spv", false, false, false, false,
+         aurora::BindingSlot::SampledType::Float, "TXL"},
+        {"sep_fetch.frag.spv", false, false, false, false,
+         aurora::BindingSlot::SampledType::Float, "TLD"},
+    };
+    for (const ShapeCase& c : shapes) {
+        aurora::LlvmCompileResult lr = llvm_compile(shader(c.spv));
+        CHECK(lr.result.ok, (std::string(c.spv) + ": " +
+                             lr.result.error).c_str());
+        if (!lr.result.ok) continue;
+        CHECK(lr.result.sampled_image_pairs.size() == 1,
+              "separate shape yields one image/sampler pairing");
+        bool have_image = false, have_sampler = false;
+        for (const auto& b : lr.result.bindings) {
+            if (b.binding == 0 && b.kind ==
+                                      aurora::BindingSlot::Kind::SampledImage) {
+                have_image = true;
+                CHECK(b.separate_image, "shape image is separate");
+                CHECK(b.sampled_arrayed == c.arrayed &&
+                          b.sampled_cube == c.cube &&
+                          b.sampled_volume == c.volume &&
+                          b.sampled_depth == c.depth &&
+                          b.sampled == c.sampled,
+                      "separate shape metadata matches SPIR-V");
+            }
+            if (b.binding == 1 &&
+                b.kind == aurora::BindingSlot::Kind::Sampler)
+                have_sampler = true;
+        }
+        CHECK(have_image && have_sampler,
+              "separate shape reports image and sampler bindings");
+        if (c.opcode[0])
+            CHECK(lr.result.listing.find(c.opcode) != std::string::npos,
+                  "separate shape lowers to expected TEX/TLD opcode");
+    }
+    // Negative: dynamic/fixed separate-sampler descriptor arrays reject
+    // loudly instead of silently lowering to a single sampler.
+    {
+        const std::vector<uint8_t> blob =
+            read_file(shader("sep_sampler_array.frag.spv"));
+        CHECK(!blob.empty(), "sep_sampler_array.frag.spv read");
+        if (!blob.empty()) {
+            aurora::LlvmCompileResult lr =
+                aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+            CHECK(!lr.result.ok, "separate sampler arrays rejected");
+            CHECK(lr.result.error.find("sampler descriptor arrays") !=
+                      std::string::npos,
+                  "separate sampler array diagnostic");
+        }
+    }
+    // Layout-aware slot allocation: a reserved sampled-image slot forces the
+    // merged pair descriptor into another free TEX slot; exhausting all 32
+    // slots rejects loudly.
+    {
+        const std::vector<uint8_t> blob =
+            read_file(shader("sep_sampler.frag.spv"));
+        CHECK(!blob.empty(), "sep_sampler.frag.spv read for layout test");
+        if (!blob.empty()) {
+            aurora::CompileOptions opts;
+            opts.binding_offsets[{0, 0}] = 0x100;
+            opts.binding_offsets[{0, 1}] = 0x110;
+            opts.reserved_tex_slots = 0x1u;  // slot 0 reserved by image
+            aurora::LlvmCompileResult lr =
+                aurora::compile_spirv_llvm(blob.data(), blob.size(), opts);
+            CHECK(lr.result.ok, ("layout sep_sampler: " +
+                                 lr.result.error).c_str());
+            if (lr.result.ok &&
+                lr.result.sampled_image_pairs.size() == 1) {
+                CHECK(lr.result.sampled_image_pairs[0].tex_descriptor_offset ==
+                          aurora::abi::TEXTURE_DESCRIPTOR_TABLE +
+                              aurora::abi::TEXTURE_DESCRIPTOR_BYTES,
+                      "merged pair uses first free TEX slot");
+            }
+            opts.reserved_tex_slots = 0xffffffffu;
+            aurora::LlvmCompileResult exhausted =
+                aurora::compile_spirv_llvm(blob.data(), blob.size(), opts);
+            CHECK(!exhausted.result.ok,
+                  "exhausted TEX descriptor slots reject separate pair");
+            CHECK(exhausted.result.error.find("unused TEX descriptor slot") !=
+                      std::string::npos,
+                  "TEX slot exhaustion diagnostic");
+        }
+    }
+    std::printf("  separate samplers/LLVM: OpSampledImage pair metadata, "
+                "multiple samplers, shape breadth, array/slot negatives\n");
+}
+
 void test_sampler_array_pressure() {
     // The YCbCr conversion CTS sampler-array compute shader shape: four
     // combined-sampler descriptors in one array, sixteen TEX samples (four
@@ -14308,6 +14484,7 @@ int main() {
     test_fragment_outputs();
     test_half_matrix_pack_pressure();
     test_pressure_vector_store_scalarize();
+    test_separate_samplers();
     test_sampler_array_pressure();
     test_stage_input_load_sink();
     test_store_consumed_load_pressure();

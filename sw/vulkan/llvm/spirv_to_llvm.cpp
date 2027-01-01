@@ -30,6 +30,7 @@ namespace spirv_detail {
         r.ok = true;
         r.ir = os_.str();
         r.bindings = bindings_;
+        r.sampled_image_pairs = sampled_image_pairs_;
         r.local_size[0] = local_size_[0];
         r.local_size[1] = local_size_[1];
         r.local_size[2] = local_size_[2];

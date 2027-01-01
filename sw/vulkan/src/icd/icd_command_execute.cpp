@@ -850,6 +850,8 @@ bool validate_cmd_protection(const VkCommandBuffer_T* cb, const Cmd& c,
                             return false;
                         break;
                     }
+                    case aurora::BindingSlot::Kind::Sampler:
+                        break;
                     case aurora::BindingSlot::Kind::UniformTexelBuffer:
                     case aurora::BindingSlot::Kind::StorageTexelBuffer: {
                         AuroraTexelDesc td;

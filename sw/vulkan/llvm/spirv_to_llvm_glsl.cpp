@@ -4246,9 +4246,7 @@ namespace spirv_detail {
             case OpExtInst:
                 return glsl_ext_inst(ins, error);
             case OpSampledImage:
-                return fail(error,
-                            "separate image/sampler objects are not supported; "
-                            "declare a combined `sampler2D`");
+                return sampled_image_combine(ins, error);
             case OpGroupNonUniformElect:
             case OpGroupNonUniformAll:
             case OpGroupNonUniformAny:

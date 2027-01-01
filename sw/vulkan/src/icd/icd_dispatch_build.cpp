@@ -312,9 +312,19 @@ bool validate_used_binding_kinds(const VkPipelineLayout_T* layout,
                 want = "inline uniform block";
                 break;
             case aurora::BindingSlot::Kind::SampledImage:
-                ok = lb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
-                     lb->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-                want = "combined/sampled image";
+                if (b.separate_image) {
+                    ok = lb->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                    want = "separate sampled image (SAMPLED_IMAGE)";
+                } else {
+                    ok = lb->type ==
+                             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                         lb->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                    want = "combined/sampled image";
+                }
+                break;
+            case aurora::BindingSlot::Kind::Sampler:
+                ok = lb->type == VK_DESCRIPTOR_TYPE_SAMPLER;
+                want = "separate sampler";
                 break;
             case aurora::BindingSlot::Kind::StorageImage:
                 ok = lb->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -372,6 +382,140 @@ bool validate_used_binding_kinds(const VkPipelineLayout_T* layout,
     return true;
 }
 
+
+uint32_t pipeline_layout_reserved_tex_slots(
+    const VkPipelineLayout_T* layout) {
+    uint32_t mask = 0;
+    if (!layout) return mask;
+    for (uint32_t s = 0; s < layout->set_layouts.size(); ++s) {
+        const VkDescriptorSetLayout_T* sl = layout->set_layouts[s];
+        if (!sl) continue;
+        for (const LayoutBinding& lb : sl->bindings) {
+            if (lb.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+                lb.type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+                lb.type != VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
+                continue;
+            auto it = layout->slot_offsets.find({s, lb.binding});
+            if (it == layout->slot_offsets.end() ||
+                it->second < aurora::abi::DESCRIPTOR_TABLE)
+                continue;
+            const uint32_t slot_index =
+                (it->second - aurora::abi::DESCRIPTOR_TABLE) /
+                aurora::abi::DESCRIPTOR_SLOT_BYTES;
+            uint32_t span = lb.count ? lb.count : 1u;
+            if ((lb.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                 lb.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) &&
+                lb.count > 1)
+                span += 1u;  // trailing null descriptor slot
+            for (uint32_t k = 0; k < span; ++k) {
+                const uint32_t idx = slot_index + k;
+                if (idx < aurora::abi::TEXTURE_DESCRIPTOR_MAX)
+                    mask |= 1u << idx;
+            }
+        }
+    }
+    return mask;
+}
+
+bool validate_sampled_image_pairs(
+    const VkPipelineLayout_T* layout,
+    const std::vector<aurora::BindingSlot>& bindings,
+    const std::vector<aurora::SampledImagePair>& pairs,
+    const uint32_t reserved_tex_slots, std::string* error) {
+    if (pairs.empty()) return true;
+    // TEX descriptor slots occupied by this pipeline's sampled/input
+    // bindings (descriptor-table slot index 0..31).
+    uint32_t used_mask = reserved_tex_slots;
+    for (const aurora::BindingSlot& b : bindings) {
+        if (b.kind != aurora::BindingSlot::Kind::SampledImage &&
+            b.kind != aurora::BindingSlot::Kind::InputAttachment)
+            continue;
+        if (b.const_bank_offset < aurora::abi::DESCRIPTOR_TABLE) continue;
+        const uint32_t slot_index =
+            (b.const_bank_offset - aurora::abi::DESCRIPTOR_TABLE) /
+            aurora::abi::DESCRIPTOR_SLOT_BYTES;
+        uint32_t span = b.count ? b.count : 1u;
+        if (b.kind == aurora::BindingSlot::Kind::SampledImage && b.count > 1)
+            span += 1u;
+        for (uint32_t k = 0; k < span; ++k) {
+            const uint32_t idx = slot_index + k;
+            if (idx < aurora::abi::TEXTURE_DESCRIPTOR_MAX)
+                used_mask |= 1u << idx;
+        }
+    }
+    for (const aurora::SampledImagePair& pair : pairs) {
+        const aurora::BindingSlot* image = nullptr;
+        const aurora::BindingSlot* sampler = nullptr;
+        for (const aurora::BindingSlot& b : bindings) {
+            if (b.set == pair.image_set &&
+                b.binding == pair.image_binding &&
+                b.kind == aurora::BindingSlot::Kind::SampledImage)
+                image = &b;
+            if (b.set == pair.sampler_set &&
+                b.binding == pair.sampler_binding &&
+                b.kind == aurora::BindingSlot::Kind::Sampler)
+                sampler = &b;
+        }
+        if (!image) {
+            *error = "OpSampledImage pair references missing sampled-image "
+                     "binding set " + std::to_string(pair.image_set) +
+                     " binding " + std::to_string(pair.image_binding);
+            return false;
+        }
+        if (!sampler) {
+            *error = "OpSampledImage pair references missing sampler binding "
+                     "set " + std::to_string(pair.sampler_set) + " binding " +
+                     std::to_string(pair.sampler_binding);
+            return false;
+        }
+        if (!image->separate_image) {
+            *error = "OpSampledImage image binding is not a separate "
+                     "OpTypeImage SAMPLED_IMAGE binding";
+            return false;
+        }
+        if (image->count != 1 || image->runtime_array ||
+            sampler->count != 1 || sampler->runtime_array) {
+            *error = "OpSampledImage separate image/sampler bindings must be "
+                     "single descriptors (descriptor arrays are not "
+                     "supported)";
+            return false;
+        }
+        if (!layout) continue;
+        if (!find_layout_binding(layout, pair.image_set, pair.image_binding)) {
+            *error = "OpSampledImage pair image binding is missing from the "
+                     "pipeline layout";
+            return false;
+        }
+        if (!find_layout_binding(layout, pair.sampler_set,
+                                 pair.sampler_binding)) {
+            *error = "OpSampledImage pair sampler binding is missing from the "
+                     "pipeline layout";
+            return false;
+        }
+        const uint32_t base = aurora::abi::TEXTURE_DESCRIPTOR_TABLE;
+        if (pair.tex_descriptor_offset < base ||
+            pair.tex_descriptor_offset >=
+                base + aurora::abi::TEXTURE_DESCRIPTOR_MAX *
+                           aurora::abi::TEXTURE_DESCRIPTOR_BYTES ||
+            ((pair.tex_descriptor_offset - base) %
+             aurora::abi::TEXTURE_DESCRIPTOR_BYTES) != 0) {
+            *error = "OpSampledImage pair TEX descriptor offset is outside "
+                     "the constant-bank TEX descriptor table";
+            return false;
+        }
+        const uint32_t slot =
+            (pair.tex_descriptor_offset - base) /
+            aurora::abi::TEXTURE_DESCRIPTOR_BYTES;
+        if (used_mask & (1u << slot)) {
+            *error = "OpSampledImage pair TEX descriptor slot " +
+                     std::to_string(slot) +
+                     " collides with another sampled-image binding or pair";
+            return false;
+        }
+        used_mask |= 1u << slot;
+    }
+    return true;
+}
 
 bool resolve_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
                         uint32_t element, ResolvedDescriptor* out,
@@ -629,9 +773,11 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
     std::memset(constants->data() + aurora::abi::TEXTURE_ALIAS_FLAGS_TABLE, 0,
                 aurora::abi::TEXTURE_DESCRIPTOR_MAX * sizeof(uint32_t));
 
-    auto fill_sampled_valid = [&](uint32_t slot_off,
+    auto fill_sampled_valid = [&](uint32_t slot_off, uint32_t tex,
                                   const aurora::BindingSlot& b,
-                                  const AuroraImageDesc& img) -> VkResult {
+                                  const AuroraImageDesc& img,
+                                  bool write_slot,
+                                  bool image_only) -> VkResult {
             VkImage_T* image = img.view->image;
             const VkFormat view_format = img.view->format;
             if (format_view_rb_alias_swap(view_format, image->info.format) &&
@@ -899,8 +1045,15 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             }
             const bool compare_on =
                 img.sampler && img.sampler->compare_enable;
+            // An image-only separate SAMPLED_IMAGE descriptor (used by
+            // OpImageFetch after OpSampledImage extraction) carries the
+            // conservative depth-compare descriptor flag for shadow images so
+            // the bounded raw-depth TLD path stays available without a
+            // sampler attached to this slot.
+            const bool descriptor_compare =
+                compare_on || (image_only && b.sampled_depth);
             const bool raw_r8_color =
-                view_format == VK_FORMAT_R8_UNORM && !compare_on;
+                view_format == VK_FORMAT_R8_UNORM && !descriptor_compare;
             const bool shadow_image =
                 is_shadow_sample_format(view_format) && !raw_r8_color;
             const bool hdr_float_image =
@@ -921,7 +1074,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             const bool compare_required =
                 view_format == VK_FORMAT_D16_UNORM ||
                 view_format == VK_FORMAT_D32_SFLOAT;
-            if (compare_required && !compare_on) {
+            if (compare_required && !compare_on && !image_only) {
                 *error = "sampled D16/D32 depth images need a sampler with "
                          "compareEnable";
                 return VK_ERROR_INITIALIZATION_FAILED;
@@ -990,33 +1143,35 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
                 }
-                if (!img.sampler) {
-                    *error = "integer sampled image is missing its sampler";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                if (img.sampler->min_filter != VK_FILTER_NEAREST ||
-                    img.sampler->mag_filter != VK_FILTER_NEAREST) {
-                    *error = "integer sampled images require "
-                             "VK_FILTER_NEAREST for both min and mag "
-                             "(linear filtering is invalid for integer "
-                             "formats)";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                if (img.sampler->mipmap_mode !=
-                    VK_SAMPLER_MIPMAP_MODE_NEAREST) {
-                    *error = "integer sampled images require nearest "
-                             "mipmapMode (no mip LOD sampling)";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                if (img.sampler->compare_enable) {
-                    *error = "integer sampled images do not support "
-                             "compareEnable";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                if (img.sampler->max_anisotropy > 1) {
-                    *error = "integer sampled images do not support "
-                             "anisotropy";
-                    return VK_ERROR_INITIALIZATION_FAILED;
+                if (!image_only) {
+                    if (!img.sampler) {
+                        *error = "integer sampled image is missing its sampler";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    if (img.sampler->min_filter != VK_FILTER_NEAREST ||
+                        img.sampler->mag_filter != VK_FILTER_NEAREST) {
+                        *error = "integer sampled images require "
+                                 "VK_FILTER_NEAREST for both min and mag "
+                                 "(linear filtering is invalid for integer "
+                                 "formats)";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    if (img.sampler->mipmap_mode !=
+                        VK_SAMPLER_MIPMAP_MODE_NEAREST) {
+                        *error = "integer sampled images require nearest "
+                                 "mipmapMode (no mip LOD sampling)";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    if (img.sampler->compare_enable) {
+                        *error = "integer sampled images do not support "
+                                 "compareEnable";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    if (img.sampler->max_anisotropy > 1) {
+                        *error = "integer sampled images do not support "
+                                 "anisotropy";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
                 }
                 // Vulkan defines the sampled texel as undefined when the
                 // sampler borderColor type does not match an integer image
@@ -1029,23 +1184,25 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 // undefined.
             }
             if (hdr_float_image) {
-                if (!img.sampler) {
-                    *error = "ASTC HDR SFLOAT images require a sampler";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                if (img.sampler->min_filter != VK_FILTER_NEAREST ||
-                    img.sampler->mag_filter != VK_FILTER_NEAREST ||
-                    img.sampler->mipmap_mode !=
-                        VK_SAMPLER_MIPMAP_MODE_NEAREST) {
-                    *error = "ASTC HDR SFLOAT images require nearest "
-                             "filtering and nearest mipmapMode";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                if (img.sampler->compare_enable ||
-                    img.sampler->max_anisotropy > 1) {
-                    *error = "ASTC HDR SFLOAT images do not support compare "
-                             "or anisotropy";
-                    return VK_ERROR_INITIALIZATION_FAILED;
+                if (!image_only) {
+                    if (!img.sampler) {
+                        *error = "ASTC HDR SFLOAT images require a sampler";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    if (img.sampler->min_filter != VK_FILTER_NEAREST ||
+                        img.sampler->mag_filter != VK_FILTER_NEAREST ||
+                        img.sampler->mipmap_mode !=
+                            VK_SAMPLER_MIPMAP_MODE_NEAREST) {
+                        *error = "ASTC HDR SFLOAT images require nearest "
+                                 "filtering and nearest mipmapMode";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    if (img.sampler->compare_enable ||
+                        img.sampler->max_anisotropy > 1) {
+                        *error = "ASTC HDR SFLOAT images do not support "
+                                 "compare or anisotropy";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
                 }
                 if (image->info.mipLevels != 1 ||
                     (img.view->mip_levels && img.view->mip_levels != 1) ||
@@ -1056,8 +1213,6 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
             }
-            const uint32_t tex = aurora::abi::texture_descriptor_offset(
-                slot_off);
             if (static_cast<uint64_t>(tex) +
                     aurora::abi::TEXTURE_DESCRIPTOR_BYTES >
                 constants->size()) {
@@ -1358,7 +1513,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     format = aurora::abi::TEXTURE_FORMAT_R8_UNORM;
                     break;
                 case VK_FORMAT_R16_UNORM:
-                    if (compare_on) {
+                    if (descriptor_compare) {
                         format = aurora::abi::TEXTURE_FORMAT_R16_UNORM;
                     } else {
                         format = aurora::abi::TEXTURE_FORMAT_VULKAN_MAGIC |
@@ -1479,10 +1634,12 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                                                         : 1u;
                 flags |= code << aurora::abi::TEXTURE_ANISO_SHIFT;
             }
-            if (compare_on) {
+            if (descriptor_compare) {
                 flags |= aurora::abi::TEXTURE_FLAG_COMPARE;
-                flags |= static_cast<uint32_t>(img.sampler->compare_op)
-                         << aurora::abi::TEXTURE_COMPARE_OP_SHIFT;
+                const uint32_t cmp_op =
+                    compare_on ? static_cast<uint32_t>(img.sampler->compare_op)
+                               : 0u;  // VK_COMPARE_OP_NEVER
+                flags |= cmp_op << aurora::abi::TEXTURE_COMPARE_OP_SHIFT;
             } else if (reduction_mode !=
                        VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) {
                 const uint32_t code =
@@ -1529,15 +1686,19 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             // Keep the descriptor-table slot populated with the whole image
             // range (base of layer 0, not the view's layer offset) too, so a
             // shader that loads the slot as a buffer address sees a valid (if
-            // unused) range rather than a stale value.
-            const uint64_t image_base = image->device_address;
-            std::memcpy(constants->data() + slot_off, &image_base,
-                        8);
-            std::memcpy(constants->data() + slot_off + 8,
-                        &image->size, 8);
+            // unused) range rather than a stale value.  Merged separate
+            // image+sampler pair descriptors only overlay the TEX table entry
+            // and alias flag for their allocated TEX slot; they must not
+            // clobber the 16-byte descriptor table slot.
+            if (write_slot) {
+                const uint64_t image_base = image->device_address;
+                std::memcpy(constants->data() + slot_off, &image_base, 8);
+                std::memcpy(constants->data() + slot_off + 8,
+                            &image->size, 8);
+            }
             const uint32_t alias_slot =
-                (slot_off - aurora::abi::DESCRIPTOR_TABLE) /
-                aurora::abi::DESCRIPTOR_SLOT_BYTES;
+                (tex - aurora::abi::TEXTURE_DESCRIPTOR_TABLE) /
+                aurora::abi::TEXTURE_DESCRIPTOR_BYTES;
             if (alias_slot < aurora::abi::TEXTURE_DESCRIPTOR_MAX) {
                 const uint32_t alias =
                     format_view_rb_alias_swap(view_format,
@@ -2576,6 +2737,17 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                              " is not a bound sampled image";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
+                if (b.separate_image &&
+                    img.type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+                    *error = "separate sampled image binding set " +
+                             std::to_string(b.set) + " binding " +
+                             std::to_string(b.binding) + " element " +
+                             std::to_string(e) +
+                             " requires a VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE "
+                             "descriptor (combined image samplers are not "
+                             "valid for OpTypeImage)";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
                 if (img.type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
                     img.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
                     *error = "descriptor set " + std::to_string(b.set) +
@@ -2592,7 +2764,11 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                              " is not a bound sampled image";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
-                const VkResult r = fill_sampled_valid(slot_off, b, img);
+                const uint32_t tex_off =
+                    aurora::abi::texture_descriptor_offset(slot_off);
+                const VkResult r = fill_sampled_valid(
+                    slot_off, tex_off, b, img, true,
+                    b.separate_image && !img.sampler);
                 if (r != VK_SUCCESS) return r;
                 read_images_used.push_back(img.view->image);
             }
@@ -2614,6 +2790,13 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 std::memcpy(constants->data() + slot_off, &zero, 8);
                 std::memcpy(constants->data() + slot_off + 8, &zero, 8);
             }
+            continue;
+        }
+        if (b.kind == aurora::BindingSlot::Kind::Sampler) {
+            // Separate sampler descriptors live in the descriptor set / push
+            // snapshot and are merged into paired TEX descriptors in the pair
+            // loop below; the SAMPLER binding's own constant-bank slot does
+            // not hold shader-visible data.
             continue;
         }
         // Storage/uniform buffers (possibly a descriptor array).
@@ -2666,6 +2849,146 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             std::memcpy(constants->data() + slot_off, &d.address, 8);
             std::memcpy(constants->data() + slot_off + 8, &d.range, 8);
         }
+    }
+    // Bounded separate image + sampler pairings: merge each unique
+    // (SAMPLED_IMAGE, SAMPLER) pairing into the compiler-allocated 48-byte TEX
+    // descriptor slot.  Sampler state validation (filter/wrap/mipmap/bias/
+    // anisotropic/compare/border/format pairing) is shared with combined
+    // image samplers through fill_sampled_valid.
+    auto pair_binding_allow_null = [&](uint32_t set, uint32_t binding) {
+        if (device->null_descriptor) return true;
+        for (const BoundDescriptorSet& kv : cmd.sets) {
+            if (kv.set != set) continue;
+            if (kv.pushed) {
+                if (!kv.pushed->layout) continue;
+                for (const LayoutBinding& lb : kv.pushed->layout->bindings)
+                    if (lb.binding == binding &&
+                        (lb.flags &
+                         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT))
+                        return true;
+                continue;
+            }
+            VkDescriptorSet_T* ds = kv.descriptor_set;
+            if (!ds || ds->h.magic != kMagic || !ds->layout) continue;
+            for (const LayoutBinding& lb : ds->layout->bindings)
+                if (lb.binding == binding &&
+                    (lb.flags & VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT))
+                    return true;
+        }
+        return false;
+    };
+    for (const aurora::SampledImagePair& pair : p->sampled_image_pairs) {
+        const uint32_t base = aurora::abi::TEXTURE_DESCRIPTOR_TABLE;
+        if (pair.tex_descriptor_offset < base ||
+            pair.tex_descriptor_offset >=
+                base + aurora::abi::TEXTURE_DESCRIPTOR_MAX *
+                           aurora::abi::TEXTURE_DESCRIPTOR_BYTES ||
+            ((pair.tex_descriptor_offset - base) %
+             aurora::abi::TEXTURE_DESCRIPTOR_BYTES) != 0) {
+            *error = "separate image/sampler pair TEX descriptor offset is "
+                     "outside the constant-bank TEX descriptor table";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const aurora::BindingSlot* image_b = nullptr;
+        for (const aurora::BindingSlot& b : p->used_bindings) {
+            if (b.set == pair.image_set &&
+                b.binding == pair.image_binding &&
+                b.kind == aurora::BindingSlot::Kind::SampledImage) {
+                image_b = &b;
+                break;
+            }
+        }
+        if (!image_b || !image_b->separate_image) {
+            *error = "separate image/sampler pair references no separate "
+                     "sampled-image binding metadata";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        AuroraImageDesc image_desc;
+        AuroraImageDesc sampler_desc;
+        const bool image_present =
+            resolve_image_descriptor(cmd, pair.image_set, pair.image_binding,
+                                     0, &image_desc);
+        const bool sampler_present =
+            resolve_image_descriptor(cmd, pair.sampler_set,
+                                     pair.sampler_binding, 0,
+                                     &sampler_desc);
+        if (image_present && image_desc.valid &&
+            image_desc.type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+            *error = "separate image/sampler pair image binding set " +
+                     std::to_string(pair.image_set) + " binding " +
+                     std::to_string(pair.image_binding) +
+                     " is not a VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE descriptor";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (sampler_present && sampler_desc.valid &&
+            sampler_desc.type != VK_DESCRIPTOR_TYPE_SAMPLER) {
+            *error = "separate image/sampler pair sampler binding set " +
+                     std::to_string(pair.sampler_set) + " binding " +
+                     std::to_string(pair.sampler_binding) +
+                     " is not a VK_DESCRIPTOR_TYPE_SAMPLER descriptor";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const bool image_found =
+            image_present && image_desc.valid && image_desc.view &&
+            image_desc.view->image && image_desc.view->image->bound;
+        const bool sampler_found =
+            sampler_present && sampler_desc.valid && sampler_desc.sampler;
+        if (!image_found || !sampler_found) {
+            const bool image_ok =
+                !image_found &&
+                pair_binding_allow_null(pair.image_set, pair.image_binding);
+            const bool sampler_ok =
+                !sampler_found &&
+                pair_binding_allow_null(pair.sampler_set,
+                                        pair.sampler_binding);
+            if ((!image_found && !image_ok) ||
+                (!sampler_found && !sampler_ok)) {
+                *error = "separate image/sampler pair (set " +
+                         std::to_string(pair.image_set) + " binding " +
+                         std::to_string(pair.image_binding) + " + set " +
+                         std::to_string(pair.sampler_set) + " binding " +
+                         std::to_string(pair.sampler_binding) +
+                         ") has an unbound/invalid sampled image or sampler "
+                         "descriptor";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (!fill_null_sampled_descriptor(
+                    device, *image_b, pair.tex_descriptor_offset, constants,
+                    error))
+                return VK_ERROR_INITIALIZATION_FAILED;
+            const uint32_t alias_slot =
+                (pair.tex_descriptor_offset - base) /
+                aurora::abi::TEXTURE_DESCRIPTOR_BYTES;
+            if (alias_slot < aurora::abi::TEXTURE_DESCRIPTOR_MAX) {
+                const uint32_t alias = 0;
+                std::memcpy(constants->data() +
+                                aurora::abi::TEXTURE_ALIAS_FLAGS_TABLE +
+                                alias_slot * sizeof(uint32_t),
+                            &alias, 4);
+            }
+            continue;
+        }
+        if (sampler_desc.sampler->has_ycbcr) {
+            *error = "separate SAMPLER descriptor enables YCbCr conversion; "
+                     "YCbCr requires a combined image sampler with matching "
+                     "view/sampler conversions";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VkImage_T* pair_image = image_desc.view->image;
+        if (is_ycbcr_planar_format(pair_image->info.format) ||
+            image_desc.view->ycbcr_plane_view) {
+            *error = "separate image/sampler YCbCr multi-planar/plane view "
+                     "pairings are not supported; use a combined image "
+                     "sampler with matching YCbCr conversions";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        AuroraImageDesc merged = image_desc;
+        merged.sampler = sampler_desc.sampler;
+        merged.sampler_id = sampler_desc.sampler_id;
+        const VkResult r = fill_sampled_valid(
+            0, pair.tex_descriptor_offset, *image_b, merged, false, false);
+        if (r != VK_SUCCESS) return r;
+        read_images_used.push_back(pair_image);
     }
     // Bounded aliasing rule: an image may be bound by multiple storage-image
     // descriptors, but the same image may not be simultaneously used as a

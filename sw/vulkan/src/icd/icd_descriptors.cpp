@@ -1611,6 +1611,16 @@ bool apply_descriptor_write(
                     images.erase(key);
                     continue;
                 }
+                if (s->has_ycbcr) {
+                    ok = false;
+                    ICD_ERROR("descriptor write: SAMPLER binding %u element "
+                              "%u uses a scalar YCbCr-conversion sampler; "
+                              "YCbCr requires a COMBINED_IMAGE_SAMPLER with "
+                              "matching view/sampler conversions",
+                              w.dstBinding, e);
+                    images.erase(key);
+                    continue;
+                }
                 d.sampler = s;
                 d.valid = true;
                 stamp_image_descriptor(&d);

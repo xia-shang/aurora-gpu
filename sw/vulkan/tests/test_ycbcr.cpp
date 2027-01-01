@@ -2254,6 +2254,20 @@ bool test_image_view_sampler_copies(Ctx& ctx) {
                    "immutable samplers ignored on uniform buffer binding");
             if (badlayout)
                 vkDestroyDescriptorSetLayout(ctx.device, badlayout, nullptr);
+            // A SAMPLER binding cannot carry a YCbCr-conversion sampler:
+            // immutable samplers reject the layout loudly (VUID 12215).
+            VkDescriptorSetLayoutBinding sbad = bind;
+            sbad.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+            sbad.pImmutableSamplers = &smp;
+            VkDescriptorSetLayout sbadlayout = VK_NULL_HANDLE;
+            VkDescriptorSetLayoutCreateInfo sli = li;
+            sli.pBindings = &sbad;
+            EXPECT(vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr,
+                                               &sbadlayout) != VK_SUCCESS &&
+                       sbadlayout == VK_NULL_HANDLE,
+                   "YCbCr SAMPLER immutable layout rejected loudly");
+            if (sbadlayout)
+                vkDestroyDescriptorSetLayout(ctx.device, sbadlayout, nullptr);
             vkDestroyDescriptorSetLayout(ctx.device, layout, nullptr);
         }
     }

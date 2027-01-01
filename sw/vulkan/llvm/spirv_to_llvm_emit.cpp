@@ -1443,7 +1443,12 @@ namespace spirv_detail {
                     // images use their own descriptor table.
                     auto sit = storage_slots_.find(kv.first);
                     auto tit = texel_slots_.find(kv.first);
-                    if (tit != texel_slots_.end()) {
+                    auto smit = sampler_slots_.find(kv.first);
+                    if (smit != sampler_slots_.end()) {
+                        p.space = Ptr::Space::SampledImage;
+                        // Separate sampler handle: its set/binding identity is
+                        // resolved at OpLoad/OpSampledImage, not a TEX slot.
+                    } else if (tit != texel_slots_.end()) {
                         p.space = Ptr::Space::TexelBuffer;
                         p.storage_desc = tit->second;
                         p.storage_format = storage_formats_[kv.first];

@@ -684,6 +684,17 @@ struct Emitted {
     // fills; it is emitted as an immediate into the texture intrinsics.
     bool sampled_image = false;
     bool image_only = false;  // OpTypeImage (texelFetch) instead of sampler2D
+    // Bounded separate image/sampler objects.  `sampler` marks a loaded
+    // OpTypeSampler handle carrying its descriptor set/binding identity.
+    // `separate_image` marks an OpTypeImage variable loaded directly (not an
+    // OpTypeImage extracted from a combined sampler).  `source_image_tex_desc`
+    // lets OpImage extraction recover the image-only TEX descriptor from an
+    // OpSampledImage result whose tex_desc is the merged pair descriptor.
+    bool sampler = false;
+    bool separate_image = false;
+    uint32_t binding_set = 0;
+    uint32_t binding_binding = 0;
+    std::string source_image_tex_desc;
     // Integer sampled-image element type: 32-bit uint (usampler2D) or int
     // (isampler2D).  The result must be uvec4/ivec4, never silently converted
     // to float.
@@ -1841,6 +1852,12 @@ private:
     // emits it before OpImageFetch for texelFetch(sampler2D, ...).
     bool image_extract(const Insn& ins, std::string* error);
 
+    // Bounded separate image/sampler support: OpSampledImage combines a
+    // loaded single-binding OpTypeImage (separately bound SAMPLED_IMAGE) with
+    // a loaded single-binding OpTypeSampler (SAMPLER) into a merged TEX
+    // descriptor slot allocated from unused constant-bank TEX table indices.
+    bool sampled_image_combine(const Insn& ins, std::string* error);
+
     // ----- storage images (image2D, RGBA8_UNORM) ---------------------------
     //
     // Storage images are lowered entirely to the ordinary AISA global memory
@@ -2048,6 +2065,16 @@ private:
     std::map<uint32_t, uint32_t> texel_slots_;
     std::map<uint32_t, bool> texel_uniform_;
     std::map<uint32_t, uint32_t> texture_slots_;
+    // Bounded separate sampler binding: (set, binding) and descriptor slot
+    // keyed by the sparingly-used UniformConstant sampler variable id.
+    std::map<uint32_t, std::pair<uint32_t, uint32_t>> sampler_slots_;
+    std::map<uint32_t, std::pair<uint32_t, uint32_t>> descriptor_binding_keys_;
+    // TEX descriptor table slot indices already occupied by this shader's
+    // sampled-image/input-attachment bindings or reserved by the pipeline
+    // layout.  Merged OpSampledImage descriptors allocate free indices only.
+    uint32_t pair_reserved_tex_slots_ = 0;
+    std::map<std::pair<uint64_t, uint64_t>, uint32_t> pair_tex_slots_;
+    std::vector<aurora::SampledImagePair> sampled_image_pairs_;
     std::map<uint32_t, uint32_t> workgroup_offsets_;
     std::map<uint32_t, uint32_t> array_lengths_;
     std::set<uint32_t> interface_;
