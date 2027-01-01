@@ -837,6 +837,21 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                                   bool image_only) -> VkResult {
             VkImage_T* image = img.view->image;
             const VkFormat view_format = img.view->format;
+            if ((image_only || !b.separate_image) &&
+                (b.uses_image_fetch || b.uses_image_gather) &&
+                std::floor(static_cast<double>(img.view->min_lod)) >
+                    static_cast<double>(img.view->base_mip_level)) {
+                *error = "sampled image view with VK_EXT_image_view_min_lod "
+                         "minLod=" +
+                         std::to_string(img.view->min_lod) +
+                         " (minLodInteger exceeds baseMipLevel " +
+                         std::to_string(img.view->base_mip_level) +
+                         ") is used by OpImageFetch/gather; the shared TLD "
+                         "descriptor path cannot encode the spec zero/poison "
+                         "result on both RefBackend and RTL, so this "
+                         "combination is rejected loudly";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
             const uint32_t generic_fmt =
                 aurora::texfmt::generic_id(view_format);
             if (is_rgba10x6_format(view_format) &&
@@ -1432,6 +1447,23 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 img.sampler ? img.sampler->min_lod : 0.0f, 0.0f);
             uint32_t max_lod_q8 = clamp_lod_q8(
                 img.sampler ? img.sampler->max_lod : 15.0f, 15.0f);
+            if (min_lod_q8 > max_lod_q8) min_lod_q8 = max_lod_q8;
+            // VK_EXT_image_view_min_lod: Image Level(s) Selection uses
+            // d' = max(baseMipLevel + clamp(lambda, 0, levelCount-1),
+            //          minLod_imageView).  In the view-relative descriptor
+            // coordinates this raises both sampled clamp bounds to
+            // max(0, minLod - baseMipLevel), and the view minLod is applied
+            // after the sampler clamp (so it wins when it exceeds sampler
+            // maxLod).  Quantization matches sampler LOD: Q8.8 (1/256 mip).
+            const double view_min_relative =
+                static_cast<double>(img.view->min_lod) -
+                static_cast<double>(img.view->base_mip_level);
+            uint32_t view_min_q8 = 0u;
+            if (view_min_relative > 0.0)
+                view_min_q8 = clamp_lod_q8(
+                    static_cast<float>(view_min_relative), 0.0f);
+            if (view_min_q8 > min_lod_q8) min_lod_q8 = view_min_q8;
+            if (view_min_q8 > max_lod_q8) max_lod_q8 = view_min_q8;
             if (min_lod_q8 > max_lod_q8) min_lod_q8 = max_lod_q8;
             const uint32_t min_lod = min_lod_q8 >> 8;
             const uint32_t max_lod = max_lod_q8 >> 8;

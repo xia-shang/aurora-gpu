@@ -2284,6 +2284,12 @@ namespace spirv_detail {
                                    " requires a statically bound sampled-image "
                                    "descriptor slot (dynamic sampled-image "
                                    "arrays are not supported)");
+        for (aurora::BindingSlot& b : bindings_) {
+            if (b.set == image.binding_set &&
+                b.binding == image.binding_binding &&
+                b.kind == aurora::BindingSlot::Kind::SampledImage)
+                b.uses_image_gather = true;
+        }
 
         const bool cube = image.sampled_cube;
         const bool arrayed = image.sampled_arrayed;
@@ -3210,6 +3216,12 @@ namespace spirv_detail {
         if (!sampled_result_type(ins.args[0], image.sampled_int,
                                  image.sampled_signed, "OpImageFetch", error))
             return false;
+        for (aurora::BindingSlot& b : bindings_) {
+            if (b.set == image.binding_set &&
+                b.binding == image.binding_binding &&
+                b.kind == aurora::BindingSlot::Kind::SampledImage)
+                b.uses_image_fetch = true;
+        }
         std::string ms_sample;
         if (image.sampled_ms) {
             if (fetch_lod_nonzero)

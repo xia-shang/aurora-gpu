@@ -304,6 +304,7 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_shader_atomic_float2",
     "VK_EXT_texel_buffer_alignment",
     "VK_EXT_image_sliced_view_of_3d",
+    "VK_EXT_image_view_min_lod",
     "VK_EXT_image_2d_view_of_3d",
     "VK_EXT_load_store_op_none",
 };
@@ -494,6 +495,8 @@ int main(int argc, char** argv) {
         bool shader_expect_assume_v1 = false;
         uint32_t shader_expect_assume_count = 0;
         bool sliced_v1 = false;
+        bool minlod_v1 = false;
+        uint32_t minlod_count = 0;
         bool image_2d_view_v1 = false;
         bool mutable_descriptor_v1 = false;
         bool pipeline_feedback_v1 = false;
@@ -543,6 +546,11 @@ int main(int argc, char** argv) {
                             "VK_EXT_image_sliced_view_of_3d") == 0)
                 sliced_v1 = e.specVersion == 1;
             if (std::strcmp(e.extensionName,
+                            "VK_EXT_image_view_min_lod") == 0) {
+                minlod_v1 = e.specVersion == 1;
+                ++minlod_count;
+            }
+            if (std::strcmp(e.extensionName,
                             "VK_EXT_image_2d_view_of_3d") == 0)
                 image_2d_view_v1 = e.specVersion == 1;
             if (std::strcmp(e.extensionName,
@@ -589,6 +597,8 @@ int main(int argc, char** argv) {
                "version 2");
         EXPECT(sliced_v1,
                "VK_EXT_image_sliced_view_of_3d advertised at spec version 1");
+        EXPECT(minlod_v1 && minlod_count == 1,
+               "VK_EXT_image_view_min_lod advertised once at spec version 1");
         EXPECT(image_2d_view_v1,
                "VK_EXT_image_2d_view_of_3d advertised at spec version 1");
         EXPECT(mutable_descriptor_v1,
@@ -670,6 +680,9 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceShaderExpectAssumeFeaturesKHR expect_assume{};
         expect_assume.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR;
+        VkPhysicalDeviceImageViewMinLodFeaturesEXT minlod_feat{};
+        minlod_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
         f16i8.pNext = &s16;
         s16.pNext = &s8;
         s8.pNext = &dot;
@@ -690,6 +703,7 @@ int main(int argc, char** argv) {
         ir.pNext = &expect_assume;
         expect_assume.pNext = &smi;
         smi.pNext = &smf_feat;
+        smf_feat.pNext = &minlod_feat;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &f16i8;
@@ -780,6 +794,8 @@ int main(int argc, char** argv) {
                "VK_EXT_subpass_merge_feedback feature advertised true");
         EXPECT(expect_assume.shaderExpectAssume == VK_TRUE,
                "VK_KHR_shader_expect_assume feature advertised true");
+        EXPECT(minlod_feat.minLod == VK_TRUE,
+               "VK_EXT_image_view_min_lod feature advertised true");
     }
     {
         VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{};
@@ -1393,6 +1409,10 @@ int main(int argc, char** argv) {
     expect_assume_create.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR;
     expect_assume_create.shaderExpectAssume = VK_TRUE;
+    VkPhysicalDeviceImageViewMinLodFeaturesEXT minlod_create{};
+    minlod_create.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
+    minlod_create.minLod = VK_TRUE;
     base.features.vertexPipelineStoresAndAtomics = VK_TRUE;
     base.pNext = &f16i8;
     f16i8.pNext = &s16;
@@ -1421,6 +1441,7 @@ int main(int argc, char** argv) {
     sliced_dev.pNext = &ir_create;
     ir_create.pNext = &expect_assume_create;
     expect_assume_create.pNext = &smi_create;
+    smi_create.pNext = &minlod_create;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
@@ -1840,6 +1861,138 @@ int main(int argc, char** argv) {
                    "device created");
             if (d) vkDestroyDevice(d, nullptr);
             vkDestroyInstance(i10p, nullptr);
+        }
+    }
+    // VK_EXT_image_view_min_lod feature/extension gating: direct and
+    // VkPhysicalDeviceFeatures2-nested chains require the extension, validate
+    // the boolean, allow extension-only devices, and enforce the
+    // properties2-or-Vulkan-1.1 dependency at 1.0.
+    {
+        VkPhysicalDeviceImageViewMinLodFeaturesEXT f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
+        f.minLod = VK_TRUE;
+        const char* minlod_ext[] = {"VK_EXT_image_view_min_lod"};
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested minLod feature requires the extension"
+                          : "direct minLod feature requires the extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = minlod_ext;
+            bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) == VK_SUCCESS &&
+                       bad != VK_NULL_HANDLE,
+                   nested ? "nested extension+minLod feature device created"
+                          : "direct extension+minLod feature device created");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        f.minLod = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = minlod_ext;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean minLod refused"
+                          : "direct non-boolean minLod refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        VkDeviceCreateInfo probe = dci;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = minlod_ext;
+        probe.pNext = nullptr;
+        VkDevice nofeat = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &nofeat) == VK_SUCCESS &&
+                   nofeat != VK_NULL_HANDLE,
+               "VK_EXT_image_view_min_lod extension-only device created");
+        if (nofeat) {
+            // Extension-only view creation accepts minLod=0.0 but rejects a
+            // nonzero value while the feature is disabled (VUID 06455).
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = VK_IMAGE_TYPE_2D;
+            ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ii.extent = {8, 8, 1};
+            ii.mipLevels = 2;
+            ii.arrayLayers = 1;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage img = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateImage(nofeat, &ii, nullptr, &img));
+            if (img) {
+                VkImageViewCreateInfo vi{};
+                vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                vi.image = img;
+                vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+                vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 0, 1};
+                VkImageViewMinLodCreateInfoEXT ml{};
+                ml.sType =
+                    VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT;
+                ml.minLod = 0.0f;
+                vi.pNext = &ml;
+                VkImageView view = VK_NULL_HANDLE;
+                EXPECT(vkCreateImageView(nofeat, &vi, nullptr, &view) ==
+                           VK_SUCCESS,
+                       "extension-only minLod=0.0 view accepted");
+                if (view) vkDestroyImageView(nofeat, view, nullptr);
+                ml.minLod = 1.0f;
+                view = VK_NULL_HANDLE;
+                EXPECT(vkCreateImageView(nofeat, &vi, nullptr, &view) ==
+                               VK_ERROR_FEATURE_NOT_PRESENT &&
+                           view == VK_NULL_HANDLE,
+                       "extension-only nonzero minLod rejected (VUID 06455)");
+                if (view) vkDestroyImageView(nofeat, view, nullptr);
+                vkDestroyImage(nofeat, img, nullptr);
+            }
+            vkDestroyDevice(nofeat, nullptr);
+        }
+        VkApplicationInfo a10{};
+        a10.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        a10.apiVersion = VK_API_VERSION_1_0;
+        VkInstanceCreateInfo iici{};
+        iici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        iici.pApplicationInfo = &a10;
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateInstance(&iici, nullptr, &i10));
+        if (i10) {
+            uint32_t pn = 1;
+            VkPhysicalDevice p10 = VK_NULL_HANDLE;
+            VK_CHECK(vkEnumeratePhysicalDevices(i10, &pn, &p10));
+            VkDeviceCreateInfo d10 = dci;
+            d10.pNext = nullptr;
+            d10.enabledExtensionCount = 1;
+            d10.ppEnabledExtensionNames = minlod_ext;
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(p10, &d10, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   "1.0 image-view minLod extension requires properties2 or "
+                   "Vulkan 1.1");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            vkDestroyInstance(i10, nullptr);
         }
     }
     // VK_EXT_image_2d_view_of_3d feature/extension gating: direct and

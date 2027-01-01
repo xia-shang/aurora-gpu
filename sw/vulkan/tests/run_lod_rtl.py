@@ -19,7 +19,7 @@ import os
 import subprocess
 import sys
 
-CASES = 7
+CASES = 10
 SIZE = 16
 TIMEOUT = 1800
 

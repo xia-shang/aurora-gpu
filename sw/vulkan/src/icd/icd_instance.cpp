@@ -1504,6 +1504,19 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                         : VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceImageViewMinLodFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
+                f->minLod =
+                    find_device_extension("VK_EXT_image_view_min_lod") !=
+                            nullptr
+                        ? VK_TRUE
+                        : VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES: {
                 auto* f = reinterpret_cast<VkPhysicalDeviceImageRobustnessFeatures*>(s);
                 std::memset(f, 0, sizeof *f);

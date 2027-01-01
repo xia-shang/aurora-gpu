@@ -257,6 +257,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool depth_clip_enable_requested = false;
     bool texel_buffer_alignment_requested = false;
     bool image_sliced_view_of_3d_requested = false;
+    bool image_view_min_lod_requested = false;
     bool image_2d_view_of_3d_requested = false;
     bool sampler_2d_view_of_3d_requested = false;
     bool depth_bias_control_requested = false;
@@ -566,6 +567,24 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
             image_sliced_view_of_3d_requested = true;
+        }
+        return VK_SUCCESS;
+    };
+    auto capture_image_view_min_lod =
+        [&](const VkPhysicalDeviceImageViewMinLodFeaturesEXT* f)
+        -> VkResult {
+        if (f->minLod != VK_FALSE && f->minLod != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: minLod must be a boolean value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->minLod == VK_TRUE) {
+            if (enabled_ext_names.count("VK_EXT_image_view_min_lod") == 0) {
+                ICD_ERROR("vkCreateDevice: minLod requires the "
+                          "VK_EXT_image_view_min_lod extension to be "
+                          "enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            image_view_min_lod_requested = true;
         }
         return VK_SUCCESS;
     };
@@ -882,6 +901,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT) {
                         VkResult rr = capture_image_sliced_view_of_3d(
                             reinterpret_cast<const VkPhysicalDeviceImageSlicedViewOf3DFeaturesEXT*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT) {
+                        VkResult rr = capture_image_view_min_lod(
+                            reinterpret_cast<const VkPhysicalDeviceImageViewMinLodFeaturesEXT*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
@@ -1980,6 +2005,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 if (rr != VK_SUCCESS) return rr;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceImageViewMinLodFeaturesEXT*>(s);
+                VkResult rr = capture_image_view_min_lod(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT*>(s);
@@ -2536,6 +2568,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->format_a4b4g4r4 = format_a4b4g4r4_requested;
     dev->format_rgba10x6 = format_rgba10x6_requested;
     dev->image_sliced_view_of_3d = image_sliced_view_of_3d_requested;
+    dev->image_view_min_lod = image_view_min_lod_requested;
     dev->image_2d_view_of_3d = image_2d_view_of_3d_requested;
     dev->sampler_2d_view_of_3d = sampler_2d_view_of_3d_requested;
     dev->mutable_descriptor_type = mutable_descriptor_type_requested;

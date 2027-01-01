@@ -587,6 +587,10 @@ struct VkImageView_T {
     // Mip levels visible through this view (view-relative LODs 0..mip_levels-1
     // map to underlying mips base_mip_level..base_mip_level+mip_levels-1).
     uint32_t mip_levels = 1;
+    // VK_EXT_image_view_min_lod VkImageViewMinLodCreateInfoEXT::minLod
+    // (absolute mip index; 0.0 when the structure is absent).  Sampled
+    // descriptors express the effective clamp relative to base_mip_level.
+    float min_lod = 0.0f;
     // G6.6j: array subresource range selected by the view.
     uint32_t base_array_layer = 0;
     uint32_t layer_count = 1;
@@ -2476,6 +2480,9 @@ struct VkDevice_T {
     // VK_EXT_image_sliced_view_of_3d imageSlicedViewOf3D feature enabled at
     // device creation (gates VkImageViewSlicedCreateInfoEXT on views).
     bool image_sliced_view_of_3d = false;
+    // VK_EXT_image_view_min_lod minLod feature enabled at device creation
+    // (gates non-zero VkImageViewMinLodCreateInfoEXT::minLod on views).
+    bool image_view_min_lod = false;
     // VK_EXT_image_2d_view_of_3d features enabled at device creation.
     // image2DViewOf3D gates VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT image
     // creation and STORAGE_IMAGE 2D-view descriptors; sampler2DViewOf3D gates

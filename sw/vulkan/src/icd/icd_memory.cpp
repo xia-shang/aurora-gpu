@@ -1886,15 +1886,28 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                   static_cast<unsigned>(s->sType));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    // VK_EXT_image_view_min_lod is not advertised.  A zero minLod is a
-    // semantic no-op (the core default); reject non-zero requests loudly
-    // rather than silently ignoring an unimplemented LOD clamp.
-    if (view_min_lod && view_min_lod->minLod != 0.0f) {
-        ICD_ERROR("vkCreateImageView: VkImageViewMinLodCreateInfoEXT "
-                  "minLod=%f requires the unadvertised VK_EXT_image_view_min_lod "
-                  "extension",
-                  static_cast<double>(view_min_lod->minLod));
-        return VK_ERROR_FEATURE_NOT_PRESENT;
+    // VK_EXT_image_view_min_lod: a zero minLod is a semantic no-op and is
+    // accepted without the feature (VUID 06455 permits the core default);
+    // non-zero values require the extension and feature.  Reject non-finite
+    // and negative values loudly (bounded non-negative LOD domain).
+    float view_min_lod_value = 0.0f;
+    if (view_min_lod) {
+        const float ml = view_min_lod->minLod;
+        if (!std::isfinite(ml) || ml < 0.0f) {
+            ICD_ERROR("vkCreateImageView: VkImageViewMinLodCreateInfoEXT "
+                      "minLod=%f must be finite and non-negative",
+                      static_cast<double>(ml));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (ml != 0.0f && !view_dev->image_view_min_lod) {
+            ICD_ERROR("vkCreateImageView: VkImageViewMinLodCreateInfoEXT "
+                      "minLod=%f requires the enabled "
+                      "VK_EXT_image_view_min_lod extension and minLod "
+                      "feature",
+                      static_cast<double>(ml));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        view_min_lod_value = ml;
     }
     if (view_sliced &&
         (view_dev->enabled_extensions.count(
@@ -2266,6 +2279,20 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                   view_3d_2d_array ? mip_depth_for_view : image_layers);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    if (view_min_lod && view_min_lod_value > 0.0f) {
+        const uint32_t last_accessible_mip =
+            r.baseMipLevel + resolved_levels - 1u;
+        if (!(view_min_lod_value <=
+              static_cast<float>(last_accessible_mip))) {
+            ICD_ERROR("vkCreateImageView: VkImageViewMinLodCreateInfoEXT "
+                      "minLod=%f exceeds the last mipmap level accessible "
+                      "to the view (%u = baseMipLevel %u + levelCount %u - 1)",
+                      static_cast<double>(view_min_lod_value),
+                      last_accessible_mip, r.baseMipLevel,
+                      static_cast<unsigned>(resolved_levels));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
     if (block_texel_view_is_uncompressed) {
         if (!aurora::vk11::maint::block_texel_view_subresource_ok(
                 true, resolved_levels,
@@ -2431,6 +2458,7 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     v->components = cm;
     v->base_mip_level = r.baseMipLevel;
     v->mip_levels = r.levelCount ? resolved_levels : 1;
+    v->min_lod = view_min_lod_value;
     v->base_array_layer = r.baseArrayLayer;
     v->layer_count = r.layerCount ? resolved_layers : 1;
     v->aspect_mask = r.aspectMask;

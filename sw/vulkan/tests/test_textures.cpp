@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -544,17 +545,23 @@ struct Ctx {
             image_2d_view_feature ? VK_TRUE : VK_FALSE;
         image2dview.sampler2DViewOf3D =
             sampler_2d_view_feature ? VK_TRUE : VK_FALSE;
+        VkPhysicalDeviceImageViewMinLodFeaturesEXT minlod{};
+        minlod.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
+        minlod.minLod = VK_TRUE;
         if (image_sliced_view) {
             rgba10x6.pNext = &sliced;
             sliced.pNext = &image2dview;
         } else {
             rgba10x6.pNext = &image2dview;
         }
+        image2dview.pNext = &minlod;
         const bool use_v12 = sampler_filter_minmax || sampler_mirror_clamp ||
                              v12_struct_always;
-        const char* ext_names[4];
+        const char* ext_names[5];
         uint32_t ext_count = 0;
         ext_names[ext_count++] = "VK_EXT_rgba10x6_formats";
+        ext_names[ext_count++] = "VK_EXT_image_view_min_lod";
         if (image_sliced_view)
             ext_names[ext_count++] = "VK_EXT_image_sliced_view_of_3d";
         if (image_2d_view_ext)
@@ -7605,6 +7612,7 @@ bool test_lod(Ctx& ctx, const char* out_path) {
         int level_a;
         int level_b;
         float weight;
+        float view_min_lod = 0.0f;
     };
     const Case cases[] = {
         // rho = span/2: span 2 -> LOD 0, 4 -> 1, 8 -> 2.
@@ -7622,6 +7630,15 @@ bool test_lod(Ctx& ctx, const char* out_path) {
          VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 2.0f, 3.0f, 2, 2, 0.0f},
         {"maxLod 1 clamps LOD 2", 8.0f, VK_FILTER_LINEAR,
          VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 0.0f, 1.0f, 1, 1, 0.0f},
+        // VK_EXT_image_view_min_lod: effective min is max(view minLod,
+        // sampler minLod) applied to the view-relative LOD, after the sampler
+        // maxLod clamp; fractional view minLod blends in linear mip mode.
+        {"view minLod 2 clamps LOD 0", 2.0f, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0.0f, 3.0f, 2, 2, 0.0f, 2.0f},
+        {"view minLod 1.5 blends mips 1/2", 2.0f, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 0.0f, 3.0f, 1, 2, 0.5f, 1.5f},
+        {"view minLod 2 above sampler maxLod 1", 2.0f, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0.0f, 1.0f, 2, 2, 0.0f, 2.0f},
     };
 
     VkRenderPass rp = VK_NULL_HANDLE;
@@ -7689,11 +7706,35 @@ bool test_lod(Ctx& ctx, const char* out_path) {
             destroy_buffer(ctx, vb, vb_mem);
             break;
         }
+        VkImageView case_view = tex.view;
+        if (c.view_min_lod > 0.0f) {
+            VkImageViewMinLodCreateInfoEXT ml{};
+            ml.sType =
+                VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT;
+            ml.minLod = c.view_min_lod;
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.pNext = &ml;
+            vi.image = tex.image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 4, 0, 1};
+            if (vkCreateImageView(ctx.device, &vi, nullptr, &case_view) !=
+                VK_SUCCESS) {
+                ok = false;
+                case_view = VK_NULL_HANDLE;
+            }
+        }
+        Image draw_tex = tex;
+        draw_tex.view = case_view;
         std::vector<uint8_t> got;
-        if (!draw_textured(ctx, &pipe, rp, fb, target, tex, sampler, vb, rb,
-                           rb_mem, &got, nullptr, kLodSize)) {
+        if (!case_view ||
+            !draw_textured(ctx, &pipe, rp, fb, target, draw_tex, sampler, vb,
+                           rb, rb_mem, &got, nullptr, kLodSize)) {
             ok = false;
         }
+        if (case_view && case_view != tex.view)
+            vkDestroyImageView(ctx.device, case_view, nullptr);
         std::array<uint8_t, 4> want{};
         const auto& ca = colors[static_cast<size_t>(c.level_a)];
         const auto& cb = colors[static_cast<size_t>(c.level_b)];
@@ -18973,10 +19014,22 @@ int main() {
                 if (v) vkDestroyImageView(ctx.device, v, nullptr);
                 ml.minLod = 1.0f;
                 v = VK_NULL_HANDLE;
-                EXPECT(vkCreateImageView(ctx.device, &vi, nullptr, &v) !=
-                           VK_SUCCESS,
-                       "nonzero unadvertised view minLod rejected loudly");
+                EXPECT(vkCreateImageView(ctx.device, &vi, nullptr, &v) ==
+                               VK_ERROR_FEATURE_NOT_PRESENT &&
+                           v == VK_NULL_HANDLE,
+                       "view minLod above single-mip view range rejected "
+                       "(VUID 06456)");
                 if (v) vkDestroyImageView(ctx.device, v, nullptr);
+                VkImageViewMinLodCreateInfoEXT ml_dup = ml;
+                ml.minLod = 0.0f;
+                ml.pNext = &ml_dup;
+                v = VK_NULL_HANDLE;
+                EXPECT(vkCreateImageView(ctx.device, &vi, nullptr, &v) ==
+                               VK_ERROR_INITIALIZATION_FAILED &&
+                           v == VK_NULL_HANDLE,
+                       "duplicate VkImageViewMinLodCreateInfoEXT rejected");
+                if (v) vkDestroyImageView(ctx.device, v, nullptr);
+                ml.pNext = nullptr;
                 vi.pNext = nullptr;
                 vi.components.r = vi.components.g = vi.components.b =
                     vi.components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
@@ -18989,6 +19042,54 @@ int main() {
                        "VK_REMAINING_* view subresource range accepted");
                 if (v) vkDestroyImageView(ctx.device, v, nullptr);
                 vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            }
+            // Positive/negative VK_EXT_image_view_min_lod values on a
+            // multi-mip image: finite/non-negative and last-mip range.
+            {
+                Image ml_tex{};
+                const bool ml_img_ok = create_image_format(
+                    ctx, &ml_tex, kTex, kTex,
+                    VK_IMAGE_USAGE_SAMPLED_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                    VK_FORMAT_R8G8B8A8_UNORM, 4);
+                EXPECT(ml_img_ok, "minLod validation mip image created");
+                if (ml_img_ok) {
+                    auto try_ml = [&](float value, uint32_t base,
+                                      uint32_t levels,
+                                      VkResult want) {
+                        VkImageViewMinLodCreateInfoEXT ml{};
+                        ml.sType =
+                            VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT;
+                        ml.minLod = value;
+                        VkImageViewCreateInfo vi{};
+                        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                        vi.pNext = &ml;
+                        vi.image = ml_tex.image;
+                        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                        vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+                        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT,
+                                               base, levels, 0, 1};
+                        VkImageView v = VK_NULL_HANDLE;
+                        const VkResult r =
+                            vkCreateImageView(ctx.device, &vi, nullptr, &v);
+                        EXPECT(r == want,
+                               "image view minLod case matches expected "
+                               "result");
+                        if (v) vkDestroyImageView(ctx.device, v, nullptr);
+                    };
+                    try_ml(2.5f, 0, 4, VK_SUCCESS);
+                    try_ml(3.0f, 0, 4, VK_SUCCESS);
+                    try_ml(3.0001f, 0, 4, VK_ERROR_FEATURE_NOT_PRESENT);
+                    try_ml(1.5f, 1, 2, VK_SUCCESS);
+                    try_ml(2.0f, 1, 2, VK_SUCCESS);
+                    try_ml(2.5f, 1, 2, VK_ERROR_FEATURE_NOT_PRESENT);
+                    try_ml(-0.5f, 0, 4, VK_ERROR_FEATURE_NOT_PRESENT);
+                    try_ml(std::numeric_limits<float>::quiet_NaN(), 0, 4,
+                           VK_ERROR_FEATURE_NOT_PRESENT);
+                    try_ml(std::numeric_limits<float>::infinity(), 0, 4,
+                           VK_ERROR_FEATURE_NOT_PRESENT);
+                }
+                destroy_image(ctx, &ml_tex);
             }
         }
 

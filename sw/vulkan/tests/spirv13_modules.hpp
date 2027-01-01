@@ -521,4 +521,88 @@ inline std::vector<uint8_t> shader_expect_assume_vertex_module(
     return m.bytes();
 }
 
+
+// VK_EXT_image_view_min_lod shared compute probe: five combined usampler2D
+// bindings (0..4) each sampled with explicit LOD 0 at (0.5,0.5), writing the
+// five uvec4 results to storage buffer binding 5 (five uvec4 members at
+// offsets 0,16,32,48,64).  Keeps one RTL dispatch while covering view minLod,
+// sampler min/max interaction and baseMipLevel-relative selection.
+inline std::vector<uint8_t> image_view_min_lod_sample_module() {
+    Module m(kVersion13);
+    uint32_t id = 1;
+    auto nid = [&]() { return id++; };
+    const uint32_t void_t = nid();
+    const uint32_t fn_t = nid();
+    const uint32_t uint_t = nid();
+    const uint32_t float_t = nid();
+    const uint32_t v2f_t = nid();
+    const uint32_t v4u_t = nid();
+    const uint32_t block_t = nid();
+    const uint32_t ptr_block_t = nid();
+    const uint32_t ptr_v4u_t = nid();
+    const uint32_t img_t = nid();
+    const uint32_t samp_t = nid();
+    const uint32_t ptr_samp_t = nid();
+    uint32_t tex[5];
+    for (int i = 0; i < 5; ++i) tex[i] = nid();
+    const uint32_t out_var = nid();
+    const uint32_t c_half = nid();
+    const uint32_t c_zero = nid();
+    const uint32_t coord = nid();
+    uint32_t idx[5];
+    for (int i = 0; i < 5; ++i) idx[i] = nid();
+    const uint32_t mainf = nid();
+    const uint32_t label = nid();
+
+    m.ins(17, {1});  // Shader
+    m.ins(14, {0, 1});
+    m.entry_point_vec(5, mainf, "main",
+                      {tex[0], tex[1], tex[2], tex[3], tex[4], out_var});
+    m.ins(16, {mainf, 17, 1, 1, 1});
+    m.ins(71, {block_t, 2});  // Block
+    for (uint32_t i = 0; i < 5; ++i)
+        m.ins(72, {block_t, i, 35, i * 16u});
+    for (uint32_t i = 0; i < 5; ++i) {
+        m.ins(71, {tex[i], 34, 0});
+        m.ins(71, {tex[i], 33, i});
+    }
+    m.ins(71, {out_var, 34, 0});
+    m.ins(71, {out_var, 33, 5});
+    m.ins(19, {void_t});
+    m.ins(33, {fn_t, void_t});
+    m.ins(21, {uint_t, 32, 0});
+    m.ins(22, {float_t, 32});
+    m.ins(23, {v2f_t, float_t, 2});
+    m.ins(23, {v4u_t, uint_t, 4});
+    m.ins(30, {block_t, v4u_t, v4u_t, v4u_t, v4u_t, v4u_t});
+    m.ins(32, {ptr_block_t, 12, block_t});
+    m.ins(32, {ptr_v4u_t, 12, v4u_t});
+    m.ins(25, {img_t, uint_t, 1u, 0u, 0u, 0u, 1u, 0u});  // 2D uint sampled
+    m.ins(27, {samp_t, img_t});
+    m.ins(32, {ptr_samp_t, 0, samp_t});
+    m.ins(43, {float_t, c_half, 0x3f000000u});
+    m.ins(43, {float_t, c_zero, 0u});
+    m.ins(44, {v2f_t, coord, c_half, c_half});
+    for (uint32_t i = 0; i < 5; ++i)
+        m.ins(43, {uint_t, idx[i], i});
+    for (int i = 0; i < 5; ++i)
+        m.ins(59, {ptr_samp_t, tex[i], 0});
+    m.ins(59, {ptr_block_t, out_var, 12});
+    m.ins(54, {void_t, mainf, 0, fn_t});
+    m.ins(248, {label});
+    for (int i = 0; i < 5; ++i) {
+        const uint32_t sampv = nid();
+        const uint32_t res = nid();
+        const uint32_t ptr = nid();
+        m.ins(61, {samp_t, sampv, tex[i]});
+        m.ins(88, {v4u_t, res, sampv, coord, 0x2u, c_zero});
+        m.ins(65, {ptr_v4u_t, ptr, out_var, idx[i]});
+        m.ins(62, {ptr, res});
+    }
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(id);
+    return m.bytes();
+}
+
 }  // namespace aurora_spirv13_test

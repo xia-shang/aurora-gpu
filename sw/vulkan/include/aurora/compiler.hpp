@@ -170,6 +170,14 @@ struct BindingSlot {
     bool separate_image = false;
     // G6.9g.2: InputAttachmentIndex decoration for InputAttachment bindings.
     uint32_t input_attachment_index = 0;
+    // VK_EXT_image_view_min_lod: this sampled-image binding is consumed by
+    // OpImage*Gather / OpImageFetch.  Those operations lower to TLD and read
+    // the base/requested integer mip level directly; the ICD rejects a bound
+    // view whose minLodInteger exceeds the view base level on these bindings
+    // because the shared TEX descriptor cannot encode the spec zero/poison
+    // result on both backends.
+    bool uses_image_gather = false;
+    bool uses_image_fetch = false;
 };
 
 // One unique (separate sampled image, separate sampler) pairing used by

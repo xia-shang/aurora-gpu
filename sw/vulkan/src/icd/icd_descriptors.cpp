@@ -2505,6 +2505,18 @@ bool apply_descriptor_write(
                 }
             }
             if (w.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+                if (v->min_lod != 0.0f) {
+                    ok = false;
+                    ICD_ERROR("descriptor write: INPUT_ATTACHMENT binding %u "
+                              "element %u uses an image view with "
+                              "VkImageViewMinLodCreateInfoEXT minLod %f; "
+                              "VUID-VkWriteDescriptorSet-descriptorType-06450 "
+                              "requires minLod 0.0",
+                              w.dstBinding, e,
+                              static_cast<double>(v->min_lod));
+                    images.erase(key);
+                    continue;
+                }
                 // Maintenance2 input attachments: 1x single-mip views of
                 // colour (bounded to RGBA8/BGRA8 in the TEX input path) or
                 // depth/stencil attachments, optionally arrayed for
