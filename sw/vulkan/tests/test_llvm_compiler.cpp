@@ -10370,6 +10370,8 @@ void test_image_queries_and_log2() {
                       lr.spirv_ir.find("@aurora.texture_flags") !=
                           std::string::npos,
                   "queryLod emits descriptor metadata reads");
+            CHECK(lr.spirv_ir.find("1597463007") != std::string::npos,
+                  "queryLod lowers the anisotropic minor-axis sqrt path");
         }
     }
 

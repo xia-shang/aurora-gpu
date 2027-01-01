@@ -5063,21 +5063,28 @@ namespace spirv_detail {
     //   x = ComputeAccessedLod(lambda') clamped to [minLod, maxLod], [0,
     //       maxAccessibleLevel], and rounded per the sampler mipmap mode
     //   y = lambda' (after bias, before clamps)
-    // rho is the isotropic texel-space derivative magnitude max of the
-    // fragment-input gradients (L-infinity across U/V/W and both screen axes,
-    // matching the non-anisotropic TMU/RefBackend/emulator LOD contract and
-    // satisfying the spec's monotone f_x/f_y bounds without requiring FDIV or
-    // FSQRT).  1D/1DArray/2D/2DArray/3D/Cube/CubeArray and their depth
-    // (shadow) variants are supported: cube directions project raw d/dx and
-    // d/dy onto the selected face's (s,t) coordinates with the same TMU table
-    // used by explicit/implicit cube sampling, and 3D includes W gradients.
-    // The coordinate has one component per spatial dimension (array layers
-    // and the shadow reference are not part of OpImageQueryLod).  The bounded
-    // contract covers isotropic samplers (maxAnisotropy = 1, matching the
-    // textureQueryLod CTS cases); anisotropic descriptors are not represented
-    // by this isotropic rho approximation.  Integer sampled images remain
-    // bounded by the existing one-mip descriptor contract (multi-mip integer
-    // images reject at image creation before this lowering runs).
+    // The descriptor's anisotropic-sampler flag (TEXTURE_FLAGS bits 4..5,
+    // encoding maxAnisotropy 2/4/8) selects the shared TMU/RefBackend bounded
+    // footprint contract: rho is the minor-axis length of the 2x2 derivative
+    // covariance of the texel-scaled U/V gradients for anisotropic samplers
+    // and the historical L-infinity footprint when the code is 0 (1x).  For
+    // 3D volumes the anisotropic footprint is min(minor_uv, max(|dw/dx|*depth,
+    // |dw/dy|*depth)) when the W length is nonzero, matching
+    // texture_aniso_volume(); the sampler limit only selects the TMU tap
+    // budget, not this LOD.  The ellipse needs a square root of the smaller
+    // eigenvalue; a bit-seeded Newton reciprocal-sqrt uses only FMUL/FSUB,
+    // integer shifts/subtracts and selects, so the lowering stays on the
+    // bounded AISA FPU/ALU subset implemented by RTL (no FDIV/FSQRT).  A zero
+    // anisotropic minor length maps to the shared -128-level saturation
+    // before bias/clamps.  1D/1DArray/2D/2DArray/3D/Cube/CubeArray and their
+    // depth (shadow) variants are supported: cube directions project raw d/dx
+    // and d/dy onto the selected face's (s,t) coordinates with the same TMU
+    // table used by explicit/implicit cube sampling, and 3D includes W
+    // gradients.  The coordinate has one component per spatial dimension
+    // (array layers and the shadow reference are not part of OpImageQueryLod).
+    // Integer sampled images remain bounded by the existing one-mip
+    // descriptor contract (multi-mip integer images reject at image creation
+    // before this lowering runs, and ICD integer samplers reject anisotropy).
     bool Frontend::image_query_lod(const Insn& ins, std::string* error) {
         if (ins.args.size() != 4)
             return fail(error, "malformed OpImageQueryLod");
@@ -5188,6 +5195,9 @@ namespace spirv_detail {
         auto fadd = [&](const std::string& a, const std::string& b) {
             return tmp_expr("fadd float " + a + ", " + b);
         };
+        auto fsub = [&](const std::string& a, const std::string& b) {
+            return tmp_expr("fsub float " + a + ", " + b);
+        };
         const std::string desc = image.tex_desc;
         const std::string width_i = tmp_expr(
             "call i32 @aurora.texture_width(i32 " + desc + ")");
@@ -5204,23 +5214,105 @@ namespace spirv_detail {
             return tmp_expr("call float @aurora.fmax(float " + a +
                             ", float " + b + ")");
         };
-        std::string rho = fmax2(
-            fmax2(fmul(fabsv(dux), width_f),
-                  fmul(fabsv(duy), width_f)),
-            fmax2(fmul(fabsv(dvx), height_f),
-                  fmul(fabsv(dvy), height_f)));
+        // Bounded binary32 reciprocal square root on the RTL-visible FPU/ALU
+        // subset: bit-seeded rsqrt refined by three Newton steps
+        // (r *= 1.5 - 0.5*x*r*r).  Non-positive inputs select 0, avoiding the
+        // degenerate 0 result of the Newton chain.
+        auto soft_rsqrt = [&](const std::string& x) {
+            const std::string pos =
+                tmp_expr("fcmp ogt float " + x + ", " + flit(0.0f));
+            const std::string xs = tmp_expr(
+                "select i1 " + pos + ", float " + x + ", float " +
+                flit(1.0f));
+            const std::string bits =
+                tmp_expr("bitcast float " + xs + " to i32");
+            const std::string half = tmp_expr("lshr i32 " + bits + ", 1");
+            const std::string seed = tmp_expr("sub i32 1597463007, " + half);
+            std::string r = tmp_expr("bitcast i32 " + seed + " to float");
+            const std::string xh = fmul(xs, flit(0.5f));
+            for (int it = 0; it < 3; ++it) {
+                const std::string rr = fmul(r, r);
+                const std::string xrr = fmul(xh, rr);
+                r = fmul(r, fsub(flit(1.5f), xrr));
+            }
+            return tmp_expr("select i1 " + pos + ", float " + r +
+                            ", float " + flit(0.0f));
+        };
+        auto soft_sqrt = [&](const std::string& x) {
+            return fmul(x, soft_rsqrt(x));
+        };
+        std::string depth_f;
         if (volume) {
             const std::string depth_i = tmp_expr(
                 "call i32 @aurora.texture_depth(i32 " + desc + ")");
-            const std::string depth_f = tmp_expr(
+            depth_f = tmp_expr(
                 "sitofp i32 " + depth_i + " to float");
-            rho = fmax2(rho,
-                        fmax2(fmul(fabsv(dwx), depth_f),
-                              fmul(fabsv(dwy), depth_f)));
         }
-        const std::string lod_raw = emit_float_log2(rho);
+        const std::string da = fmul(dux, width_f);
+        const std::string db = fmul(dvx, height_f);
+        const std::string dc = fmul(duy, width_f);
+        const std::string dd = fmul(dvy, height_f);
+        std::string de = "0.000000e+00", df = "0.000000e+00";
+        std::string rho = fmax2(
+            fmax2(fabsv(da), fabsv(dc)),
+            fmax2(fabsv(db), fabsv(dd)));
+        if (volume) {
+            de = fmul(dwx, depth_f);
+            df = fmul(dwy, depth_f);
+            rho = fmax2(rho, fmax2(fabsv(de), fabsv(df)));
+        }
+        const std::string rho_iso = rho;
+        // Signed derivative covariance and minor eigenvalue, matching the
+        // shared texture_aniso_ellipse/texture_aniso_volume contract.
+        const std::string xx = fadd(fmul(da, da), fmul(dc, dc));
+        const std::string yy = fadd(fmul(db, db), fmul(dd, dd));
+        const std::string xy = fadd(fmul(da, db), fmul(dc, dd));
+        const std::string trace = fadd(xx, yy);
+        const std::string dxy = fabsv(fsub(xx, yy));
+        const std::string disc_sq =
+            fadd(fmul(dxy, dxy), fmul(fmul(xy, flit(4.0f)), xy));
+        // det(C) = (a*d - b*c)^2, so the minor eigenvalue length is
+        // |a*d - b*c| / sqrt(lambda_max).  This avoids the catastrophic
+        // cancellation of (trace - disc)/2 for rank-1 footprints, where the
+        // shared contract gives an exact zero minor length.
+        const std::string cross = fsub(fmul(da, dd), fmul(db, dc));
+        const std::string disc = soft_sqrt(disc_sq);
+        const std::string lam_max = fmul(fadd(trace, disc), flit(0.5f));
+        const std::string minor =
+            fmul(fabsv(cross), soft_rsqrt(lam_max));
+        std::string aniso_rho = minor;
+        if (volume) {
+            const std::string wlen = fmax2(fabsv(de), fabsv(df));
+            const std::string wnz =
+                tmp_expr("fcmp ogt float " + wlen + ", " + flit(0.0f));
+            const std::string wlt =
+                tmp_expr("fcmp olt float " + wlen + ", " + minor);
+            const std::string usew = tmp_expr("and i1 " + wnz + ", " + wlt);
+            aniso_rho = tmp_expr("select i1 " + usew + ", float " + wlen +
+                                 ", float " + minor);
+        }
         const std::string flags = tmp_expr(
             "call i32 @aurora.texture_flags(i32 " + desc + ")");
+        // Bits 4..5 hold the sampler anisotropy exponent (0=1x, 1=2x,
+        // 2=4x, 3=8x).  Any nonzero code selects the minor-axis footprint.
+        const std::string aniso_bits = tmp_expr(
+            "and i32 " + tmp_expr("lshr i32 " + flags + ", 4") + ", 3");
+        const std::string aniso_on =
+            tmp_expr("icmp ne i32 " + aniso_bits + ", 0");
+        const std::string rho_sel = tmp_expr(
+            "select i1 " + aniso_on + ", float " + aniso_rho +
+            ", float " + rho_iso);
+        std::string lod_raw = emit_float_log2(rho_sel);
+        // The shared Q16 LOD contract saturates a zero anisotropic footprint
+        // (rank-1/zero derivative) to -128 levels instead of -inf; keep the
+        // historical isotropic log2(0) result untouched.
+        const std::string aniso_zero =
+            tmp_expr("fcmp ole float " + aniso_rho + ", " + flit(0.0f));
+        const std::string floor_aniso =
+            tmp_expr("and i1 " + aniso_on + ", " + aniso_zero);
+        lod_raw = tmp_expr(
+            "select i1 " + floor_aniso + ", float " + flit(-128.0f) +
+            ", float " + lod_raw);
         // Signed Q4.4 mipLodBias in bits 8..15.
         const std::string bias_s = tmp_expr(
             "ashr i32 " + tmp_expr("shl i32 " + flags + ", 16") + ", 24");

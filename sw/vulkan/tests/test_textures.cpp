@@ -8998,12 +8998,33 @@ bool test_query_lod(Ctx& ctx) {
                           {0.0f, 1.0f, 0.0f}};
     const double kCubeLod = std::log2(0.8);
     const double kVolLod = 1.0;
+    // Anisotropic footprints: U major 4:1 (minor = V = 1 texel), a larger
+    // 8:2 pair for maxLod, a rotated 2x2 covariance (minor ~= 0.58579), 3D
+    // cases where W or U/V supplies the minor length, and a cube face pair
+    // whose projected minor axis is 0.05 texels.
+    const Coords caniso2d = {{0.0f, 0.0f, 0.0f}, {2.0f, 0.0f, 0.0f},
+                             {0.0f, 0.5f, 0.0f}};
+    const Coords caniso2d_max = {{0.0f, 0.0f, 0.0f}, {4.0f, 0.0f, 0.0f},
+                                 {0.0f, 1.0f, 0.0f}};
+    const Coords caniso_rot = {{0.0f, 0.0f, 0.0f}, {1.5f, 0.5f, 0.0f},
+                               {0.5f, 0.5f, 0.0f}};
+    const Coords caniso3d_w = {{0.0f, 0.0f, 0.0f}, {2.0f, 0.0f, 0.25f},
+                               {0.0f, 2.0f, 0.25f}};
+    const Coords caniso3d_uv = {{0.0f, 0.0f, 0.0f}, {2.0f, 0.0f, 2.0f},
+                                {0.0f, 0.5f, 2.0f}};
+    const Coords canisocube = {{0.0f, 0.0f, 2.0f}, {1.6f, 0.0f, 0.0f},
+                               {0.0f, 0.1f, 0.0f}};
+    const Coords caniso_rank1 = {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f},
+                                 {0.0f, 0.0f, 0.0f}};
+    const double kCubeAnisoLod = std::log2(0.05);
+    const double kAnisoRotLod = -0.7715533031636127;
 
     auto run_case = [&](const char* name, Pipeline& pipe, const Image& tex,
                         VkFilter filter, VkSamplerMipmapMode mip, float bias,
                         float min_lod, float max_lod, bool compare,
                         const Coords& c, double want_lod,
-                        double want_level) -> bool {
+                        double want_level, bool aniso = false,
+                        float max_aniso = 1.0f) -> bool {
         bool cok = true;
         VkSampler sampler = VK_NULL_HANDLE;
         VkSamplerCreateInfo si{};
@@ -9018,6 +9039,8 @@ bool test_query_lod(Ctx& ctx) {
         si.maxLod = max_lod;
         si.compareEnable = compare ? VK_TRUE : VK_FALSE;
         si.compareOp = VK_COMPARE_OP_LESS;
+        si.anisotropyEnable = aniso ? VK_TRUE : VK_FALSE;
+        si.maxAnisotropy = max_aniso;
         if (vkCreateSampler(ctx.device, &si, nullptr, &sampler) != VK_SUCCESS)
             return false;
 
@@ -9136,6 +9159,8 @@ bool test_query_lod(Ctx& ctx) {
         const Coords* coords;
         double want_lod;
         double want_level;
+        bool aniso = false;
+        float max_aniso = 1.0f;
     };
     const Case cases[] = {
         {"1D", 0, &tex1d, VK_FILTER_NEAREST,
@@ -9177,6 +9202,55 @@ bool test_query_lod(Ctx& ctx) {
         {"CubeArrayShadow", 8, &texcubearshadow, VK_FILTER_NEAREST,
          VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0.0f, 3.0f, true, &ccube,
          kCubeLod, 0.0},
+        // Anisotropic descriptor cases: the sampler limit selects the shared
+        // minor-axis footprint when > 1; limit 1 and anisotropyEnable=false
+        // keep the isotropic L-infinity path.  Bias, minLod/maxLod clamps and
+        // nearest-vs-linear mip rounding apply after the footprint LOD.
+        {"2D aniso limit1 isotropic", 2, &tex2d, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 0.0f, 3.0f, false, &caniso2d,
+         2.0, 2.0, true, 1.0f},
+        {"2D aniso-off max8 isotropic", 2, &tex2d, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 0.0f, 3.0f, false, &caniso2d,
+         2.0, 2.0, false, 8.0f},
+        {"2D aniso 8x minor-axis", 2, &tex2d, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 0.0f, 3.0f, false, &caniso2d,
+         0.0, 0.0, true, 8.0f},
+        {"2D aniso 2x minor-axis", 2, &tex2d, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 0.0f, 3.0f, false, &caniso2d,
+         0.0, 0.0, true, 2.0f},
+        {"2D aniso 4x minor-axis", 2, &tex2d, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 0.0f, 3.0f, false, &caniso2d,
+         0.0, 0.0, true, 4.0f},
+        {"2D aniso 8x linear bias +0.75", 2, &tex2d, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.75f, 0.0f, 3.0f, false, &caniso2d,
+         0.75, 0.75, true, 8.0f},
+        {"2D aniso 8x nearest bias +0.75", 2, &tex2d, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.75f, 0.0f, 3.0f, false, &caniso2d,
+         0.75, 1.0, true, 8.0f},
+        {"2D aniso 8x minLod 2", 2, &tex2d, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 2.0f, 3.0f, false, &caniso2d,
+         0.0, 2.0, true, 8.0f},
+        {"2D aniso 8x maxLod 0", 2, &tex2d, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 0.0f, 0.0f, false,
+         &caniso2d_max, 1.0, 0.0, true, 8.0f},
+        {"2D aniso 8x rotated", 2, &tex2d, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 0.0f, 3.0f, false, &caniso_rot,
+         kAnisoRotLod, 0.0, true, 8.0f},
+        {"2DShadow aniso 8x minor-axis", 7, &tex2dshadow, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 0.0f, 3.0f, true, &caniso2d,
+         0.0, 0.0, true, 8.0f},
+        {"3D aniso 8x W minor", 4, &tex3d, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 0.0f, 3.0f, false,
+         &caniso3d_w, -2.0, 0.0, true, 8.0f},
+        {"3D aniso 8x UV minor", 4, &tex3d, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 0.0f, 3.0f, false,
+         &caniso3d_uv, 0.0, 0.0, true, 8.0f},
+        {"Cube aniso 8x minor-axis", 5, &texcube, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 0.0f, 3.0f, false, &canisocube,
+         kCubeAnisoLod, 0.0, true, 8.0f},
+        {"2D aniso 8x rank1 zero minor", 2, &tex2d, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 0.0f, 3.0f, false,
+         &caniso_rank1, -128.0, 0.0, true, 8.0f},
     };
     const char* case_filter = std::getenv("AURORA_VK_QUERYLOD_CASES");
     bool cases_ok = pipes_ok && vb && rb;
@@ -9188,7 +9262,7 @@ bool test_query_lod(Ctx& ctx) {
             cases_ok = run_case(c.name, pipes[c.pipe_index], *c.tex, c.filter,
                                 c.mip, c.bias, c.min_lod, c.max_lod,
                                 c.compare, *c.coords, c.want_lod,
-                                c.want_level) &&
+                                c.want_level, c.aniso, c.max_aniso) &&
                        cases_ok;
         }
     }
@@ -9209,6 +9283,29 @@ bool test_query_lod(Ctx& ctx) {
                         "loudly (%d)\n", static_cast<int>(bad_res));
         destroy_pipeline(ctx, &bad);
         ok = ok && !made;
+    }
+
+    // Negative: sampler anisotropy above the advertised 8x limit is rejected
+    // loudly at sampler creation and never reaches the queryLod lowering.
+    {
+        VkSamplerCreateInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+        si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        si.addressModeU = si.addressModeV = si.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.anisotropyEnable = VK_TRUE;
+        si.maxAnisotropy = 9.0f;
+        VkSampler bad = VK_NULL_HANDLE;
+        const VkResult r_bad =
+            vkCreateSampler(ctx.device, &si, nullptr, &bad);
+        EXPECT(r_bad == VK_ERROR_FEATURE_NOT_PRESENT,
+               "queryLod anisotropic limit above 8 rejected loudly");
+        if (r_bad == VK_ERROR_FEATURE_NOT_PRESENT)
+            std::printf("ok   OpImageQueryLod anisotropic limit >8 rejected "
+                        "loudly\n");
+        if (bad) vkDestroySampler(ctx.device, bad, nullptr);
+        ok = ok && r_bad == VK_ERROR_FEATURE_NOT_PRESENT;
     }
 
     for (Pipeline& p : pipes) destroy_pipeline(ctx, &p);
