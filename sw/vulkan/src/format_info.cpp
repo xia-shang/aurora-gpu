@@ -411,6 +411,13 @@ const FormatDesc* find_format(VkFormat format) {
         add(VK_FORMAT_A1R5G5B5_UNORM_PACK16, NumericType::UNORM,
             SpecialLayout::None, {5, 5, 5, 1}, {10, 5, 0, 15}, 2,
             SAIM | BLSR | COAT | BLDS | SIFL | CABL, 0);
+        // VK_EXT_4444_formats packed 4-bit channels (A in bits 15:12).
+        add(VK_FORMAT_A4R4G4B4_UNORM_PACK16, NumericType::UNORM,
+            SpecialLayout::None, {4, 4, 4, 4}, {8, 4, 0, 12}, 2,
+            SAIM | BLSR | SIFL, 0);
+        add(VK_FORMAT_A4B4G4R4_UNORM_PACK16, NumericType::UNORM,
+            SpecialLayout::None, {4, 4, 4, 4}, {0, 4, 8, 12}, 2,
+            SAIM | BLSR | SIFL, 0);
         // --- 8-bit R / RG ---
         add(VK_FORMAT_R8_UNORM, NumericType::UNORM, SpecialLayout::None,
             {8}, {0}, 1, SAIM | BLSR | COAT | BLDS | SIFL | CABL,

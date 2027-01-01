@@ -1109,6 +1109,20 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                         : VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDevice4444FormatsFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT;
+                const bool have =
+                    find_device_extension("VK_EXT_4444_formats") != nullptr;
+                // Both packed formats are implemented on the host RefBackend
+                // and the RTL TMU generic magic-format decode path.
+                f->formatA4R4G4B4 = have ? VK_TRUE : VK_FALSE;
+                f->formatA4B4G4R4 = have ? VK_TRUE : VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES: {
                 auto* f = reinterpret_cast<VkPhysicalDeviceShaderDrawParametersFeatures*>(s);
                 std::memset(f, 0, sizeof *f);

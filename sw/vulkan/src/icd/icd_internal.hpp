@@ -44,6 +44,24 @@ inline bool ycbcr_2plane444_formats_usable(const VkDevice_T* dev) {
                0;
 }
 
+// VK_EXT_4444_formats packed 4-bit UNORM formats.  The extension feature
+// struct was not promoted to Vulkan 1.3, so device use always requires the
+// extension to be enabled and the corresponding per-format feature bit.
+inline bool is_4444_packed_format(VkFormat format) {
+    return format == VK_FORMAT_A4R4G4B4_UNORM_PACK16 ||
+           format == VK_FORMAT_A4B4G4R4_UNORM_PACK16;
+}
+
+inline bool format_4444_usable(const VkDevice_T* dev, VkFormat format) {
+    if (!is_4444_packed_format(format)) return true;
+    if (!dev) return false;
+    if (dev->enabled_extensions.count("VK_EXT_4444_formats") == 0)
+        return false;
+    if (format == VK_FORMAT_A4R4G4B4_UNORM_PACK16)
+        return dev->format_a4r4g4b4;
+    return dev->format_a4b4g4r4;
+}
+
 // Loader-facing Vulkan entry point declarations (definitions live in the
 // icd_*.cpp entry-point modules).
 extern "C" {

@@ -154,7 +154,14 @@ static uint32_t hdr_f16_format(uint32_t std_fmt) {
 }
 static bool is_depth(uint32_t fmt) { return fmt >= 12 && fmt <= 15; }
 static bool is_input_ds(uint32_t fmt) { return fmt >= 120 && fmt <= 127; }
+// VK_EXT_4444_formats generic Vulkan-magic format encodings (large magic).
+static constexpr uint32_t kMagicA4R4G4B4 = 0xbb9ffa20u;
+static constexpr uint32_t kMagicA4B4G4R4 = 0xbb9ffa21u;
+static bool is_4444_magic(uint32_t fmt) {
+  return fmt == kMagicA4R4G4B4 || fmt == kMagicA4B4G4R4;
+}
 static uint32_t fmt_bpp(uint32_t fmt) {
+  if (is_4444_magic(fmt)) return 2;
   if (fmt == 123) return 1;
   if (fmt == 120) return 2;
   if (fmt == 126 || fmt == 127) return 8;
@@ -553,6 +560,20 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     }
     uint64_t p = l.base + zoff +
                  static_cast<uint64_t>(y) * l.pitch + bpp * x;
+    if (is_4444_magic(d.format)) {
+      const uint32_t h = mem[p] | (static_cast<uint32_t>(mem[p + 1]) << 8);
+      auto exp = [](uint32_t n) -> uint8_t {
+        return static_cast<uint8_t>((n & 0xfu) * 17u);
+      };
+      if (d.format == kMagicA4R4G4B4) {
+        return std::array<uint8_t, 4>{
+            exp((h >> 8) & 0xfu), exp((h >> 4) & 0xfu), exp(h & 0xfu),
+            exp((h >> 12) & 0xfu)};
+      }
+      return std::array<uint8_t, 4>{
+          exp(h & 0xfu), exp((h >> 4) & 0xfu), exp((h >> 8) & 0xfu),
+          exp((h >> 12) & 0xfu)};
+    }
     return std::array<uint8_t, 4>{mem[p], mem[p + 1], mem[p + 2], mem[p + 3]};
   };
   auto fetch_raw = [&](uint32_t mip, uint32_t x, uint32_t y,
@@ -5656,6 +5677,119 @@ int main(int argc, char **argv) {
       check(s.fault && s.code == 1, "format ID above 127 rejected");
     }
   }
+  // ------------------------------------------------------------------
+  // VK_EXT_4444_formats generic magic-format decode (large Vulkan-magic
+  // VkFormat payloads): A4R4G4B4_UNORM_PACK16 / A4B4G4R4_UNORM_PACK16.
+  // ------------------------------------------------------------------
+  {
+    auto put4444 = [](uint64_t base, uint32_t pitch, uint32_t x, uint32_t y,
+                      uint32_t h) {
+      uint64_t p = base + static_cast<uint64_t>(y) * pitch + 2ull * x;
+      mem[p] = static_cast<uint8_t>(h & 0xffu);
+      mem[p + 1] = static_cast<uint8_t>((h >> 8) & 0xffu);
+    };
+    Desc dm;
+    dm.base = 0xb0000; dm.width = 4; dm.height = 4; dm.pitch = 8;
+    dm.mipCount = 1; dm.layerCount = 0; dm.filter = 0;
+    dm.format = kMagicA4R4G4B4;
+    for (uint32_t y = 0; y < 4; ++y)
+      for (uint32_t x = 0; x < 4; ++x) {
+        const uint32_t a = (x + y * 2u + 1u) & 0xfu;
+        const uint32_t r = (x * 3u + y + 2u) & 0xfu;
+        const uint32_t g = (y * 3u + x + 5u) & 0xfu;
+        const uint32_t b = (x * 5u + y * 7u + 9u) & 0xfu;
+        put4444(dm.base, dm.pitch, x, y,
+                (a << 12) | (r << 8) | (g << 4) | b);
+      }
+    writeDesc(0x900, dm);
+    pulseInvalidate();
+    uint32_t mu[32]{}, mv[32]{};
+    const float mcoord[4][2] = {{0.0f, 0.0f}, {0.3f, 0.2f}, {0.6f, 0.7f},
+                                {0.9f, 0.9f}};
+    for (int l = 0; l < 4; ++l) {
+      std::memcpy(&mu[l], &mcoord[l][0], 4);
+      std::memcpy(&mv[l], &mcoord[l][1], 4);
+    }
+    runModelCase("VK_EXT_4444_formats A4R4G4B4 nearest", dm, false, false,
+                 0xf, mu, mv);
+    for (int l = 0; l < 4; ++l) {
+      uint32_t ix = l, iy = 3u - l;
+      mu[l] = ix; mv[l] = iy;
+    }
+    runModelCase("VK_EXT_4444_formats A4R4G4B4 TLD fetch", dm, true, false,
+                 0xf, mu, mv);
+    Desc dmb = dm; dmb.filter = 1;
+    const float mlin[4][2] = {{0.1f, 0.2f}, {0.35f, 0.4f}, {0.62f, 0.65f},
+                              {0.8f, 0.9f}};
+    for (int l = 0; l < 4; ++l) {
+      std::memcpy(&mu[l], &mlin[l][0], 4);
+      std::memcpy(&mv[l], &mlin[l][1], 4);
+    }
+    writeDesc(0x900, dmb);
+    pulseInvalidate();
+    runModelCase("VK_EXT_4444_formats A4R4G4B4 bilinear", dmb, false, true,
+                 0xf, mu, mv);
+
+    Desc dmb2 = dm;
+    dmb2.base = 0xb1000;
+    dmb2.format = kMagicA4B4G4R4;
+    for (uint32_t y = 0; y < 4; ++y)
+      for (uint32_t x = 0; x < 4; ++x) {
+        const uint32_t a = (x * 2u + y + 3u) & 0xfu;
+        const uint32_t r = (x + y * 5u + 1u) & 0xfu;
+        const uint32_t g = (x * 7u + y + 4u) & 0xfu;
+        const uint32_t b = (x + y * 3u + 8u) & 0xfu;
+        put4444(dmb2.base, dmb2.pitch, x, y,
+                (a << 12) | (b << 8) | (g << 4) | r);
+      }
+    writeDesc(0x900, dmb2);
+    pulseInvalidate();
+    const float mcoord2[4][2] = {{0.0f, 0.9f}, {0.35f, 0.2f},
+                                 {0.7f, 0.55f}, {0.95f, 0.05f}};
+    for (int l = 0; l < 4; ++l) {
+      std::memcpy(&mu[l], &mcoord2[l][0], 4);
+      std::memcpy(&mv[l], &mcoord2[l][1], 4);
+    }
+    runModelCase("VK_EXT_4444_formats A4B4G4R4 nearest", dmb2, false, false,
+                 0xf, mu, mv);
+    for (int l = 0; l < 4; ++l) {
+      uint32_t ix = 3u - l, iy = l;
+      mu[l] = ix; mv[l] = iy;
+    }
+    runModelCase("VK_EXT_4444_formats A4B4G4R4 TLD fetch", dmb2, true, false,
+                 0xf, mu, mv);
+    Desc dmb2l = dmb2; dmb2l.filter = 1;
+    writeDesc(0x900, dmb2l);
+    pulseInvalidate();
+    for (int l = 0; l < 4; ++l) {
+      std::memcpy(&mu[l], &mlin[l][0], 4);
+      std::memcpy(&mv[l], &mlin[l][1], 4);
+    }
+    runModelCase("VK_EXT_4444_formats A4B4G4R4 bilinear", dmb2l, false, true,
+                 0xf, mu, mv);
+
+    // Loud rejections: unsupported magic payloads, non-magic >127, reserved
+    // flags on the magic path and malformed texel alignment.
+    struct Bad4444 { Desc d; const char *what; };
+    Desc mbad = dm; mbad.format = 0xbb9ffa22u;
+    Desc msmall = dm; msmall.format = 0x7b9ffa20u;
+    Desc msrgb = dm; msrgb.flags = 1u;
+    Desc mcmp = dm; mcmp.flags = 1u << 6;
+    Desc malign = dm; malign.pitch = 7;
+    Bad4444 mbads[] = {
+        {mbad, "VK_EXT_4444_formats unknown magic format faults"},
+        {msmall, "VK_EXT_4444_formats small-magic encoding faults"},
+        {msrgb, "VK_EXT_4444_formats sRGB flag faults"},
+        {mcmp, "VK_EXT_4444_formats compare flag faults"},
+        {malign, "VK_EXT_4444_formats odd row pitch faults"}};
+    for (const Bad4444 &b : mbads) {
+      writeDesc(0x900, b.d);
+      pulseInvalidate();
+      Sample r = runTmu(false, 0x900, 0x1, mu, mv);
+      check(r.fault && r.code == 1, b.what);
+    }
+  }
+
   std::printf("tmu-tb summary: cycles=%llu mem=%llu insts=%u tlds=%u "
               "txl=%u texels=%u bilinear=%u trilinear=%u faults=%u hits=%u "
               "misses=%u memReqs=%u\n",

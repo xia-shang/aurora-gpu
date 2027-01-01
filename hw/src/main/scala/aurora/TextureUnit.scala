@@ -813,6 +813,9 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val texWrapU = Reg(UInt(3.W))
   val texWrapV = Reg(UInt(3.W))
   val texFormat = Reg(UInt(8.W))
+  // VK_EXT_4444_formats generic magic-format decode selector:
+  // 0 none, 1 A4R4G4B4_UNORM_PACK16, 2 A4B4G4R4_UNORM_PACK16.
+  val texMagic4444 = RegInit(0.U(2.W))
   val texCompressed = RegInit(false.B)
   val texAstc = RegInit(false.B)
   val texAstcHdr = RegInit(false.B)
@@ -2679,34 +2682,60 @@ class TextureUnit(c: AuroraConfig) extends Module {
     ycCb(tapIdx) := ycbcrTapCb16(line)
     ycCr(tapIdx) := ycbcrTapCr16(line)
   }
+  /** One 16-bit little-endian packed texel at the current tap address
+    * (2-byte aligned, so it never straddles the containing 32-bit word). */
+  def magic4444Half(line: UInt): UInt = {
+    val word = cacheWordOf(line)
+    (word >> (curTapAddr(1) * 16.U))(15, 0)
+  }
+  def expandNibble(n: UInt): UInt = {
+    val p = n(3, 0) * 17.U
+    p(7, 0)
+  }
+  def magic4444R(line: UInt): UInt = {
+    val h = magic4444Half(line)
+    expandNibble(Mux(texMagic4444 === 1.U, h(11, 8), h(3, 0)))
+  }
+  def magic4444G(line: UInt): UInt =
+    expandNibble(magic4444Half(line)(7, 4))
+  def magic4444B(line: UInt): UInt = {
+    val h = magic4444Half(line)
+    expandNibble(Mux(texMagic4444 === 1.U, h(3, 0), h(11, 8)))
+  }
+  def magic4444A(line: UInt): UInt =
+    expandNibble(magic4444Half(line)(15, 12))
   def tapR(line: UInt, hr: UInt): UInt =
-    Mux(texYcbcr,
-      Mux(texYcbcr3Plane,
-        Mux(curTapIsCr, ycbcrByte(line), 0.U(8.W)),
-        Mux(curTapIsChroma, ycbcrChromaPair(line)(15, 8), 0.U(8.W))),
-      Mux(texCompare,
-        compareBits(depthRawLine(line), laneRef(laneCur(4, 0))),
-        Mux(texFormat === 12.U, ycbcrByte(line),
-          Mux(texCompressed, hr, cacheWordOf(line)(7, 0)))))
+    Mux(texMagic4444 =/= 0.U, magic4444R(line),
+      Mux(texYcbcr,
+        Mux(texYcbcr3Plane,
+          Mux(curTapIsCr, ycbcrByte(line), 0.U(8.W)),
+          Mux(curTapIsChroma, ycbcrChromaPair(line)(15, 8), 0.U(8.W))),
+        Mux(texCompare,
+          compareBits(depthRawLine(line), laneRef(laneCur(4, 0))),
+          Mux(texFormat === 12.U, ycbcrByte(line),
+            Mux(texCompressed, hr, cacheWordOf(line)(7, 0))))))
   def tapG(line: UInt, hg: UInt): UInt =
-    Mux(texYcbcr,
-      Mux(curTapIsChroma, 0.U(8.W), ycbcrLumaByte(line)),
-      Mux(texCompare, tapR(line, 0.U(8.W)),
-        Mux(texFormat === 12.U, 0.U(8.W),
-          Mux(texCompressed, hg, cacheWordOf(line)(15, 8)))))
+    Mux(texMagic4444 =/= 0.U, magic4444G(line),
+      Mux(texYcbcr,
+        Mux(curTapIsChroma, 0.U(8.W), ycbcrLumaByte(line)),
+        Mux(texCompare, tapR(line, 0.U(8.W)),
+          Mux(texFormat === 12.U, 0.U(8.W),
+            Mux(texCompressed, hg, cacheWordOf(line)(15, 8))))))
   def tapB(line: UInt, hb: UInt): UInt =
-    Mux(texYcbcr,
-      Mux(texYcbcr3Plane,
-        Mux(curTapIsCb, ycbcrByte(line), 0.U(8.W)),
-        Mux(curTapIsChroma, ycbcrChromaPair(line)(7, 0), 0.U(8.W))),
-      Mux(texCompare, tapR(line, 0.U(8.W)),
-        Mux(texFormat === 12.U, 0.U(8.W),
-          Mux(texCompressed, hb, cacheWordOf(line)(23, 16)))))
+    Mux(texMagic4444 =/= 0.U, magic4444B(line),
+      Mux(texYcbcr,
+        Mux(texYcbcr3Plane,
+          Mux(curTapIsCb, ycbcrByte(line), 0.U(8.W)),
+          Mux(curTapIsChroma, ycbcrChromaPair(line)(7, 0), 0.U(8.W))),
+        Mux(texCompare, tapR(line, 0.U(8.W)),
+          Mux(texFormat === 12.U, 0.U(8.W),
+            Mux(texCompressed, hb, cacheWordOf(line)(23, 16))))))
   def tapA(line: UInt, ha: UInt): UInt =
-    Mux(texYcbcr, 255.U(8.W),
-      Mux(texCompare, tapR(line, 0.U(8.W)),
-        Mux(texFormat === 12.U, 255.U(8.W),
-          Mux(texCompressed, ha, cacheWordOf(line)(31, 24)))))
+    Mux(texMagic4444 =/= 0.U, magic4444A(line),
+      Mux(texYcbcr, 255.U(8.W),
+        Mux(texCompare, tapR(line, 0.U(8.W)),
+          Mux(texFormat === 12.U, 255.U(8.W),
+            Mux(texCompressed, ha, cacheWordOf(line)(31, 24))))))
 
   /** Raw depth value of the CLAMP_TO_BORDER colour for compare sampling. */
   def borderCompareRaw(): UInt = {
@@ -2861,6 +2890,13 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val maxLodFrac = filter(31, 24)
       val wrapV = desc(255, 224)
       val format = desc(287, 256)
+      // VK_EXT_4444_formats VkFormat payloads use the large Vulkan-magic
+      // encoding (TEXTURE_FORMAT_VULKAN_MAGIC_LARGE | VkFormat):
+      // VK_FORMAT_A4R4G4B4_UNORM_PACK16 = 1000340000 (0x3b9ffa20),
+      // VK_FORMAT_A4B4G4R4_UNORM_PACK16 = 1000340001 (0x3b9ffa21).
+      val isMagicA4R4G4B4 = format === "hbb9ffa20".U(32.W)
+      val isMagicA4B4G4R4 = format === "hbb9ffa21".U(32.W)
+      val isMagic4444 = isMagicA4R4G4B4 || isMagicA4B4G4R4
       val mipCountWord = desc(303, 288)
       val layerStrideMode = mipCountWord(15)
       val mipCountRaw = mipCountWord(14, 0)
@@ -3018,13 +3054,14 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val inputDepthStencilFmt = format >= 120.U && format <= 127.U
       val inputStencilFmt = format === 123.U || format === 125.U ||
         format === 127.U
-      val bpp = Mux(ycbcrFormat, ycbcrBps.pad(4),
-        MuxLookup(format, 4.U(4.W))(Seq(
-          12.U -> 1.U(4.W), 13.U -> 2.U(4.W), 14.U -> 2.U(4.W),
-          15.U -> 4.U(4.W),
-          120.U -> 2.U(4.W), 121.U -> 4.U(4.W), 122.U -> 4.U(4.W),
-          123.U -> 1.U(4.W), 124.U -> 4.U(4.W), 125.U -> 4.U(4.W),
-          126.U -> 8.U(4.W), 127.U -> 8.U(4.W))))
+      val bpp = Mux(isMagic4444, 2.U(4.W),
+        Mux(ycbcrFormat, ycbcrBps.pad(4),
+          MuxLookup(format, 4.U(4.W))(Seq(
+            12.U -> 1.U(4.W), 13.U -> 2.U(4.W), 14.U -> 2.U(4.W),
+            15.U -> 4.U(4.W),
+            120.U -> 2.U(4.W), 121.U -> 4.U(4.W), 122.U -> 4.U(4.W),
+            123.U -> 1.U(4.W), 124.U -> 4.U(4.W), 125.U -> 4.U(4.W),
+            126.U -> 8.U(4.W), 127.U -> 8.U(4.W)))))
       val rowBlocks = MuxLookup(blkW, (width + 3.U) >> 2)(Seq(
         4.U -> ((width + 3.U) >> 2),
         5.U -> ((width + 4.U) / 5.U),
@@ -3049,7 +3086,9 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val bad = width === 0.U || height === 0.U || width > 4096.U ||
         height > 4096.U || rowPitch < rowBytes || filterBad ||
         addressUWord(15, 8).orR || addressUWord(31, 28).orR ||
-        swizzleBad || wrapU > 4.U || wrapV > 4.U || format > 127.U ||
+        swizzleBad || wrapU > 4.U || wrapV > 4.U ||
+        (format > 127.U && !isMagic4444) ||
+        (isMagic4444 && (flags(0) || rowPitch(0) || base(0))) ||
         (format >= 60.U && format <= 63.U) ||
         (format >= 92.U && format <= 95.U) ||
         // Bounded depth/stencil input-attachment reads: TLD fetch at mip 0,
@@ -3136,7 +3175,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
       texFilterMag := magLinear
       texWrapU := wrapU(2, 0)
       texWrapV := wrapV(2, 0)
-      texFormat := format(7, 0)
+      // The magic-format payload occupies the full 32-bit FORMAT word; clear
+      // the low-byte legacy format id so compressed/depth/sRGB decoders stay
+      // inactive while texMagic4444 selects the packed 4-bit channel path.
+      texFormat := Mux(isMagic4444, 0.U(8.W), format(7, 0))
+      texMagic4444 := Mux(isMagicA4R4G4B4, 1.U(2.W),
+        Mux(isMagicA4B4G4R4, 2.U(2.W), 0.U(2.W)))
       texCompressed := compressed
       texAstc := astcAny
       texAstcHdr := astcHdr

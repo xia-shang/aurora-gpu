@@ -96,10 +96,19 @@ struct Ctx {
         qci.queueFamilyIndex = 0;
         qci.queueCount = 1;
         qci.pQueuePriorities = &prio;
+        VkPhysicalDevice4444FormatsFeaturesEXT f4444{};
+        f4444.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT;
+        f4444.formatA4R4G4B4 = VK_TRUE;
+        f4444.formatA4B4G4R4 = VK_TRUE;
+        const char* ext4444 = "VK_EXT_4444_formats";
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.pNext = &f4444;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = &ext4444;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         if (!device) return false;
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -2697,6 +2706,377 @@ void test_ycbcr_2plane_444_gating(Ctx& c) {
     }
 }
 
+void test_4444_formats(Ctx& c) {
+    // VK_EXT_4444_formats: extension/feature query, per-format gating, packed
+    // 4-bit UNORM decode, image roles, copy/clear/blit and sampling.
+    uint32_t n = 0;
+    vkEnumerateDeviceExtensionProperties(c.phys, nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> exts(n);
+    vkEnumerateDeviceExtensionProperties(c.phys, nullptr, &n, exts.data());
+    bool has_ext = false;
+    for (const auto& e : exts)
+        if (std::strcmp(e.extensionName, "VK_EXT_4444_formats") == 0)
+            has_ext = e.specVersion == 1;
+    CHECK(has_ext, "VK_EXT_4444_formats advertised at spec version 1");
+
+    VkPhysicalDevice4444FormatsFeaturesEXT qf{};
+    qf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &qf;
+    vkGetPhysicalDeviceFeatures2(c.phys, &f2);
+    CHECK(qf.formatA4R4G4B4 == VK_TRUE && qf.formatA4B4G4R4 == VK_TRUE,
+          "VK_EXT_4444_formats feature query reports both formats true");
+
+    const VkFormat fmts[2] = {VK_FORMAT_A4R4G4B4_UNORM_PACK16,
+                              VK_FORMAT_A4B4G4R4_UNORM_PACK16};
+    const VkFormatFeatureFlags need =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    for (VkFormat f : fmts) {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(c.phys, f, &fp);
+        CHECK(fp.linearTilingFeatures == need &&
+                  fp.optimalTilingFeatures == need &&
+                  fp.bufferFeatures == 0,
+              "VK_EXT_4444_formats reports bounded sampled/blit-src/linear/"
+              "transfer features only");
+        const VkImageUsageFlags ok_usage =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VkImageFormatProperties ifp{};
+        CHECK(vkGetPhysicalDeviceImageFormatProperties(
+                  c.phys, f, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                  ok_usage, 0, &ifp) == VK_SUCCESS,
+              "VK_EXT_4444_formats sampled/transfer image query accepted");
+        CHECK(vkGetPhysicalDeviceImageFormatProperties(
+                  c.phys, f, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &ifp) !=
+                  VK_SUCCESS,
+              "VK_EXT_4444_formats attachment image query rejected");
+        CHECK(vkGetPhysicalDeviceImageFormatProperties(
+                  c.phys, f, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                  VK_IMAGE_USAGE_STORAGE_BIT, 0, &ifp) != VK_SUCCESS,
+              "VK_EXT_4444_formats storage image query rejected");
+        VkImageCreateInfo bad_ci{};
+        bad_ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        bad_ci.imageType = VK_IMAGE_TYPE_2D;
+        bad_ci.format = f;
+        bad_ci.extent = {4, 4, 1};
+        bad_ci.mipLevels = 1;
+        bad_ci.arrayLayers = 1;
+        bad_ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        bad_ci.tiling = VK_IMAGE_TILING_LINEAR;
+        bad_ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        bad_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        bad_ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage bad_im = VK_NULL_HANDLE;
+        CHECK(vkCreateImage(c.device, &bad_ci, nullptr, &bad_im) ==
+                      VK_ERROR_FEATURE_NOT_PRESENT &&
+                  bad_im == VK_NULL_HANDLE,
+              "VK_EXT_4444_formats attachment image creation rejected");
+    }
+    // Channel layout and 4-bit UNORM expansion are exact.
+    {
+        const uint8_t a_r4 = 0x34, a_r4_hi = 0x12;  // A=1 R=2 G=3 B=4
+        const uint8_t a_b4 = 0x34, a_b4_hi = 0x12;  // A=1 B=2 G=3 R=4
+        const uint8_t r4[2] = {a_r4, a_r4_hi};
+        const uint8_t b4[2] = {a_b4, a_b4_hi};
+        float v[4];
+        aurora::fmt::decode_f32(VK_FORMAT_A4R4G4B4_UNORM_PACK16, r4, v);
+        CHECK(std::fabs(v[0] - 2.f / 15.f) < 1e-6f &&
+                  std::fabs(v[1] - 3.f / 15.f) < 1e-6f &&
+                  std::fabs(v[2] - 4.f / 15.f) < 1e-6f &&
+                  std::fabs(v[3] - 1.f / 15.f) < 1e-6f,
+              "A4R4G4B4 channel decode order A,R,G,B");
+        aurora::fmt::decode_f32(VK_FORMAT_A4B4G4R4_UNORM_PACK16, b4, v);
+        CHECK(std::fabs(v[0] - 4.f / 15.f) < 1e-6f &&
+                  std::fabs(v[1] - 3.f / 15.f) < 1e-6f &&
+                  std::fabs(v[2] - 2.f / 15.f) < 1e-6f &&
+                  std::fabs(v[3] - 1.f / 15.f) < 1e-6f,
+              "A4B4G4R4 channel decode order A,B,G,R");
+        uint8_t enc[2] = {0, 0};
+        aurora::fmt::decode_f32(VK_FORMAT_A4R4G4B4_UNORM_PACK16, r4, v);
+        aurora::fmt::encode_f32(VK_FORMAT_A4R4G4B4_UNORM_PACK16, v, enc);
+        CHECK(enc[0] == 0x34 && enc[1] == 0x12,
+              "A4R4G4B4 encode/decode round-trip");
+        aurora::fmt::decode_f32(VK_FORMAT_A4B4G4R4_UNORM_PACK16, b4, v);
+        aurora::fmt::encode_f32(VK_FORMAT_A4B4G4R4_UNORM_PACK16, v, enc);
+        CHECK(enc[0] == 0x34 && enc[1] == 0x12,
+              "A4B4G4R4 encode/decode round-trip");
+    }
+    // Image creation, upload/readback, clear, blit and sampling.
+    for (VkFormat f : fmts) {
+        Img im = c.make_image(f, 4, 4,
+                              VK_IMAGE_USAGE_SAMPLED_BIT |
+                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                              VK_IMAGE_LAYOUT_GENERAL);
+        if (!im.im) continue;
+        std::vector<uint8_t> raw(4 * 4 * 2, 0);
+        for (uint32_t i = 0; i < 16; ++i) {
+            const uint16_t h =
+                (f == VK_FORMAT_A4R4G4B4_UNORM_PACK16)
+                    ? static_cast<uint16_t>(((i + 1) & 15) << 12 |
+                                            ((i * 3) & 15) << 8 |
+                                            ((i * 5) & 15) << 4 | (i & 15))
+                    : static_cast<uint16_t>(((i + 1) & 15) << 12 |
+                                            ((i * 5) & 15) << 8 |
+                                            ((i * 3) & 15) << 4 | (i & 15));
+            raw[i * 2] = static_cast<uint8_t>(h & 0xff);
+            raw[i * 2 + 1] = static_cast<uint8_t>(h >> 8);
+        }
+        c.upload(im, raw);
+        std::vector<uint8_t> rb = c.readback(im, raw.size());
+        CHECK(rb == raw, "VK_EXT_4444_formats buffer<->image copy exact");
+
+        // Clear + readback and nearest/linear sampling of the constant clear.
+        VkClearColorValue cv{};
+        cv.float32[0] = 0.25f;
+        cv.float32[1] = 0.5f;
+        cv.float32[2] = 0.75f;
+        cv.float32[3] = 1.0f;
+        VkImageSubresourceRange rr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        c.begin();
+        vkCmdClearColorImage(c.cb, im.im, VK_IMAGE_LAYOUT_GENERAL, &cv, 1,
+                             &rr);
+        c.submit();
+        uint8_t ctexel[16] = {0};
+        aurora::fmt::encode_clear_color(f, cv, ctexel);
+        rb = c.readback(im, raw.size());
+        bool clear_ok = true;
+        for (uint32_t i = 0; i < 16; ++i)
+            if (std::memcmp(rb.data() + i * 2, ctexel, 2) != 0)
+                clear_ok = false;
+        CHECK(clear_ok, "VK_EXT_4444_formats clear encodes packed texel");
+        float expected[4];
+        aurora::fmt::decode_f32(f, ctexel, expected);
+        std::vector<float> gn =
+            sample_float_all(c, im, f, VK_FILTER_NEAREST, false);
+        CHECK(gn.size() == 64 * 4, "VK_EXT_4444_formats nearest sampled");
+        double maxerr = 0.0;
+        for (size_t i = 0; i < 64 && gn.size() >= 64 * 4; ++i)
+            for (int ch = 0; ch < 4; ++ch)
+                maxerr = std::max<double>(
+                    maxerr, std::fabs(gn[i * 4 + ch] - expected[ch]));
+        CHECK(maxerr <= 1e-4, "VK_EXT_4444_formats nearest decode exact");
+        std::vector<float> gl =
+            sample_float_all(c, im, f, VK_FILTER_LINEAR, false);
+        maxerr = 0.0;
+        for (size_t i = 0; i < 64 && gl.size() >= 64 * 4; ++i)
+            for (int ch = 0; ch < 4; ++ch)
+                maxerr = std::max<double>(
+                    maxerr, std::fabs(gl[i * 4 + ch] - expected[ch]));
+        CHECK(maxerr <= 1e-4,
+              "VK_EXT_4444_formats linear sample of constant clear");
+
+        // Blit the packed source to RGBA8 nearest and linear same-size.
+        for (VkFilter filter : {VK_FILTER_NEAREST, VK_FILTER_LINEAR}) {
+            c.upload(im, raw);
+            Img dst = c.make_image(VK_FORMAT_R8G8B8A8_UNORM, 4, 4,
+                                   VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                   VK_IMAGE_LAYOUT_GENERAL);
+            if (!dst.im) {
+                c.destroy_image(dst);
+                continue;
+            }
+            c.begin();
+            VkImageBlit br{};
+            br.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            br.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            br.srcOffsets[0] = {0, 0, 0};
+            br.srcOffsets[1] = {4, 4, 1};
+            br.dstOffsets[0] = {0, 0, 0};
+            br.dstOffsets[1] = {4, 4, 1};
+            vkCmdBlitImage(c.cb, im.im, VK_IMAGE_LAYOUT_GENERAL, dst.im,
+                           VK_IMAGE_LAYOUT_GENERAL, 1, &br, filter);
+            c.submit();
+            std::vector<uint8_t> got = c.readback(dst, 4 * 4 * 4);
+            std::vector<uint8_t> want(4 * 4 * 4, 0);
+            for (uint32_t i = 0; i < 16; ++i) {
+                float fv[4];
+                aurora::fmt::decode_f32(f, raw.data() + i * 2, fv);
+                aurora::fmt::encode_f32(VK_FORMAT_R8G8B8A8_UNORM, fv,
+                                        want.data() + i * 4);
+            }
+            CHECK(got == want,
+                  "VK_EXT_4444_formats blit source -> RGBA8 exact");
+            c.destroy_image(dst);
+        }
+        c.destroy_image(im);
+    }
+    // 2x2 opposite-corner linear centre check.
+    for (VkFormat f : fmts) {
+        Img lin = c.make_image(f, 2, 2,
+                               VK_IMAGE_USAGE_SAMPLED_BIT |
+                                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                   VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                               VK_IMAGE_LAYOUT_GENERAL);
+        if (!lin.im) continue;
+        std::vector<uint8_t> raw(4 * 2, 0);
+        const uint16_t lo = 0, hi = 0xffff;
+        std::memcpy(raw.data() + 0, &lo, 2);
+        std::memcpy(raw.data() + 2, &hi, 2);
+        std::memcpy(raw.data() + 4, &hi, 2);
+        std::memcpy(raw.data() + 6, &lo, 2);
+        c.upload(lin, raw);
+        std::vector<float> lg = sample_float_center(c, lin, f);
+        bool ok = lg.size() == 4;
+        for (int ch = 0; ch < 4 && ok; ++ch)
+            if (std::fabs(lg[ch] - 0.5f) > 0.01f) ok = false;
+        CHECK(ok, "VK_EXT_4444_formats linear centre averages 0..1");
+        c.destroy_image(lin);
+    }
+
+    // Extension/feature gating on separate devices.
+    auto make_dev = [&](std::vector<const char*> exts_v,
+                        VkPhysicalDevice4444FormatsFeaturesEXT* feat,
+                        VkDevice* out) -> VkResult {
+        *out = VK_NULL_HANDLE;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.pNext = feat;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = static_cast<uint32_t>(exts_v.size());
+        dci.ppEnabledExtensionNames = exts_v.empty() ? nullptr : exts_v.data();
+        return vkCreateDevice(c.phys, &dci, nullptr, out);
+    };
+    auto try_img = [](VkDevice dev, VkFormat fmt) -> VkResult {
+        VkImageCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = fmt;
+        ci.extent = {4, 4, 1};
+        ci.mipLevels = 1;
+        ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_LINEAR;
+        ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage im = VK_NULL_HANDLE;
+        VkResult r = vkCreateImage(dev, &ci, nullptr, &im);
+        if (im) vkDestroyImage(dev, im, nullptr);
+        return r;
+    };
+    {
+        VkPhysicalDevice4444FormatsFeaturesEXT feat{};
+        feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT;
+        feat.formatA4R4G4B4 = VK_TRUE;
+        feat.formatA4B4G4R4 = VK_TRUE;
+        VkDevice bad = VK_NULL_HANDLE;
+        CHECK(make_dev({}, &feat, &bad) == VK_ERROR_FEATURE_NOT_PRESENT &&
+                  bad == VK_NULL_HANDLE,
+              "VK_EXT_4444_formats features without extension rejected");
+        feat.formatA4R4G4B4 = 2;  // non-boolean
+        CHECK(make_dev({"VK_EXT_4444_formats"}, &feat, &bad) ==
+                      VK_ERROR_FEATURE_NOT_PRESENT &&
+                  bad == VK_NULL_HANDLE,
+              "VK_EXT_4444_formats non-boolean feature rejected");
+    }
+    {
+        // Extension enabled, no feature bits: both formats reject loudly.
+        VkDevice d = VK_NULL_HANDLE;
+        VK_CHECK(make_dev({"VK_EXT_4444_formats"}, nullptr, &d));
+        if (d) {
+            for (VkFormat f : fmts)
+                CHECK(try_img(d, f) == VK_ERROR_FORMAT_NOT_SUPPORTED,
+                      "VK_EXT_4444_formats extension without feature rejects "
+                      "format creation");
+            // View of a compatible mandatory format also rejects.
+            VkImageCreateInfo ci{};
+            ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ci.imageType = VK_IMAGE_TYPE_2D;
+            ci.format = VK_FORMAT_B4G4R4A4_UNORM_PACK16;
+            ci.extent = {4, 4, 1};
+            ci.mipLevels = 1;
+            ci.arrayLayers = 1;
+            ci.samples = VK_SAMPLE_COUNT_1_BIT;
+            ci.tiling = VK_IMAGE_TILING_LINEAR;
+            ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage src = VK_NULL_HANDLE;
+            VkResult cr = vkCreateImage(d, &ci, nullptr, &src);
+            if (cr == VK_SUCCESS && src) {
+                VkMemoryRequirements mr{};
+                vkGetImageMemoryRequirements(d, src, &mr);
+                VkMemoryAllocateInfo ai{};
+                ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                ai.allocationSize = mr.size;
+                ai.memoryTypeIndex = 0;
+                VkDeviceMemory mem = VK_NULL_HANDLE;
+                if (vkAllocateMemory(d, &ai, nullptr, &mem) == VK_SUCCESS) {
+                    vkBindImageMemory(d, src, mem, 0);
+                    VkImageViewCreateInfo vi{};
+                    vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                    vi.image = src;
+                    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                    vi.format = VK_FORMAT_A4R4G4B4_UNORM_PACK16;
+                    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                                           0, 1};
+                    VkImageView v = VK_NULL_HANDLE;
+                    CHECK(vkCreateImageView(d, &vi, nullptr, &v) ==
+                                  VK_ERROR_FORMAT_NOT_SUPPORTED &&
+                              v == VK_NULL_HANDLE,
+                          "VK_EXT_4444_formats view without feature rejected");
+                }
+                if (mem) vkFreeMemory(d, mem, nullptr);
+                vkDestroyImage(d, src, nullptr);
+            }
+            vkDestroyDevice(d, nullptr);
+        }
+    }
+    {
+        // Per-format feature bits gate independently.
+        VkPhysicalDevice4444FormatsFeaturesEXT feat{};
+        feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT;
+        feat.formatA4R4G4B4 = VK_TRUE;
+        feat.formatA4B4G4R4 = VK_FALSE;
+        VkDevice d = VK_NULL_HANDLE;
+        VK_CHECK(make_dev({"VK_EXT_4444_formats"}, &feat, &d));
+        if (d) {
+            CHECK(try_img(d, VK_FORMAT_A4R4G4B4_UNORM_PACK16) == VK_SUCCESS,
+                  "VK_EXT_4444_formats A4R4G4B4 bit enables its format");
+            CHECK(try_img(d, VK_FORMAT_A4B4G4R4_UNORM_PACK16) ==
+                      VK_ERROR_FORMAT_NOT_SUPPORTED,
+                  "VK_EXT_4444_formats A4R4G4B4 bit does not enable "
+                  "A4B4G4R4");
+            vkDestroyDevice(d, nullptr);
+        }
+        feat.formatA4R4G4B4 = VK_FALSE;
+        feat.formatA4B4G4R4 = VK_TRUE;
+        d = VK_NULL_HANDLE;
+        VK_CHECK(make_dev({"VK_EXT_4444_formats"}, &feat, &d));
+        if (d) {
+            CHECK(try_img(d, VK_FORMAT_A4B4G4R4_UNORM_PACK16) == VK_SUCCESS,
+                  "VK_EXT_4444_formats A4B4G4R4 bit enables its format");
+            CHECK(try_img(d, VK_FORMAT_A4R4G4B4_UNORM_PACK16) ==
+                      VK_ERROR_FORMAT_NOT_SUPPORTED,
+                  "VK_EXT_4444_formats A4B4G4R4 bit does not enable "
+                  "A4R4G4B4");
+            vkDestroyDevice(d, nullptr);
+        }
+    }
+}
+
 std::vector<float> sample_float_center(Ctx& c, Img& im, VkFormat view_fmt) {
     return sample_float_all(c, im, view_fmt, VK_FILTER_LINEAR, true);
 }
@@ -2821,7 +3201,10 @@ int main() {
     const char* only = std::getenv("AURORA_VK11_ONLY");
     const bool only_texel = only && std::strcmp(only, "texel") == 0;
     const bool only_compressed = only && std::strcmp(only, "compressed") == 0;
-    if (only_texel) {
+    const bool only_4444 = only && std::strcmp(only, "4444") == 0;
+    if (only_4444) {
+        test_4444_formats(c);
+    } else if (only_texel) {
         // RTL-verifiable subset: uniform/storage texel buffer descriptors are
         // loaded through the AISA LDG/STG path on both backends.
         test_uniform_texel_buffers(c);
@@ -2831,6 +3214,7 @@ int main() {
     } else {
         test_format_features(c);
         test_ycbcr_2plane_444_gating(c);
+        test_4444_formats(c);
         test_queries_and_transfer(c);
         test_compressed_blit(c);
         test_sampling(c);

@@ -2339,6 +2339,10 @@ struct VkDevice_T {
     // at device creation (pre-Vulkan-1.3 formats are gated on it; core 1.3
     // exposes the formats as optional core support).
     bool ycbcr_2plane_444_formats = false;
+    // VK_EXT_4444_formats per-format feature bits (the extension feature
+    // struct was not promoted; each bit gates its packed 4-bit format).
+    bool format_a4r4g4b4 = false;
+    bool format_a4b4g4r4 = false;
     // Lazy 64-byte zero-load and discard-store scratch allocations backing
     // guarded buffer accesses, plus a 4 KiB zero texture backing null
     // sampled image descriptors.  Released in vkDestroyDevice.

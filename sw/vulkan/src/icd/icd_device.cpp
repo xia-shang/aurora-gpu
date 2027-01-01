@@ -217,6 +217,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool sampler_ycbcr_requested = false;
     bool v11_sampler_ycbcr = false;
     bool ycbcr_2plane444_requested = false;
+    bool format_a4r4g4b4_requested = false;
+    bool format_a4b4g4r4_requested = false;
     bool inherited_queries_requested = false;
     bool occlusion_query_precise_requested = false;
     bool index_type_uint8_requested = false;
@@ -1128,6 +1130,30 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 }
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDevice4444FormatsFeaturesEXT*>(s);
+                if ((f->formatA4R4G4B4 != VK_FALSE &&
+                     f->formatA4R4G4B4 != VK_TRUE) ||
+                    (f->formatA4B4G4R4 != VK_FALSE &&
+                     f->formatA4B4G4R4 != VK_TRUE)) {
+                    ICD_ERROR("vkCreateDevice: formatA4R4G4B4 and "
+                              "formatA4B4G4R4 must be boolean values");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->formatA4R4G4B4 || f->formatA4B4G4R4) {
+                    if (enabled_ext_names.count("VK_EXT_4444_formats") == 0) {
+                        ICD_ERROR("vkCreateDevice: formatA4R4G4B4/"
+                                  "formatA4B4G4R4 require the "
+                                  "VK_EXT_4444_formats extension to be "
+                                  "enabled");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    if (f->formatA4R4G4B4) format_a4r4g4b4_requested = true;
+                    if (f->formatA4B4G4R4) format_a4b4g4r4_requested = true;
+                }
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceShaderDrawParametersFeatures*>(s);
                 if (f->shaderDrawParameters != VK_FALSE &&
@@ -1968,6 +1994,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         sampler_mirror_clamp_requested || mirror_clamp_ext_enabled;
     dev->sampler_ycbcr_conversion = sampler_ycbcr_requested;
     dev->ycbcr_2plane_444_formats = ycbcr_2plane444_requested;
+    dev->format_a4r4g4b4 = format_a4r4g4b4_requested;
+    dev->format_a4b4g4r4 = format_a4b4g4r4_requested;
     dev->inherited_queries = inherited_queries_requested;
     dev->occlusion_query_precise = occlusion_query_precise_requested;
     dev->index_type_uint8 = index_type_uint8_requested;

@@ -788,6 +788,14 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                   static_cast<int>(pCreateInfo->format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
+    if (is_4444_packed_format(pCreateInfo->format) &&
+        !format_4444_usable(dev, pCreateInfo->format)) {
+        ICD_ERROR("vkCreateImage: %d requires the enabled "
+                  "VK_EXT_4444_formats extension and its formatA4R4G4B4/"
+                  "formatA4B4G4R4 feature bit",
+                  static_cast<int>(pCreateInfo->format));
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
     if ((pCreateInfo->flags & VK_IMAGE_CREATE_PROTECTED_BIT) != 0 &&
         !dev->protected_memory) {
         ICD_ERROR("vkCreateImage: VK_IMAGE_CREATE_PROTECTED_BIT requires "
@@ -1043,6 +1051,15 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         fl.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
         fl.viewFormatCount = static_cast<uint32_t>(format_list.size());
         fl.pViewFormats = format_list.data();
+        for (VkFormat vf : format_list) {
+            if (is_4444_packed_format(vf) && !format_4444_usable(dev, vf)) {
+                ICD_ERROR("vkCreateImage: view format %d requires the enabled "
+                          "VK_EXT_4444_formats extension and its "
+                          "formatA4R4G4B4/formatA4B4G4R4 feature bit",
+                          static_cast<int>(vf));
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            }
+        }
         std::string diag;
         if (!validate_view_format_list(pCreateInfo->format,
                                        pCreateInfo->imageType,
@@ -1749,6 +1766,14 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                   "Vulkan 1.3 or the enabled "
                   "VK_EXT_ycbcr_2plane_444_formats ycbcr2plane444Formats "
                   "feature",
+                  static_cast<int>(pCreateInfo->format));
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    if (is_4444_packed_format(pCreateInfo->format) &&
+        !format_4444_usable(view_dev, pCreateInfo->format)) {
+        ICD_ERROR("vkCreateImageView: view format %d requires the enabled "
+                  "VK_EXT_4444_formats extension and its formatA4R4G4B4/"
+                  "formatA4B4G4R4 feature bit",
                   static_cast<int>(pCreateInfo->format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }

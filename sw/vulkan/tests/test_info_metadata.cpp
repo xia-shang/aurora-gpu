@@ -1367,6 +1367,95 @@ void test_profile11() {
             vkDestroyDevice(d, nullptr);
         }
     }
+    // VK_EXT_4444_formats is advertised at 1.1 with both packed 4-bit
+    // formats gated on the extension and per-format feature bits.
+    {
+        EXPECT(has_ext(dexts, "VK_EXT_4444_formats"),
+               "1.1 profile advertises VK_EXT_4444_formats");
+        VkPhysicalDevice4444FormatsFeaturesEXT f4444{};
+        f4444.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &f4444;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(f4444.formatA4R4G4B4 == VK_TRUE &&
+                   f4444.formatA4B4G4R4 == VK_TRUE,
+               "1.1 profile reports both VK_EXT_4444_formats features true");
+        const VkFormat k4444[] = {VK_FORMAT_A4R4G4B4_UNORM_PACK16,
+                                  VK_FORMAT_A4B4G4R4_UNORM_PACK16};
+        const VkFormatFeatureFlags need =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        for (VkFormat fmt : k4444) {
+            VkFormatProperties fp{};
+            vkGetPhysicalDeviceFormatProperties(phys, fmt, &fp);
+            EXPECT(fp.linearTilingFeatures == need &&
+                       fp.optimalTilingFeatures == need &&
+                       fp.bufferFeatures == 0,
+                   "1.1 profile reports bounded 4444 format features");
+        }
+        auto try_4444 = [](VkDevice dev, VkFormat fmt) {
+            VkImageCreateInfo ci{};
+            ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ci.imageType = VK_IMAGE_TYPE_2D;
+            ci.format = fmt;
+            ci.extent = {8, 8, 1};
+            ci.mipLevels = 1;
+            ci.arrayLayers = 1;
+            ci.samples = VK_SAMPLE_COUNT_1_BIT;
+            ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage img = VK_NULL_HANDLE;
+            VkResult r = vkCreateImage(dev, &ci, nullptr, &img);
+            if (img) vkDestroyImage(dev, img, nullptr);
+            return r;
+        };
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {}, &f4444, &d),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "4444 feature requires extension enable at 1.1");
+        d = VK_NULL_HANDLE;
+        EXPECT(create_device(phys, {"VK_EXT_4444_formats"}, &f4444, &d) ==
+                       VK_SUCCESS &&
+                   d != VK_NULL_HANDLE,
+               "1.1 4444 extension + feature device created");
+        if (d) {
+            for (VkFormat fmt : k4444)
+                EXPECT(try_4444(d, fmt) == VK_SUCCESS,
+                       "1.1 extension + feature 4444 image positive");
+            vkDestroyDevice(d, nullptr);
+        }
+        f4444.formatA4R4G4B4 = VK_TRUE;
+        f4444.formatA4B4G4R4 = VK_FALSE;
+        d = VK_NULL_HANDLE;
+        VK_CHECK(create_device(phys, {"VK_EXT_4444_formats"}, &f4444, &d));
+        if (d) {
+            EXPECT(try_4444(d, VK_FORMAT_A4R4G4B4_UNORM_PACK16) == VK_SUCCESS,
+                   "1.1 A4R4G4B4 enabled");
+            EXPECT(try_4444(d, VK_FORMAT_A4B4G4R4_UNORM_PACK16) ==
+                       VK_ERROR_FORMAT_NOT_SUPPORTED,
+                   "1.1 A4R4G4B4 bit does not enable A4B4G4R4");
+            vkDestroyDevice(d, nullptr);
+        }
+        f4444.formatA4R4G4B4 = VK_FALSE;
+        f4444.formatA4B4G4R4 = VK_FALSE;
+        d = VK_NULL_HANDLE;
+        VK_CHECK(create_device(phys, {"VK_EXT_4444_formats"}, &f4444, &d));
+        if (d) {
+            for (VkFormat fmt : k4444)
+                EXPECT(try_4444(d, fmt) == VK_ERROR_FORMAT_NOT_SUPPORTED,
+                       "1.1 4444 extension without feature rejects format");
+            vkDestroyDevice(d, nullptr);
+        }
+    }
     // Hidden extension features are not advertised under the active 1.1
     // profile, so feature queries agree with extension availability.
     {

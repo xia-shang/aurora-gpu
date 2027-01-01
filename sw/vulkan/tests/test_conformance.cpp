@@ -515,6 +515,171 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     return true;
 }
 
+bool test_4444_formats(Ctx& ctx) {
+    // VK_EXT_4444_formats advertisement/feature/format properties and
+    // per-device feature gating shared by the RefBackend and RTL backend.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    EXPECT(has_extension(exts, "VK_EXT_4444_formats"),
+           "VK_EXT_4444_formats advertised");
+    VkPhysicalDevice4444FormatsFeaturesEXT qf{};
+    qf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &qf;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+    EXPECT(qf.formatA4R4G4B4 == VK_TRUE && qf.formatA4B4G4R4 == VK_TRUE,
+           "VK_EXT_4444_formats both feature bits advertised true");
+    const VkFormat fmts[2] = {VK_FORMAT_A4R4G4B4_UNORM_PACK16,
+                              VK_FORMAT_A4B4G4R4_UNORM_PACK16};
+    const VkFormatFeatureFlags need =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    for (VkFormat f : fmts) {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(ctx.phys, f, &fp);
+        EXPECT(fp.linearTilingFeatures == need &&
+                   fp.optimalTilingFeatures == need &&
+                   fp.bufferFeatures == 0,
+               "VK_EXT_4444_formats bounded feature bits on both backends");
+    }
+    auto try_img = [](VkDevice dev, VkFormat f,
+                      VkImageUsageFlags usage) -> VkResult {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = f;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = usage;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage img = VK_NULL_HANDLE;
+        VkResult r = vkCreateImage(dev, &ii, nullptr, &img);
+        if (img) vkDestroyImage(dev, img, nullptr);
+        return r;
+    };
+    const VkImageUsageFlags ok_usage =
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    // The default conformance device enables neither extension nor feature:
+    // formats reject loudly.
+    for (VkFormat f : fmts)
+        EXPECT(try_img(ctx.device, f, ok_usage) ==
+                   VK_ERROR_FORMAT_NOT_SUPPORTED,
+               "4444 format rejected without extension/feature on device");
+    auto make_dev = [&](const char* ext,
+                        VkPhysicalDevice4444FormatsFeaturesEXT* feat,
+                        VkDevice* out) -> VkResult {
+        *out = VK_NULL_HANDLE;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.pNext = feat;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = ext ? 1u : 0u;
+        dci.ppEnabledExtensionNames = ext ? &ext : nullptr;
+        return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+    };
+    {
+        VkPhysicalDevice4444FormatsFeaturesEXT feat{};
+        feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT;
+        feat.formatA4R4G4B4 = VK_TRUE;
+        feat.formatA4B4G4R4 = VK_TRUE;
+        VkDevice bad = VK_NULL_HANDLE;
+        EXPECT(make_dev(nullptr, &feat, &bad) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   bad == VK_NULL_HANDLE,
+               "4444 feature without extension rejected");
+        VkDevice d = VK_NULL_HANDLE;
+        VK_CHECK(make_dev("VK_EXT_4444_formats", &feat, &d));
+        if (d) {
+            for (VkFormat f : fmts) {
+                EXPECT(try_img(d, f, ok_usage) == VK_SUCCESS,
+                       "4444 extension + feature image created");
+                EXPECT(try_img(d, f, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT,
+                       "4444 attachment usage rejected loudly");
+                EXPECT(try_img(d, f, VK_IMAGE_USAGE_STORAGE_BIT) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT,
+                       "4444 storage usage rejected loudly");
+            }
+            // View of a compatible 16-bit mandatory format is gated too.
+            VkImage img = VK_NULL_HANDLE;
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = VK_IMAGE_TYPE_2D;
+            ii.format = VK_FORMAT_B4G4R4A4_UNORM_PACK16;
+            ii.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            ii.extent = {8, 8, 1};
+            ii.mipLevels = 1;
+            ii.arrayLayers = 1;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = ok_usage;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VK_CHECK(vkCreateImage(d, &ii, nullptr, &img));
+            if (img) {
+                VkDeviceMemory mem = VK_NULL_HANDLE;
+                VkMemoryRequirements mr{};
+                vkGetImageMemoryRequirements(d, img, &mr);
+                VkMemoryAllocateInfo ai{};
+                ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                ai.allocationSize = mr.size;
+                ai.memoryTypeIndex = 0;
+                VK_CHECK(vkAllocateMemory(d, &ai, nullptr, &mem));
+                VK_CHECK(vkBindImageMemory(d, img, mem, 0));
+                VkImageViewCreateInfo vi{};
+                vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                vi.image = img;
+                vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                vi.format = VK_FORMAT_A4R4G4B4_UNORM_PACK16;
+                vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                VkImageView view = VK_NULL_HANDLE;
+                EXPECT(vkCreateImageView(d, &vi, nullptr, &view) ==
+                           VK_SUCCESS &&
+                       view != VK_NULL_HANDLE,
+                       "4444 feature view creation accepted");
+                if (view) vkDestroyImageView(d, view, nullptr);
+                if (mem) vkFreeMemory(d, mem, nullptr);
+                vkDestroyImage(d, img, nullptr);
+            }
+            vkDestroyDevice(d, nullptr);
+        }
+        // Extension enabled without feature bits rejects both formats.
+        VkDevice nofeat = VK_NULL_HANDLE;
+        VK_CHECK(make_dev("VK_EXT_4444_formats", nullptr, &nofeat));
+        if (nofeat) {
+            for (VkFormat f : fmts)
+                EXPECT(try_img(nofeat, f, ok_usage) ==
+                           VK_ERROR_FORMAT_NOT_SUPPORTED,
+                       "4444 extension without feature rejects format");
+            vkDestroyDevice(nofeat, nullptr);
+        }
+    }
+    std::printf("conformance: VK_EXT_4444_formats feature/format gating "
+                "verified\n");
+    return true;
+}
+
 bool test_device_validation(Ctx& ctx) {
     // Unsupported core/extension/feature requests fail loudly.
     {
@@ -2622,7 +2787,8 @@ int main() {
     if (!query_matrix(ctx, &dump)) ++g_failures;
     bool ok = test_limits_and_features(ctx) && test_format_matrix(ctx) &&
               test_image_query_matrix(ctx) && test_create_negative_matrix(ctx) &&
-              test_sampler_limits(ctx) && test_query_consistency_breadth(ctx);
+              test_sampler_limits(ctx) && test_query_consistency_breadth(ctx) &&
+              test_4444_formats(ctx);
     if (!ok) ++g_failures;
     test_device_validation(ctx);
     if (!test_update_after_bind_and_lifetime(ctx, &dump)) {
