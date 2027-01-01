@@ -225,6 +225,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     term.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES;
     VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures zinit{};
     zinit.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES;
+    VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT smi{};
+    smi.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
 
     v11.pNext = &s16;
     s16.pNext = &mv;
@@ -260,6 +263,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
         pcc.pNext = &demote;
         demote.pNext = &term;
         term.pNext = &zinit;
+        zinit.pNext = &smi;
+    } else {
+        sdp.pNext = &smi;
     }
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -310,6 +316,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
                v11.samplerYcbcrConversion == ycbcr.samplerYcbcrConversion &&
                v11.shaderDrawParameters == sdp.shaderDrawParameters,
            "Vulkan11 protected-memory/YCbCr/draw-parameters features agree");
+    EXPECT(smi.shaderModuleIdentifier == VK_TRUE,
+           "VK_EXT_shader_module_identifier feature reports true in this "
+           "profile");
 
     if (check_12_13) {
         EXPECT(v12.timelineSemaphore == tl.timelineSemaphore &&
@@ -636,6 +645,37 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
                "pipeline robustness defaults are consistent in this profile");
     }
 
+    // VK_EXT_shader_module_identifier properties: the 16-byte algorithm UUID
+    // is non-zero, deterministic and identical across repeated queries and
+    // both API profiles.  The feature is exposed standalone (there is no
+    // Vulkan 1.3 aggregate field).
+    {
+        VkPhysicalDeviceShaderModuleIdentifierPropertiesEXT sp1{};
+        sp1.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_PROPERTIES_EXT;
+        VkPhysicalDeviceShaderModuleIdentifierPropertiesEXT sp2{};
+        sp2.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 p1{};
+        p1.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p1.pNext = &sp1;
+        vkGetPhysicalDeviceProperties2(phys, &p1);
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &sp2;
+        vkGetPhysicalDeviceProperties2(phys, &p2);
+        bool nonzero = false;
+        for (uint32_t i = 0; i < VK_UUID_SIZE; ++i)
+            if (sp1.shaderModuleIdentifierAlgorithmUUID[i] != 0)
+                nonzero = true;
+        EXPECT(nonzero &&
+                   std::memcmp(sp1.shaderModuleIdentifierAlgorithmUUID,
+                               sp2.shaderModuleIdentifierAlgorithmUUID,
+                               VK_UUID_SIZE) == 0,
+               "shader module identifier algorithm UUID is non-zero and "
+               "deterministic in this profile");
+    }
+
     // Sparse image properties core and 2 queries agree (count 0: no sparse).
     VkPhysicalDeviceSparseImageFormatInfo2 sfi{};
     sfi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SPARSE_IMAGE_FORMAT_INFO_2;
@@ -730,6 +770,7 @@ void test_default_api13() {
              "VK_KHR_shader_atomic_int64", "VK_KHR_spirv_1_4",
              "VK_EXT_pipeline_protected_access",
              "VK_EXT_image_robustness",
+             "VK_EXT_shader_module_identifier",
              "VK_EXT_pipeline_robustness",
              "VK_EXT_pipeline_creation_feedback",
              "VK_KHR_shader_subgroup_rotate",
@@ -776,6 +817,11 @@ void test_default_api13() {
                    &image_robustness_ver) &&
                image_robustness_ver == 1,
            "VK_EXT_image_robustness advertised at spec version 1");
+    uint32_t shader_identifier_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_shader_module_identifier",
+                   &shader_identifier_ver) &&
+               shader_identifier_ver == 1,
+           "VK_EXT_shader_module_identifier advertised at spec version 1");
     uint32_t sliced_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_image_sliced_view_of_3d", &sliced_ver) &&
                sliced_ver == 1,
@@ -822,6 +868,18 @@ void test_default_api13() {
         vkGetPhysicalDeviceFeatures2(phys, &irf2);
         EXPECT(ir.robustImageAccess == VK_TRUE,
                "VK_EXT_image_robustness feature queried true on 1.3");
+    }
+    {
+        VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT smi{};
+        smi.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
+        smi.shaderModuleIdentifier = VK_FALSE;
+        VkPhysicalDeviceFeatures2 smif2{};
+        smif2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        smif2.pNext = &smi;
+        vkGetPhysicalDeviceFeatures2(phys, &smif2);
+        EXPECT(smi.shaderModuleIdentifier == VK_TRUE,
+               "VK_EXT_shader_module_identifier feature queried true on 1.3");
     }
     {
         VkImageFormatProperties ifp{};
@@ -976,6 +1034,8 @@ void test_default_api13() {
                  "vkCmdPushDescriptorSetKHR",
                  "vkCmdPushDescriptorSetWithTemplateKHR",
                  "vkCmdSetDepthBias2EXT",
+                 "vkGetShaderModuleIdentifierEXT",
+                 "vkGetShaderModuleCreateInfoIdentifierEXT",
                  "vkTrimCommandPoolKHR"})
             EXPECT(vkGetDeviceProcAddr(dev, name) == nullptr, name);
         EXPECT(vkGetDeviceProcAddr(dev, "vkCreateInstance") == nullptr &&
@@ -1004,6 +1064,8 @@ void test_default_api13() {
                      "vkCmdPushDescriptorSetKHR",
                      "vkCmdPushDescriptorSetWithTemplateKHR",
                      "vkCmdSetDepthBias2EXT",
+                     "vkGetShaderModuleIdentifierEXT",
+                     "vkGetShaderModuleCreateInfoIdentifierEXT",
                      "vkTrimCommandPoolKHR", "vkDestroyPrivateDataSlotEXT",
                      "vkSetPrivateDataEXT", "vkGetPrivateDataEXT",
                      "vkGetDeviceImageMemoryRequirementsKHR",
@@ -1255,6 +1317,72 @@ void test_default_api13() {
                               p10, {"VK_EXT_image_robustness"}, &ir, &dbad),
                           VK_ERROR_FEATURE_NOT_PRESENT,
                           "non-boolean robustImageAccess rejected");
+            if (dbad) vkDestroyDevice(dbad, nullptr);
+            vkDestroyInstance(i10p, nullptr);
+        }
+    }
+    // VK_EXT_shader_module_identifier dependency:
+    // (properties2 or Vulkan 1.1) AND (pipeline_creation_cache_control or
+    // Vulkan 1.3).  A 1.0 instance needs both properties2 and
+    // VK_EXT_pipeline_creation_cache_control to satisfy the dependency chain.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(
+                    p10, {"VK_EXT_shader_module_identifier"}, nullptr,
+                    &dmiss),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "1.0 shader-module-identifier extension requires properties2 "
+                "or Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10p));
+        if (i10p) {
+            VkPhysicalDevice p10 = get_single_phys(i10p);
+            VkDevice dmiss_cc = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(
+                    p10, {"VK_EXT_shader_module_identifier"}, nullptr,
+                    &dmiss_cc),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "shader-module-identifier requires pipeline_creation_cache_"
+                "control or Vulkan 1.3");
+            if (dmiss_cc) vkDestroyDevice(dmiss_cc, nullptr);
+            const std::vector<const char*> both = {
+                "VK_EXT_shader_module_identifier",
+                "VK_EXT_pipeline_creation_cache_control"};
+            VkDevice dextonly = VK_NULL_HANDLE;
+            VK_CHECK(create_device(p10, both, nullptr, &dextonly));
+            if (dextonly) vkDestroyDevice(dextonly, nullptr);
+            VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT smi{};
+            smi.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
+            smi.shaderModuleIdentifier = VK_TRUE;
+            VkDevice dfull = VK_NULL_HANDLE;
+            VK_CHECK(create_device(p10, both, &smi, &dfull));
+            if (dfull) vkDestroyDevice(dfull, nullptr);
+            VkDevice dnoext = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(
+                    p10, {"VK_EXT_shader_module_identifier"}, &smi,
+                    &dnoext),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "shaderModuleIdentifier without the pipeline-cache-control "
+                "dependency is rejected");
+            if (dnoext) vkDestroyDevice(dnoext, nullptr);
+            smi.shaderModuleIdentifier = static_cast<VkBool32>(2);
+            VkDevice dbad = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(p10, both, &smi, &dbad),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "non-boolean shaderModuleIdentifier rejected");
             if (dbad) vkDestroyDevice(dbad, nullptr);
             vkDestroyInstance(i10p, nullptr);
         }
@@ -1835,6 +1963,7 @@ void test_profile11() {
                        "VK_KHR_shader_subgroup_uniform_control_flow") &&
                has_ext(dexts, "VK_EXT_texel_buffer_alignment") &&
                has_ext(dexts, "VK_EXT_image_robustness") &&
+               has_ext(dexts, "VK_EXT_shader_module_identifier") &&
                has_ext(dexts, "VK_EXT_pipeline_robustness") &&
                has_ext(dexts, "VK_EXT_pipeline_creation_feedback") &&
                has_ext(dexts, "VK_EXT_image_sliced_view_of_3d") &&
@@ -1882,11 +2011,72 @@ void test_profile11() {
             phys, {"VK_EXT_load_store_op_none"}, nullptr, &lsn));
         if (lsn) vkDestroyDevice(lsn, nullptr);
     }
+    uint32_t shader_identifier11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_shader_module_identifier",
+                   &shader_identifier11_ver) &&
+               shader_identifier11_ver == 1,
+           "1.1 profile advertises VK_EXT_shader_module_identifier at spec "
+           "version 1");
     {
         VkDevice fd = VK_NULL_HANDLE;
         VK_CHECK(create_device(
             phys, {"VK_EXT_pipeline_creation_feedback"}, nullptr, &fd));
         if (fd) vkDestroyDevice(fd, nullptr);
+    }
+    {
+        VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT smi{};
+        smi.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 sf2{};
+        sf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        sf2.pNext = &smi;
+        vkGetPhysicalDeviceFeatures2(phys, &sf2);
+        EXPECT(smi.shaderModuleIdentifier == VK_TRUE,
+               "1.1 profile reports shaderModuleIdentifier feature true");
+        // On the 1.1 profile the extension dependency requires
+        // VK_EXT_pipeline_creation_cache_control (no core Vulkan 1.3).
+        VkDevice dmiss = VK_NULL_HANDLE;
+        EXPECT_RESULT(
+            create_device(phys, {"VK_EXT_shader_module_identifier"}, nullptr,
+                          &dmiss),
+            VK_ERROR_FEATURE_NOT_PRESENT,
+            "1.1 shader-module-identifier requires pipeline_creation_cache_"
+            "control");
+        if (dmiss) vkDestroyDevice(dmiss, nullptr);
+        const std::vector<const char*> both = {
+            "VK_EXT_shader_module_identifier",
+            "VK_EXT_pipeline_creation_cache_control"};
+        VkDevice dextonly = VK_NULL_HANDLE;
+        VK_CHECK(create_device(phys, both, nullptr, &dextonly));
+        if (dextonly) {
+            EXPECT(vkGetDeviceProcAddr(dextonly,
+                                       "vkGetShaderModuleIdentifierEXT") !=
+                           nullptr &&
+                       vkGetDeviceProcAddr(
+                           dextonly,
+                           "vkGetShaderModuleCreateInfoIdentifierEXT") !=
+                           nullptr,
+                   "1.1 shader-module-identifier commands resolve with both "
+                   "extensions enabled");
+            vkDestroyDevice(dextonly, nullptr);
+        }
+        smi.shaderModuleIdentifier = VK_TRUE;
+        VkDevice dfull = VK_NULL_HANDLE;
+        VK_CHECK(create_device(phys, both, &smi, &dfull));
+        if (dfull) {
+            EXPECT(vkGetDeviceProcAddr(dfull,
+                                       "vkGetShaderModuleIdentifierEXT") !=
+                       nullptr,
+                   "1.1 shader-module-identifier command resolves with "
+                   "feature enabled");
+            vkDestroyDevice(dfull, nullptr);
+        }
+        smi.shaderModuleIdentifier = static_cast<VkBool32>(2);
+        VkDevice dbad = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, both, &smi, &dbad),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "1.1 non-boolean shaderModuleIdentifier rejected");
+        if (dbad) vkDestroyDevice(dbad, nullptr);
     }
     {
         VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mut{};

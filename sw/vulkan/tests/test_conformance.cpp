@@ -137,6 +137,10 @@ struct Ctx {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT;
         image_2d_view.image2DViewOf3D = VK_TRUE;
         image_2d_view.sampler2DViewOf3D = VK_TRUE;
+        VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT smi{};
+        smi.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
+        smi.shaderModuleIdentifier = VK_TRUE;
         di.pNext = &m4;
         m4.pNext = &pd;
         pd.pNext = &pccc;
@@ -146,6 +150,7 @@ struct Ctx {
         rgba10x6.pNext = &dbc;
         dbc.pNext = &sliced_feat;
         sliced_feat.pNext = &image_2d_view;
+        image_2d_view.pNext = &smi;
         f2.pNext = &di;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -159,8 +164,9 @@ struct Ctx {
                               "VK_EXT_memory_budget",
                               "VK_EXT_image_sliced_view_of_3d",
                               "VK_EXT_image_2d_view_of_3d",
-                              "VK_EXT_load_store_op_none"};
-        dci.enabledExtensionCount = 8;
+                              "VK_EXT_load_store_op_none",
+                              "VK_EXT_shader_module_identifier"};
+        dci.enabledExtensionCount = 9;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -246,6 +252,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_descriptor_indexing",
         "VK_EXT_robustness2",
         "VK_EXT_image_robustness",
+        "VK_EXT_shader_module_identifier",
         "VK_KHR_buffer_device_address",
         "VK_KHR_shader_subgroup_extended_types",
         "VK_KHR_shader_subgroup_rotate",
@@ -317,6 +324,9 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     VkPhysicalDeviceImageRobustnessFeaturesEXT image_rob{};
     image_rob.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT;
+    VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT smi_feat{};
+    smi_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
     f16i8.pNext = &s16;
     s16.pNext = &s8;
     s8.pNext = &subsg;
@@ -331,6 +341,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     sliced_feat.pNext = &image_2d_view_feat;
     image_2d_view_feat.pNext = &mutf;
     mutf.pNext = &image_rob;
+    image_rob.pNext = &smi_feat;
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext = &f16i8;
@@ -371,6 +382,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         image_2d_view_feat.sampler2DViewOf3D,
         mutf.mutableDescriptorType,
         image_rob.robustImageAccess,
+        smi_feat.shaderModuleIdentifier,
     };
     for (uint32_t v : feat_checks) dump_word(dump, v ? 1u : 0u);
     EXPECT(f2.features.shaderInt16 == VK_TRUE,
@@ -415,6 +427,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
            "VK_EXT_mutable_descriptor_type feature true");
     EXPECT(image_rob.robustImageAccess == VK_TRUE,
            "VK_EXT_image_robustness robustImageAccess feature true");
+    EXPECT(smi_feat.shaderModuleIdentifier == VK_TRUE,
+           "VK_EXT_shader_module_identifier feature true");
 
     VkPhysicalDeviceSubgroupProperties sg{};
     sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
@@ -4168,6 +4182,220 @@ bool test_query_consistency_breadth(Ctx& ctx) {
     return true;
 }
 
+bool test_shader_module_identifier(Ctx& ctx) {
+    // VK_EXT_shader_module_identifier contract shared by RefBackend and RTL:
+    // extension/feature/properties queries, deterministic module/create-info
+    // identifier equality, distinct shaders producing distinct identifiers,
+    // invalid inputs rejected loudly, and identifier-only pipeline creation
+    // reporting VK_PIPELINE_COMPILE_REQUIRED (no serialized pipeline cache
+    // or cache-hit claim).
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    bool found = false;
+    bool spec1 = false;
+    uint32_t matches = 0;
+    for (const VkExtensionProperties& e : exts) {
+        if (std::strcmp(e.extensionName,
+                        "VK_EXT_shader_module_identifier") == 0) {
+            found = true;
+            spec1 = e.specVersion == 1;
+            ++matches;
+        }
+    }
+    EXPECT(found && spec1 && matches == 1,
+           "VK_EXT_shader_module_identifier advertised once at spec version 1");
+
+    VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT feat{};
+    feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 qf2{};
+    qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    qf2.pNext = &feat;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &qf2);
+    EXPECT(feat.shaderModuleIdentifier == VK_TRUE,
+           "VK_EXT_shader_module_identifier feature queried true");
+
+    VkPhysicalDeviceShaderModuleIdentifierPropertiesEXT props{};
+    props.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_PROPERTIES_EXT;
+    VkPhysicalDeviceProperties2 qp2{};
+    qp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    qp2.pNext = &props;
+    vkGetPhysicalDeviceProperties2(ctx.phys, &qp2);
+    VkPhysicalDeviceShaderModuleIdentifierPropertiesEXT props_b{};
+    props_b.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_PROPERTIES_EXT;
+    VkPhysicalDeviceProperties2 qp2_b{};
+    qp2_b.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    qp2_b.pNext = &props_b;
+    vkGetPhysicalDeviceProperties2(ctx.phys, &qp2_b);
+    bool uuid_nonzero = false;
+    for (uint32_t i = 0; i < VK_UUID_SIZE; ++i)
+        if (props.shaderModuleIdentifierAlgorithmUUID[i] != 0)
+            uuid_nonzero = true;
+    EXPECT(uuid_nonzero &&
+               std::memcmp(props.shaderModuleIdentifierAlgorithmUUID,
+                           props_b.shaderModuleIdentifierAlgorithmUUID,
+                           VK_UUID_SIZE) == 0,
+           "shader module identifier algorithm UUID non-zero and "
+           "deterministic");
+
+    auto make_spirv = [](uint32_t local_x) {
+        std::vector<uint32_t> w;
+        auto ins = [&](uint16_t op, std::initializer_list<uint32_t> args) {
+            w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 |
+                        op);
+            w.insert(w.end(), args.begin(), args.end());
+        };
+        w = {0x07230203u, 0x00010000u, 0u, 9u, 0u};
+        ins(17, {1});                 // OpCapability Shader
+        ins(14, {0, 1});              // OpMemoryModel Logical GLSL450
+        ins(15, {5, 4, 0x6e69616du}); // OpEntryPoint GLCompute %main
+        ins(16, {4, 17, local_x, 1u, 1u});  // OpExecutionMode LocalSize
+        ins(19, {1});                 // OpTypeVoid
+        ins(33, {2, 1});              // OpTypeFunction
+        ins(54, {1, 4, 0, 2});        // OpFunction %void %main
+        ins(248, {5});                // OpLabel
+        ins(253, {});                 // OpReturn
+        ins(56, {});                  // OpFunctionEnd
+        return w;
+    };
+    const std::vector<uint32_t> spv_a = make_spirv(1);
+    const std::vector<uint32_t> spv_b = make_spirv(2);
+    VkShaderModuleCreateInfo smi_a{};
+    smi_a.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi_a.codeSize = spv_a.size() * sizeof(uint32_t);
+    smi_a.pCode = spv_a.data();
+    VkShaderModuleCreateInfo smi_b = smi_a;
+    smi_b.codeSize = spv_b.size() * sizeof(uint32_t);
+    smi_b.pCode = spv_b.data();
+    VkShaderModule mod_a = VK_NULL_HANDLE;
+    VkShaderModule mod_b = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateShaderModule(ctx.device, &smi_a, nullptr, &mod_a));
+    VK_CHECK(vkCreateShaderModule(ctx.device, &smi_b, nullptr, &mod_b));
+
+    VkShaderModuleIdentifierEXT id_a{};
+    id_a.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
+    VkShaderModuleIdentifierEXT id_a_repeat{};
+    id_a_repeat.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
+    VkShaderModuleIdentifierEXT cid_a{};
+    cid_a.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
+    VkShaderModuleIdentifierEXT id_b{};
+    id_b.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
+    VkShaderModuleIdentifierEXT cid_b{};
+    cid_b.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
+    vkGetShaderModuleIdentifierEXT(ctx.device, mod_a, &id_a);
+    vkGetShaderModuleIdentifierEXT(ctx.device, mod_a, &id_a_repeat);
+    vkGetShaderModuleCreateInfoIdentifierEXT(ctx.device, &smi_a, &cid_a);
+    vkGetShaderModuleIdentifierEXT(ctx.device, mod_b, &id_b);
+    vkGetShaderModuleCreateInfoIdentifierEXT(ctx.device, &smi_b, &cid_b);
+    EXPECT(id_a.identifierSize > 0 &&
+               id_a.identifierSize <=
+                   VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT,
+           "shader module identifier size in range");
+    EXPECT(id_a.identifierSize == cid_a.identifierSize &&
+               std::memcmp(id_a.identifier, cid_a.identifier,
+                           id_a.identifierSize) == 0,
+           "module and create-info identifier paths agree");
+    EXPECT(id_a.identifierSize == id_a_repeat.identifierSize &&
+               std::memcmp(id_a.identifier, id_a_repeat.identifier,
+                           id_a.identifierSize) == 0,
+           "repeated identifier query is deterministic");
+    EXPECT(id_b.identifierSize == cid_b.identifierSize &&
+               std::memcmp(id_b.identifier, cid_b.identifier,
+                           id_b.identifierSize) == 0,
+           "second module/create-info identifier paths agree");
+    EXPECT(id_a.identifierSize != id_b.identifierSize ||
+               std::memcmp(id_a.identifier, id_b.identifier,
+                           id_a.identifierSize) != 0,
+           "different shaders yield different identifiers");
+
+    // Invalid/null query inputs are rejected without producing an identifier.
+    VkShaderModuleIdentifierEXT bad{};
+    bad.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
+    vkGetShaderModuleIdentifierEXT(ctx.device, VK_NULL_HANDLE, &bad);
+    EXPECT(bad.identifierSize == 0,
+           "null shader module identifier query rejected");
+    vkGetShaderModuleIdentifierEXT(ctx.device, mod_a, nullptr);
+    VkShaderModuleCreateInfo bad_smi = smi_a;
+    bad_smi.codeSize = 6;
+    vkGetShaderModuleCreateInfoIdentifierEXT(ctx.device, &bad_smi, &bad);
+    EXPECT(bad.identifierSize == 0,
+           "unaligned create-info codeSize identifier query rejected");
+    bad_smi = smi_a;
+    bad_smi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    vkGetShaderModuleCreateInfoIdentifierEXT(ctx.device, &bad_smi, &bad);
+    EXPECT(bad.identifierSize == 0,
+           "bad create-info sType identifier query rejected");
+    VkShaderModuleIdentifierEXT null_ci{};
+    null_ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
+    vkGetShaderModuleCreateInfoIdentifierEXT(ctx.device, nullptr, &null_ci);
+    EXPECT(null_ci.identifierSize == 0,
+           "null create-info identifier query rejected");
+
+    // Identifier-only compute pipeline: no SPIR-V exists in this process for
+    // the pipeline cache, so FAIL_ON_PIPELINE_COMPILE_REQUIRED honestly
+    // returns VK_PIPELINE_COMPILE_REQUIRED; absence of the flag is rejected.
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+    VkPipelineShaderStageModuleIdentifierCreateInfoEXT sid{};
+    sid.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT;
+    sid.identifierSize = id_a.identifierSize;
+    sid.pIdentifier = id_a.identifier;
+    VkComputePipelineCreateInfo cpi{};
+    cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpi.flags =
+        VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+    cpi.stage.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = VK_NULL_HANDLE;
+    cpi.stage.pName = "main";
+    cpi.stage.pNext = &sid;
+    cpi.layout = layout;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    EXPECT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &cpi,
+                                    nullptr, &pipe) ==
+                   VK_PIPELINE_COMPILE_REQUIRED_EXT &&
+               pipe == VK_NULL_HANDLE,
+           "identifier pipeline returns compile required without object");
+    cpi.flags = 0;
+    pipe = VK_NULL_HANDLE;
+    EXPECT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &cpi,
+                                    nullptr, &pipe) ==
+                   VK_ERROR_INITIALIZATION_FAILED &&
+               pipe == VK_NULL_HANDLE,
+           "identifier pipeline without compile-required flag rejected");
+    // Specialization info is permitted alongside a stage identifier.
+    VkSpecializationMapEntry sme{0u, 0u, 4u};
+    uint32_t sdata = 1;
+    VkSpecializationInfo spec{1u, &sme, sizeof sdata, &sdata};
+    cpi.flags =
+        VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+    cpi.stage.pSpecializationInfo = &spec;
+    pipe = VK_NULL_HANDLE;
+    EXPECT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &cpi,
+                                    nullptr, &pipe) ==
+                   VK_PIPELINE_COMPILE_REQUIRED &&
+               pipe == VK_NULL_HANDLE,
+           "identifier pipeline accepts specialization info and still "
+           "returns compile required");
+
+    if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    if (mod_a) vkDestroyShaderModule(ctx.device, mod_a, nullptr);
+    if (mod_b) vkDestroyShaderModule(ctx.device, mod_b, nullptr);
+    std::printf("conformance: VK_EXT_shader_module_identifier query and "
+                "compile-required contract verified\n");
+    return true;
+}
+
 bool test_format_matrix(Ctx& ctx) {
     const VkFormatFeatureFlags kUniformTexel =
         VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
@@ -5208,6 +5436,7 @@ int main() {
     std::vector<uint32_t> dump;
     if (!test_memory_budget(ctx)) ++g_failures;
     if (!query_matrix(ctx, &dump)) ++g_failures;
+    if (!test_shader_module_identifier(ctx)) ++g_failures;
     bool ok = test_limits_and_features(ctx) && test_format_matrix(ctx) &&
               test_image_query_matrix(ctx) && test_create_negative_matrix(ctx) &&
               test_sampler_limits(ctx) && test_query_consistency_breadth(ctx) &&

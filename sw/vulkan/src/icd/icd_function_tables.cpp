@@ -219,6 +219,8 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkDestroyBufferView),
     AURORA_FN(vkCreateShaderModule),
     AURORA_FN(vkDestroyShaderModule),
+    AURORA_FN(vkGetShaderModuleIdentifierEXT),
+    AURORA_FN(vkGetShaderModuleCreateInfoIdentifierEXT),
     AURORA_FN(vkCreateDescriptorSetLayout),
     AURORA_FN(vkDestroyDescriptorSetLayout),
     AURORA_FN(vkCreateDescriptorPool),

@@ -77,6 +77,28 @@ int main() {
         EXPECT(vkDeviceWaitIdle(dev) == VK_SUCCESS, "vkDeviceWaitIdle");
         vkDestroyDevice(dev, nullptr);
     }
+    // Loader-level resolution of the VK_EXT_shader_module_identifier device
+    // commands through the ICD dispatch table.
+    {
+        const char* exts[] = {"VK_EXT_shader_module_identifier"};
+        VkDeviceCreateInfo ext_dci = dci;
+        ext_dci.enabledExtensionCount = 1;
+        ext_dci.ppEnabledExtensionNames = exts;
+        VkDevice ext_dev = VK_NULL_HANDLE;
+        r = vkCreateDevice(phys, &ext_dci, nullptr, &ext_dev);
+        EXPECT(r == VK_SUCCESS && ext_dev != VK_NULL_HANDLE,
+               "loader creates device with VK_EXT_shader_module_identifier");
+        if (ext_dev) {
+            EXPECT(vkGetDeviceProcAddr(
+                       ext_dev, "vkGetShaderModuleIdentifierEXT") != nullptr &&
+                       vkGetDeviceProcAddr(
+                           ext_dev,
+                           "vkGetShaderModuleCreateInfoIdentifierEXT") !=
+                           nullptr,
+                   "loader resolves shader module identifier commands");
+            vkDestroyDevice(ext_dev, nullptr);
+        }
+    }
     vkDestroyInstance(inst, nullptr);
 
     if (g_failures) {

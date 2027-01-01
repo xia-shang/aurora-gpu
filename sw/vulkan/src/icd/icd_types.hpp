@@ -179,6 +179,14 @@ constexpr uint8_t kAuroraDeviceUUID[VK_UUID_SIZE] = {
 constexpr uint8_t kAuroraDriverUUID[VK_UUID_SIZE] = {
     0x41, 0x55, 0x52, 0x4f, 0x52, 0x41, 0x2d, 0x56,
     0x4b, 0x2d, 0x31, 0x2d, 0x33, 0x00, 0x01, 0x00};
+// VK_EXT_shader_module_identifier algorithm UUID.  Identifies the clean-room
+// SHA-256 identifier algorithm over the VkShaderModuleCreateInfo inputs below.
+// Non-zero and deterministic across driver instances/processes (derive from
+// sha256("aurora-gpu/VK_EXT_shader_module_identifier/SHA-256/v1")[:16] with
+// UUID version/variant bits applied).
+constexpr uint8_t kAuroraShaderModuleIdentifierAlgorithmUUID[VK_UUID_SIZE] = {
+    0xd9, 0xa5, 0x5c, 0x56, 0x35, 0x13, 0x59, 0xf4,
+    0xa9, 0x6c, 0x79, 0x06, 0x4d, 0x46, 0xd9, 0x1f};
 // Vulkan 1.1 maintenance3 minimums.  A descriptor set layout accepts at most
 // this many descriptors (inline uniform blocks count as one descriptor each);
 // maxMemoryAllocationSize reports the spec-required 1 GiB allocation-size
@@ -2270,6 +2278,10 @@ struct VkDevice_T {
     bool maintenance4 = false;
     bool private_data = false;
     bool pipeline_creation_cache_control = false;
+    // VK_EXT_shader_module_identifier feature enabled at device creation.
+    // Gates identifier queries and identifier-only pipeline stages; the
+    // command entry points also require the extension to be enabled.
+    bool shader_module_identifier = false;
     // VkPrivateDataSlot bookkeeping: map keyed by (object id, slot id).
     std::mutex private_data_mutex;
     std::map<std::pair<uint64_t, uint64_t>, uint64_t> private_data_values;

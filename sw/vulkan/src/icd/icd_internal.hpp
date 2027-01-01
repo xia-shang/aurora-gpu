@@ -285,6 +285,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateShaderModule(
     VkShaderModule*);
 VKAPI_ATTR void VKAPI_CALL vkDestroyShaderModule(VkDevice, VkShaderModule,
                                                  const VkAllocationCallbacks*);
+VKAPI_ATTR void VKAPI_CALL vkGetShaderModuleIdentifierEXT(
+    VkDevice, VkShaderModule, VkShaderModuleIdentifierEXT*);
+VKAPI_ATTR void VKAPI_CALL vkGetShaderModuleCreateInfoIdentifierEXT(
+    VkDevice, const VkShaderModuleCreateInfo*, VkShaderModuleIdentifierEXT*);
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
     VkDevice, const VkDescriptorSetLayoutCreateInfo*,
     const VkAllocationCallbacks*, VkDescriptorSetLayout*);

@@ -282,6 +282,7 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_depth_clip_enable",
     "VK_EXT_robustness2",
     "VK_EXT_image_robustness",
+    "VK_EXT_shader_module_identifier",
     "VK_EXT_pipeline_robustness",
     "VK_EXT_pipeline_creation_feedback",
     "VK_EXT_mutable_descriptor_type",
@@ -402,6 +403,8 @@ int main(int argc, char** argv) {
         uint32_t pipeline_robustness_count = 0;
         bool image_robustness_v1 = false;
         uint32_t image_robustness_count = 0;
+        bool shader_identifier_v1 = false;
+        uint32_t shader_identifier_count = 0;
         bool sliced_v1 = false;
         bool image_2d_view_v1 = false;
         bool mutable_descriptor_v1 = false;
@@ -437,6 +440,11 @@ int main(int argc, char** argv) {
                             "VK_EXT_image_robustness") == 0) {
                 image_robustness_v1 = e.specVersion == 1;
                 ++image_robustness_count;
+            }
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_shader_module_identifier") == 0) {
+                shader_identifier_v1 = e.specVersion == 1;
+                ++shader_identifier_count;
             }
             if (std::strcmp(e.extensionName,
                             "VK_EXT_image_sliced_view_of_3d") == 0)
@@ -475,6 +483,9 @@ int main(int argc, char** argv) {
                "VK_EXT_pipeline_robustness advertised once at spec version 1");
         EXPECT(image_robustness_v1 && image_robustness_count == 1,
                "VK_EXT_image_robustness advertised once at spec version 1");
+        EXPECT(shader_identifier_v1 && shader_identifier_count == 1,
+               "VK_EXT_shader_module_identifier advertised once at spec "
+               "version 1");
         EXPECT(sliced_v1,
                "VK_EXT_image_sliced_view_of_3d advertised at spec version 1");
         EXPECT(image_2d_view_v1,
@@ -544,6 +555,9 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceImageRobustnessFeaturesEXT ir{};
         ir.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT;
+        VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT smi{};
+        smi.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
         f16i8.pNext = &s16;
         s16.pNext = &s8;
         s8.pNext = &dot;
@@ -560,6 +574,7 @@ int main(int argc, char** argv) {
         sliced_feat.pNext = &image2dview_feat;
         image2dview_feat.pNext = &mdt;
         mdt.pNext = &ir;
+        ir.pNext = &smi;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &f16i8;
@@ -642,6 +657,8 @@ int main(int argc, char** argv) {
                "VK_EXT_mutable_descriptor_type feature advertised true");
         EXPECT(ir.robustImageAccess == VK_TRUE,
                "VK_EXT_image_robustness robustImageAccess advertised true");
+        EXPECT(smi.shaderModuleIdentifier == VK_TRUE,
+               "VK_EXT_shader_module_identifier feature advertised true");
     }
     {
         VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{};
@@ -952,6 +969,9 @@ int main(int argc, char** argv) {
         VkPhysicalDevicePipelineRobustnessPropertiesEXT pr_props{};
         pr_props.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_PROPERTIES_EXT;
+        VkPhysicalDeviceShaderModuleIdentifierPropertiesEXT smi_props{};
+        smi_props.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_PROPERTIES_EXT;
         fc.pNext = &dp;
         dp.pNext = &tp;
         tp.pNext = &v13;
@@ -959,6 +979,7 @@ int main(int argc, char** argv) {
         cmprops.pNext = &r2props;
         r2props.pNext = &pr_props;
         pr_props.pNext = &tba_props;
+        tba_props.pNext = &smi_props;
         VkPhysicalDeviceProperties2 p2{};
         p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         p2.pNext = &fc;
@@ -1008,6 +1029,23 @@ int main(int argc, char** argv) {
                        tba_props.uniformTexelBufferOffsetSingleTexelAlignment,
                "true texel-buffer alignment properties match Vulkan13 "
                "aggregate and single-texel contract");
+        bool smi_uuid_nonzero = false;
+        for (uint32_t i = 0; i < VK_UUID_SIZE; ++i)
+            if (smi_props.shaderModuleIdentifierAlgorithmUUID[i] != 0)
+                smi_uuid_nonzero = true;
+        EXPECT(smi_uuid_nonzero,
+               "shader module identifier algorithm UUID is non-zero");
+        VkPhysicalDeviceShaderModuleIdentifierPropertiesEXT smi_props2{};
+        smi_props2.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 smi_p2{};
+        smi_p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        smi_p2.pNext = &smi_props2;
+        vkGetPhysicalDeviceProperties2(phys, &smi_p2);
+        EXPECT(std::memcmp(smi_props.shaderModuleIdentifierAlgorithmUUID,
+                           smi_props2.shaderModuleIdentifierAlgorithmUUID,
+                           VK_UUID_SIZE) == 0,
+               "shader module identifier algorithm UUID is deterministic");
         VkPhysicalDeviceProperties base_props{};
         vkGetPhysicalDeviceProperties(phys, &base_props);
         EXPECT(base_props.limits.maxDescriptorSetStorageBuffersDynamic == 64 &&
@@ -1209,6 +1247,10 @@ int main(int argc, char** argv) {
     ir_create.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT;
     ir_create.robustImageAccess = VK_TRUE;
+    VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT smi_create{};
+    smi_create.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
+    smi_create.shaderModuleIdentifier = VK_TRUE;
     base.features.vertexPipelineStoresAndAtomics = VK_TRUE;
     base.pNext = &f16i8;
     f16i8.pNext = &s16;
@@ -1234,6 +1276,7 @@ int main(int argc, char** argv) {
     prf_create.pNext = &plr;
     plr.pNext = &dcc;
     sliced_dev.pNext = &ir_create;
+    ir_create.pNext = &smi_create;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
@@ -2910,6 +2953,216 @@ int main(int argc, char** argv) {
                    nofeat != VK_NULL_HANDLE,
                "VK_EXT_image_robustness extension-only device created");
         if (nofeat) vkDestroyDevice(nofeat, nullptr);
+    }
+
+    // VK_EXT_shader_module_identifier feature/extension gating, entry-point
+    // resolution and identifier query equality.  The feature always requires
+    // the extension (there is no Vulkan core promotion); extension-only
+    // devices remain valid, non-boolean values are refused, and direct or
+    // nested VkPhysicalDeviceFeatures2 chains behave identically.
+    {
+        VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
+        f.shaderModuleIdentifier = VK_TRUE;
+        const char* smi_ext[] = {"VK_EXT_shader_module_identifier"};
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested shaderModuleIdentifier requires its "
+                            "extension"
+                          : "direct shaderModuleIdentifier requires its "
+                            "extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = smi_ext;
+            VkDevice d = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &d) == VK_SUCCESS &&
+                       d != VK_NULL_HANDLE,
+                   nested ? "nested extension+shaderModuleIdentifier device "
+                            "created"
+                          : "direct extension+shaderModuleIdentifier device "
+                            "created");
+            if (d) {
+                EXPECT(vkGetDeviceProcAddr(
+                           d, "vkGetShaderModuleIdentifierEXT") != nullptr &&
+                           vkGetDeviceProcAddr(
+                               d,
+                               "vkGetShaderModuleCreateInfoIdentifierEXT") !=
+                               nullptr,
+                       "shader module identifier commands resolve with "
+                       "extension and feature enabled");
+                vkDestroyDevice(d, nullptr);
+            }
+        }
+        f.shaderModuleIdentifier = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = smi_ext;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean shaderModuleIdentifier refused"
+                          : "direct non-boolean shaderModuleIdentifier "
+                            "refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        f.shaderModuleIdentifier = VK_TRUE;
+
+        // Extension-only device: created without the feature, commands
+        // resolve, and identifier queries leave zeroed output because the
+        // feature is disabled.
+        VkDeviceCreateInfo probe = dci;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = smi_ext;
+        probe.pNext = nullptr;
+        VkDevice ext_only = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &ext_only) == VK_SUCCESS &&
+                   ext_only != VK_NULL_HANDLE,
+               "VK_EXT_shader_module_identifier extension-only device created");
+        if (ext_only) {
+            EXPECT(vkGetDeviceProcAddr(
+                       ext_only, "vkGetShaderModuleIdentifierEXT") != nullptr &&
+                       vkGetDeviceProcAddr(
+                           ext_only,
+                           "vkGetShaderModuleCreateInfoIdentifierEXT") !=
+                           nullptr,
+                   "shader module identifier commands resolve on "
+                   "extension-only device");
+            const std::vector<uint32_t> spv = minimal_compute_spirv();
+            VkShaderModuleCreateInfo smi{};
+            smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            smi.codeSize = spv.size() * sizeof(uint32_t);
+            smi.pCode = spv.data();
+            VkShaderModule mod = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateShaderModule(ext_only, &smi, nullptr, &mod));
+            VkShaderModuleIdentifierEXT id{};
+            id.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
+            id.identifierSize = 0xFFFFFFFFu;
+            vkGetShaderModuleIdentifierEXT(ext_only, mod, &id);
+            EXPECT(id.identifierSize == 0,
+                   "identifier query without feature leaves zero size");
+            VkShaderModuleIdentifierEXT cid{};
+            cid.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
+            cid.identifierSize = 0xFFFFFFFFu;
+            vkGetShaderModuleCreateInfoIdentifierEXT(ext_only, &smi, &cid);
+            EXPECT(cid.identifierSize == 0,
+                   "create-info identifier query without feature leaves zero "
+                   "size");
+            if (mod) vkDestroyShaderModule(ext_only, mod, nullptr);
+            vkDestroyDevice(ext_only, nullptr);
+        }
+
+        // Device with feature enabled: module/create-info identifiers agree,
+        // repeated queries are deterministic, and different shaders produce
+        // different identifiers.
+        VkDeviceCreateInfo feat_probe = dci;
+        feat_probe.enabledExtensionCount = 1;
+        feat_probe.ppEnabledExtensionNames = smi_ext;
+        feat_probe.pNext = &f;
+        VkDevice feat_dev = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &feat_probe, nullptr, &feat_dev) ==
+                       VK_SUCCESS &&
+                   feat_dev != VK_NULL_HANDLE,
+               "feature-enabled shader-module-identifier device created");
+        if (feat_dev) {
+            const std::vector<uint32_t> spv = minimal_compute_spirv();
+            std::vector<uint32_t> spv2 = spv;
+            if (spv2.size() > 20) spv2[20] = 2;  // LocalSize X 1 -> 2
+            VkShaderModuleCreateInfo smi{};
+            smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            smi.codeSize = spv.size() * sizeof(uint32_t);
+            smi.pCode = spv.data();
+            VkShaderModuleCreateInfo smi2 = smi;
+            smi2.codeSize = spv2.size() * sizeof(uint32_t);
+            smi2.pCode = spv2.data();
+            VkShaderModule mod = VK_NULL_HANDLE;
+            VkShaderModule mod2 = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateShaderModule(feat_dev, &smi, nullptr, &mod));
+            VK_CHECK(vkCreateShaderModule(feat_dev, &smi2, nullptr, &mod2));
+            VkShaderModuleIdentifierEXT mid{};
+            mid.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
+            VkShaderModuleIdentifierEXT mid_b{};
+            mid_b.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
+            VkShaderModuleIdentifierEXT cid{};
+            cid.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
+            VkShaderModuleIdentifierEXT mid2{};
+            mid2.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
+            vkGetShaderModuleIdentifierEXT(feat_dev, mod, &mid);
+            vkGetShaderModuleIdentifierEXT(feat_dev, mod, &mid_b);
+            vkGetShaderModuleCreateInfoIdentifierEXT(feat_dev, &smi, &cid);
+            vkGetShaderModuleIdentifierEXT(feat_dev, mod2, &mid2);
+            EXPECT(mid.identifierSize > 0 &&
+                       mid.identifierSize <=
+                           VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT,
+                   "shader module identifier size is in range");
+            EXPECT(mid.identifierSize == cid.identifierSize &&
+                       std::memcmp(mid.identifier, cid.identifier,
+                                   mid.identifierSize) == 0,
+                   "module and create-info identifier paths agree");
+            EXPECT(mid.identifierSize == mid_b.identifierSize &&
+                       std::memcmp(mid.identifier, mid_b.identifier,
+                                   mid.identifierSize) == 0,
+                   "repeated shader module identifier queries agree");
+            EXPECT(mid.identifierSize != mid2.identifierSize ||
+                       std::memcmp(mid.identifier, mid2.identifier,
+                                   mid.identifierSize) != 0,
+                   "different shaders produce different identifiers");
+            // Null/invalid module and create-info queries are rejected
+            // without crashing and leave zeroed identifiers.
+            VkShaderModuleIdentifierEXT badid{};
+            badid.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
+            vkGetShaderModuleIdentifierEXT(feat_dev, VK_NULL_HANDLE, &badid);
+            EXPECT(badid.identifierSize == 0,
+                   "null shader module identifier query rejected");
+            badid.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
+            VkShaderModuleCreateInfo badsmi = smi;
+            badsmi.codeSize = 3;
+            vkGetShaderModuleCreateInfoIdentifierEXT(feat_dev, &badsmi,
+                                                     &badid);
+            EXPECT(badid.identifierSize == 0,
+                   "malformed create-info identifier query rejected");
+            if (mod) vkDestroyShaderModule(feat_dev, mod, nullptr);
+            if (mod2) vkDestroyShaderModule(feat_dev, mod2, nullptr);
+            vkDestroyDevice(feat_dev, nullptr);
+        }
+
+        // Without the extension enabled, device proc addr must not resolve
+        // the extension commands.
+        VkDeviceCreateInfo no_ext = dci;
+        no_ext.enabledExtensionCount = 0;
+        no_ext.ppEnabledExtensionNames = nullptr;
+        no_ext.pNext = nullptr;
+        VkDevice plain = VK_NULL_HANDLE;
+        if (vkCreateDevice(phys, &no_ext, nullptr, &plain) == VK_SUCCESS &&
+            plain != VK_NULL_HANDLE) {
+            EXPECT(vkGetDeviceProcAddr(
+                       plain, "vkGetShaderModuleIdentifierEXT") == nullptr &&
+                       vkGetDeviceProcAddr(
+                           plain,
+                           "vkGetShaderModuleCreateInfoIdentifierEXT") ==
+                           nullptr,
+                   "shader module identifier commands do not resolve without "
+                   "the extension");
+            vkDestroyDevice(plain, nullptr);
+        }
     }
 
     // VK_KHR_cooperative_matrix is legacy/out of product scope and must be

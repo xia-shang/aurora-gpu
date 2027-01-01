@@ -53,6 +53,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_depth_clip_enable", 1},
     {"VK_EXT_robustness2", 1},
     {"VK_EXT_image_robustness", 1},
+    {"VK_EXT_shader_module_identifier", 1},
     {"VK_EXT_pipeline_robustness", 1},
     {"VK_KHR_buffer_device_address", 1},
     {"VK_KHR_variable_pointers", 1},
@@ -298,6 +299,17 @@ const DepAtom kDepAtoms[] = {
     {"VK_VERSION_1_1", 0x00401000u, false},
     // VK_KHR_shader_subgroup_uniform_control_flow: VK_VERSION_1_1
     {"VK_VERSION_1_1", 0x00401000u, false},
+    // VK_EXT_shader_module_identifier:
+    // ((VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)) AND
+    // ((VK_EXT_pipeline_creation_cache_control) OR (VK_VERSION_1_3))
+    {"VK_KHR_get_physical_device_properties2", 0u, true},
+    {"VK_EXT_pipeline_creation_cache_control", 0u, false},
+    {"VK_KHR_get_physical_device_properties2", 0u, true},
+    {"VK_VERSION_1_3", 0x00403000u, false},
+    {"VK_VERSION_1_1", 0x00401000u, false},
+    {"VK_EXT_pipeline_creation_cache_control", 0u, false},
+    {"VK_VERSION_1_1", 0x00401000u, false},
+    {"VK_VERSION_1_3", 0x00403000u, false},
 };
 const DepTerm kDepTerms[] = {
     {0, 1},  // VK_KHR_get_physical_device_properties2
@@ -431,6 +443,10 @@ const DepTerm kDepTerms[] = {
     {144, 2},  // VK_KHR_maintenance1 AND VK_KHR_get_physical_device_properties2
     {146, 1},  // VK_VERSION_1_1
     {147, 1},  // VK_VERSION_1_1
+    {148, 2},  // VK_KHR_get_physical_device_properties2 AND VK_EXT_pipeline_creation_cache_control
+    {150, 2},  // VK_KHR_get_physical_device_properties2 AND VK_VERSION_1_3
+    {152, 2},  // VK_VERSION_1_1 AND VK_EXT_pipeline_creation_cache_control
+    {154, 2},  // VK_VERSION_1_1 AND VK_VERSION_1_3
 };
 const DepExtension kDepExtensions[] = {
     {"VK_EXT_color_write_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
@@ -508,6 +524,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_EXT_mutable_descriptor_type", 126, 2},  // (VK_KHR_maintenance3) OR (VK_VERSION_1_1)
     {"VK_EXT_image_2d_view_of_3d", 128, 2},  // (VK_KHR_maintenance1 & VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_shader_subgroup_uniform_control_flow", 130, 1},  // (VK_VERSION_1_1)
+    {"VK_EXT_shader_module_identifier", 131, 4},  // ((VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)) AND ((VK_EXT_pipeline_creation_cache_control) OR (VK_VERSION_1_3))
 };
 
 struct CommandEntry {
@@ -734,6 +751,10 @@ const char* const kOwners_317[] = {"VK_EXT_vertex_input_dynamic_state"};
 const bool kOwnerIsInstance_317[] = {false};
 const char* const kOwners_318[] = {"VK_EXT_depth_bias_control"};
 const bool kOwnerIsInstance_318[] = {false};
+const char* const kOwners_319[] = {"VK_EXT_shader_module_identifier"};
+const bool kOwnerIsInstance_319[] = {false};
+const char* const kOwners_320[] = {"VK_EXT_shader_module_identifier"};
+const bool kOwnerIsInstance_320[] = {false};
 
 const CommandEntry kCommands[] = {
     {"vkAllocateCommandBuffers", 0x00400000u, nullptr, nullptr, 0},
@@ -1023,6 +1044,8 @@ const CommandEntry kCommands[] = {
     {"vkGetPrivateDataEXT", 0u, kOwners_279, kOwnerIsInstance_279, 1},
     {"vkGetQueryPoolResults", 0x00400000u, nullptr, nullptr, 0},
     {"vkGetRenderAreaGranularity", 0x00400000u, nullptr, nullptr, 0},
+    {"vkGetShaderModuleCreateInfoIdentifierEXT", 0u, kOwners_319, kOwnerIsInstance_319, 1},
+    {"vkGetShaderModuleIdentifierEXT", 0u, kOwners_320, kOwnerIsInstance_320, 1},
     {"vkGetSemaphoreCounterValue", 0x00402000u, nullptr, nullptr, 0},
     {"vkGetSemaphoreCounterValueKHR", 0u, kOwners_283, kOwnerIsInstance_283, 1},
     {"vkGetSemaphoreFdKHR", 0u, kOwners_284, kOwnerIsInstance_284, 1},

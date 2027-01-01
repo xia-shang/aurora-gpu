@@ -85,15 +85,27 @@ struct Ctx {
         di.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
         di.descriptorBindingVariableDescriptorCount = VK_TRUE;
+        VkPhysicalDevicePipelineCreationCacheControlFeatures pccc{};
+        pccc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES;
+        pccc.pipelineCreationCacheControl = VK_TRUE;
+        VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT smi{};
+        smi.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
+        smi.shaderModuleIdentifier = VK_TRUE;
         sync2.pNext = &di;
-        const char* exts[] = {"VK_EXT_descriptor_indexing"};
+        di.pNext = &pccc;
+        pccc.pNext = &smi;
+        const char* exts[] = {"VK_EXT_descriptor_indexing",
+                              "VK_EXT_shader_module_identifier",
+                              "VK_EXT_pipeline_creation_cache_control"};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.pEnabledFeatures = &f;
         dci.pNext = &sync2;
-        dci.enabledExtensionCount = 1;
+        dci.enabledExtensionCount = 3;
         dci.ppEnabledExtensionNames = exts;
         EXPECT_RESULT(vkCreateDevice(phys, &dci, nullptr, &device),
                       VK_SUCCESS, "vkCreateDevice");
@@ -1773,6 +1785,167 @@ bool test_pipelines(Ctx& ctx) {
                                                &c, nullptr, &pipe),
                       VK_ERROR_FEATURE_NOT_PRESENT,
                       "compute pipeline specialization rejected");
+
+        // VK_EXT_shader_module_identifier pipeline stage validation.  The
+        // bounded ICD has no serialized pipeline cache, so a valid identifier
+        // stage with FAIL_ON_PIPELINE_COMPILE_REQUIRED honestly reports
+        // VK_PIPELINE_COMPILE_REQUIRED and creates no pipeline; malformed
+        // identifier chains are rejected loudly.
+        VkShaderModuleIdentifierEXT mid{};
+        mid.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
+        vkGetShaderModuleIdentifierEXT(ctx.device, cs, &mid);
+        EXPECT(mid.identifierSize > 0 &&
+                   mid.identifierSize <=
+                       VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT,
+               "validation-matrix shader identifier populated");
+        VkPipelineShaderStageModuleIdentifierCreateInfoEXT sid{};
+        sid.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT;
+        sid.identifierSize = mid.identifierSize;
+        sid.pIdentifier = mid.identifier;
+        VkComputePipelineCreateInfo idc = cpi;
+        idc.stage.module = VK_NULL_HANDLE;
+        idc.stage.pNext = &sid;
+        idc.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+        pipe = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &idc, nullptr, &pipe),
+                      VK_PIPELINE_COMPILE_REQUIRED,
+                      "valid identifier pipeline returns compile required");
+        EXPECT(pipe == VK_NULL_HANDLE,
+               "compile-required identifier pipeline leaves null output");
+        idc.flags = 0;
+        pipe = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &idc, nullptr, &pipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "identifier pipeline without compile-required flag "
+                      "rejected");
+        EXPECT(pipe == VK_NULL_HANDLE,
+               "rejected identifier pipeline leaves null output");
+        idc.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+        sid.identifierSize = VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT + 1;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &idc, nullptr, &pipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "oversized identifier rejected");
+        sid.identifierSize = mid.identifierSize;
+        sid.pIdentifier = nullptr;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &idc, nullptr, &pipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "null identifier pointer rejected");
+        sid.pIdentifier = mid.identifier;
+        idc.stage.module = cs;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &idc, nullptr, &pipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "identifier with non-null module rejected");
+        idc.stage.module = VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo embedded_smci{};
+        embedded_smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        embedded_smci.codeSize = 4;
+        const uint32_t dummy_word = 0;
+        embedded_smci.pCode = &dummy_word;
+        sid.pNext = &embedded_smci;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &idc, nullptr, &pipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "identifier with VkShaderModuleCreateInfo rejected");
+        sid.pNext = nullptr;
+        VkPipelineShaderStageModuleIdentifierCreateInfoEXT sid2 = sid;
+        sid.pNext = &sid2;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &idc, nullptr, &pipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "duplicate identifier pNext rejected");
+        sid.pNext = nullptr;
+        VkBaseInStructure unknown_chain{};
+        unknown_chain.sType = static_cast<VkStructureType>(0x7fff0101);
+        sid.pNext = &unknown_chain;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &idc, nullptr, &pipe),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "unknown pNext alongside identifier rejected");
+        sid.pNext = nullptr;
+        // A zero-size identifier structure is a legal no-op and must not
+        // affect ordinary shader-module pipeline creation.
+        VkPipelineShaderStageModuleIdentifierCreateInfoEXT zero_id{};
+        zero_id.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT;
+        zero_id.identifierSize = 0;
+        zero_id.pIdentifier = nullptr;
+        VkComputePipelineCreateInfo zc = cpi;
+        zc.stage.pNext = &zero_id;
+        pipe = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &zc, nullptr, &pipe),
+                      VK_SUCCESS,
+                      "zero-size identifier struct leaves normal module "
+                      "pipeline creation intact");
+        if (pipe) {
+            vkDestroyPipeline(ctx.device, pipe, nullptr);
+            pipe = VK_NULL_HANDLE;
+        }
+        // Feature/extension gating for identifier pipeline stages.
+        float gprio = 1.0f;
+        VkDeviceQueueCreateInfo gqci{};
+        gqci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        gqci.queueFamilyIndex = 0;
+        gqci.queueCount = 1;
+        gqci.pQueuePriorities = &gprio;
+        const char* ext_only[] = {"VK_EXT_shader_module_identifier"};
+        VkPhysicalDevicePipelineCreationCacheControlFeatures local_pccc{};
+        local_pccc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES;
+        local_pccc.pipelineCreationCacheControl = VK_TRUE;
+        VkDeviceCreateInfo edci{};
+        edci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        edci.queueCreateInfoCount = 1;
+        edci.pQueueCreateInfos = &gqci;
+        edci.pNext = &local_pccc;
+        edci.enabledExtensionCount = 1;
+        edci.ppEnabledExtensionNames = ext_only;
+        VkDevice ext_dev = VK_NULL_HANDLE;
+        if (vkCreateDevice(ctx.phys, &edci, nullptr, &ext_dev) ==
+                VK_SUCCESS &&
+            ext_dev) {
+            pipe = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateComputePipelines(ext_dev, VK_NULL_HANDLE, 1,
+                                                   &idc, nullptr, &pipe),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "identifier stage requires shaderModuleIdentifier "
+                          "feature");
+            vkDestroyDevice(ext_dev, nullptr);
+        }
+        VkDeviceCreateInfo ndci = edci;
+        ndci.enabledExtensionCount = 0;
+        ndci.ppEnabledExtensionNames = nullptr;
+        VkDevice noext_dev = VK_NULL_HANDLE;
+        if (vkCreateDevice(ctx.phys, &ndci, nullptr, &noext_dev) ==
+                VK_SUCCESS &&
+            noext_dev) {
+            pipe = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateComputePipelines(noext_dev, VK_NULL_HANDLE,
+                                                   1, &idc, nullptr, &pipe),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "identifier stage requires shader-module-identifier "
+                          "extension");
+            vkDestroyDevice(noext_dev, nullptr);
+        }
+        // Valid pSpecializationInfo is permitted alongside an identifier.
+        VkSpecializationMapEntry spec_entry{0u, 0u, 4u};
+        uint32_t spec_data = 1;
+        VkSpecializationInfo id_spec{1u, &spec_entry, sizeof spec_data,
+                                     &spec_data};
+        VkComputePipelineCreateInfo spc = idc;
+        spc.stage.pSpecializationInfo = &id_spec;
+        pipe = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &spc, nullptr, &pipe),
+                      VK_PIPELINE_COMPILE_REQUIRED,
+                      "identifier stage allows specialization info and "
+                      "returns compile required");
     }
     // Graphics pipeline baseline and negatives.
     VkPipelineLayoutCreateInfo gpli{};
@@ -1850,6 +2023,51 @@ bool test_pipelines(Ctx& ctx) {
     if (gpipe) {
         vkDestroyPipeline(ctx.device, gpipe, nullptr);
         gpipe = VK_NULL_HANDLE;
+    }
+    {
+        // Graphics-stage identifier-only pipeline: valid stage with the
+        // compile-required flag reports compile required; a non-null module
+        // or missing flag is rejected loudly.
+        VkShaderModuleIdentifierEXT vsid{};
+        vsid.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
+        vkGetShaderModuleIdentifierEXT(ctx.device, vs, &vsid);
+        VkPipelineShaderStageModuleIdentifierCreateInfoEXT gsid{};
+        gsid.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT;
+        gsid.identifierSize = vsid.identifierSize;
+        gsid.pIdentifier = vsid.identifier;
+        VkPipelineShaderStageCreateInfo id_stage{};
+        id_stage.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        id_stage.stage = VK_SHADER_STAGE_VERTEX_BIT;
+        id_stage.module = VK_NULL_HANDLE;
+        id_stage.pName = "main";
+        id_stage.pNext = &gsid;
+        VkGraphicsPipelineCreateInfo gid = gpi;
+        gid.stageCount = 1;
+        gid.pStages = &id_stage;
+        gid.flags =
+            VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+        gpipe = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                                &gid, nullptr, &gpipe),
+                      VK_PIPELINE_COMPILE_REQUIRED,
+                      "graphics identifier pipeline returns compile required");
+        EXPECT(gpipe == VK_NULL_HANDLE,
+               "compile-required graphics identifier pipeline leaves null "
+               "output");
+        gid.flags = 0;
+        EXPECT_RESULT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                                &gid, nullptr, &gpipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "graphics identifier pipeline without flag rejected");
+        gid.flags =
+            VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+        id_stage.module = vs;
+        EXPECT_RESULT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                                &gid, nullptr, &gpipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "graphics identifier pipeline with module rejected");
     }
     // Bounded render-pass attachment breadth: zero-attachment/zero-colour
     // passes, depth-only/stencil-only formats, VK_ATTACHMENT_UNUSED colour

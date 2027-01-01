@@ -599,6 +599,152 @@ void apply_pipeline_robustness_options(
 
 }  // namespace aurora_icd
 
+namespace {
+
+bool stage_pnext_has_module_identifier(
+    const VkPipelineShaderStageCreateInfo& stage) {
+    for (const VkBaseInStructure* b =
+             reinterpret_cast<const VkBaseInStructure*>(stage.pNext);
+         b; b = b->pNext) {
+        if (b->sType ==
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT)
+            return true;
+    }
+    return false;
+}
+
+// Validate a VkPipelineShaderStageCreateInfo pNext chain for
+// VK_EXT_shader_module_identifier.  The bounded ICD has no serialized
+// pipeline-cache blobs and cannot compile without SPIR-V, so a specified
+// identifier only validates the stage contract and lets the caller report
+// VK_PIPELINE_COMPILE_REQUIRED (the spec allows implementations to fail
+// compilation with that result for identifier-only stages when
+// VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT is set).
+VkResult validate_stage_module_identifier_pnext(
+    const VkDevice_T* d, const VkPipelineShaderStageCreateInfo& stage,
+    VkPipelineCreateFlags pipeline_flags, bool is_graphics,
+    bool check_stage_fields, const char* api,
+    bool* identifier_struct_present, bool* identifier_specified) {
+    *identifier_struct_present = false;
+    *identifier_specified = false;
+    if (check_stage_fields) {
+        if (stage.sType !=
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO) {
+            ICD_ERROR("%s: invalid shader stage sType", api);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (stage.flags != 0) {
+            ICD_ERROR("%s: shader stage flags 0x%x are not supported", api,
+                      static_cast<unsigned>(stage.flags));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (is_graphics) {
+            if (stage.stage != VK_SHADER_STAGE_VERTEX_BIT &&
+                stage.stage != VK_SHADER_STAGE_FRAGMENT_BIT) {
+                ICD_ERROR("%s: stage 0x%x is not part of the Aurora graphics "
+                          "subset", api,
+                          static_cast<unsigned>(stage.stage));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        } else if (stage.stage != VK_SHADER_STAGE_COMPUTE_BIT) {
+            ICD_ERROR("%s: stage is not a compute shader", api);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    const VkPipelineShaderStageModuleIdentifierCreateInfoEXT* id = nullptr;
+    bool has_shader_module_create_info = false;
+    for (const VkBaseInStructure* b =
+             reinterpret_cast<const VkBaseInStructure*>(stage.pNext);
+         b; b = b->pNext) {
+        if (b->sType ==
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT) {
+            if (id) {
+                ICD_ERROR("%s: duplicate "
+                          "VkPipelineShaderStageModuleIdentifierCreateInfoEXT "
+                          "in shader stage pNext", api);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            id = reinterpret_cast<
+                const VkPipelineShaderStageModuleIdentifierCreateInfoEXT*>(b);
+        } else if (b->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
+            has_shader_module_create_info = true;
+        } else {
+            ICD_ERROR("%s: unsupported shader stage pNext structure sType %u",
+                      api, static_cast<unsigned>(b->sType));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
+    if (!id) {
+        if (has_shader_module_create_info) {
+            ICD_ERROR("%s: VkShaderModuleCreateInfo in shader stage pNext is "
+                      "not supported", api);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        return VK_SUCCESS;
+    }
+    *identifier_struct_present = true;
+    if (d->enabled_extensions.count("VK_EXT_shader_module_identifier") == 0) {
+        ICD_ERROR("%s: VkPipelineShaderStageModuleIdentifierCreateInfoEXT "
+                  "requires VK_EXT_shader_module_identifier to be enabled",
+                  api);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (id->identifierSize > VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT) {
+        ICD_ERROR("%s: identifierSize %u exceeds "
+                  "VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT (%u)", api,
+                  id->identifierSize,
+                  VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (id->identifierSize == 0) {
+        // VUID-VkPipelineShaderStageModuleIdentifierCreateInfoEXT-pNext-06850
+        // only requires the feature when identifierSize is non-zero.  A
+        // zero-size struct leaves the stage on the normal shader-module path.
+        if (has_shader_module_create_info) {
+            ICD_ERROR("%s: VkShaderModuleCreateInfo in shader stage pNext is "
+                      "not supported", api);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        return VK_SUCCESS;
+    }
+    if (!d->shader_module_identifier) {
+        ICD_ERROR("%s: shader module identifier requires the "
+                  "shaderModuleIdentifier feature to be enabled", api);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!id->pIdentifier) {
+        ICD_ERROR("%s: identifierSize is %u but pIdentifier is null", api,
+                  id->identifierSize);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (has_shader_module_create_info) {
+        ICD_ERROR("%s: a shader module identifier must not be combined with "
+                  "VkShaderModuleCreateInfo in the stage pNext chain", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (stage.module != VK_NULL_HANDLE) {
+        ICD_ERROR("%s: shader stage module must be VK_NULL_HANDLE when a "
+                  "shader module identifier is specified", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if ((pipeline_flags &
+         VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) == 0) {
+        ICD_ERROR("%s: a shader module identifier requires "
+                  "VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT",
+                  api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!stage.pName || stage.pName[0] == '\0') {
+        ICD_ERROR("%s: shader module identifier stage requires a non-empty "
+                  "entry point name", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    *identifier_specified = true;
+    return VK_SUCCESS;
+}
+
+}  // namespace
+
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
     VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
     const VkComputePipelineCreateInfo* pCreateInfos,
@@ -648,6 +794,18 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
                 &flag_error)) {
             overall = flag_error;
             continue;
+        }
+        if (stage_pnext_has_module_identifier(stage)) {
+            bool identifier_present = false;
+            bool identifier_specified = false;
+            VkResult id_result = validate_stage_module_identifier_pnext(
+                d, stage, ci.flags, false, true,
+                "vkCreateComputePipelines", &identifier_present,
+                &identifier_specified);
+            if (id_result != VK_SUCCESS) {
+                overall = id_result;
+                continue;
+            }
         }
         if ((ci.flags &
              VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) != 0) {
@@ -730,12 +888,22 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             }
         }
         if (stage.sType !=
-                VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO ||
-            stage.pNext) {
-            ICD_ERROR("vkCreateComputePipelines: invalid shader stage sType "
-                      "or unsupported pNext");
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO) {
+            ICD_ERROR("vkCreateComputePipelines: invalid shader stage sType");
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
+        }
+        if (stage.pNext) {
+            bool identifier_present = false;
+            bool identifier_specified = false;
+            VkResult id_result = validate_stage_module_identifier_pnext(
+                d, stage, ci.flags, false, false,
+                "vkCreateComputePipelines", &identifier_present,
+                &identifier_specified);
+            if (id_result != VK_SUCCESS) {
+                overall = id_result;
+                continue;
+            }
         }
         if (stage.flags != 0) {
             ICD_ERROR("vkCreateComputePipelines: shader stage flags 0x%x are "
@@ -989,6 +1157,25 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 &flag_error)) {
             overall = flag_error;
             continue;
+        }
+        if (ci.pStages && ci.stageCount >= 1 && ci.stageCount <= 2) {
+            bool identifier_error = false;
+            for (uint32_t s = 0; s < ci.stageCount; ++s) {
+                const VkPipelineShaderStageCreateInfo& st = ci.pStages[s];
+                if (!stage_pnext_has_module_identifier(st)) continue;
+                bool identifier_present = false;
+                bool identifier_specified = false;
+                VkResult id_result = validate_stage_module_identifier_pnext(
+                    d, st, ci.flags, true, true,
+                    "vkCreateGraphicsPipelines", &identifier_present,
+                    &identifier_specified);
+                if (id_result != VK_SUCCESS) {
+                    overall = id_result;
+                    identifier_error = true;
+                    break;
+                }
+            }
+            if (identifier_error) continue;
         }
         if ((ci.flags &
              VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) != 0) {
@@ -1344,12 +1531,24 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         for (uint32_t s = 0; s < ci.stageCount; ++s) {
             const VkPipelineShaderStageCreateInfo& st = ci.pStages[s];
             if (st.sType !=
-                    VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO ||
-                st.pNext) {
+                VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO) {
                 ICD_ERROR("vkCreateGraphicsPipelines: invalid shader stage "
-                          "sType or unsupported pNext");
+                          "sType");
                 bad_stage = true;
                 break;
+            }
+            if (st.pNext) {
+                bool identifier_present = false;
+                bool identifier_specified = false;
+                VkResult id_result = validate_stage_module_identifier_pnext(
+                    d, st, ci.flags, true, false,
+                    "vkCreateGraphicsPipelines", &identifier_present,
+                    &identifier_specified);
+                if (id_result != VK_SUCCESS) {
+                    bad_stage = true;
+                    bad_stage_result = id_result;
+                    break;
+                }
             }
             if (st.flags != 0) {
                 ICD_ERROR("vkCreateGraphicsPipelines: shader stage flags 0x%x "

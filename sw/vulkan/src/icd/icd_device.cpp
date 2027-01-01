@@ -190,6 +190,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool robust_requested = false;
     bool robust_buffer_access2_requested = false;
     bool pipeline_robustness_requested = false;
+    bool shader_module_identifier_requested = false;
     bool robust_image_access_requested = false;
     bool robust_image_access2_requested = false;
     bool null_requested = false;
@@ -662,6 +663,27 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         if (f->depthBiasExact) depth_bias_exact_requested = true;
         return VK_SUCCESS;
     };
+    auto capture_shader_module_identifier =
+        [&](const VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT* f)
+        -> VkResult {
+        if (f->shaderModuleIdentifier != VK_FALSE &&
+            f->shaderModuleIdentifier != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: shaderModuleIdentifier must be a "
+                      "boolean value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->shaderModuleIdentifier == VK_TRUE) {
+            if (enabled_ext_names.count(
+                    "VK_EXT_shader_module_identifier") == 0) {
+                ICD_ERROR("vkCreateDevice: shaderModuleIdentifier requires "
+                          "the VK_EXT_shader_module_identifier extension to "
+                          "be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            shader_module_identifier_requested = true;
+        }
+        return VK_SUCCESS;
+    };
     auto capture_image_robustness =
         [&](const VkPhysicalDeviceImageRobustnessFeatures* f) -> VkResult {
         if (f->robustImageAccess != VK_FALSE &&
@@ -814,6 +836,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                         VkResult rr = capture_image_robustness(
                             reinterpret_cast<const VkPhysicalDeviceImageRobustnessFeatures*>(
 
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT) {
+                        VkResult rr = capture_shader_module_identifier(
+                            reinterpret_cast<const VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     }
@@ -1868,6 +1896,14 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 if (rr != VK_SUCCESS) return rr;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT*>(
+                    s);
+                VkResult rr = capture_shader_module_identifier(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT*>(
@@ -2341,6 +2377,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->maintenance4 = maintenance4_requested;
     dev->private_data = private_data_requested;
     dev->pipeline_creation_cache_control = pipeline_cache_control_requested;
+    dev->shader_module_identifier = shader_module_identifier_requested;
     dev->private_data_reserved_slots =
         static_cast<uint32_t>(private_data_reserved);
     dev->inline_uniform_block = inline_uniform_block_requested;

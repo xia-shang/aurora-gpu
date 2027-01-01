@@ -1142,6 +1142,22 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                         : VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
+                // The extension-only feature is available whenever
+                // VK_EXT_shader_module_identifier is advertised under the
+                // active API profile (default 1.3 and forced 1.1 profiles).
+                f->shaderModuleIdentifier =
+                    find_device_extension(
+                        "VK_EXT_shader_module_identifier") != nullptr
+                        ? VK_TRUE
+                        : VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT: {
                 auto* f = reinterpret_cast<
                     VkPhysicalDeviceMultiDrawFeaturesEXT*>(s);
@@ -1777,6 +1793,21 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_EXT;
                 p->robustStorageBufferAccessSizeAlignment = 1;
                 p->robustUniformBufferAccessSizeAlignment = 1;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_PROPERTIES_EXT: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceShaderModuleIdentifierPropertiesEXT*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_PROPERTIES_EXT;
+                if (find_device_extension(
+                        "VK_EXT_shader_module_identifier") != nullptr) {
+                    std::memcpy(
+                        p->shaderModuleIdentifierAlgorithmUUID,
+                        kAuroraShaderModuleIdentifierAlgorithmUUID,
+                        VK_UUID_SIZE);
+                }
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_PROPERTIES_EXT: {
