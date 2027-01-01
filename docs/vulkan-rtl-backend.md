@@ -1283,7 +1283,9 @@ per-lane F32 LOD in `ra+2`, `TLD` integer texel fetch with optional explicit
 mip selection (`imm18` `0x20|GPR` names a per-lane signed i32 Lod in the existing
 `TexReq.bias` slot, validates against the descriptor mip count with code-3
 out-of-range faults, selects `mipW/mipH/mipD`/base/pitch/slice and scales cube
-gather taps; legacy `imm18=0` keeps mip-0 encoding/addresses/dimensions; legacy
+gather taps; cube/cube-array integer texel fetch uses the additive TLD selector
+4 in `ra+2` with flattened face/layer in `ra+6`; legacy `imm18=0` keeps mip-0
+encoding/addresses/dimensions; legacy
 RGBA8 UINT/SINT/A8B8G8R8 integer sampled descriptors support multi-mip
 TEX/TXL/TEX.GRAD/TLD nearest selection while non-legacy integer formats stay
 single-mip), and `TEX.GRAD` with
@@ -1305,9 +1307,11 @@ strided, otherwise the packed total of all levels, including BC/ASTC block
 rows); filtering/clamping/anisotropy/compare never cross into another layer.
 An out-of-range layer or cube index deterministically faults with code 3 (the
 Vulkan undefined/robust case), as does a zero/NaN cube direction; non-arrayed
-non-volume descriptors ignore `ra+7` and always select layer 0.  Cube TLD,
-legacy cube compare+`TEX.GRAD` without the `rc` reference encoding, and bad
-cube layer counts fault with descriptor code 1; implicit-LOD cube/cube-array
+non-volume descriptors ignore `ra+7` and always select layer 0.  Cube TLD is
+accepted for the bounded gather tap selector 0..3 and the additive integer
+texel-fetch selector 4; other selectors, legacy cube compare+`TEX.GRAD`
+without the `rc` reference encoding and bad cube layer counts fault with
+descriptor code 1; implicit-LOD cube/cube-array
 shadow compare uses class-5 `TEX.CUBE` opcode 9 (x/y in `ra+0/1`, gradients
 in `ra+2..5`, z in `ra+6`, cube index/layer in `ra+7`, compare reference in
 `rc`) with the same seamless cross-face tap mapping; shadow-compare
@@ -1366,7 +1370,7 @@ level and TEX/TLD only (TXL and implicit-LOD `TEX.GRAD` fault), while legacy
 RGBA8 UINT/SINT/A8B8G8R8 integer formats allow packed multi-mip ladders and
 nearest TEX/TXL/TEX.GRAD/TLD selection; depth formats only with compare, compare only
 on depth formats and only for TEX/TEX.GRAD/TEX.CUBE or bounded D32 raw-depth
-TLD, cube TLD accepted only for the bounded gather tap encoding,
+TLD, cube TLD accepted only for the bounded gather tap encoding (selector 0..3) and integer cube/cube-array texel fetch (selector 4),
 compare+anisotropy
 accepted on depth formats (including volumes), anisotropy only on colour or
 depth formats and not TLD, `TEX.CUBE` only on cube compare descriptors, format 0..43, compressed
@@ -1393,6 +1397,8 @@ matching the emulator and RefBackend.
 **Packed 4:4:4:4 formats (`VK_EXT_4444_formats`).** The TMU bounded generic Vulkan-magic decode path accepts `VK_FORMAT_A4R4G4B4_UNORM_PACK16` and `VK_FORMAT_A4B4G4R4_UNORM_PACK16` (large-format magic payloads `0xbb9ffa20`/`0xbb9ffa21`), expanding packed 4-bit nibbles exactly to 8-bit channels for nearest/linear/TLD sampling with canonical 2-byte alignment/pitch; unknown magic, sRGB/compare flags and odd alignment fault code 1. Host/ICD format table, extension dependency metadata and per-format feature gating gate image/view use; attachment/storage/vertex roles reject loudly.
 
 **Bounded YCbCr planar conversion (`VK_KHR_sampler_ycbcr_conversion` / `VK_EXT_ycbcr_2plane_444_formats`).** Internal descriptor format IDs 96/97 carry the 8-bit 2-plane 4:2:0/4:2:2 and 3-plane 4:2:0 formats (3-plane chroma uses the interleaved even/odd chroma bytes); additive IDs 102..116 carry the 15 core Vulkan 1.1 10/12/16-bit planar formats (2-plane 420/422, 3-plane 420/422/444; 10X6/12X4 samples unpack from 16-bit words with residual-bit masking); IDs 101 (8-bit) and 117..119 (10/12/16-bit) carry the optional `VK_EXT_ycbcr_2plane_444_formats` 2-plane 444 formats with full-resolution chroma geometry. The 48-byte descriptor uses the unused `MIP_STRIDE` bits for conversion model/range/chroma-offset/filter/swizzle config. The 8-bit path keeps its pinned round-to-integer bilinear/output contract; high-bit paths use a Q16.16 fractional raw-sample contract with generalized integer range expansion `K=floor(2^32/span)` over `2^32` and exact integer Q16/UNORM conversion, plus wide raw tap registers and nearest Q16 high-bit coordinates. RTL TMU implements high-bit multi-planar sampling; companion single-plane high-bit formats (`R10X6*`, `R12X4*`, `R16G16_UNORM`) use the generic Vulkan-magic decode path on RefBackend, while RTL reports them transfer-only and rejects generic integer/high-bit descriptor sampling loudly. Optional high-bit 2-plane 444 and packed single-plane 422/4PACK16 tokens, odd high-bit 420/422 extents, misaligned copies, reserved config bits, TLD and invalid descriptors reject loudly. See `docs/06` §101.
+
+**Bounded generic-format decode (IDs 128..153).** Additive descriptor IDs `128..153` map supported R5G6B5/A1R5G5B5, R8/R8G8/R16/R16G16/R16G16B16A16/R32/R32G32/R32G32B32A32 UNORM/UINT/SINT/SFLOAT formats onto the bounded generic decoder for 4x/8x `sampler2DMS` sample-index fetch and block-texel raw `R16G16B16A16*`/`R32G32*`/`R32G32B32A32*` views (1/2/4/8/16-byte texel extraction, half/word/UNORM decode, MSAA sample address interleave, border/swizzle, alignment/pitch validation). The ICD emits these IDs for supported sampled descriptors and rejects unsupported generic RTL forms (linear/aniso/trilinear, multi-mip, array/cube/volume, min/max reduction) loudly; IDs `0..127` and legacy magic encodings remain unchanged. Non-generic/SNORM/unmapped formats stay RefBackend-only with loud RTL faults.
 
 **Bounded depth/stencil input-attachment decode.** Additive TMU format IDs 120..127 select the linear image layout and aspect for render-pass depth/stencil input attachment reads: D16/X8_D24/D24S8 depth decode UNORM to exact RNE binary32 and return `(depth,0,0,1)`, D32/D32S8 depth return raw F32 bits, and S8/D24S8/D32S8 stencil return raw 8-bit integer in `.x` with `.y=.z=0`, integer `.a=1` matching RefBackend. The path is TLD-only with mip 0, layer 0, nearest/clamp identity addressing and aligned base/pitch; non-TLD ops, flags/mips/layers, unaligned layout and mismatched aspects fault code 1. Format IDs above 127 reject loudly.
 
@@ -1471,7 +1477,14 @@ descriptor offset via `rb` (compiler uses `ra+3`); each tap computes
 `(x0+dx, y0+dy)` through the same seamless face table (R=+Y, G=+X+Y, B=+X,
 A=base).  Compare-enabled `D32_SFLOAT` cube TLD returns raw depth in channel
 0 (0/0/1.0 in G/B/A) before swizzle; invalid tap selector faults code 1 and
-zero/NaN directions or out-of-range cube indices fault code 3.
+zero/NaN directions or out-of-range cube indices fault code 3.  Additive cube/
+cube-array integer texel fetch (selector 4 in `ra+2`) reads signed i32 `(u,v)`
+from `ra+0/1` and the signed i32 flattened face/layer selector from `ra+6`
+(0..layerCount-1) without direction mapping, applies the selected mip
+dimensions from the optional TLD Lod operand, faults code 3 for out-of-range
+layer/u/v/Lod, and faults code 1 for selector values outside 0..4.  The ICD
+compiler lowers the bounded integer `ivec3(layer,u,v)` cube fetch extension to
+this encoding; cube fetch offsets and Sample operands reject loudly.
 The Python emulator, RefBackend, RTL TMU and TMU testbench implement exactly
 this integer contract.
 
