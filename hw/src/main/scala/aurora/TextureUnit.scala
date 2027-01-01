@@ -717,7 +717,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
     cc.io.req.bits.addr := cacheReqAddr
     cc.io.req.bits.cachePolicy := cacheReqPolicy
     cc.io.resp.ready := cacheRespReady
-    cc.io.hitBypass := state === sTapAddr || state === sTapCache
+    cc.io.hitBypass := state === sTapAddr || state === sTapCache ||
+      state === sGenAddr
     cacheReqReady := cc.io.req.ready
     cacheHitValid := cc.io.hitValid
     cacheHitLine := cc.io.hitLine
@@ -3204,7 +3205,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val bad = width === 0.U || height === 0.U || width > 4096.U ||
         height > 4096.U || rowPitch < rowBytes || filterBad ||
         addressUWord(15, 8).orR || addressUWord(31, 28).orR ||
-        swizzleBad || wrapU > 4.U || wrapV > 4.U || format > 153.U ||
+        swizzleBad || wrapU > 4.U || wrapV > 4.U ||
+        (format > 153.U && !isMagic4444) ||
         (isMagic4444 && (flags(0) || rowPitch(0) || base(0))) ||
         (format >= 60.U && format <= 63.U) ||
         (format >= 92.U && format <= 95.U) ||
