@@ -281,6 +281,7 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_depth_clip_control",
     "VK_EXT_depth_clip_enable",
     "VK_EXT_robustness2",
+    "VK_EXT_image_robustness",
     "VK_EXT_pipeline_robustness",
     "VK_EXT_pipeline_creation_feedback",
     "VK_EXT_mutable_descriptor_type",
@@ -398,6 +399,8 @@ int main(int argc, char** argv) {
         bool tba_v1 = false;
         bool pipeline_robustness_v1 = false;
         uint32_t pipeline_robustness_count = 0;
+        bool image_robustness_v1 = false;
+        uint32_t image_robustness_count = 0;
         bool sliced_v1 = false;
         bool image_2d_view_v1 = false;
         bool mutable_descriptor_v1 = false;
@@ -426,6 +429,11 @@ int main(int argc, char** argv) {
                             "VK_EXT_pipeline_robustness") == 0) {
                 pipeline_robustness_v1 = e.specVersion == 1;
                 ++pipeline_robustness_count;
+            }
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_image_robustness") == 0) {
+                image_robustness_v1 = e.specVersion == 1;
+                ++image_robustness_count;
             }
             if (std::strcmp(e.extensionName,
                             "VK_EXT_image_sliced_view_of_3d") == 0)
@@ -457,6 +465,8 @@ int main(int argc, char** argv) {
         EXPECT(pipeline_robustness_v1 &&
                    pipeline_robustness_count == 1,
                "VK_EXT_pipeline_robustness advertised once at spec version 1");
+        EXPECT(image_robustness_v1 && image_robustness_count == 1,
+               "VK_EXT_image_robustness advertised once at spec version 1");
         EXPECT(sliced_v1,
                "VK_EXT_image_sliced_view_of_3d advertised at spec version 1");
         EXPECT(image_2d_view_v1,
@@ -521,6 +531,9 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mdt{};
         mdt.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
+        VkPhysicalDeviceImageRobustnessFeaturesEXT ir{};
+        ir.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT;
         f16i8.pNext = &s16;
         s16.pNext = &s8;
         s8.pNext = &dot;
@@ -536,6 +549,7 @@ int main(int argc, char** argv) {
         prf.pNext = &sliced_feat;
         sliced_feat.pNext = &image2dview_feat;
         image2dview_feat.pNext = &mdt;
+        mdt.pNext = &ir;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &f16i8;
@@ -616,6 +630,8 @@ int main(int argc, char** argv) {
                "sampler2DViewOf3D features advertised true");
         EXPECT(mdt.mutableDescriptorType == VK_TRUE,
                "VK_EXT_mutable_descriptor_type feature advertised true");
+        EXPECT(ir.robustImageAccess == VK_TRUE,
+               "VK_EXT_image_robustness robustImageAccess advertised true");
     }
     {
         VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{};
@@ -1179,6 +1195,10 @@ int main(int argc, char** argv) {
     prf_create.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT;
     prf_create.pipelineRobustness = VK_TRUE;
+    VkPhysicalDeviceImageRobustnessFeaturesEXT ir_create{};
+    ir_create.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT;
+    ir_create.robustImageAccess = VK_TRUE;
     base.features.vertexPipelineStoresAndAtomics = VK_TRUE;
     base.pNext = &f16i8;
     f16i8.pNext = &s16;
@@ -1203,6 +1223,7 @@ int main(int argc, char** argv) {
     fa2.pNext = &prf_create;
     prf_create.pNext = &plr;
     plr.pNext = &dcc;
+    sliced_dev.pNext = &ir_create;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
@@ -2716,6 +2737,72 @@ int main(int argc, char** argv) {
                                 "VK_EXT_robustness2");
             if (devok) vkDestroyDevice(devok, nullptr);
         }
+    }
+
+    // VK_EXT_image_robustness extension/feature gating on the default
+    // Vulkan 1.3 profile: the feature is accepted through both direct pNext
+    // and VkPhysicalDeviceFeatures2 nesting with either the extension or core
+    // 1.3, extension-only devices are accepted, and non-boolean values are
+    // refused loudly.
+    {
+        VkPhysicalDeviceImageRobustnessFeaturesEXT f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT;
+        f.robustImageAccess = VK_TRUE;
+        const char* image_ext[] = {"VK_EXT_image_robustness"};
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            for (bool ext_on : {false, true}) {
+                VkDeviceCreateInfo probe = dci;
+                probe.enabledExtensionCount = ext_on ? 1u : 0u;
+                probe.ppEnabledExtensionNames =
+                    ext_on ? image_ext : nullptr;
+                probe.pNext = nested ? static_cast<void*>(&f2)
+                                     : static_cast<void*>(&f);
+                VkDevice d = VK_NULL_HANDLE;
+                EXPECT(vkCreateDevice(phys, &probe, nullptr, &d) ==
+                               VK_SUCCESS &&
+                           d != VK_NULL_HANDLE,
+                       nested ? (ext_on ? "nested extension+robustImageAccess "
+                                          "device created"
+                                        : "nested core 1.3 robustImageAccess "
+                                          "device created")
+                              : (ext_on ? "direct extension+robustImageAccess "
+                                          "device created"
+                                        : "direct core 1.3 robustImageAccess "
+                                          "device created"));
+                if (d) vkDestroyDevice(d, nullptr);
+            }
+        }
+        f.robustImageAccess = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = image_ext;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean robustImageAccess refused"
+                          : "direct non-boolean robustImageAccess refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        VkDeviceCreateInfo probe = dci;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = image_ext;
+        probe.pNext = nullptr;
+        VkDevice nofeat = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &nofeat) == VK_SUCCESS &&
+                   nofeat != VK_NULL_HANDLE,
+               "VK_EXT_image_robustness extension-only device created");
+        if (nofeat) vkDestroyDevice(nofeat, nullptr);
     }
 
     // VK_KHR_cooperative_matrix is legacy/out of product scope and must be

@@ -1453,9 +1453,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES;
                 // S6.4: out-of-range storage-image accesses are guarded on
-                // both backends, matching VkPhysicalDeviceVulkan13Features.
+                // both backends.  The feature is core Vulkan 1.3 and is also
+                // exposed through VK_EXT_image_robustness on earlier profiles
+                // where that extension is advertised (with properties2/1.1
+                // dependencies).
+                const bool image_robustness_available =
+                    !core13_unavailable ||
+                    find_device_extension("VK_EXT_image_robustness") != nullptr;
                 f->robustImageAccess =
-                    core13_unavailable ? VK_FALSE : VK_TRUE;
+                    image_robustness_available ? VK_TRUE : VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT: {

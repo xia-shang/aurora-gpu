@@ -64,11 +64,14 @@ struct Ctx {
     VkCommandBuffer cb = VK_NULL_HANDLE;
     bool robust2 = false;
     bool pipeline_robustness = false;
+    bool image_robustness_ext = false;
 
     VkResult create_device(VkDevice* out_device, bool enable_robust2,
                            bool enable_robust_image, VkQueue* out_queue,
                            bool enable_pipeline_extension = false,
-                           bool enable_pipeline_feature = false) {
+                           bool enable_pipeline_feature = false,
+                           bool enable_image_robustness_extension = false,
+                           bool enable_image_robustness_feature = false) {
         VkPhysicalDeviceVulkan13Features v13{};
         v13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         v13.robustImageAccess = enable_robust_image ? VK_TRUE : VK_FALSE;
@@ -83,25 +86,42 @@ struct Ctx {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT;
         prf.pipelineRobustness =
             enable_pipeline_feature ? VK_TRUE : VK_FALSE;
+        VkPhysicalDeviceImageRobustnessFeaturesEXT ir{};
+        ir.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT;
+        ir.robustImageAccess =
+            enable_image_robustness_feature ? VK_TRUE : VK_FALSE;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.features.robustBufferAccess = VK_TRUE;
         f2.pNext = &v13;
         v13.pNext = &rob2;
         if (enable_pipeline_extension) rob2.pNext = &prf;
+        if (enable_image_robustness_extension ||
+            enable_image_robustness_feature) {
+            if (enable_pipeline_extension)
+                prf.pNext = &ir;
+            else
+                rob2.pNext = &ir;
+        }
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
         qci.queueFamilyIndex = 0;
         qci.queueCount = 1;
         qci.pQueuePriorities = &prio;
-        const char* exts[2] = {"VK_EXT_robustness2",
-                               "VK_EXT_pipeline_robustness"};
+        const char* exts[3];
+        uint32_t ext_count = 0;
+        exts[ext_count++] = "VK_EXT_robustness2";
+        if (enable_pipeline_extension)
+            exts[ext_count++] = "VK_EXT_pipeline_robustness";
+        if (enable_image_robustness_extension)
+            exts[ext_count++] = "VK_EXT_image_robustness";
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = enable_pipeline_extension ? 2u : 1u;
+        dci.enabledExtensionCount = ext_count;
         dci.ppEnabledExtensionNames = exts;
         dci.pNext = &f2;
         VkResult r = vkCreateDevice(phys, &dci, nullptr, out_device);
@@ -111,10 +131,15 @@ struct Ctx {
     }
 
     bool init(bool use_robust2, bool enable_pipeline_extension = false,
-              bool enable_pipeline_feature = false) {
+              bool enable_pipeline_feature = false,
+              bool enable_image_robustness_extension = false,
+              bool enable_image_robustness_feature = false) {
         EXPECT(aurora_icd_live_objects() == 0, "ICD starts with live objects");
         robust2 = use_robust2;
         pipeline_robustness = enable_pipeline_feature;
+        image_robustness_ext =
+            enable_image_robustness_extension &&
+            enable_image_robustness_feature;
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.apiVersion = VK_API_VERSION_1_3;
@@ -128,7 +153,9 @@ struct Ctx {
         VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, &phys));
         VK_CHECK(create_device(&device, use_robust2, use_robust2, &queue,
                                enable_pipeline_extension,
-                               enable_pipeline_feature));
+                               enable_pipeline_feature,
+                               enable_image_robustness_extension,
+                               enable_image_robustness_feature));
         VkCommandPoolCreateInfo pci{};
         pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         pci.queueFamilyIndex = 0;
@@ -391,6 +418,17 @@ bool test_features(Ctx& ctx) {
                rob2.robustImageAccess2 == VK_TRUE,
            "robustness2 null/robustBufferAccess2/robustImageAccess2 "
            "advertised");
+    {
+        VkPhysicalDeviceImageRobustnessFeaturesEXT ir{};
+        ir.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 irf2{};
+        irf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        irf2.pNext = &ir;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &irf2);
+        EXPECT(ir.robustImageAccess == VK_TRUE,
+               "VK_EXT_image_robustness robustImageAccess advertised");
+    }
 
     // robustness2 features without the extension are rejected.
     {
@@ -730,7 +768,9 @@ bool test_compute_image_robust(Ctx& ctx) {
            "storage-image out-of-range read returns zero and out-of-range "
            "store is discarded");
     std::printf("test_robustness2: compute image robust %s PASS\n",
-                ctx.robust2 ? "robust2" : "default");
+                ctx.image_robustness_ext
+                    ? "VK_EXT_image_robustness"
+                    : (ctx.robust2 ? "robust2" : "default"));
     vkDestroyPipeline(ctx.device, pipe, nullptr);
     destroy_desc_resources(ctx, &desc);
     destroy_image(ctx, &src);
@@ -1662,6 +1702,15 @@ int main() {
     ok = test_graphics_robust2(robust1) && ok;
     robust1.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD has no live objects after destroy");
+
+    // VK_EXT_image_robustness extension path with robustImageAccess enabled
+    // through the extension feature struct (no robustImageAccess2).
+    Ctx image_ext;
+    if (!image_ext.init(false, false, false, true, true)) return 1;
+    ok = test_compute_image_robust(image_ext) && ok;
+    image_ext.destroy();
+    EXPECT(aurora_icd_live_objects() == 0,
+           "ICD has no live objects after VK_EXT_image_robustness destroy");
 
     if (g_failures || !ok) {
         std::fprintf(stderr, "test_robustness2: %d failure(s)\n", g_failures);

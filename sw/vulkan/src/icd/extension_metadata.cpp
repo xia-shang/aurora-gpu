@@ -52,6 +52,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_depth_clip_control", 1},
     {"VK_EXT_depth_clip_enable", 1},
     {"VK_EXT_robustness2", 1},
+    {"VK_EXT_image_robustness", 1},
     {"VK_EXT_pipeline_robustness", 1},
     {"VK_KHR_buffer_device_address", 1},
     {"VK_KHR_variable_pointers", 1},
@@ -449,6 +450,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_EXT_private_data", 22, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_provoking_vertex", 24, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_robustness2", 26, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_EXT_image_robustness", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_sampler_filter_minmax", 28, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_scalar_block_layout", 30, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_shader_demote_to_helper_invocation", 32, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)

@@ -74,11 +74,14 @@ struct Ctx {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cb = VK_NULL_HANDLE;
     bool sim = false;
+    bool image_robust_ext = false;
 
-    bool init(bool enable_robust2 = false) {
+    bool init(bool enable_robust2 = false,
+              bool enable_image_robustness = false) {
         EXPECT(aurora_icd_live_objects() == 0, "ICD starts with live objects");
         const char* backend = std::getenv("AURORA_VK_BACKEND");
         sim = backend && std::strcmp(backend, "sim") == 0;
+        image_robust_ext = enable_image_robustness;
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.apiVersion = VK_API_VERSION_1_3;
@@ -115,8 +118,14 @@ struct Ctx {
             rob2.robustBufferAccess2 = VK_TRUE;
             rob2.robustImageAccess2 = VK_TRUE;
         }
+        VkPhysicalDeviceImageRobustnessFeaturesEXT ir{};
+        ir.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT;
+        ir.robustImageAccess =
+            enable_image_robustness ? VK_TRUE : VK_FALSE;
         f2.pNext = &di;
         di.pNext = &rob2;
+        if (enable_image_robustness) rob2.pNext = &ir;
 
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
@@ -124,13 +133,17 @@ struct Ctx {
         qci.queueFamilyIndex = 0;
         qci.queueCount = 1;
         qci.pQueuePriorities = &prio;
-        const char* exts[] = {"VK_EXT_descriptor_indexing",
-                              "VK_EXT_robustness2"};
+        const char* exts[3] = {"VK_EXT_descriptor_indexing",
+                               "VK_EXT_robustness2",
+                               "VK_EXT_image_robustness"};
+        uint32_t ext_count = 2;
+        if (enable_image_robustness)
+            exts[ext_count++] = "VK_EXT_image_robustness";
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 2;
+        dci.enabledExtensionCount = ext_count;
         dci.ppEnabledExtensionNames = exts;
         dci.pNext = &f2;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
@@ -1931,10 +1944,13 @@ bool test_robust_image_access2(Ctx& ctx) {
         for (size_t i = 0; i < 4; ++i) match = match && got[i] == 0;
         for (size_t i = 4; i < got.size(); ++i)
             match = match && got[i] == 0x5a;
-        EXPECT(match, "robustImageAccess2 OOB zero/discard exact");
+        const std::string label = ctx.image_robust_ext
+                                      ? "VK_EXT_image_robustness"
+                                      : "robustImageAccess2";
+        EXPECT(match, (label + " OOB zero/discard exact").c_str());
         if (match) {
             dump_bytes(got);
-            std::printf("robustImageAccess2: OOB zero/discard exact%s\n",
+            std::printf("%s: OOB zero/discard exact%s\n", label.c_str(),
                         ctx.sim ? " (RTL backend)" : "");
         } else {
             ok = false;
@@ -1978,6 +1994,16 @@ int main() {
     ok = test_robust2_partial(r2) && ok;
     ok = test_robust_image_access2(r2) && ok;
     r2.destroy();
+    // VK_EXT_image_robustness extension + nested robustImageAccess feature
+    // path with the same out-of-range storage-image semantics (no *2 bits).
+    Ctx ir;
+    if (!ir.init(false, true)) {
+        std::fprintf(stderr, "test_robust_descriptor: image robustness setup "
+                             "failed\n");
+        return 1;
+    }
+    ok = test_robust_image_access2(ir) && ok;
+    ir.destroy();
     if (const char* dump = std::getenv("AURORA_ROBUST_DUMP")) {
         std::ofstream f(dump, std::ios::binary);
         if (f) {

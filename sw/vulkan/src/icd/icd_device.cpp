@@ -662,6 +662,22 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         if (f->depthBiasExact) depth_bias_exact_requested = true;
         return VK_SUCCESS;
     };
+    auto capture_image_robustness =
+        [&](const VkPhysicalDeviceImageRobustnessFeatures* f) -> VkResult {
+        if (f->robustImageAccess != VK_FALSE &&
+            f->robustImageAccess != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: robustImageAccess must be a boolean "
+                      "value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (!feature_gating_ok(f->robustImageAccess == VK_TRUE,
+                               "VK_EXT_image_robustness", VK_API_VERSION_1_3,
+                               "robustImageAccess"))
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (f->robustImageAccess == VK_TRUE)
+            robust_image_access_requested = true;
+        return VK_SUCCESS;
+    };
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
          s; s = s->pNext) {
@@ -791,6 +807,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR) {
                         VkResult rr = capture_subgroup_uniform_control_flow(
                             reinterpret_cast<const VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES) {
+                        VkResult rr = capture_image_robustness(
+                            reinterpret_cast<const VkPhysicalDeviceImageRobustnessFeatures*>(
+
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     }
@@ -1005,6 +1028,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed.shaderIntegerDotProduct = VK_TRUE;
                 allowed.textureCompressionASTC_HDR = VK_TRUE;
                 allowed.dynamicRendering = VK_TRUE;
+                if (f->robustImageAccess != VK_FALSE &&
+                    f->robustImageAccess != VK_TRUE) {
+                    ICD_ERROR("vkCreateDevice: robustImageAccess must be a "
+                              "boolean value");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
                 allowed.robustImageAccess = VK_TRUE;
                 allowed.inlineUniformBlock = VK_TRUE;
                 allowed.descriptorBindingInlineUniformBlockUpdateAfterBind =
@@ -1833,14 +1862,10 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES: {
-                const auto* f = reinterpret_cast<const VkPhysicalDeviceImageRobustnessFeatures*>(s);
-                if (!feature_gating_ok(
-                        f->robustImageAccess != VK_FALSE,
-                        "VK_EXT_image_robustness", VK_API_VERSION_1_3,
-                        "robustImageAccess"))
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                if (f->robustImageAccess)
-                    robust_image_access_requested = true;
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceImageRobustnessFeatures*>(s);
+                VkResult rr = capture_image_robustness(f);
+                if (rr != VK_SUCCESS) return rr;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT: {

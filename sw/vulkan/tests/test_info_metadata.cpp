@@ -379,6 +379,8 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
                    v13.shaderZeroInitializeWorkgroupMemory ==
                        zinit.shaderZeroInitializeWorkgroupMemory,
                "Vulkan13 feature fields agree with standalone structures");
+        EXPECT(rob.robustImageAccess == VK_TRUE,
+               "VK_EXT_image_robustness robustImageAccess advertised true");
     }
 
     // ---- Properties2 aggregate vs standalone structures -----------------
@@ -727,6 +729,7 @@ void test_default_api13() {
              "VK_KHR_shader_non_semantic_info", "VK_KHR_driver_properties",
              "VK_KHR_shader_atomic_int64", "VK_KHR_spirv_1_4",
              "VK_EXT_pipeline_protected_access",
+             "VK_EXT_image_robustness",
              "VK_EXT_pipeline_robustness",
              "VK_EXT_pipeline_creation_feedback",
              "VK_KHR_shader_subgroup_rotate",
@@ -767,6 +770,11 @@ void test_default_api13() {
     EXPECT(has_ext(dexts, "VK_EXT_pipeline_robustness", &pr_ver) &&
                pr_ver == 1,
            "VK_EXT_pipeline_robustness advertised at spec version 1");
+    uint32_t image_robustness_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_image_robustness",
+                   &image_robustness_ver) &&
+               image_robustness_ver == 1,
+           "VK_EXT_image_robustness advertised at spec version 1");
     uint32_t sliced_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_image_sliced_view_of_3d", &sliced_ver) &&
                sliced_ver == 1,
@@ -796,6 +804,18 @@ void test_default_api13() {
         vkGetPhysicalDeviceFeatures2(phys, &mf2);
         EXPECT(mut.mutableDescriptorType == VK_TRUE,
                "VK_EXT_mutable_descriptor_type feature queried true");
+    }
+    {
+        VkPhysicalDeviceImageRobustnessFeaturesEXT ir{};
+        ir.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT;
+        ir.robustImageAccess = VK_FALSE;
+        VkPhysicalDeviceFeatures2 irf2{};
+        irf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        irf2.pNext = &ir;
+        vkGetPhysicalDeviceFeatures2(phys, &irf2);
+        EXPECT(ir.robustImageAccess == VK_TRUE,
+               "VK_EXT_image_robustness feature queried true on 1.3");
     }
     {
         VkImageFormatProperties ifp{};
@@ -1177,6 +1197,59 @@ void test_default_api13() {
                           VK_ERROR_FEATURE_NOT_PRESENT,
                           "depthClipControl feature requires its extension");
             if (dnoext) vkDestroyDevice(dnoext, nullptr);
+            vkDestroyInstance(i10p, nullptr);
+        }
+    }
+    // VK_EXT_image_robustness dependency: properties2 or Vulkan 1.1 is
+    // required.  On 1.0 without properties2 the extension is rejected; with
+    // properties2 both extension-only and extension+feature devices are
+    // accepted, while the feature without the extension is refused.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10, {"VK_EXT_image_robustness"}, nullptr,
+                              &dmiss),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 image-robustness extension requires "
+                          "properties2 or Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10p));
+        if (i10p) {
+            VkPhysicalDevice p10 = get_single_phys(i10p);
+            VkPhysicalDeviceImageRobustnessFeaturesEXT ir{};
+            ir.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT;
+            ir.robustImageAccess = VK_TRUE;
+            VkDevice d = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_EXT_image_robustness"}, &ir, &d));
+            if (d) vkDestroyDevice(d, nullptr);
+            VkDevice dnoext = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(p10, {}, &ir, &dnoext),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 robustImageAccess feature requires its "
+                          "extension");
+            if (dnoext) vkDestroyDevice(dnoext, nullptr);
+            VkDevice dextonly = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_EXT_image_robustness"}, nullptr, &dextonly));
+            if (dextonly) vkDestroyDevice(dextonly, nullptr);
+            ir.robustImageAccess = static_cast<VkBool32>(2);
+            VkDevice dbad = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10, {"VK_EXT_image_robustness"}, &ir, &dbad),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "non-boolean robustImageAccess rejected");
+            if (dbad) vkDestroyDevice(dbad, nullptr);
             vkDestroyInstance(i10p, nullptr);
         }
     }
@@ -1741,6 +1814,7 @@ void test_profile11() {
                has_ext(dexts,
                        "VK_KHR_shader_subgroup_uniform_control_flow") &&
                has_ext(dexts, "VK_EXT_texel_buffer_alignment") &&
+               has_ext(dexts, "VK_EXT_image_robustness") &&
                has_ext(dexts, "VK_EXT_pipeline_robustness") &&
                has_ext(dexts, "VK_EXT_pipeline_creation_feedback") &&
                has_ext(dexts, "VK_EXT_image_sliced_view_of_3d") &&
@@ -1748,6 +1822,11 @@ void test_profile11() {
                has_ext(dexts, "VK_EXT_mutable_descriptor_type"),
            "1.1 profile advertises pre-1.2 EXT extensions and promoted KHR "
            "extensions plus subgroup rotate");
+    uint32_t image_rob11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_image_robustness", &image_rob11_ver) &&
+               image_rob11_ver == 1,
+           "1.1 profile advertises VK_EXT_image_robustness at spec "
+           "version 1");
     uint32_t pr11_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_pipeline_robustness", &pr11_ver) &&
                pr11_ver == 1,
@@ -1787,6 +1866,49 @@ void test_profile11() {
         vkGetPhysicalDeviceFeatures2(phys, &mf2);
         EXPECT(mut.mutableDescriptorType == VK_TRUE,
                "1.1 profile reports mutableDescriptorType feature true");
+    }
+    {
+        VkPhysicalDeviceImageRobustnessFeaturesEXT ir{};
+        ir.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT;
+        ir.robustImageAccess = VK_FALSE;
+        VkPhysicalDeviceFeatures2 irf2{};
+        irf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        irf2.pNext = &ir;
+        vkGetPhysicalDeviceFeatures2(phys, &irf2);
+        EXPECT(ir.robustImageAccess == VK_TRUE,
+               "1.1 profile reports VK_EXT_image_robustness robustImageAccess "
+               "true");
+        VkDevice d = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_EXT_image_robustness"}, nullptr, &d));
+        if (d) vkDestroyDevice(d, nullptr);
+        for (bool nested : {false, true}) {
+            ir.robustImageAccess = VK_TRUE;
+            VkPhysicalDeviceFeatures2 nf2{};
+            nf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            nf2.pNext = &ir;
+            VkDevice okd = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                phys, {"VK_EXT_image_robustness"},
+                nested ? static_cast<const void*>(&nf2)
+                       : static_cast<const void*>(&ir),
+                &okd));
+            if (okd) vkDestroyDevice(okd, nullptr);
+        }
+        ir.robustImageAccess = VK_TRUE;
+        VkDevice bad = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {}, &ir, &bad),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "1.1 robustImageAccess feature requires the extension");
+        if (bad) vkDestroyDevice(bad, nullptr);
+        ir.robustImageAccess = static_cast<VkBool32>(2);
+        bad = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(
+                          phys, {"VK_EXT_image_robustness"}, &ir, &bad),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "1.1 non-boolean robustImageAccess rejected");
+        if (bad) vkDestroyDevice(bad, nullptr);
     }
     {
         VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR rot{};
@@ -2278,11 +2400,15 @@ void test_profile11() {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
         VkPhysicalDeviceDynamicRenderingFeatures dr{};
         dr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+        VkPhysicalDeviceImageRobustnessFeaturesEXT ir{};
+        ir.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT;
         s2.pNext = &m4;
         m4.pNext = &sds;
         sds.pNext = &dot;
         dot.pNext = &coop;
         coop.pNext = &dr;
+        dr.pNext = &ir;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &s2;
@@ -2293,9 +2419,11 @@ void test_profile11() {
                    dot.shaderIntegerDotProduct == VK_FALSE &&
                    coop.cooperativeMatrix == VK_FALSE &&
                    coop.cooperativeMatrixRobustBufferAccess == VK_FALSE &&
-                   dr.dynamicRendering == VK_FALSE,
-               "hidden post-1.1 extension features report false and visible "
-               "separate-depth-stencil-layouts reports true at 1.1");
+                   dr.dynamicRendering == VK_FALSE &&
+                   ir.robustImageAccess == VK_TRUE,
+               "hidden post-1.1 extension features report false, while "
+               "visible separate-depth-stencil-layouts and image-robustness "
+               "features report true at 1.1");
     }
     // Features2/Properties2 consistency also holds under the 1.1 profile.
     test_features_properties2_consistency(phys, false);
