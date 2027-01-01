@@ -1186,8 +1186,10 @@ have a 3600 s timeout.
   PrimitiveAssembler/rasterizer/FS/ROP path (no new RTL hardware command or
   MMIO window). G6.9g.2 extends the same host-expanded path to 1..4 subpasses
   (`vkCmdNextSubpass(2)` issues only a host fence/layout update), preserve
-  attachments and 1× RGBA8_UNORM input attachments lowered to the existing
-  `TLD` texel fetch; per-subpass secondary command buffers produce the same
+  attachments and 1× RGBA8_UNORM colour plus bounded depth/stencil aspect
+  input attachments lowered to the existing `TLD` texel fetch (RTL depth/
+  stencil aspects use additive TMU format IDs 120..127 with TLD-only
+  linear-layout decode); per-subpass secondary command buffers produce the same
   RTL draw jobs and byte-identical inline/secondary output
   (`multi_subpass_rtl` 399.25 s, 8 dumps/1,024 B, 4 RTL draws at 32 fragments,
   0 colour differences RefBackend vs RTL, depth within 1 24-bit step; >4
@@ -1222,18 +1224,25 @@ have a 3600 s timeout.
   primary attachments (colour count/formats, depth/stencil formats, sample
   count, flags/viewMask, same device); secondary record-time draws validate
   their dynamic pipeline against the inherited rendering info and carry static
-  viewport/scissor/depth/blend state. Query/conditional/viewport-scissor
-  inheritance, suspend/resume, multiview, invalid formats/sample counts,
-  mismatched execution, inline draws inside secondary contents, active
-  query/conditional contexts and nested/destroyed/re-recorded secondary entries
-  are rejected loudly with no partial recording or partial execution. Accepted
-  draws are expanded host-side into the ordinary RTL PrimitiveAssembler/
-  rasterizer/FS/ROP draw jobs (no new ISA/RTL command or MMIO window):
-  `dynamic_rendering_secondary_host`/`_rtl` compare 16 dumps across 1× two-
-  secondary colour/depth, 1× 2-target MRT + D32 + static left-half scissor and
-  4× MSAA colour/depth/resolve; inline==secondary is byte-identical on each
-  backend and RefBackend vs RTL colour/resolve dumps match byte-for-byte with
-  depth within one 24-bit step.
+  viewport/scissor/depth/blend state. Non-multiview layered (`layerCount`
+  1..256) dynamic secondaries are supported: the primary render instance's
+  `layerCount` governs shader Layer routing, out-of-range discard, fragment
+  `gl_Layer` input and per-layer RTL ROP jobs at execution, while layered
+  clear-attachment validation is deferred to execution against the active
+  layer count. Query/conditional/viewport-scissor inheritance, suspend/resume,
+  secondary multiview (`viewMask != 0`) or primary multiview + secondary
+  contents, invalid formats/sample counts, mismatched layer counts/execution,
+  inline draws inside secondary contents, active query/conditional contexts and
+  nested/destroyed/re-recorded secondary entries are rejected loudly with no
+  partial recording or partial execution. Accepted draws are expanded
+  host-side into the ordinary RTL PrimitiveAssembler/rasterizer/FS/ROP draw
+  jobs (no new ISA/RTL command or MMIO window): `dynamic_rendering_secondary_host`/`_rtl`
+  compare 20 dumps across 1× two-secondary colour/depth, 1× 2-target MRT + D32
+  + static left-half scissor and 4× MSAA colour/depth/resolve; inline==secondary
+  is byte-identical on each backend and RefBackend vs RTL colour/resolve dumps
+  match byte-for-byte with depth within one 24-bit step. `run_multiview_rtl.py`
+  covers 16 dumps including layered render-pass/dynamic secondaries with 0
+  byte differences.
 - Indirect draw/dispatch (`vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`,
   `vkCmdDispatchIndirect` and the bounded `*IndirectCount` forms) is supported
   from the ICD.  The RTL CP has no indirect-argument fetch command, so the host
@@ -1381,7 +1390,9 @@ matching the emulator and RefBackend.
 
 **Separate image/sampler objects.** Non-arrayed `SAMPLED_IMAGE` + `SAMPLER` descriptor pairs are merged by the compiler/ICD into the same 48-byte TEX descriptor slots used by combined image samplers at compile/dispatch time; distinct `(image,sampler)` pairs consume distinct slots within the existing 32-slot table, and combined-image-sampler encodings/ABI remain unchanged. This is a host/ICD/compiler path with no RTL/ISA change; separate-sampler arrays and YCbCr separate combinations reject loudly on both backends.
 
-**Bounded YCbCr planar conversion (`VK_KHR_sampler_ycbcr_conversion`).** Internal descriptor format IDs 96/97 carry the 8-bit 2-plane 4:2:0/4:2:2 and 3-plane 4:2:0 formats (3-plane chroma uses the interleaved even/odd chroma bytes); additive IDs 102..116 carry the 15 core Vulkan 1.1 10/12/16-bit planar formats (2-plane 420/422, 3-plane 420/422/444; 10X6/12X4 samples unpack from 16-bit words with residual-bit masking). The 48-byte descriptor uses the unused `MIP_STRIDE` bits for conversion model/range/chroma-offset/filter/swizzle config. The 8-bit path keeps its pinned round-to-integer bilinear/output contract; high-bit paths use a Q16.16 fractional raw-sample contract with generalized integer range expansion `K=floor(2^32/span)` over `2^32` and exact integer Q16/UNORM conversion, plus wide raw tap registers and nearest Q16 high-bit coordinates. RTL TMU implements high-bit multi-planar sampling; companion single-plane high-bit formats (`R10X6*`, `R12X4*`, `R16G16_UNORM`) use the generic Vulkan-magic decode path on RefBackend, while RTL reports them transfer-only and rejects generic integer/high-bit descriptor sampling loudly. Optional high-bit 2-plane 444 and packed single-plane 422/4PACK16 tokens, odd high-bit 420/422 extents, misaligned copies, reserved config bits, TLD and invalid descriptors reject loudly. See `docs/06` §101.
+**Bounded YCbCr planar conversion (`VK_KHR_sampler_ycbcr_conversion` / `VK_EXT_ycbcr_2plane_444_formats`).** Internal descriptor format IDs 96/97 carry the 8-bit 2-plane 4:2:0/4:2:2 and 3-plane 4:2:0 formats (3-plane chroma uses the interleaved even/odd chroma bytes); additive IDs 102..116 carry the 15 core Vulkan 1.1 10/12/16-bit planar formats (2-plane 420/422, 3-plane 420/422/444; 10X6/12X4 samples unpack from 16-bit words with residual-bit masking); IDs 101 (8-bit) and 117..119 (10/12/16-bit) carry the optional `VK_EXT_ycbcr_2plane_444_formats` 2-plane 444 formats with full-resolution chroma geometry. The 48-byte descriptor uses the unused `MIP_STRIDE` bits for conversion model/range/chroma-offset/filter/swizzle config. The 8-bit path keeps its pinned round-to-integer bilinear/output contract; high-bit paths use a Q16.16 fractional raw-sample contract with generalized integer range expansion `K=floor(2^32/span)` over `2^32` and exact integer Q16/UNORM conversion, plus wide raw tap registers and nearest Q16 high-bit coordinates. RTL TMU implements high-bit multi-planar sampling; companion single-plane high-bit formats (`R10X6*`, `R12X4*`, `R16G16_UNORM`) use the generic Vulkan-magic decode path on RefBackend, while RTL reports them transfer-only and rejects generic integer/high-bit descriptor sampling loudly. Optional high-bit 2-plane 444 and packed single-plane 422/4PACK16 tokens, odd high-bit 420/422 extents, misaligned copies, reserved config bits, TLD and invalid descriptors reject loudly. See `docs/06` §101.
+
+**Bounded depth/stencil input-attachment decode.** Additive TMU format IDs 120..127 select the linear image layout and aspect for render-pass depth/stencil input attachment reads: D16/X8_D24/D24S8 depth decode UNORM to exact RNE binary32 and return `(depth,0,0,1)`, D32/D32S8 depth return raw F32 bits, and S8/D24S8/D32S8 stencil return raw 8-bit integer in `.x` with `.y=.z=0`, integer `.a=1` matching RefBackend. The path is TLD-only with mip 0, layer 0, nearest/clamp identity addressing and aligned base/pitch; non-TLD ops, flags/mips/layers, unaligned layout and mismatched aspects fault code 1. Format IDs above 127 reject loudly.
 
 **Descriptor flags (G6.6f/G6.6j/G6.6k/G6.6l).**  In addition to the existing
 bit 0 sRGB, bit 1 trilinear, bits 2..3 border colour, bits 4..5 anisotropy,

@@ -266,7 +266,7 @@ UNORM/SRGB/UINT/SINT, BGRA8 UNORM/SRGB, R8/R8G8 UNORM, R16/RG16/RGBA16
 UNORM/SFLOAT/UINT/SINT, R32/RG32/RGBA32 SFLOAT/UINT/SINT, RGB10A2 UNORM,
 the depth/stencil formats D16_UNORM, D32_SFLOAT, D24_UNORM_S8_UINT,
 D32_SFLOAT_S8_UINT, X8_D24_UNORM_PACK32 and S8_UINT, the bounded ASTC/BC
-compressed family, and the bounded 2/3-plane YCbCr formats: 8-bit 2-plane 420/422/444 and 3-plane 420/422/444 plus the core Vulkan 1.1 10/12/16-bit planar set (2-plane 420/422, 3-plane 420/422/444) and companion single-plane plane formats (`R10X6_UNORM_PACK16`, `R10X6G10X6_UNORM_2PACK16`, `R12X4_UNORM_PACK16`, `R12X4G12X4_UNORM_2PACK16`, `R16G16_UNORM`). Colour images
+compressed family, and the bounded 2/3-plane YCbCr formats: 8-bit 2-plane 420/422/444 and 3-plane 420/422/444 plus the core Vulkan 1.1 10/12/16-bit planar set (2-plane 420/422, 3-plane 420/422/444), the `VK_EXT_ycbcr_2plane_444_formats` 2-plane 444 set (8/10/12/16-bit) and companion single-plane plane formats (`R10X6_UNORM_PACK16`, `R10X6G10X6_UNORM_2PACK16`, `R12X4_UNORM_PACK16`, `R12X4G12X4_UNORM_2PACK16`, `R16G16_UNORM`). Colour images
 support the implemented sampling, storage, attachment, clear, blit, resolve
 and transfer roles; RGBA32F colour attachments support 1× and 4× MSAA on
 optimal tiling; multisampled colour images accept COLOR_ATTACHMENT,
@@ -1535,7 +1535,7 @@ or RTL ABI is added.
 
 **Vulkan 1.1 core API / maintenance breadth.** Bounded Vulkan 1.1 core API surface is implemented (`docs/06` §69): single-device-group enumeration and validation, device-group submit/bind/memory queries and KHR aliases, bind-memory2/get-memory-requirements2 families, `vkTrimCommandPool`, descriptor-set-layout support and sparse-image-format-properties2; maintenance1 negative/zero viewport height and ALL_CLIP_PLANES point clipping on host+RTL, maintenance2 view-usage/input-attachment checks, and maintenance3 limits. Multi-device groups, split image bindings and non-zero `vkCmdDispatchBase` base groups remain loud bounded gaps.
 
-**StorageInputOutput16 and YCbCr.** Bounded Vulkan 1.1 `storageInputOutput16` graphics stage I/O (`docs/06` §70; packed f16/i16/u16 vertex-output/fragment-input varyings on host+RTL with integer-expanded f16 conversion) and `VK_KHR_sampler_ycbcr_conversion` (`docs/06` §71/§101) are implemented. The YCbCr slice covers the 8-bit 2/3-plane formats plus the core Vulkan 1.1 10/12/16-bit planar formats (10X6/12X4 bit-packed 16-bit words with residual masking; 2-plane 420/422, 3-plane 420/422/444), conversion objects, RGB/BT.601/709/2020 full/narrow-range fixed-point sampling with nearest/linear chroma reconstruction and cosited/midpoint alignment, plane views/copies and companion single-plane plane formats. High-bit sampling preserves a Q16.16 fractional raw sample contract with generalized integer span expansion (8-bit keeps its pinned round-to-integer bilinear contract). RTL TMU implements high-bit multi-planar sampling; companion single-plane high-bit plane-view sampling is host RefBackend-supported and transfer-only/loudly rejected on the RTL backend, while optional high-bit 2-plane 444, single-plane packed 422/4PACK16, explicit chroma reconstruction, odd subsampled extents, misaligned copies, reserved config bits, TLD and invalid descriptors reject loudly.
+**StorageInputOutput16 and YCbCr.** Bounded Vulkan 1.1 `storageInputOutput16` graphics stage I/O (`docs/06` §70; packed f16/i16/u16 vertex-output/fragment-input varyings on host+RTL with integer-expanded f16 conversion) and `VK_KHR_sampler_ycbcr_conversion` (`docs/06` §71/§101) are implemented. The YCbCr slice covers the 8-bit 2/3-plane formats, the core Vulkan 1.1 10/12/16-bit planar formats (10X6/12X4 bit-packed 16-bit words with residual masking; 2-plane 420/422, 3-plane 420/422/444), the `VK_EXT_ycbcr_2plane_444_formats` 2-plane 444 set (8/10/12/16-bit; extension spec 1 advertised with `ycbcr2plane444Formats` feature, API 1.0–1.2 extension+feature gating and API 1.3 optional core exposure), conversion objects, RGB/BT.601/709/2020 full/narrow-range fixed-point sampling with nearest/linear chroma reconstruction and cosited/midpoint alignment, plane views/copies and companion single-plane plane formats. High-bit sampling preserves a Q16.16 fractional raw sample contract with generalized integer span expansion (8-bit keeps its pinned round-to-integer bilinear contract). RTL TMU implements high-bit and 2-plane 444 multi-planar sampling; companion single-plane high-bit plane-view sampling is host RefBackend-supported and transfer-only/loudly rejected on the RTL backend, while single-plane packed 422/4PACK16, disjoint images, explicit chroma reconstruction, odd subsampled extents, misaligned copies, reserved config bits, TLD and invalid descriptors reject loudly.
 
 **Depth bias slope.** Non-zero `depthBiasSlopeFactor` (with constant factor
 and `depthBiasClamp`) is implemented on host RefBackend and default RTL
@@ -1786,8 +1786,8 @@ to the last subpass, preserve attachment lists, ordered subpass dependencies
 (including `VK_DEPENDENCY_BY_REGION_BIT`; backwards/invalid indices and
 unsupported flags rejected) and fragment input attachments (`subpassInput` /
 `OpImageRead` lowered to an exact per-pixel `TLD` read from the earlier 1×
-RGBA8_UNORM colour attachment; read-only `SHADER_READ_ONLY_OPTIMAL` descriptor
-must match the active subpass view). Per-subpass secondary command buffers
+RGBA8_UNORM colour attachment or a depth/stencil aspect attachment; read-only
+`SHADER_READ_ONLY_OPTIMAL` descriptor must match the active subpass view). Per-subpass secondary command buffers
 inherit subpass 0..N-1 and execute across `vkCmdNextSubpass`; inline and
 secondary output is byte-identical (`multi_subpass_host`/`multi_subpass_rtl`).
 Batch-13/rptmux S3.1 extends the bounded subpass count to 1..8 and adds
@@ -1795,7 +1795,7 @@ inherited render-area clipping plus dynamic viewport/scissor capture in
 secondaries; S3.2 adds partial/multi-rectangle colour resolves, attachment
 load/store and aliasing checks. Unsupported forms—>8 subpasses,
 zero/duplicate colour references, overlapping
-or non-earlier/MSAA/non-RGBA8 input attachments, invalid/duplicate/overlapping
+or non-earlier/MSAA/unsupported input attachments, invalid/duplicate/overlapping
 preserve attachments, invalid/backwards/flagged dependencies, non-last
 resolves, mismatched pipeline subpass/input index/descriptor type and
 wrong-layout input descriptors—remain loudly rejected with no partial
@@ -1829,7 +1829,13 @@ flags/formats/sample counts are rejected loudly. `vkCmdBeginRendering` accepts
 rejected) or inline flags 0, and `vkCmdExecuteCommands` validates the whole
 list before recording: every entry must be an executable same-device
 dynamic-rendering secondary whose inherited formats, depth/stencil formats and
-sample count match the active primary attachments; `vkCmdEndRendering` closes
+sample count match the active primary attachments; non-multiview layered
+(`layerCount` 1..256) dynamic secondaries are supported because the primary
+render instance's `layerCount` governs shader `Layer` routing, out-of-range
+discard, fragment `gl_Layer` input and per-layer RTL ROP jobs at execution
+(time deferral for dynamic secondary clear-attachment validations), while
+secondary `viewMask != 0`, primary multiview + secondary contents and
+mismatched inherited framebuffer layer counts reject loudly; `vkCmdEndRendering` closes
 the secondary-contents region. Draw recording in a dynamic secondary validates
 the bound pipeline's dynamic rendering formats/samples against the inherited
 rendering info and carries the pipeline's static viewport/scissor and other
@@ -2150,8 +2156,9 @@ Non-multiview layered framebuffers (`maxFramebufferLayers =
 256`) are supported for 2D/2D_ARRAY attachments with per-layer clears,
 `vkCmdClearAttachments`, colour and depth/stencil resolve loops,
 `baseArrayLayer`-offset attachments and default relative-layer-0 draws;
-dynamic-rendering `layerCount` 1..256 is supported inline (layered dynamic
-secondaries and shader-authored `Layer` output remain loud rejections).
+dynamic-rendering `layerCount` 1..256 is supported inline and with bounded
+secondary command buffers, and shader-authored `Layer` output is supported
+(both per §8.103); dynamic multiview secondaries remain loud rejections.
 
 
 ## 8.102 Vulkan 1.1 feature-completion swarm
@@ -2176,9 +2183,9 @@ the ICD, LLVM SPIR-V compiler, RefBackend, RTL SimBackend and RTL ROP/TMU:
   image-query/LOD/Log2 and broader SPIR-V conversion/composite/composite
   instruction lowering, graphics-stage variable pointers, corrected default
   FIRST_VERTEX provoking vertex, non-zero `vkCmdDispatchBase` base groups,
-  render-pass depth/stencil input reads on RefBackend (RTL rejects the
-  descriptor path), layered clears/resolves in secondary command buffers and
-  thread-safe device-memory bookkeeping.
+  render-pass depth/stencil input reads on RefBackend and RTL (bounded
+  D16/D32/X8D24/D24S8/D32S8/S8 aspects, §105), layered clears/resolves in
+  secondary command buffers and thread-safe device-memory bookkeeping.
 - **Sampler/texture and synchronization:** independent min/mag filter,
   fractional min/max LOD, per-tap wrap/border, dynamic shader LOD bias,
   component swizzles, view subresource `REMAINING_*` ranges, mip-range clears,
@@ -2201,7 +2208,7 @@ Measured verification, slice-level probes and the remaining honest gaps are
 recorded in `docs/06-verification.md` §77. In particular this remains a
 bounded Vulkan 1.1 completion claim backed by host/RTL tests and targeted CTS
 probes, not a full conformance claim: geometry/tessellation, sparse bindings,
-multi-device groups, protected swapchain/WSI, remaining YCbCr format/role coverage (the core 1.1 high-bit planar subset lands in §101; optional/per-format forms remain),
+multi-device groups, protected swapchain/WSI, remaining YCbCr format/role coverage (the core 1.1 high-bit planar and optional 2-plane 444 subsets land in §101/§103; disjoint/packed-422/attachment-role forms remain),
 descriptor-indexing/variable-pointer subsets, 23-GPR SSA pressure limits and
 some RTL-format/role restrictions remain documented gaps.
 
@@ -2214,8 +2221,11 @@ layer from each view's `baseArrayLayer`; draws without a shader-authored
 `Layer` output use the Vulkan default relative layer 0. Depth/stencil resolve
 loops cover all layers (and reach every multiview view-mask layer with the
 correct per-layer offsets). Framebuffers with `layers > 256`, dynamic
-`layerCount` 0/over-limit/underlying-view-shortfall and layered dynamic
-rendering with secondary command buffers reject loudly. `shaderOutputLayer`
+`layerCount` 0/over-limit/underlying-view-shortfall reject loudly; layered
+dynamic rendering and layered render-pass secondary command buffers execute
+with the primary instance's `layerCount` governing routing/discard, while
+mismatched inherited framebuffer layer counts and secondary multiview
+`viewMask != 0` reject loudly. `shaderOutputLayer`
 and `VK_EXT_shader_viewport_index_layer` are advertised; vertex
 `BuiltIn Layer` output selects the relative framebuffer layer per primitive
 (out-of-range discarded), fragment `BuiltIn Layer` reads the primitive's
