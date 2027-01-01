@@ -296,6 +296,7 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_shader_atomic_float2",
     "VK_EXT_texel_buffer_alignment",
     "VK_EXT_image_sliced_view_of_3d",
+    "VK_EXT_image_2d_view_of_3d",
 };
 
 }  // namespace
@@ -386,6 +387,7 @@ int main(int argc, char** argv) {
         bool pipeline_robustness_v1 = false;
         uint32_t pipeline_robustness_count = 0;
         bool sliced_v1 = false;
+        bool image_2d_view_v1 = false;
         bool mutable_descriptor_v1 = false;
         bool pipeline_feedback_v1 = false;
         uint32_t pipeline_feedback_count = 0;
@@ -417,6 +419,9 @@ int main(int argc, char** argv) {
                             "VK_EXT_image_sliced_view_of_3d") == 0)
                 sliced_v1 = e.specVersion == 1;
             if (std::strcmp(e.extensionName,
+                            "VK_EXT_image_2d_view_of_3d") == 0)
+                image_2d_view_v1 = e.specVersion == 1;
+            if (std::strcmp(e.extensionName,
                             "VK_EXT_mutable_descriptor_type") == 0)
                 mutable_descriptor_v1 = e.specVersion == 1;
             if (std::strcmp(e.extensionName,
@@ -442,6 +447,8 @@ int main(int argc, char** argv) {
                "VK_EXT_pipeline_robustness advertised once at spec version 1");
         EXPECT(sliced_v1,
                "VK_EXT_image_sliced_view_of_3d advertised at spec version 1");
+        EXPECT(image_2d_view_v1,
+               "VK_EXT_image_2d_view_of_3d advertised at spec version 1");
         EXPECT(mutable_descriptor_v1,
                "VK_EXT_mutable_descriptor_type advertised at spec version 1");
         EXPECT(pipeline_feedback_v1 && pipeline_feedback_count == 1,
@@ -496,6 +503,9 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceImageSlicedViewOf3DFeaturesEXT sliced_feat{};
         sliced_feat.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT;
+        VkPhysicalDeviceImage2DViewOf3DFeaturesEXT image2dview_feat{};
+        image2dview_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT;
         VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mdt{};
         mdt.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
@@ -512,7 +522,8 @@ int main(int argc, char** argv) {
         plr.pNext = &tba;
         tba.pNext = &prf;
         prf.pNext = &sliced_feat;
-        sliced_feat.pNext = &mdt;
+        sliced_feat.pNext = &image2dview_feat;
+        image2dview_feat.pNext = &mdt;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &f16i8;
@@ -587,6 +598,10 @@ int main(int argc, char** argv) {
                "VK_EXT_pipeline_robustness feature advertised true");
         EXPECT(sliced_feat.imageSlicedViewOf3D == VK_TRUE,
                "VK_EXT_image_sliced_view_of_3d feature advertised true");
+        EXPECT(image2dview_feat.image2DViewOf3D == VK_TRUE &&
+                   image2dview_feat.sampler2DViewOf3D == VK_TRUE,
+               "VK_EXT_image_2d_view_of_3d image2DViewOf3D and "
+               "sampler2DViewOf3D features advertised true");
         EXPECT(mdt.mutableDescriptorType == VK_TRUE,
                "VK_EXT_mutable_descriptor_type feature advertised true");
     }
@@ -1573,6 +1588,189 @@ int main(int argc, char** argv) {
             EXPECT(vkCreateDevice(p10, &d10, nullptr, &d) == VK_SUCCESS &&
                        d != VK_NULL_HANDLE,
                    "1.0 sliced view extension + properties2 + maintenance1 "
+                   "device created");
+            if (d) vkDestroyDevice(d, nullptr);
+            vkDestroyInstance(i10p, nullptr);
+        }
+    }
+    // VK_EXT_image_2d_view_of_3d feature/extension gating: direct and
+    // VkPhysicalDeviceFeatures2-nested chains require the extension and
+    // validate both boolean feature fields; extension-only devices are
+    // accepted with the features off.
+    {
+        const char* view_ext[] = {"VK_EXT_image_2d_view_of_3d"};
+        VkPhysicalDeviceImage2DViewOf3DFeaturesEXT f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT;
+        f.image2DViewOf3D = VK_TRUE;
+        f.sampler2DViewOf3D = VK_TRUE;
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested image2DViewOf3D/sampler2DViewOf3D "
+                            "features require the extension"
+                          : "direct image2DViewOf3D/sampler2DViewOf3D "
+                            "features require the extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = view_ext;
+            bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) == VK_SUCCESS &&
+                       bad != VK_NULL_HANDLE,
+                   nested ? "nested extension+image2DViewOf3D/"
+                            "sampler2DViewOf3D device created"
+                          : "direct extension+image2DViewOf3D/"
+                            "sampler2DViewOf3D device created");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        // Each feature bit is independently selectable with the extension.
+        f.image2DViewOf3D = VK_TRUE;
+        f.sampler2DViewOf3D = VK_FALSE;
+        {
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = view_ext;
+            probe.pNext = &f;
+            VkDevice dev = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &dev) == VK_SUCCESS &&
+                       dev != VK_NULL_HANDLE,
+                   "image2DViewOf3D alone with extension device created");
+            if (dev) vkDestroyDevice(dev, nullptr);
+        }
+        f.image2DViewOf3D = VK_FALSE;
+        f.sampler2DViewOf3D = VK_TRUE;
+        {
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = view_ext;
+            probe.pNext = &f;
+            VkDevice dev = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &dev) == VK_SUCCESS &&
+                       dev != VK_NULL_HANDLE,
+                   "sampler2DViewOf3D alone with extension device created");
+            if (dev) vkDestroyDevice(dev, nullptr);
+        }
+        // Malformed boolean values in either field are refused.
+        f.image2DViewOf3D = static_cast<VkBool32>(2);
+        f.sampler2DViewOf3D = VK_FALSE;
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = view_ext;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean image2DViewOf3D refused"
+                          : "direct non-boolean image2DViewOf3D refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        f.image2DViewOf3D = VK_TRUE;
+        f.sampler2DViewOf3D = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = view_ext;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean sampler2DViewOf3D refused"
+                          : "direct non-boolean sampler2DViewOf3D refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        VkDeviceCreateInfo probe = dci;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = view_ext;
+        probe.pNext = nullptr;
+        VkDevice nofeat = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &nofeat) == VK_SUCCESS &&
+                   nofeat != VK_NULL_HANDLE,
+               "VK_EXT_image_2d_view_of_3d extension-only device created");
+        if (nofeat) vkDestroyDevice(nofeat, nullptr);
+    }
+    // VK_EXT_image_2d_view_of_3d dependency metadata: like the sliced-view
+    // extension, 1.0 requires both VK_KHR_get_physical_device_properties2 and
+    // VK_KHR_maintenance1.
+    {
+        VkDeviceCreateInfo d10 = dci;
+        d10.pNext = nullptr;
+        VkApplicationInfo a10{};
+        a10.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        a10.apiVersion = VK_API_VERSION_1_0;
+        VkInstanceCreateInfo iici{};
+        iici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        iici.pApplicationInfo = &a10;
+        const char* view_only[] = {"VK_EXT_image_2d_view_of_3d"};
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateInstance(&iici, nullptr, &i10));
+        if (i10) {
+            uint32_t pn = 1;
+            VkPhysicalDevice p10 = VK_NULL_HANDLE;
+            VK_CHECK(vkEnumeratePhysicalDevices(i10, &pn, &p10));
+            d10.enabledExtensionCount = 1;
+            d10.ppEnabledExtensionNames = view_only;
+            VkDevice d = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(p10, &d10, nullptr, &d) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   d == VK_NULL_HANDLE,
+                   "1.0 image 2D view extension requires properties2 and "
+                   "maintenance1");
+            if (d) vkDestroyDevice(d, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        const char* props2[] = {"VK_KHR_get_physical_device_properties2"};
+        iici.enabledExtensionCount = 1;
+        iici.ppEnabledExtensionNames = props2;
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateInstance(&iici, nullptr, &i10p));
+        if (i10p) {
+            uint32_t pn = 1;
+            VkPhysicalDevice p10 = VK_NULL_HANDLE;
+            VK_CHECK(vkEnumeratePhysicalDevices(i10p, &pn, &p10));
+            d10.enabledExtensionCount = 1;
+            d10.ppEnabledExtensionNames = view_only;
+            VkDevice d = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(p10, &d10, nullptr, &d) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   d == VK_NULL_HANDLE,
+                   "1.0 image 2D view extension with properties2 still "
+                   "requires maintenance1");
+            if (d) vkDestroyDevice(d, nullptr);
+            const char* both[] = {"VK_EXT_image_2d_view_of_3d",
+                                  "VK_KHR_maintenance1"};
+            VkPhysicalDeviceImage2DViewOf3DFeaturesEXT f10{};
+            f10.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT;
+            f10.image2DViewOf3D = VK_TRUE;
+            f10.sampler2DViewOf3D = VK_TRUE;
+            d10.enabledExtensionCount = 2;
+            d10.ppEnabledExtensionNames = both;
+            d10.pNext = &f10;
+            d = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(p10, &d10, nullptr, &d) == VK_SUCCESS &&
+                       d != VK_NULL_HANDLE,
+                   "1.0 image 2D view extension + properties2 + maintenance1 "
                    "device created");
             if (d) vkDestroyDevice(d, nullptr);
             vkDestroyInstance(i10p, nullptr);

@@ -23,30 +23,47 @@ inline bool viewport_height_ok(bool maintenance1_available, float height) {
     return height > 0.0f || maintenance1_available;
 }
 
-// VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT: image must be 3D.  A view of such a
-// 3D image can be VK_IMAGE_VIEW_TYPE_2D or VK_IMAGE_VIEW_TYPE_2D_ARRAY; a
-// normal 3D view remains legal.  Other image types cannot create 2D array
-// compatible views through this path.
+// VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT and the VK_EXT_image_2d_view_of_3d
+// VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT flag both require a 3D image
+// (VUID-VkImageCreateInfo-flags-00950 / 07755).
 inline bool create_2d_array_compatible_flag_ok(VkImageType image_type) {
     return image_type == VK_IMAGE_TYPE_3D;
 }
 
+// A 3D image with VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT supports 2D and
+// 2D_ARRAY views; VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT adds 2D views
+// only (2D_ARRAY views still require the maintenance1 flag: VUID
+// VkImageViewCreateInfo-image-06723 / 06728).  A normal 3D view remains
+// legal.
 inline bool view_type_allowed_for_3d_image(VkImageViewType view_type,
-                                           bool array_compatible) {
+                                           bool array_compatible,
+                                           bool view_compatible = false) {
     if (view_type == VK_IMAGE_VIEW_TYPE_3D) return true;
-    return array_compatible && (view_type == VK_IMAGE_VIEW_TYPE_2D ||
-                                view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+    if (view_type == VK_IMAGE_VIEW_TYPE_2D)
+        return array_compatible || view_compatible;
+    if (view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY)
+        return array_compatible;
+    return false;
+}
+
+// True when `flags` carries either 3D-to-2D slice-view compatibility flag.
+inline bool has_3d_2d_slice_view_flag(VkImageCreateFlags flags) {
+    return (flags & (VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+                     VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT)) != 0;
 }
 
 // A 2D/2D_ARRAY view of a 3D image selects exactly one mip level (VUID
 // VkImageViewCreateInfo-image-04970) and its base/array layer range selects
-// z slices at that mip level.
+// z slices at that mip level.  2D_ARRAY views remain gated on the
+// maintenance1 flag; 2D views accept either compatibility flag.
 inline bool is_3d_2d_array_view(VkImageType image_type, VkImageCreateFlags flags,
                                 VkImageViewType view_type) {
-    return image_type == VK_IMAGE_TYPE_3D &&
-           (flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0 &&
-           (view_type == VK_IMAGE_VIEW_TYPE_2D ||
-            view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+    if (image_type != VK_IMAGE_TYPE_3D) return false;
+    if (view_type == VK_IMAGE_VIEW_TYPE_2D)
+        return has_3d_2d_slice_view_flag(flags);
+    if (view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY)
+        return (flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0;
+    return false;
 }
 
 // Effective extent (in view-format texels) of an image view at a mip level.

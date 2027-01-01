@@ -2116,10 +2116,25 @@ bool apply_descriptor_write(
                 const bool image_is_3d =
                     simg->info.imageType == VK_IMAGE_TYPE_3D;
                 const bool view_3d_2d_array =
-                    image_is_3d &&
-                    (simg->info.flags &
-                     VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0 &&
+                    aurora::vk11::maint::is_3d_2d_array_view(
+                        simg->info.imageType, simg->info.flags,
+                        v->view_type) &&
                     v->view_type == VK_IMAGE_VIEW_TYPE_2D;
+                const bool image_2d_view_flag =
+                    (simg->info.flags &
+                     VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT) != 0;
+                if (image_2d_view_flag && !dev->image_2d_view_of_3d) {
+                    // VUID-VkDescriptorImageInfo-descriptorType-06713.
+                    ok = false;
+                    ICD_ERROR("descriptor write: STORAGE_IMAGE binding %u "
+                              "element %u uses a 2D view of a 3D image "
+                              "created with "
+                              "VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT "
+                              "but the image2DViewOf3D feature is not "
+                              "enabled on this device", w.dstBinding, e);
+                    images.erase(key);
+                    continue;
+                }
                 const bool view_ok =
                     one_d ? (v->view_type == VK_IMAGE_VIEW_TYPE_1D ||
                              v->view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY)
@@ -2174,6 +2189,46 @@ bool apply_descriptor_write(
                 images[key] = d;
                 mark_mutable_element(key);
                 continue;
+            }
+            {
+                const bool image_is_3d =
+                    v->image->info.imageType == VK_IMAGE_TYPE_3D;
+                const bool image_2d_view_flag =
+                    (v->image->info.flags &
+                     VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT) != 0;
+                const bool descriptor_2d_view_of_3d =
+                    image_is_3d && image_2d_view_flag &&
+                    (v->view_type == VK_IMAGE_VIEW_TYPE_2D ||
+                     v->view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+                if (descriptor_2d_view_of_3d &&
+                    w.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+                    w.descriptorType !=
+                        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+                    // VUID-VkDescriptorImageInfo-imageView-07795.
+                    ok = false;
+                    ICD_ERROR("descriptor write: binding %u element %u "
+                              "binds a 2D/2D_ARRAY view of a 3D image to "
+                              "descriptor type %d; VK_EXT_image_2d_view_of_3d "
+                              "2D views are only valid in STORAGE_IMAGE, "
+                              "SAMPLED_IMAGE or COMBINED_IMAGE_SAMPLER "
+                              "descriptors",
+                              w.dstBinding, e,
+                              static_cast<int>(w.descriptorType));
+                    images.erase(key);
+                    continue;
+                }
+                if (descriptor_2d_view_of_3d &&
+                    v->view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY) {
+                    // VUID-VkDescriptorImageInfo-imageView-06712.
+                    ok = false;
+                    ICD_ERROR("descriptor write: binding %u element %u "
+                              "binds a 2D_ARRAY view of a 3D image created "
+                              "with VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT "
+                              "in a descriptor (VUID-VkDescriptorImageInfo-"
+                              "imageView-06712)", w.dstBinding, e);
+                    images.erase(key);
+                    continue;
+                }
             }
             if (w.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
                 // Maintenance2 input attachments: 1x single-mip views of
@@ -2274,6 +2329,24 @@ bool apply_descriptor_write(
                 stamp_image_descriptor(&d);
                 images[key] = d;
                 mark_mutable_element(key);
+                continue;
+            }
+            if (v->image->info.imageType == VK_IMAGE_TYPE_3D &&
+                (v->image->info.flags &
+                 VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT) != 0 &&
+                v->view_type == VK_IMAGE_VIEW_TYPE_2D &&
+                !dev->sampler_2d_view_of_3d) {
+                // VUID-VkDescriptorImageInfo-descriptorType-06714.
+                ok = false;
+                ICD_ERROR("descriptor write: %s binding %u element %u uses "
+                          "a 2D view of a 3D image created with "
+                          "VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT but "
+                          "the sampler2DViewOf3D feature is not enabled on "
+                          "this device",
+                          combined ? "COMBINED_IMAGE_SAMPLER"
+                                   : "SAMPLED_IMAGE",
+                          w.dstBinding, e);
+                images.erase(key);
                 continue;
             }
             if (!(v->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {

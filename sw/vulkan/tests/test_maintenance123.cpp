@@ -117,8 +117,13 @@ struct Ctx {
     VkFence fence = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mem{};
 
-    void init() {
-        EXPECT(aurora_icd_live_objects() == 0, "ICD starts with live objects");
+    void init(bool expect_empty = true,
+              bool enable_image_2d_view = true,
+              bool image_2d_view_feature = true,
+              bool sampler_2d_view_feature = true) {
+        if (expect_empty)
+            EXPECT(aurora_icd_live_objects() == 0,
+                   "ICD starts with live objects");
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.apiVersion = VK_API_VERSION_1_1;
@@ -130,10 +135,12 @@ struct Ctx {
         VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, &phys));
         EXPECT(count == 1, "one physical device");
         vkGetPhysicalDeviceMemoryProperties(phys, &mem);
-        const char* exts[] = {
+        std::vector<const char*> exts = {
             "VK_KHR_maintenance1", "VK_KHR_maintenance2",
             "VK_KHR_maintenance3", "VK_EXT_mutable_descriptor_type",
         };
+        if (enable_image_2d_view)
+            exts.push_back("VK_EXT_image_2d_view_of_3d");
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -146,13 +153,21 @@ struct Ctx {
         mdt.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
         mdt.mutableDescriptorType = VK_TRUE;
+        VkPhysicalDeviceImage2DViewOf3DFeaturesEXT view2d{};
+        view2d.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT;
+        view2d.image2DViewOf3D =
+            image_2d_view_feature ? VK_TRUE : VK_FALSE;
+        view2d.sampler2DViewOf3D =
+            sampler_2d_view_feature ? VK_TRUE : VK_FALSE;
+        mdt.pNext = &view2d;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.pNext = &mdt;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 4;
-        dci.ppEnabledExtensionNames = exts;
+        dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+        dci.ppEnabledExtensionNames = exts.data();
         dci.pEnabledFeatures = &feat;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -2837,6 +2852,315 @@ void test_mutable_descriptor_graphics(Ctx& c) {
     std::printf("mutable descriptor graphics usage PASS\n");
 }
 
+// ---------------------------------------------------------------------------
+// VK_EXT_image_2d_view_of_3d: 2D views of flagged 3D images
+// ---------------------------------------------------------------------------
+void test_image_2d_view_of_3d(Ctx& c) {
+    // Flag/feature gating is checked on fresh devices (extension-only and
+    // extension-disabled negative probes).
+    {
+        VkResult r = VK_SUCCESS;
+        Ctx nofeat;
+        nofeat.init(false, true, false, false);
+        Image bad = nofeat.make_image(
+            VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, {4, 4, 2}, 1, 1,
+            VK_IMAGE_USAGE_SAMPLED_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, {},
+            VK_IMAGE_LAYOUT_UNDEFINED, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && bad.image == VK_NULL_HANDLE,
+               "2D-view image flag rejected when image2DViewOf3D is off");
+        if (bad.image) nofeat.destroy_image(bad);
+        nofeat.destroy();
+    }
+    {
+        VkResult r = VK_SUCCESS;
+        Ctx noext;
+        noext.init(false, false, false, false);
+        Image bad = noext.make_image(
+            VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, {4, 4, 2}, 1, 1,
+            VK_IMAGE_USAGE_SAMPLED_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, {},
+            VK_IMAGE_LAYOUT_UNDEFINED, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && bad.image == VK_NULL_HANDLE,
+               "2D-view image flag rejected when extension is off");
+        if (bad.image) noext.destroy_image(bad);
+        noext.destroy();
+    }
+    {
+        VkResult r = VK_SUCCESS;
+        Image bad = c.make_image(
+            VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {4, 4, 1}, 1, 1,
+            VK_IMAGE_USAGE_SAMPLED_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, {},
+            VK_IMAGE_LAYOUT_UNDEFINED, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && bad.image == VK_NULL_HANDLE,
+               "2D-view image flag rejects 2D image type");
+        if (bad.image) c.destroy_image(bad);
+        bad = c.make_image(
+            VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, {4, 4, 2}, 1, 1,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, {},
+            VK_IMAGE_LAYOUT_UNDEFINED, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && bad.image == VK_NULL_HANDLE,
+               "2D-view-compatible-only attachment usage rejected");
+        if (bad.image) c.destroy_image(bad);
+    }
+
+    Image img = c.make_image(
+        VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, {8, 8, 4}, 1, 1,
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT);
+    {
+        VkResult r = VK_SUCCESS;
+        VkImageView v = c.make_view(
+            img.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 2, 1, nullptr, &r);
+        EXPECT(r == VK_SUCCESS, "2D view of flagged 3D image accepted");
+        if (v) vkDestroyImageView(c.device, v, nullptr);
+        v = c.make_view(
+            img.image, VK_IMAGE_VIEW_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, nullptr, &r);
+        EXPECT(r == VK_SUCCESS, "3D view of flagged 3D image accepted");
+        if (v) vkDestroyImageView(c.device, v, nullptr);
+        v = c.make_view(
+            img.image, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+            VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1,
+            nullptr, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && v == VK_NULL_HANDLE,
+               "2D_ARRAY view requires 2D_ARRAY_COMPATIBLE flag");
+        v = c.make_view(
+            img.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 0, 1, nullptr, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && v == VK_NULL_HANDLE,
+               "2D view of 3D image rejects levelCount > 1");
+        v = c.make_view(
+            img.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 4, 1, nullptr, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && v == VK_NULL_HANDLE,
+               "2D view rejects base layer at image depth");
+        v = c.make_view(
+            img.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 2, nullptr, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && v == VK_NULL_HANDLE,
+               "2D view rejects layerCount > 1");
+    }
+
+    // Both compatibility flags permit 2D and 2D_ARRAY views; attachment
+    // usage accepted through the maintenance1 capability.
+    {
+        VkResult r = VK_SUCCESS;
+        Image both = c.make_image(
+            VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, {4, 4, 3}, 1, 1,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+                VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT);
+        EXPECT(both.image != VK_NULL_HANDLE,
+               "both slice flags 3D attachment image accepted");
+        VkImageView v = c.make_view(
+            both.image, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+            VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 1, 2,
+            nullptr, &r);
+        EXPECT(r == VK_SUCCESS,
+               "both slice flags accept 2D_ARRAY view slice range");
+        if (v) vkDestroyImageView(c.device, v, nullptr);
+        v = c.make_view(
+            both.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 2, 1, nullptr, &r);
+        EXPECT(r == VK_SUCCESS, "both slice flags accept 2D view");
+        if (v) vkDestroyImageView(c.device, v, nullptr);
+        c.destroy_image(both);
+    }
+
+    // Upload distinct slices; sample slice 2 through a 2D view.
+    std::vector<uint8_t> src(8 * 8 * 4 * 4);
+    for (size_t z = 0; z < 4; ++z)
+        for (size_t y = 0; y < 8; ++y)
+            for (size_t x = 0; x < 8; ++x) {
+                uint8_t* p = src.data() + ((z * 8 + y) * 8 + x) * 4;
+                p[0] = static_cast<uint8_t>(0x10 * z + x);
+                p[1] = static_cast<uint8_t>(0x20 + y);
+                p[2] = static_cast<uint8_t>(0x30 + z);
+                p[3] = 0xEE;
+            }
+    c.fill_image(img, src);
+    c.transition(img.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                 VK_IMAGE_LAYOUT_UNDEFINED,
+                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    {
+        VkResult vr = VK_SUCCESS;
+        VkImageView view = c.make_view(
+            img.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 2, 1, nullptr, &vr);
+        EXPECT(vr == VK_SUCCESS, "2D slice view created for sampling");
+        VkDescriptorSetLayout dsl =
+            make_dsl(c, {binding(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                 1, VK_SHADER_STAGE_COMPUTE_BIT),
+                         binding(1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                  VK_SHADER_STAGE_COMPUTE_BIT)});
+        VkPipelineLayout pl = c.make_layout({dsl});
+        VkPipeline pipe = make_compute(c, pl, "format_list_sample.spv");
+        VkDescriptorPoolSize ps[2] = {
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+        VkDescriptorPoolCreateInfo pci{};
+        pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        pci.maxSets = 1;
+        pci.poolSizeCount = 2;
+        pci.pPoolSizes = ps;
+        VkDescriptorPool dp = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateDescriptorPool(c.device, &pci, nullptr, &dp));
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = dp;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &dsl;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateDescriptorSets(c.device, &dsai, &set));
+        VkSampler samp = make_sampler(c, true);
+        Buffer out = c.make_buffer(64 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        VkDescriptorImageInfo ii{};
+        ii.sampler = samp;
+        ii.imageView = view;
+        ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkDescriptorBufferInfo bi{out.buffer, 0, out.size};
+        VkWriteDescriptorSet writes[2]{};
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = set;
+        writes[0].dstBinding = 0;
+        writes[0].descriptorCount = 1;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[0].pImageInfo = &ii;
+        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[1].dstSet = set;
+        writes[1].dstBinding = 1;
+        writes[1].descriptorCount = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[1].pBufferInfo = &bi;
+        vkUpdateDescriptorSets(c.device, 2, writes, 0, nullptr);
+        c.begin();
+        vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        vkCmdBindDescriptorSets(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0,
+                                1, &set, 0, nullptr);
+        vkCmdDispatch(c.cb, 1, 1, 1);
+        c.submit();
+        std::vector<uint8_t> got = c.read_buffer(out, 64 * 16);
+        write_dump("maint3d_2dview_sample.bin", got);
+        bool ok = true;
+        for (uint32_t i = 0; i < 64; ++i) {
+            const float* f =
+                reinterpret_cast<const float*>(got.data()) + i * 4;
+            const uint32_t x = i & 7u, y = (i >> 3) & 7u;
+            auto near = [](float a, float b) {
+                return std::fabs(a - b) <= 1.0f / 255.0f + 1e-4f;
+            };
+            if (!near(f[0], (0x10u * 2u + x) / 255.0f) ||
+                !near(f[1], (0x20u + y) / 255.0f) ||
+                !near(f[2], (0x30u + 2u) / 255.0f) ||
+                !near(f[3], 0xEEu / 255.0f))
+                ok = false;
+        }
+        EXPECT(ok, "2D view of flagged 3D image samples selected z slice");
+        c.destroy_buffer(out);
+        vkDestroySampler(c.device, samp, nullptr);
+        vkDestroyDescriptorPool(c.device, dp, nullptr);
+        vkDestroyPipeline(c.device, pipe, nullptr);
+        vkDestroyPipelineLayout(c.device, pl, nullptr);
+        vkDestroyDescriptorSetLayout(c.device, dsl, nullptr);
+        vkDestroyImageView(c.device, view, nullptr);
+    }
+
+    // Storage access through a 2D view of the flagged 3D image copies slice 1
+    // into a 2D storage target.
+    {
+        c.transition(img.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_IMAGE_LAYOUT_GENERAL);
+        VkResult r = VK_SUCCESS;
+        VkImageView slice_view = c.make_view(
+            img.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 1, 1, nullptr, &r);
+        EXPECT(r == VK_SUCCESS, "2D storage slice view of flagged image");
+        Image dst = c.make_image(
+            VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {8, 8, 1}, 1, 1,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0);
+        std::vector<uint8_t> zero(8 * 8 * 4, 0);
+        c.fill_image(dst, zero);
+        c.transition(dst.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        VkImageView dst_view = c.make_view(
+            dst.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, nullptr, &r);
+        EXPECT(r == VK_SUCCESS, "2D storage destination view");
+        VkDescriptorSetLayout dsl =
+            make_dsl(c, {binding(0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
+                                  VK_SHADER_STAGE_COMPUTE_BIT),
+                         binding(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
+                                  VK_SHADER_STAGE_COMPUTE_BIT)});
+        VkPipelineLayout pl = c.make_layout({dsl});
+        VkPipeline pipe = make_compute(c, pl, "storage_image.spv");
+        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2};
+        VkDescriptorPoolCreateInfo pci{};
+        pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        pci.maxSets = 1;
+        pci.poolSizeCount = 1;
+        pci.pPoolSizes = &ps;
+        VkDescriptorPool dp = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateDescriptorPool(c.device, &pci, nullptr, &dp));
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = dp;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &dsl;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateDescriptorSets(c.device, &dsai, &set));
+        VkDescriptorImageInfo ii[2]{};
+        ii[0].imageView = slice_view;
+        ii[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ii[1].imageView = dst_view;
+        ii[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        VkWriteDescriptorSet w[2]{};
+        w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w[0].dstSet = set;
+        w[0].dstBinding = 0;
+        w[0].descriptorCount = 1;
+        w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        w[0].pImageInfo = &ii[0];
+        w[1] = w[0];
+        w[1].dstBinding = 1;
+        w[1].pImageInfo = &ii[1];
+        vkUpdateDescriptorSets(c.device, 2, w, 0, nullptr);
+        c.begin();
+        vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        vkCmdBindDescriptorSets(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0,
+                                1, &set, 0, nullptr);
+        vkCmdDispatch(c.cb, 1, 1, 1);
+        c.submit();
+        std::vector<uint8_t> got = c.map_image(dst, zero.size());
+        write_dump("maint3d_2dview_storage.bin", got);
+        const uint8_t* want = src.data() + 64 * 4;
+        EXPECT(got == std::vector<uint8_t>(want, want + 64 * 4),
+               "STORAGE 2D view of flagged 3D image reads selected slice");
+        vkDestroyDescriptorPool(c.device, dp, nullptr);
+        vkDestroyPipeline(c.device, pipe, nullptr);
+        vkDestroyPipelineLayout(c.device, pl, nullptr);
+        vkDestroyDescriptorSetLayout(c.device, dsl, nullptr);
+        vkDestroyImageView(c.device, dst_view, nullptr);
+        vkDestroyImageView(c.device, slice_view, nullptr);
+        c.destroy_image(dst);
+    }
+    c.destroy_image(img);
+    std::printf("image2dview3d contract PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2849,6 +3173,7 @@ int main() {
     test_maintenance2_input_aspect(c);
     test_maintenance3(c);
     test_mutable_descriptor_graphics(c);
+    test_image_2d_view_of_3d(c);
     c.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD leaves no live objects");
     if (g_failures) {

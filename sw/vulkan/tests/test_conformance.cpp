@@ -130,6 +130,11 @@ struct Ctx {
         sliced_feat.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT;
         sliced_feat.imageSlicedViewOf3D = VK_TRUE;
+        VkPhysicalDeviceImage2DViewOf3DFeaturesEXT image_2d_view{};
+        image_2d_view.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT;
+        image_2d_view.image2DViewOf3D = VK_TRUE;
+        image_2d_view.sampler2DViewOf3D = VK_TRUE;
         di.pNext = &m4;
         m4.pNext = &pd;
         pd.pNext = &pccc;
@@ -138,6 +143,7 @@ struct Ctx {
         sds.pNext = &rgba10x6;
         rgba10x6.pNext = &dbc;
         dbc.pNext = &sliced_feat;
+        sliced_feat.pNext = &image_2d_view;
         f2.pNext = &di;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -149,8 +155,9 @@ struct Ctx {
                               "VK_EXT_rgba10x6_formats",
                               "VK_EXT_depth_bias_control",
                               "VK_EXT_memory_budget",
-                              "VK_EXT_image_sliced_view_of_3d"};
-        dci.enabledExtensionCount = 6;
+                              "VK_EXT_image_sliced_view_of_3d",
+                              "VK_EXT_image_2d_view_of_3d"};
+        dci.enabledExtensionCount = 7;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -245,6 +252,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_shader_atomic_float2",
         "VK_EXT_memory_budget",
         "VK_EXT_image_sliced_view_of_3d",
+        "VK_EXT_image_2d_view_of_3d",
         "VK_EXT_mutable_descriptor_type",
         "VK_EXT_pipeline_creation_feedback",
     };
@@ -286,6 +294,9 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     VkPhysicalDeviceImageSlicedViewOf3DFeaturesEXT sliced_feat{};
     sliced_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT;
+    VkPhysicalDeviceImage2DViewOf3DFeaturesEXT image_2d_view_feat{};
+    image_2d_view_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT;
     VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures subsg{};
     subsg.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
@@ -305,7 +316,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     bda.pNext = &v12;
     v12.pNext = &v13;
     v13.pNext = &sliced_feat;
-    sliced_feat.pNext = &mutf;
+    sliced_feat.pNext = &image_2d_view_feat;
+    image_2d_view_feat.pNext = &mutf;
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext = &f16i8;
@@ -341,6 +353,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         v13.synchronization2, v13.shaderIntegerDotProduct,
         v13.dynamicRendering,
         sliced_feat.imageSlicedViewOf3D,
+        image_2d_view_feat.image2DViewOf3D,
+        image_2d_view_feat.sampler2DViewOf3D,
         mutf.mutableDescriptorType,
     };
     for (uint32_t v : feat_checks) dump_word(dump, v ? 1u : 0u);
@@ -377,6 +391,9 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
            "subgroup extended types feature true");
     EXPECT(sliced_feat.imageSlicedViewOf3D == VK_TRUE,
            "VK_EXT_image_sliced_view_of_3d feature true");
+    EXPECT(image_2d_view_feat.image2DViewOf3D == VK_TRUE &&
+               image_2d_view_feat.sampler2DViewOf3D == VK_TRUE,
+           "VK_EXT_image_2d_view_of_3d features true");
     EXPECT(mutf.mutableDescriptorType == VK_TRUE,
            "VK_EXT_mutable_descriptor_type feature true");
 
@@ -2544,6 +2561,160 @@ bool test_image_sliced_view(Ctx& ctx) {
     return true;
 }
 
+bool test_image_2d_view(Ctx& ctx) {
+    // Spec-first VK_EXT_image_2d_view_of_3d contract shared by both backends:
+    // extension/feature advertisement, flag/query gating, 2D-only view
+    // rules, single-mip/slice-range validation and extension-only rejection.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    bool found = false, spec1 = false;
+    for (const VkExtensionProperties& e : exts)
+        if (std::strcmp(e.extensionName, "VK_EXT_image_2d_view_of_3d") ==
+            0) {
+            found = true;
+            spec1 = e.specVersion == 1;
+        }
+    EXPECT(found && spec1,
+           "VK_EXT_image_2d_view_of_3d advertised at spec version 1");
+    VkPhysicalDeviceImage2DViewOf3DFeaturesEXT q{};
+    q.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 qf2{};
+    qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    qf2.pNext = &q;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &qf2);
+    EXPECT(q.image2DViewOf3D == VK_TRUE && q.sampler2DViewOf3D == VK_TRUE,
+           "VK_EXT_image_2d_view_of_3d features reported true");
+
+    VkImageFormatProperties ifp{};
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_3D,
+               VK_IMAGE_TILING_LINEAR,
+               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+               VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, &ifp) ==
+               VK_SUCCESS,
+           "3D 2D-view-compatible format query accepted");
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+               VK_IMAGE_TILING_LINEAR,
+               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+               VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, &ifp) ==
+               VK_ERROR_FORMAT_NOT_SUPPORTED,
+           "2D image with 2D-view-compatible format query rejected");
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_3D,
+               VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+               VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, &ifp) ==
+               VK_ERROR_FORMAT_NOT_SUPPORTED,
+           "2D-view-compatible attachment usage query rejected without "
+           "2D_ARRAY_COMPATIBLE");
+
+    VkImageCreateInfo ii{};
+    ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ii.flags = VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT;
+    ii.imageType = VK_IMAGE_TYPE_3D;
+    ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ii.extent = {8, 8, 4};
+    ii.mipLevels = 1;
+    ii.arrayLayers = 1;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_LINEAR;
+    ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage img = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateImage(ctx.device, &ii, nullptr, &img));
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(ctx.device, img, &req);
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = 0;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VK_CHECK(vkAllocateMemory(ctx.device, &mai, nullptr, &mem));
+    VK_CHECK(vkBindImageMemory(ctx.device, img, mem, 0));
+
+    auto make_view = [&](VkImageViewType vt, uint32_t levels,
+                         uint32_t base_layer, uint32_t layers,
+                         VkImageView* out) {
+        *out = VK_NULL_HANDLE;
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = img;
+        vi.viewType = vt;
+        vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels,
+                               base_layer, layers};
+        return vkCreateImageView(ctx.device, &vi, nullptr, out);
+    };
+    VkImageView good = VK_NULL_HANDLE;
+    EXPECT(make_view(VK_IMAGE_VIEW_TYPE_2D, 1, 1, 1, &good) == VK_SUCCESS &&
+               good != VK_NULL_HANDLE,
+           "conformance RTL/Ref 2D view of flagged 3D image accepted");
+    VkImageView v3d = VK_NULL_HANDLE;
+    EXPECT(make_view(VK_IMAGE_VIEW_TYPE_3D, 1, 0, 1, &v3d) == VK_SUCCESS,
+           "conformance 3D view of flagged 3D image accepted");
+    VkImageView bad = VK_NULL_HANDLE;
+    EXPECT(make_view(VK_IMAGE_VIEW_TYPE_2D_ARRAY, 1, 0, 1, &bad) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT &&
+               bad == VK_NULL_HANDLE,
+           "conformance 2D_ARRAY view requires maintenance1 flag");
+    EXPECT(make_view(VK_IMAGE_VIEW_TYPE_2D, 2, 0, 1, &bad) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT &&
+               bad == VK_NULL_HANDLE,
+           "conformance 2D view of 3D image rejects multi-mip");
+    EXPECT(make_view(VK_IMAGE_VIEW_TYPE_2D, 1, 4, 1, &bad) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT &&
+               bad == VK_NULL_HANDLE,
+           "conformance 2D view rejects base layer beyond depth");
+    EXPECT(make_view(VK_IMAGE_VIEW_TYPE_2D, 1, 0, 2, &bad) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT &&
+               bad == VK_NULL_HANDLE,
+           "conformance 2D view rejects layerCount > 1");
+    if (good) vkDestroyImageView(ctx.device, good, nullptr);
+    if (v3d) vkDestroyImageView(ctx.device, v3d, nullptr);
+    vkDestroyImage(ctx.device, img, nullptr);
+    vkFreeMemory(ctx.device, mem, nullptr);
+
+    // Extension enabled but image2DViewOf3D feature off rejects the image
+    // creation flag loudly.
+    {
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        const char* ext_only[] = {"VK_EXT_image_2d_view_of_3d"};
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = ext_only;
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(ctx.phys, &dci, nullptr, &d) == VK_SUCCESS &&
+                   d != VK_NULL_HANDLE,
+               "conformance extension-only device created");
+        if (d) {
+            VkImage bad_img = VK_NULL_HANDLE;
+            EXPECT(vkCreateImage(d, &ii, nullptr, &bad_img) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad_img == VK_NULL_HANDLE,
+                   "conformance 2D-view flag rejected when feature off");
+            if (bad_img) vkDestroyImage(d, bad_img, nullptr);
+            vkDestroyDevice(d, nullptr);
+        }
+    }
+    std::printf("conformance: VK_EXT_image_2d_view_of_3d feature/view "
+                "gating verified\n");
+    return true;
+}
+
 bool test_device_validation(Ctx& ctx) {
     // Unsupported core/extension/feature requests fail loudly.
     {
@@ -4685,7 +4856,8 @@ int main() {
               test_texel_buffer_alignment(ctx) &&
               test_pipeline_robustness_query(ctx) &&
               test_pipeline_creation_feedback(ctx) &&
-              test_image_sliced_view(ctx);
+              test_image_sliced_view(ctx) &&
+              test_image_2d_view(ctx);
     if (!ok) ++g_failures;
     test_device_validation(ctx);
     if (!test_update_after_bind_and_lifetime(ctx, &dump)) {

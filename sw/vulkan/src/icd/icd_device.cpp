@@ -255,6 +255,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool depth_clip_enable_requested = false;
     bool texel_buffer_alignment_requested = false;
     bool image_sliced_view_of_3d_requested = false;
+    bool image_2d_view_of_3d_requested = false;
+    bool sampler_2d_view_of_3d_requested = false;
     bool depth_bias_control_requested = false;
     bool least_representable_value_force_unorm_requested = false;
     bool float_representation_requested = false;
@@ -561,6 +563,29 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         return VK_SUCCESS;
     };
+    auto capture_image_2d_view_of_3d =
+        [&](const VkPhysicalDeviceImage2DViewOf3DFeaturesEXT* f)
+        -> VkResult {
+        if ((f->image2DViewOf3D != VK_FALSE &&
+             f->image2DViewOf3D != VK_TRUE) ||
+            (f->sampler2DViewOf3D != VK_FALSE &&
+             f->sampler2DViewOf3D != VK_TRUE)) {
+            ICD_ERROR("vkCreateDevice: image2DViewOf3D and "
+                      "sampler2DViewOf3D must be boolean values");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->image2DViewOf3D || f->sampler2DViewOf3D) {
+            if (enabled_ext_names.count("VK_EXT_image_2d_view_of_3d") == 0) {
+                ICD_ERROR("vkCreateDevice: image2DViewOf3D/"
+                          "sampler2DViewOf3D require the "
+                          "VK_EXT_image_2d_view_of_3d extension to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (f->image2DViewOf3D) image_2d_view_of_3d_requested = true;
+            if (f->sampler2DViewOf3D) sampler_2d_view_of_3d_requested = true;
+        }
+        return VK_SUCCESS;
+    };
     auto capture_mutable_descriptor_type =
         [&](const VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT* f)
         -> VkResult {
@@ -718,6 +743,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT) {
                         VkResult rr = capture_pipeline_robustness(
                             reinterpret_cast<const VkPhysicalDevicePipelineRobustnessFeaturesEXT*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT) {
+                        VkResult rr = capture_image_2d_view_of_3d(
+                            reinterpret_cast<const VkPhysicalDeviceImage2DViewOf3DFeaturesEXT*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
@@ -1740,6 +1771,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 if (rr != VK_SUCCESS) return rr;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceImage2DViewOf3DFeaturesEXT*>(s);
+                VkResult rr = capture_image_2d_view_of_3d(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceImageSlicedViewOf3DFeaturesEXT*>(s);
@@ -2290,6 +2328,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->format_a4b4g4r4 = format_a4b4g4r4_requested;
     dev->format_rgba10x6 = format_rgba10x6_requested;
     dev->image_sliced_view_of_3d = image_sliced_view_of_3d_requested;
+    dev->image_2d_view_of_3d = image_2d_view_of_3d_requested;
+    dev->sampler_2d_view_of_3d = sampler_2d_view_of_3d_requested;
     dev->mutable_descriptor_type = mutable_descriptor_type_requested;
     dev->inherited_queries = inherited_queries_requested;
     dev->occlusion_query_precise = occlusion_query_precise_requested;

@@ -2449,6 +2449,14 @@ struct VkDevice_T {
     // VK_EXT_image_sliced_view_of_3d imageSlicedViewOf3D feature enabled at
     // device creation (gates VkImageViewSlicedCreateInfoEXT on views).
     bool image_sliced_view_of_3d = false;
+    // VK_EXT_image_2d_view_of_3d features enabled at device creation.
+    // image2DViewOf3D gates VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT image
+    // creation and STORAGE_IMAGE 2D-view descriptors; sampler2DViewOf3D gates
+    // SAMPLED_IMAGE/COMBINED_IMAGE_SAMPLER 2D-view descriptors of those
+    // images.  Existing maintenance1 VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT
+    // behavior stays unchanged when these flags/features are off.
+    bool image_2d_view_of_3d = false;
+    bool sampler_2d_view_of_3d = false;
     // Lazy 64-byte zero-load and discard-store scratch allocations backing
     // guarded buffer accesses, plus a 4 KiB zero texture backing null
     // sampled image descriptors.  Released in vkDestroyDevice.

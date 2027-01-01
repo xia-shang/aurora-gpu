@@ -264,6 +264,9 @@ uint64_t image_subresource_offset(const VkImage_T* image, uint32_t layer,
 //   * 2D/2D_ARRAY views of a 3D image created with
 //     VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT (layers are z slices at the
 //     selected mip level),
+//   * 2D views of a 3D image created with
+//     VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT (one slice at the selected
+//     mip level; the same slice geometry as the maintenance1 path),
 //   * uncompressed block-texel views of a compressed image (extent is the
 //     block grid; base is the selected image mip/layer).
 
@@ -290,10 +293,8 @@ ViewGeometry image_view_geometry(const VkImageView_T* view) {
         is_compressed_image_format(ci.format) &&
         aurora::vk11::maint::uncompressed_view_texel_bytes(view->format) != 0;
     const bool is_3d_array =
-        image_is_3d &&
-        (ci.flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0 &&
-        (view->view_type == VK_IMAGE_VIEW_TYPE_2D ||
-         view->view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+        aurora::vk11::maint::is_3d_2d_array_view(
+            ci.imageType, ci.flags, view->view_type);
     uint32_t block_w = 4, block_h = 4;
     if (block) compressed_block_dims(ci.format, &block_w, &block_h);
     const aurora::vk11::maint::ViewExtent ext =

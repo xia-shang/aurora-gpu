@@ -870,6 +870,27 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 img.view->view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY;
             const bool view_ms =
                 image->info.samples != VK_SAMPLE_COUNT_1_BIT;
+            if (image->info.imageType == VK_IMAGE_TYPE_3D &&
+                (image->info.flags &
+                 VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT) != 0) {
+                if (img.view->view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY) {
+                    // VUID-VkDescriptorImageInfo-imageView-06712.
+                    *error = "sampled/combined image descriptor cannot bind a "
+                             "2D_ARRAY view of a 3D image created with "
+                             "VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (img.view->view_type == VK_IMAGE_VIEW_TYPE_2D &&
+                    !device->sampler_2d_view_of_3d) {
+                    // VUID-VkDescriptorImageInfo-descriptorType-06714.
+                    *error = "sampled/combined image descriptor binding a 2D "
+                             "view of a 3D image created with "
+                             "VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT "
+                             "requires the enabled VK_EXT_image_2d_view_of_3d "
+                             "sampler2DViewOf3D feature";
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+            }
             if (b.sampled_ms != view_ms) {
                 *error = b.sampled_ms
                              ? "descriptor set " + std::to_string(b.set) +
@@ -1720,11 +1741,9 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             // per-layer stride; legacy full-range/base-0 descriptors keep
             // the byte-identical packed encoding.
             const bool view_3d_2d_array =
-                image->info.imageType == VK_IMAGE_TYPE_3D &&
-                (image->info.flags &
-                 VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0 &&
-                (img.view->view_type == VK_IMAGE_VIEW_TYPE_2D ||
-                 img.view->view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+                aurora::vk11::maint::is_3d_2d_array_view(
+                    image->info.imageType, image->info.flags,
+                    img.view->view_type);
             const bool array_storage_view =
                 (view_cube || view_arrayed) && !view_3d_2d_array;
             const uint32_t image_mips =
@@ -1920,6 +1939,19 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 *error = "storage image descriptor requires a single-mip, "
                          "single-layer 2D view";
                 return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (image->info.imageType == VK_IMAGE_TYPE_3D &&
+                (image->info.flags &
+                 VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT) != 0 &&
+                img.view->view_type == VK_IMAGE_VIEW_TYPE_2D &&
+                !device->image_2d_view_of_3d) {
+                // VUID-VkDescriptorImageInfo-descriptorType-06713.
+                *error = "storage image descriptor binding a 2D view of a 3D "
+                         "image created with "
+                         "VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT requires "
+                         "the enabled VK_EXT_image_2d_view_of_3d "
+                         "image2DViewOf3D feature";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
             }
             if ((img.view->usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0) {
                 *error = "image view for descriptor set " +

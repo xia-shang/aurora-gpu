@@ -944,6 +944,7 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
         VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
         VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+        VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT |
         VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
         VK_IMAGE_CREATE_PROTECTED_BIT |
         VK_IMAGE_CREATE_ALIAS_BIT;
@@ -962,6 +963,7 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             ICD_ERROR("vkCreateImage: image create flags 0x%x are not "
                       "supported (allowed: CUBE_COMPATIBLE, MUTABLE_FORMAT, "
                       "EXTENDED_USAGE, 2D_ARRAY_COMPATIBLE, "
+                      "2D_VIEW_COMPATIBLE_EXT, "
                       "BLOCK_TEXEL_VIEW_COMPATIBLE, PROTECTED, ALIAS)",
                       static_cast<unsigned>(pCreateInfo->flags));
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -970,6 +972,9 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         (pCreateInfo->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) != 0;
     const bool array_compatible =
         (pCreateInfo->flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0;
+    const bool view_compatible =
+        (pCreateInfo->flags &
+         VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT) != 0;
     const bool block_texel_view_compatible =
         (pCreateInfo->flags &
          VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) != 0;
@@ -989,8 +994,25 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         !aurora::vk11::maint::create_2d_array_compatible_flag_ok(
             pCreateInfo->imageType)) {
         ICD_ERROR("vkCreateImage: VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT "
-                  "requires VK_IMAGE_TYPE_3D");
+                  "requires VK_IMAGE_TYPE_3D (VUID-VkImageCreateInfo-"
+                  "flags-00950)");
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (view_compatible) {
+        if (!dev->image_2d_view_of_3d) {
+            ICD_ERROR("vkCreateImage: "
+                      "VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT requires "
+                      "the enabled VK_EXT_image_2d_view_of_3d extension and "
+                      "image2DViewOf3D feature at device creation");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (!aurora::vk11::maint::create_2d_array_compatible_flag_ok(
+                pCreateInfo->imageType)) {
+            ICD_ERROR("vkCreateImage: "
+                      "VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT requires "
+                      "VK_IMAGE_TYPE_3D (VUID-VkImageCreateInfo-flags-07755)");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
     }
     if (block_texel_view_compatible) {
         if (!is_compressed_image_format(pCreateInfo->format) ||
@@ -1360,11 +1382,14 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                             VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
         if ((pCreateInfo->usage & ~volume_usage) != 0) {
             ICD_ERROR("vkCreateImage: 3D images support only "
-                      "SAMPLED/TRANSFER/STORAGE%s usage (got usage 0x%x)",
+                      "SAMPLED/TRANSFER/STORAGE%s usage (got usage 0x%x); "
+                      "VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT alone does "
+                      "not add attachment usage",
                       array_compatible
                           ? " plus COLOUR/DEPTH_STENCIL/INPUT_ATTACHMENT with "
                             "VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT"
-                          : " (no colour/depth attachment usage)",
+                          : " (no colour/depth attachment usage without "
+                            "VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT)",
                       static_cast<unsigned>(pCreateInfo->usage));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
@@ -2037,6 +2062,16 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
             }
         }
     }
+    const bool image_2d_view_compatible =
+        (img->info.flags &
+         VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT) != 0;
+    if (image_2d_view_compatible && !view_dev->image_2d_view_of_3d) {
+        ICD_ERROR("vkCreateImageView: image was created with "
+                  "VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT but the "
+                  "VK_EXT_image_2d_view_of_3d extension and image2DViewOf3D "
+                  "feature are not enabled on this device");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     const VkImageSubresourceRange& r = pCreateInfo->subresourceRange;
     const VkImageAspectFlags allowed_aspect =
         image_allowed_aspect_mask(img);
@@ -2080,9 +2115,11 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     if (volume_image) {
         if (!volume_view && !view_3d_2d_array) {
             ICD_ERROR("vkCreateImageView: a VK_IMAGE_TYPE_3D image requires "
-                      "VK_IMAGE_VIEW_TYPE_3D or (with "
-                      "VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) a 2D/2D_ARRAY "
-                      "view (got viewType %d)",
+                      "VK_IMAGE_VIEW_TYPE_3D or a 2D/2D_ARRAY view of an "
+                      "image created with "
+                      "VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT or (2D only) "
+                      "VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT (got "
+                      "viewType %d)",
                       static_cast<int>(pCreateInfo->viewType));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
@@ -2215,7 +2252,10 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
         ICD_ERROR("vkCreateImageView: unsupported %s subresource (base mip %u, "
                   "levels %u of %u, layers %u+%u of %u; 2D/2D_ARRAY views of "
                   "3D images require levelCount=1 and layers within the mip "
-                  "depth; 3D views select layer 0 only; uncompressed "
+                  "depth (2D_ARRAY also requires "
+                  "VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT and 2D views "
+                  "require levelCount=1); 3D views select layer 0 only; "
+                  "uncompressed "
                   "block-texel views require levelCount=1, layerCount=1)",
                   image_allowed_aspect_mask(img) == VK_IMAGE_ASPECT_COLOR_BIT
                       ? "colour"

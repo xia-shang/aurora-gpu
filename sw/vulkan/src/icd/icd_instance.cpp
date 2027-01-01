@@ -312,6 +312,7 @@ static VkResult query_image_format_properties_impl(
         VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
         VK_IMAGE_CREATE_ALIAS_BIT |
         VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+        VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT |
         VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
     const bool volume_query = type == VK_IMAGE_TYPE_3D;
     const bool one_d_query = type == VK_IMAGE_TYPE_1D;
@@ -331,6 +332,8 @@ static VkResult query_image_format_properties_impl(
     }
     const bool query_array_compatible =
         (flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0;
+    const bool query_view_compatible =
+        (flags & VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT) != 0;
     const bool query_block_texel =
         (flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) != 0;
     // VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT is not advertised:
@@ -340,6 +343,12 @@ static VkResult query_image_format_properties_impl(
         ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: "
                  "VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT requires a 3D "
                  "image type");
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    if (query_view_compatible && type != VK_IMAGE_TYPE_3D) {
+        ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: "
+                 "VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT requires a 3D "
+                 "image type (VUID-VkImageCreateInfo-flags-07755)");
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     if (query_block_texel &&
@@ -1397,6 +1406,22 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                     find_device_extension("VK_EXT_texel_buffer_alignment")
                         ? VK_TRUE
                         : VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceImage2DViewOf3DFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT;
+                const bool have =
+                    find_device_extension("VK_EXT_image_2d_view_of_3d") !=
+                    nullptr;
+                // Both storage (image2DViewOf3D) and sampled/combined
+                // (sampler2DViewOf3D) 2D views of flagged 3D images execute
+                // through the bounded single-mip slice-geometry descriptor
+                // path on RefBackend and RTL.
+                f->image2DViewOf3D = have ? VK_TRUE : VK_FALSE;
+                f->sampler2DViewOf3D = have ? VK_TRUE : VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT: {

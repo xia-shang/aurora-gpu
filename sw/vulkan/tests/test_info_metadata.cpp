@@ -557,6 +557,16 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
         EXPECT(sliced_feat.imageSlicedViewOf3D == VK_TRUE,
                "VK_EXT_image_sliced_view_of_3d imageSlicedViewOf3D feature "
                "advertised true");
+        VkPhysicalDeviceImage2DViewOf3DFeaturesEXT image2dview_feat{};
+        image2dview_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 i2f2{};
+        i2f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        i2f2.pNext = &image2dview_feat;
+        vkGetPhysicalDeviceFeatures2(phys, &i2f2);
+        EXPECT(image2dview_feat.image2DViewOf3D == VK_TRUE &&
+                   image2dview_feat.sampler2DViewOf3D == VK_TRUE,
+               "VK_EXT_image_2d_view_of_3d features advertised true");
         VkPhysicalDeviceTexelBufferAlignmentProperties tbp{};
         tbp.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES;
@@ -726,6 +736,7 @@ void test_default_api13() {
              "VK_EXT_primitive_topology_list_restart",
              "VK_EXT_texel_buffer_alignment",
              "VK_EXT_image_sliced_view_of_3d",
+             "VK_EXT_image_2d_view_of_3d",
              "VK_EXT_mutable_descriptor_type",
              "VK_EXT_rgba10x6_formats"})
         EXPECT(has_ext(dexts, name), name);
@@ -753,6 +764,11 @@ void test_default_api13() {
     EXPECT(has_ext(dexts, "VK_EXT_image_sliced_view_of_3d", &sliced_ver) &&
                sliced_ver == 1,
            "VK_EXT_image_sliced_view_of_3d advertised at spec version 1");
+    uint32_t image_2d_view_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_image_2d_view_of_3d",
+                   &image_2d_view_ver) &&
+               image_2d_view_ver == 1,
+           "VK_EXT_image_2d_view_of_3d advertised at spec version 1");
     uint32_t mut_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_mutable_descriptor_type", &mut_ver) &&
                mut_ver == 1,
@@ -773,6 +789,56 @@ void test_default_api13() {
         vkGetPhysicalDeviceFeatures2(phys, &mf2);
         EXPECT(mut.mutableDescriptorType == VK_TRUE,
                "VK_EXT_mutable_descriptor_type feature queried true");
+    }
+    {
+        VkImageFormatProperties ifp{};
+        const VkImageUsageFlags vol_usage =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        EXPECT_RESULT(
+            vkGetPhysicalDeviceImageFormatProperties(
+                phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_3D,
+                VK_IMAGE_TILING_LINEAR, vol_usage,
+                VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, &ifp),
+            VK_SUCCESS,
+            "3D 2D-view-compatible sampled/transfer query accepted");
+        EXPECT(ifp.maxExtent.depth == 256 && ifp.maxArrayLayers == 1 &&
+                   ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
+               "3D 2D-view-compatible query reports volume limits");
+        EXPECT_RESULT(
+            vkGetPhysicalDeviceImageFormatProperties(
+                phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_3D,
+                VK_IMAGE_TILING_LINEAR,
+                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, &ifp),
+            VK_SUCCESS,
+            "3D 2D-view-compatible storage query accepted");
+        EXPECT_RESULT(
+            vkGetPhysicalDeviceImageFormatProperties(
+                phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_3D,
+                VK_IMAGE_TILING_LINEAR,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, &ifp),
+            VK_ERROR_FORMAT_NOT_SUPPORTED,
+            "3D 2D-view-compatible query rejects unsupported attachment usage");
+        EXPECT_RESULT(
+            vkGetPhysicalDeviceImageFormatProperties(
+                phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_3D,
+                VK_IMAGE_TILING_LINEAR,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT |
+                    VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT,
+                &ifp),
+            VK_SUCCESS,
+            "3D both-slice-flags attachment query accepted");
+        EXPECT_RESULT(
+            vkGetPhysicalDeviceImageFormatProperties(
+                phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+                VK_IMAGE_TILING_LINEAR, vol_usage,
+                VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, &ifp),
+            VK_ERROR_FORMAT_NOT_SUPPORTED,
+            "2D image with 2D-view-compatible flag query rejected");
     }
     EXPECT(!has_ext(dexts, "VK_KHR_cooperative_matrix"),
            "cooperative matrix is not advertised");
@@ -1344,6 +1410,43 @@ void test_default_api13() {
                           VK_ERROR_FEATURE_NOT_PRESENT,
                           "non-boolean imageSlicedViewOf3D rejected");
             if (dslice_bad) vkDestroyDevice(dslice_bad, nullptr);
+            // VK_EXT_image_2d_view_of_3d dependency: properties2 alone is not
+            // enough at 1.0; VK_KHR_maintenance1 must also be enabled.
+            VkPhysicalDeviceImage2DViewOf3DFeaturesEXT v2feat{};
+            v2feat.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT;
+            v2feat.image2DViewOf3D = VK_TRUE;
+            v2feat.sampler2DViewOf3D = VK_TRUE;
+            VkDevice dv2 = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10, {"VK_EXT_image_2d_view_of_3d"},
+                              &v2feat, &dv2),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 image 2D view extension with properties2 only "
+                          "still requires maintenance1");
+            if (dv2) vkDestroyDevice(dv2, nullptr);
+            VkDevice dv2_ok = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10,
+                {"VK_EXT_image_2d_view_of_3d", "VK_KHR_maintenance1"},
+                &v2feat, &dv2_ok));
+            if (dv2_ok) vkDestroyDevice(dv2_ok, nullptr);
+            VkDevice dv2_noext = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(p10, {}, &v2feat, &dv2_noext),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "image2DViewOf3D/sampler2DViewOf3D features require "
+                          "the extension");
+            if (dv2_noext) vkDestroyDevice(dv2_noext, nullptr);
+            v2feat.sampler2DViewOf3D = static_cast<VkBool32>(2);
+            VkDevice dv2_bad = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10,
+                              {"VK_EXT_image_2d_view_of_3d",
+                               "VK_KHR_maintenance1"},
+                              &v2feat, &dv2_bad),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "non-boolean sampler2DViewOf3D rejected");
+            if (dv2_bad) vkDestroyDevice(dv2_bad, nullptr);
             vkDestroyInstance(i10p, nullptr);
         }
     }
@@ -1626,6 +1729,7 @@ void test_profile11() {
                has_ext(dexts, "VK_EXT_pipeline_robustness") &&
                has_ext(dexts, "VK_EXT_pipeline_creation_feedback") &&
                has_ext(dexts, "VK_EXT_image_sliced_view_of_3d") &&
+               has_ext(dexts, "VK_EXT_image_2d_view_of_3d") &&
                has_ext(dexts, "VK_EXT_mutable_descriptor_type"),
            "1.1 profile advertises pre-1.2 EXT extensions and promoted KHR "
            "extensions plus subgroup rotate");
@@ -1633,6 +1737,12 @@ void test_profile11() {
     EXPECT(has_ext(dexts, "VK_EXT_pipeline_robustness", &pr11_ver) &&
                pr11_ver == 1,
            "1.1 profile advertises VK_EXT_pipeline_robustness at spec "
+           "version 1");
+    uint32_t image_2d_view_11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_image_2d_view_of_3d",
+                   &image_2d_view_11_ver) &&
+               image_2d_view_11_ver == 1,
+           "1.1 profile advertises VK_EXT_image_2d_view_of_3d at spec "
            "version 1");
     uint32_t mut11_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_mutable_descriptor_type", &mut11_ver) &&
@@ -1687,6 +1797,29 @@ void test_profile11() {
         VK_CHECK(create_device(
             phys, {"VK_EXT_image_sliced_view_of_3d"}, &sliced_feat, &sd));
         if (sd) vkDestroyDevice(sd, nullptr);
+        VkPhysicalDeviceImage2DViewOf3DFeaturesEXT i2v_feat{};
+        i2v_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 i2v_f2{};
+        i2v_f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        i2v_f2.pNext = &i2v_feat;
+        vkGetPhysicalDeviceFeatures2(phys, &i2v_f2);
+        EXPECT(i2v_feat.image2DViewOf3D == VK_TRUE &&
+                   i2v_feat.sampler2DViewOf3D == VK_TRUE,
+               "1.1 profile reports image2DViewOf3D/sampler2DViewOf3D true");
+        VkDevice i2vd = VK_NULL_HANDLE;
+        VK_CHECK(create_device(phys, {"VK_EXT_image_2d_view_of_3d"},
+                               &i2v_feat, &i2vd));
+        if (i2vd) vkDestroyDevice(i2vd, nullptr);
+        VkImageFormatProperties ifp11{};
+        EXPECT_RESULT(
+            vkGetPhysicalDeviceImageFormatProperties(
+                phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_3D,
+                VK_IMAGE_TILING_LINEAR,
+                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, &ifp11),
+            VK_SUCCESS,
+            "1.1 profile 3D 2D-view-compatible query agrees");
     }
     {
         VkDevice d = VK_NULL_HANDLE;

@@ -501,7 +501,10 @@ struct Ctx {
               bool sampler_mirror_clamp = false,
               bool mirror_clamp_ext = false,
               bool v12_struct_always = false,
-              bool image_sliced_view = true) {
+              bool image_sliced_view = true,
+              bool image_2d_view_ext = true,
+              bool image_2d_view_feature = true,
+              bool sampler_2d_view_feature = true) {
         EXPECT(!expect_empty || aurora_icd_live_objects() == 0,
                "ICD starts with live objects");
         VkApplicationInfo app{};
@@ -534,14 +537,28 @@ struct Ctx {
         sliced.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT;
         sliced.imageSlicedViewOf3D = image_sliced_view ? VK_TRUE : VK_FALSE;
-        if (image_sliced_view) rgba10x6.pNext = &sliced;
+        VkPhysicalDeviceImage2DViewOf3DFeaturesEXT image2dview{};
+        image2dview.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT;
+        image2dview.image2DViewOf3D =
+            image_2d_view_feature ? VK_TRUE : VK_FALSE;
+        image2dview.sampler2DViewOf3D =
+            sampler_2d_view_feature ? VK_TRUE : VK_FALSE;
+        if (image_sliced_view) {
+            rgba10x6.pNext = &sliced;
+            sliced.pNext = &image2dview;
+        } else {
+            rgba10x6.pNext = &image2dview;
+        }
         const bool use_v12 = sampler_filter_minmax || sampler_mirror_clamp ||
                              v12_struct_always;
-        const char* ext_names[3];
+        const char* ext_names[4];
         uint32_t ext_count = 0;
         ext_names[ext_count++] = "VK_EXT_rgba10x6_formats";
         if (image_sliced_view)
             ext_names[ext_count++] = "VK_EXT_image_sliced_view_of_3d";
+        if (image_2d_view_ext)
+            ext_names[ext_count++] = "VK_EXT_image_2d_view_of_3d";
         if (mirror_clamp_ext)
             ext_names[ext_count++] = "VK_KHR_sampler_mirror_clamp_to_edge";
         VkPhysicalDeviceFeatures core{};
@@ -17490,6 +17507,497 @@ bool test_rgba10x6(Ctx& ctx, const char* out_path) {
     return ok;
 }
 
+// ---------------------------------------------------------------------------
+// VK_EXT_image_2d_view_of_3d: flag/feature gating, image/view validation and
+// sampler2DViewOf3D descriptor gating.
+// ---------------------------------------------------------------------------
+bool test_image_2d_view_of_3d(Ctx& ctx, const char* out_path) {
+    (void)out_path;
+    bool ok = true;
+    VkPhysicalDeviceImage2DViewOf3DFeaturesEXT q{};
+    q.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 qf2{};
+    qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    qf2.pNext = &q;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &qf2);
+    EXPECT(q.image2DViewOf3D == VK_TRUE && q.sampler2DViewOf3D == VK_TRUE,
+           "image2DViewOf3D and sampler2DViewOf3D advertised true");
+    ok = ok && q.image2DViewOf3D == VK_TRUE &&
+         q.sampler2DViewOf3D == VK_TRUE;
+
+    const VkImageUsageFlags vol_usage =
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkImageFormatProperties ifp{};
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_3D,
+               VK_IMAGE_TILING_LINEAR, vol_usage,
+               VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, &ifp) == VK_SUCCESS,
+           "3D 2D-view-compatible query accepted");
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+               VK_IMAGE_TILING_LINEAR, vol_usage,
+               VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, &ifp) ==
+               VK_ERROR_FORMAT_NOT_SUPPORTED,
+           "2D image with 2D-view-compatible flag query rejected");
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_3D,
+               VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+               VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, &ifp) ==
+               VK_ERROR_FORMAT_NOT_SUPPORTED,
+           "2D-view-compatible attachment query rejected without "
+           "2D_ARRAY_COMPATIBLE");
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_3D,
+               VK_IMAGE_TILING_LINEAR,
+               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+               VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT |
+                   VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT,
+               &ifp) == VK_SUCCESS,
+           "both slice flags attachment query accepted");
+    {
+        VkPhysicalDeviceImageFormatInfo2 fi2{};
+        fi2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+        fi2.format = VK_FORMAT_R8G8B8A8_UNORM;
+        fi2.type = VK_IMAGE_TYPE_3D;
+        fi2.tiling = VK_IMAGE_TILING_LINEAR;
+        fi2.usage = vol_usage;
+        fi2.flags = VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT;
+        VkImageFormatProperties2 ifp2{};
+        ifp2.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+        EXPECT(vkGetPhysicalDeviceImageFormatProperties2(
+                   ctx.phys, &fi2, &ifp2) == VK_SUCCESS &&
+                   ifp2.imageFormatProperties.maxExtent.depth == 256,
+               "ImageFormatProperties2 2D-view-compatible 3D query agrees");
+        fi2.type = VK_IMAGE_TYPE_2D;
+        EXPECT(vkGetPhysicalDeviceImageFormatProperties2(
+                   ctx.phys, &fi2, &ifp2) ==
+                   VK_ERROR_FORMAT_NOT_SUPPORTED,
+               "ImageFormatProperties2 2D-view flag rejects 2D image type");
+        fi2.type = VK_IMAGE_TYPE_3D;
+        fi2.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        EXPECT(vkGetPhysicalDeviceImageFormatProperties2(
+                   ctx.phys, &fi2, &ifp2) ==
+                   VK_ERROR_FORMAT_NOT_SUPPORTED,
+               "ImageFormatProperties2 2D-view flag rejects unsupported "
+               "attachment usage");
+    }
+
+    struct RawImage {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+    };
+    auto raw_3d = [&](Ctx& dc, VkFormat fmt, uint32_t w, uint32_t h,
+                      uint32_t d, uint32_t mips, VkImageUsageFlags usage,
+                      VkImageCreateFlags flags, VkResult* result_out,
+                      RawImage* out) -> bool {
+        *out = RawImage{};
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.flags = flags;
+        ii.imageType = VK_IMAGE_TYPE_3D;
+        ii.format = fmt;
+        ii.extent = {w, h, d};
+        ii.mipLevels = mips;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = usage;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkResult r = vkCreateImage(dc.device, &ii, nullptr, &out->image);
+        if (result_out) *result_out = r;
+        if (r != VK_SUCCESS) {
+            out->image = VK_NULL_HANDLE;
+            return false;
+        }
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(dc.device, out->image, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        VK_CHECK(vkAllocateMemory(dc.device, &mai, nullptr, &out->memory));
+        VK_CHECK(vkBindImageMemory(dc.device, out->image, out->memory, 0));
+        return true;
+    };
+    auto destroy_raw = [](Ctx& dc, RawImage* r) {
+        if (r->image) vkDestroyImage(dc.device, r->image, nullptr);
+        if (r->memory) vkFreeMemory(dc.device, r->memory, nullptr);
+        *r = RawImage{};
+    };
+
+    auto make_view_raw = [&](Ctx& dc, VkImage image, VkImageViewType vt,
+                             VkFormat fmt, VkImageAspectFlags aspect,
+                             uint32_t base_mip, uint32_t levels,
+                             uint32_t base_layer, uint32_t layers,
+                             const VkImageViewUsageCreateInfo* usage,
+                             bool bad_swizzle, VkResult* res) -> VkImageView {
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.pNext = usage;
+        vi.image = image;
+        vi.viewType = vt;
+        vi.format = fmt;
+        if (bad_swizzle) vi.components.r = static_cast<VkComponentSwizzle>(99);
+        vi.subresourceRange = {aspect, base_mip, levels, base_layer, layers};
+        VkImageView v = VK_NULL_HANDLE;
+        VkResult r = vkCreateImageView(dc.device, &vi, nullptr, &v);
+        if (res) *res = r;
+        if (r != VK_SUCCESS) v = VK_NULL_HANDLE;
+        return v;
+    };
+    // Feature/extension gating for image creation.
+    {
+        Ctx noext;
+        if (noext.init(false, false, false, false, false, true, false,
+                        false, false)) {
+            VkResult r = VK_SUCCESS;
+            RawImage bad;
+            raw_3d(noext, VK_FORMAT_R8G8B8A8_UNORM, 4, 4, 2, 1, vol_usage,
+                   VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, &r, &bad);
+            EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && bad.image == VK_NULL_HANDLE,
+                   "2D-view flag rejected without extension");
+            destroy_raw(noext, &bad);
+            // Existing maintenance1 2D_ARRAY_COMPATIBLE 3D views remain
+            // unchanged when the new extension is disabled.
+            RawImage m1;
+            raw_3d(noext, VK_FORMAT_R8G8B8A8_UNORM, 4, 4, 2, 1, vol_usage,
+                   VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, &r, &m1);
+            EXPECT(r == VK_SUCCESS && m1.image != VK_NULL_HANDLE,
+                   "maintenance1 3D flag still accepted without extension");
+            if (m1.image) {
+                VkImageView v = make_view_raw(
+                    noext, m1.image, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                    VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                    0, 2, nullptr, false, &r);
+                EXPECT(r == VK_SUCCESS && v != VK_NULL_HANDLE,
+                       "maintenance1 2D_ARRAY view preserved without "
+                       "extension");
+                if (v) vkDestroyImageView(noext.device, v, nullptr);
+                v = make_view_raw(noext, m1.image, VK_IMAGE_VIEW_TYPE_2D,
+                                  VK_FORMAT_R8G8B8A8_UNORM,
+                                  VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1,
+                                  nullptr, false, &r);
+                EXPECT(r == VK_SUCCESS && v != VK_NULL_HANDLE,
+                       "maintenance1 2D view preserved without extension");
+                if (v) vkDestroyImageView(noext.device, v, nullptr);
+            }
+            destroy_raw(noext, &m1);
+            noext.destroy();
+        } else {
+            EXPECT(false, "extension-disabled probe device created");
+        }
+        Ctx nofeat;
+        if (nofeat.init(false, false, false, false, false, true, true,
+                        false, false)) {
+            VkResult r = VK_SUCCESS;
+            RawImage bad;
+            raw_3d(nofeat, VK_FORMAT_R8G8B8A8_UNORM, 4, 4, 2, 1, vol_usage,
+                   VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, &r, &bad);
+            EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && bad.image == VK_NULL_HANDLE,
+                   "2D-view flag rejected when image2DViewOf3D is off");
+            destroy_raw(nofeat, &bad);
+            nofeat.destroy();
+        } else {
+            EXPECT(false, "feature-disabled probe device created");
+        }
+    }
+
+    // Invalid image type / usage combinations on the feature-enabled device.
+    {
+        VkResult r = VK_SUCCESS;
+        RawImage bad;
+        raw_3d(ctx, VK_FORMAT_R8G8B8A8_UNORM, 4, 4, 2, 1,
+               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+               VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, &r, &bad);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && bad.image == VK_NULL_HANDLE,
+               "view-only flag rejects attachment usage");
+        destroy_raw(ctx, &bad);
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.flags = VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {4, 4, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = vol_usage;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage img = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   img == VK_NULL_HANDLE,
+               "2D-view flag rejects VK_IMAGE_TYPE_2D");
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        ii.imageType = VK_IMAGE_TYPE_1D;
+        ii.extent = {4, 1, 1};
+        img = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   img == VK_NULL_HANDLE,
+               "2D-view flag rejects VK_IMAGE_TYPE_1D");
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+    }
+
+    // Positive flag image with multiple mips; view geometry semantics.
+    RawImage img;
+    {
+        VkResult r = VK_SUCCESS;
+        const bool made = raw_3d(ctx, VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 4, 2,
+                                 vol_usage,
+                                 VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT,
+                                 &r, &img);
+        EXPECT(made && r == VK_SUCCESS,
+               "3D 2D-view-compatible multi-mip image created");
+        ok = ok && made && r == VK_SUCCESS;
+    }
+    if (img.image) {
+        VkResult r = VK_SUCCESS;
+        VkImageView v = make_view_raw(
+            ctx, img.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 1, 1, nullptr, false, &r);
+        EXPECT(r == VK_SUCCESS && v != VK_NULL_HANDLE,
+               "valid 2D view of flagged 3D image accepted at mip 0 slice 1");
+        if (v) vkDestroyImageView(ctx.device, v, nullptr);
+        v = make_view_raw(ctx, img.image, VK_IMAGE_VIEW_TYPE_2D,
+                          VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 1, 1, nullptr,
+                          false, &r);
+        EXPECT(r == VK_SUCCESS && v != VK_NULL_HANDLE,
+               "valid 2D view accepted at mip 1 slice 1 (mip depth 2)");
+        if (v) vkDestroyImageView(ctx.device, v, nullptr);
+        v = make_view_raw(ctx, img.image, VK_IMAGE_VIEW_TYPE_2D,
+                          VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 2, 1, nullptr,
+                          false, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && v == VK_NULL_HANDLE,
+               "2D view rejects base layer beyond mip depth");
+        v = make_view_raw(ctx, img.image, VK_IMAGE_VIEW_TYPE_2D,
+                          VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 0, 1, nullptr,
+                          false, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && v == VK_NULL_HANDLE,
+               "2D view rejects levelCount > 1");
+        v = make_view_raw(ctx, img.image, VK_IMAGE_VIEW_TYPE_2D,
+                          VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                          VK_REMAINING_MIP_LEVELS, 0, 1, nullptr, false, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && v == VK_NULL_HANDLE,
+               "2D view rejects REMAINING_MIP_LEVELS resolving to > 1");
+        v = make_view_raw(ctx, img.image, VK_IMAGE_VIEW_TYPE_2D,
+                          VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_IMAGE_ASPECT_COLOR_BIT, 2, 1, 0, 1, nullptr,
+                          false, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && v == VK_NULL_HANDLE,
+               "2D view rejects baseMipLevel out of range");
+        v = make_view_raw(ctx, img.image, VK_IMAGE_VIEW_TYPE_2D,
+                          VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 4, 1, nullptr,
+                          false, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && v == VK_NULL_HANDLE,
+               "2D view rejects baseArrayLayer equal to depth");
+        v = make_view_raw(ctx, img.image, VK_IMAGE_VIEW_TYPE_2D,
+                          VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 2, nullptr,
+                          false, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && v == VK_NULL_HANDLE,
+               "2D view rejects layerCount > 1 (VUID imageViewType-04973)");
+        v = make_view_raw(ctx, img.image, VK_IMAGE_VIEW_TYPE_2D,
+                          VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 1,
+                          VK_REMAINING_ARRAY_LAYERS, nullptr, false, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && v == VK_NULL_HANDLE,
+               "2D view rejects REMAINING_ARRAY_LAYERS resolving to > 1");
+        v = make_view_raw(ctx, img.image, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                          VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, nullptr,
+                          false, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && v == VK_NULL_HANDLE,
+               "2D_ARRAY view rejected without 2D_ARRAY_COMPATIBLE");
+        v = make_view_raw(ctx, img.image, VK_IMAGE_VIEW_TYPE_3D,
+                          VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, nullptr,
+                          false, &r);
+        EXPECT(r == VK_SUCCESS && v != VK_NULL_HANDLE,
+               "3D view of flagged 3D image accepted");
+        if (v) vkDestroyImageView(ctx.device, v, nullptr);
+        // Format/aspect/swizzle/usage negatives.
+        v = make_view_raw(ctx, img.image, VK_IMAGE_VIEW_TYPE_2D,
+                          VK_FORMAT_R8G8B8A8_UINT, VK_IMAGE_ASPECT_COLOR_BIT,
+                          0, 1, 0, 1, nullptr, false, &r);
+        EXPECT(r == VK_ERROR_FORMAT_NOT_SUPPORTED && v == VK_NULL_HANDLE,
+               "2D view rejects mismatched view format");
+        v = make_view_raw(ctx, img.image, VK_IMAGE_VIEW_TYPE_2D,
+                          VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1, nullptr,
+                          false, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && v == VK_NULL_HANDLE,
+               "2D view rejects depth aspect on colour 3D image");
+        v = make_view_raw(ctx, img.image, VK_IMAGE_VIEW_TYPE_2D,
+                          VK_FORMAT_R8G8B8A8_UNORM, 0, 0, 1, 0, 1, nullptr,
+                          false, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && v == VK_NULL_HANDLE,
+               "2D view rejects empty aspect mask");
+        v = make_view_raw(ctx, img.image, VK_IMAGE_VIEW_TYPE_2D,
+                          VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, nullptr,
+                          true, &r);
+        EXPECT(r == VK_ERROR_INITIALIZATION_FAILED && v == VK_NULL_HANDLE,
+               "2D view rejects invalid component swizzle");
+        VkImageViewUsageCreateInfo use{};
+        use.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+        use.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        v = make_view_raw(ctx, img.image, VK_IMAGE_VIEW_TYPE_2D,
+                          VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, &use,
+                          false, &r);
+        EXPECT(r != VK_SUCCESS && v == VK_NULL_HANDLE,
+               "2D view rejects usage not present on image");
+        use.usage = 0;
+        v = make_view_raw(ctx, img.image, VK_IMAGE_VIEW_TYPE_2D,
+                          VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, &use,
+                          false, &r);
+        EXPECT(r != VK_SUCCESS && v == VK_NULL_HANDLE,
+               "2D view rejects zero VkImageViewUsageCreateInfo usage");
+        // Both flags: 2D and 2D_ARRAY views plus attachment usage.
+        RawImage both;
+        raw_3d(ctx, VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 4, 2,
+               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+               VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+                   VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT,
+               &r, &both);
+        EXPECT(both.image != VK_NULL_HANDLE,
+               "both slice flags 3D attachment image created");
+        if (both.image) {
+            v = make_view_raw(ctx, both.image, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                              VK_FORMAT_R8G8B8A8_UNORM,
+                              VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 1, 2,
+                              nullptr, false, &r);
+            EXPECT(r == VK_SUCCESS && v != VK_NULL_HANDLE,
+                   "both slice flags accept 2D_ARRAY view slice range");
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            v = make_view_raw(ctx, both.image, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                              VK_FORMAT_R8G8B8A8_UNORM,
+                              VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 3, 2,
+                              nullptr, false, &r);
+            EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && v == VK_NULL_HANDLE,
+                   "both slice flags 2D_ARRAY view rejects layers beyond "
+                   "depth");
+            v = make_view_raw(ctx, both.image, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                              VK_FORMAT_R8G8B8A8_UNORM,
+                              VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 0, 1,
+                              nullptr, false, &r);
+            EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && v == VK_NULL_HANDLE,
+                   "both slice flags 2D_ARRAY view rejects multi-mip");
+            v = make_view_raw(ctx, both.image, VK_IMAGE_VIEW_TYPE_2D,
+                              VK_FORMAT_R8G8B8A8_UNORM,
+                              VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 2, 1,
+                              nullptr, false, &r);
+            EXPECT(r == VK_SUCCESS && v != VK_NULL_HANDLE,
+                   "both slice flags accept 2D view");
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+        }
+        destroy_raw(ctx, &both);
+    }
+    destroy_raw(ctx, &img);
+
+    // sampler2DViewOf3D gating: image2DViewOf3D enabled but
+    // sampler2DViewOf3D disabled allows image/view creation yet rejects
+    // sampled/combined descriptor use loudly at dispatch time.
+    {
+        Ctx nosamp;
+        if (nosamp.init(false, false, false, false, false, true, true, true,
+                        false)) {
+            RawImage vimg;
+            VkResult r = VK_SUCCESS;
+            raw_3d(nosamp, VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 4, 1,
+                   VK_IMAGE_USAGE_SAMPLED_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                   VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, &r, &vimg);
+            EXPECT(r == VK_SUCCESS && vimg.image != VK_NULL_HANDLE,
+                   "sampler-feature-off device creates flagged 3D image");
+            VkImageView view = make_view_raw(
+                nosamp, vimg.image, VK_IMAGE_VIEW_TYPE_2D,
+                VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                1, 1, nullptr, false, &r);
+            EXPECT(r == VK_SUCCESS && view != VK_NULL_HANDLE,
+                   "sampler-feature-off device creates 2D view");
+            // Transition the image to SHADER_READ_ONLY for sampling.
+            if (view) {
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                VK_CHECK(vkBeginCommandBuffer(nosamp.cb, &bi));
+                VkImageMemoryBarrier bar{};
+                bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex =
+                    VK_QUEUE_FAMILY_IGNORED;
+                bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                bar.srcAccessMask = 0;
+                bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                bar.image = vimg.image;
+                bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                        1};
+                vkCmdPipelineBarrier(
+                    nosamp.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0,
+                    nullptr, 1, &bar);
+                VK_CHECK(vkEndCommandBuffer(nosamp.cb));
+                VkSubmitInfo si{};
+                si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &nosamp.cb;
+                VK_CHECK(vkQueueSubmit(nosamp.queue, 1, &si, VK_NULL_HANDLE));
+                VK_CHECK(vkQueueWaitIdle(nosamp.queue));
+            }
+            IntPipeline pipe{};
+            bool made = create_int_pipeline(
+                nosamp, "format_list_sample.spv", &pipe);
+            EXPECT(made, "sampler-feature-off compute pipeline created");
+            VkSampler smp = VK_NULL_HANDLE;
+            made = made && create_int_sampler(nosamp, VK_FILTER_NEAREST,
+                                              VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                                              VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+                                              &smp);
+            VkDeviceMemory om = VK_NULL_HANDLE;
+            VkBuffer ob = made
+                              ? make_buffer(nosamp, 64 * 16,
+                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                            &om)
+                              : VK_NULL_HANDLE;
+            VkResult sr = VK_SUCCESS;
+            bool submitted = false;
+            if (made && ob) {
+                update_int_desc(nosamp, pipe, view, smp, ob, 64 * 16);
+                submitted = dispatch_int(nosamp, pipe, &sr);
+            }
+            EXPECT(!submitted && sr != VK_SUCCESS,
+                   "COMBINED_IMAGE_SAMPLER 2D view of 3D image rejected "
+                   "without sampler2DViewOf3D feature");
+            ok = ok && !submitted && sr != VK_SUCCESS;
+            destroy_buffer(nosamp, ob, om);
+            if (smp) vkDestroySampler(nosamp.device, smp, nullptr);
+            destroy_int_pipeline(nosamp, &pipe);
+            if (view) vkDestroyImageView(nosamp.device, view, nullptr);
+            destroy_raw(nosamp, &vimg);
+            nosamp.destroy();
+        } else {
+            EXPECT(false, "sampler-feature-off probe device created");
+        }
+    }
+    return ok;
+}
+
 int main() {
     const bool minmax_mode =
         std::getenv("AURORA_VK_FILTER_MINMAX_ONLY") ||
@@ -17503,6 +18011,22 @@ int main() {
         return 1;
     }
 
+    if (std::getenv("AURORA_VK_IMAGE2DVIEW_ONLY") ||
+        std::getenv("AURORA_VK_IMAGE2DVIEW_OUT")) {
+        const char* v2d_out = std::getenv("AURORA_VK_IMAGE2DVIEW_OUT");
+        const bool v2d_ok = test_image_2d_view_of_3d(ctx, v2d_out);
+        ctx.destroy();
+        EXPECT(aurora_icd_live_objects() == 0,
+               "image_2d_view_of_3d test leaves no live ICD objects");
+        if (!v2d_ok || g_failures) {
+            std::fprintf(stderr,
+                         "test_textures image_2d_view_of_3d: %d failure(s)\n",
+                         g_failures);
+            return 1;
+        }
+        std::printf("test_textures image_2d_view_of_3d: PASS\n");
+        return 0;
+    }
     if (std::getenv("AURORA_VK_RGBA10X6_ONLY") ||
         std::getenv("AURORA_VK_RGBA10X6_OUT")) {
         const char* r10_out = std::getenv("AURORA_VK_RGBA10X6_OUT");
@@ -17814,6 +18338,11 @@ int main() {
            "RGBA8 linear tiling advertises linear filtering");
 
     bool ok = true;
+    {
+        const bool view2d_ok = test_image_2d_view_of_3d(ctx, nullptr);
+        EXPECT(view2d_ok, "VK_EXT_image_2d_view_of_3d contract");
+        ok = ok && view2d_ok;
+    }
     VkRenderPass rp = VK_NULL_HANDLE;
     ok = ok && create_render_pass(ctx, &rp);
     Image target, tex, uninit_tex;

@@ -4,7 +4,8 @@
 Runs ``test_maintenance123`` on both the host RefBackend and the Verilator RTL
 SimBackend.  The executable covers maintenance1 3D <-> 2D-array copies and
 TrimCommandPool, maintenance2 2D/2D_ARRAY views of 3D images (sampling and
-render-pass clears/draws), block-texel views of BC1 images (storage compute and
+render-pass clears/draws), VK_EXT_image_2d_view_of_3d flagged 3D images sampled
+and stored through 2D views, block-texel views of BC1 images (storage compute and
 compressed attachments), input-attachment aspect validation, and maintenance3
 descriptor layout support/limits.  Every dump must be byte-identical between
 RefBackend and RTL, and the RTL run must execute real compute dispatches and
@@ -26,6 +27,8 @@ CASES = {
     "maint_copy_3d_to_2d.bin": 8 * 4 * 3 * 4,
     "maint_copy_2d_to_3d.bin": 8 * 4 * 3 * 4,
     "maint3d_2d_sample.bin": 64 * 16,
+    "maint3d_2dview_sample.bin": 64 * 16,
+    "maint3d_2dview_storage.bin": 64 * 4,
     "maint3d_array_fetch.bin": 32 * 16,
     "maint3d_render_2d_array.bin": 8 * 8 * 3 * 4,
     "maint3d_storage_slice.bin": 8 * 8 * 4,
@@ -44,6 +47,7 @@ CASES = {
 MARKERS = (
     "maintenance1 copy/trim contract PASS",
     "maintenance2 3d-view contract PASS",
+    "image2dview3d contract PASS",
     "maintenance2 block-texel contract PASS",
     "maintenance2 input-aspect contract PASS",
     "maintenance3 contract PASS",

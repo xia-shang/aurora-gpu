@@ -90,6 +90,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_KHR_driver_properties", 1},
     {"VK_KHR_shader_atomic_int64", 1},
     {"VK_KHR_spirv_1_4", 1},
+    {"VK_EXT_image_2d_view_of_3d", 1},
     {"VK_EXT_image_sliced_view_of_3d", 1},
     {"VK_EXT_pipeline_protected_access", 1},
     {"VK_EXT_primitive_topology_list_restart", 1},
@@ -288,6 +289,10 @@ const DepAtom kDepAtoms[] = {
     // VK_EXT_mutable_descriptor_type: (VK_KHR_maintenance3) OR (VK_VERSION_1_1)
     {"VK_KHR_maintenance3", 0u, false},
     {"VK_VERSION_1_1", 0x00401000u, false},
+    // VK_EXT_image_2d_view_of_3d: (VK_KHR_maintenance1 & VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_KHR_maintenance1", 0u, false},
+    {"VK_KHR_get_physical_device_properties2", 0u, true},
+    {"VK_VERSION_1_1", 0x00401000u, false},
 };
 const DepTerm kDepTerms[] = {
     {0, 1},  // VK_KHR_get_physical_device_properties2
@@ -418,6 +423,8 @@ const DepTerm kDepTerms[] = {
     {141, 1},  // VK_VERSION_1_1
     {142, 1},  // VK_KHR_maintenance3
     {143, 1},  // VK_VERSION_1_1
+    {144, 2},  // VK_KHR_maintenance1 AND VK_KHR_get_physical_device_properties2
+    {146, 1},  // VK_VERSION_1_1
 };
 const DepExtension kDepExtensions[] = {
     {"VK_EXT_color_write_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
@@ -492,6 +499,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_EXT_pipeline_robustness", 122, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_image_sliced_view_of_3d", 124, 2},  // (VK_KHR_maintenance1 & VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_mutable_descriptor_type", 126, 2},  // (VK_KHR_maintenance3) OR (VK_VERSION_1_1)
+    {"VK_EXT_image_2d_view_of_3d", 128, 2},  // (VK_KHR_maintenance1 & VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
 };
 
 struct CommandEntry {
