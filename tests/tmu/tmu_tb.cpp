@@ -1306,6 +1306,292 @@ static void pulseInvalidate() {
   dut->io_invalidate = 0;
 }
 
+
+// ------------------------------------------------------------ YCbCr model
+// Independent fixed-point contract for the bounded multi-planar YCbCr TMU
+// path (internal format IDs 96..116; 8/10/12/16-bit samples).
+static uint32_t yc_bits(uint32_t fmt) {
+  if (fmt >= 102 && fmt <= 106) return 10;
+  if (fmt >= 107 && fmt <= 111) return 12;
+  if (fmt >= 112 && fmt <= 116) return 16;
+  return 8;
+}
+static uint32_t yc_bps(uint32_t fmt) { return yc_bits(fmt) == 8 ? 1 : 2; }
+static uint32_t yc_geo(uint32_t fmt) {
+  if (fmt <= 101) return fmt;
+  if (fmt <= 106) return fmt - 6;
+  if (fmt <= 111) return fmt - 11;
+  return fmt - 16;
+}
+static bool yc_3plane(uint32_t fmt) {
+  uint32_t g = yc_geo(fmt);
+  return g >= 98 && g <= 100;
+}
+static bool yc_xsub(uint32_t fmt) {
+  uint32_t g = yc_geo(fmt);
+  return g >= 96 && g <= 99;
+}
+static bool yc_ysub(uint32_t fmt) {
+  uint32_t g = yc_geo(fmt);
+  return g == 96 || g == 98;
+}
+static uint32_t yc_decode(uint32_t fmt, uint32_t word) {
+  uint32_t bits = yc_bits(fmt);
+  if (bits == 8) return word & 0xffu;
+  uint32_t shift = 16 - bits;
+  return (word >> shift) & ((1u << bits) - 1u);
+}
+static uint32_t yc_bilinear_q16(uint32_t a00, uint32_t a10, uint32_t a01,
+                                uint32_t a11, uint32_t tx, uint32_t ty,
+                                uint32_t bits) {
+  const uint64_t invx = 65536 - tx, invy = 65536 - ty;
+  const uint64_t h0 = uint64_t(a00) * invx + uint64_t(a10) * tx;
+  const uint64_t h1 = uint64_t(a01) * invx + uint64_t(a11) * tx;
+  const uint64_t v = h0 * invy + h1 * ty;
+  if (bits == 8) return uint32_t((v + (1ull << 31)) >> 32) << 16;
+  return uint32_t((v + (1ull << 15)) >> 16);
+}
+static uint32_t yc_q16_f32(int32_t q) {
+  const uint32_t sign = q < 0 ? 0x80000000u : 0u;
+  const uint32_t mag = q < 0 ? uint32_t(-int64_t(q)) : uint32_t(q);
+  if (mag == 0) return 0;
+  int msb = 31;
+  for (uint32_t t = mag; (t & 0x80000000u) == 0; t <<= 1) --msb;
+  return sign | (uint32_t(127 + msb - 16) << 23) |
+         (uint32_t((uint64_t(mag) << (23 - msb)) & 0x7fffffu));
+}
+static uint32_t yc_unorm_f32_q16(uint32_t v_q16, uint32_t bits) {
+  const uint32_t maxv = bits >= 16 ? 65535u : ((1u << bits) - 1u);
+  const uint64_t den = uint64_t(maxv) << 16;
+  if (v_q16 == 0) return 0;
+  if (uint64_t(v_q16) >= den) return 0x3f800000u;
+  auto msb64 = [](uint64_t x) {
+    int m = 63;
+    for (uint64_t t = x; (t & 0x8000000000000000ull) == 0; t <<= 1) --m;
+    return m;
+  };
+  const int mv = msb64(v_q16), md = msb64(den);
+  int k = 23 + md - mv;
+  uint64_t num = uint64_t(v_q16) << k;
+  if (num < (den << 23)) { num <<= 1; ++k; }
+  uint64_t q = num / den;
+  const uint64_t rem = num % den;
+  if (rem * 2 > den || (rem * 2 == den && (q & 1))) ++q;
+  uint32_t exp = uint32_t(150 - k);
+  if (q >= (1ull << 24)) { q >>= 1; ++exp; }
+  return (exp << 23) | (uint32_t(q) & 0x7fffffu);
+}
+static void yc_convert_q16(uint32_t config, uint32_t bits, uint32_t y,
+                           uint32_t cb, uint32_t cr, uint32_t out[4]) {
+  const uint32_t maxv = bits >= 16 ? 65535u : ((1u << bits) - 1u);
+  const uint32_t maxQ = maxv << 16;
+  const uint32_t model = config & 7u;
+  const bool narrow = (config & (1u << 3)) != 0;
+  const uint32_t raw[4] = {cr, y, cb, maxQ};
+  auto swz = [&](uint32_t code, uint32_t ident) -> uint32_t {
+    if (code == 0) return raw[ident];
+    switch (code) {
+      case 1: return 0;
+      case 2: return maxQ;
+      case 3: return raw[0];
+      case 4: return raw[1];
+      case 5: return raw[2];
+      case 6: return raw[3];
+      default: return 0;
+    }
+  };
+  uint32_t code_a = (config >> 17) & 7u;
+  if (code_a == 0 && (config & (1u << 7))) code_a = 1;
+  const uint32_t sr = swz((config >> 8) & 7u, 0);
+  const uint32_t sg = swz((config >> 11) & 7u, 1);
+  const uint32_t sb = swz((config >> 14) & 7u, 2);
+  const uint32_t sa = [&](uint32_t code) -> uint32_t {
+    if (code == 0) return maxQ;
+    switch (code) {
+      case 1: return 0;
+      case 2: return maxQ;
+      case 3: return raw[0];
+      case 4: return raw[1];
+      case 5: return raw[2];
+      case 6: return raw[3];
+      default: return 0;
+    }
+  }(code_a);
+  if (model == 0) {
+    out[0] = yc_unorm_f32_q16(sr, bits);
+    out[1] = yc_unorm_f32_q16(sg, bits);
+    out[2] = yc_unorm_f32_q16(sb, bits);
+    out[3] = yc_unorm_f32_q16(sa, bits);
+    return;
+  }
+  auto clamp = [](int64_t v, int64_t lo, int64_t hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+  };
+  const uint32_t scale = 1u << (bits - 8);
+  const int64_t full_span = int64_t((1ull << bits) - 1ull);
+  const int64_t span_y = narrow ? 219ll * scale : full_span;
+  const int64_t span_c = narrow ? 224ll * scale : full_span;
+  const int64_t k_y = int64_t(0x100000000ull / uint64_t(span_y));
+  const int64_t k_c = int64_t(0x100000000ull / uint64_t(span_c));
+  const int64_t off_y = narrow ? 16ll * scale : 0ll;
+  const int64_t off_c = 1ll << (bits - 1);
+  auto expand = [&](uint32_t s, int64_t off, int64_t k) -> int64_t {
+    return ((int64_t(s) - (off << 16)) * k) >> 32;
+  };
+  int64_t yq = clamp(expand(sg, off_y, k_y), 0, 65536);
+  int64_t cbq = clamp(expand(sb, off_c, k_c), -32768, 32768);
+  int64_t crq = clamp(expand(sr, off_c, k_c), -32768, 32768);
+  if (model == 1) {
+    out[0] = yc_q16_f32(int32_t(crq));
+    out[1] = yc_q16_f32(int32_t(yq));
+    out[2] = yc_q16_f32(int32_t(cbq));
+    out[3] = yc_unorm_f32_q16(sa, bits);
+    return;
+  }
+  int64_t rcr, gcb, gcr, bcb;
+  if (model == 3) {
+    rcr = 91881; gcb = -22553; gcr = -46802; bcb = 116130;
+  } else if (model == 2) {
+    rcr = 103206; gcb = -12276; gcr = -30679; bcb = 121609;
+  } else {
+    rcr = 96639; gcb = -10784; gcr = -37444; bcb = 123299;
+  }
+  const int64_t rq = clamp(yq + ((rcr * crq) >> 16), 0, 65536);
+  const int64_t gq = clamp(yq + ((gcb * cbq) >> 16) +
+                               ((gcr * crq) >> 16), 0, 65536);
+  const int64_t bq = clamp(yq + ((bcb * cbq) >> 16), 0, 65536);
+  out[0] = yc_q16_f32(int32_t(rq));
+  out[1] = yc_q16_f32(int32_t(gq));
+  out[2] = yc_q16_f32(int32_t(bq));
+  out[3] = yc_unorm_f32_q16(sa, bits);
+}
+static uint32_t yc_config(uint32_t model, bool narrow, bool xcos, bool ycos,
+                          bool chroma_lin, uint32_t swz_a = 0) {
+  uint32_t cw = model & 7u;
+  if (narrow) cw |= 1u << 3;
+  if (xcos) cw |= 1u << 4;
+  if (ycos) cw |= 1u << 5;
+  if (chroma_lin) cw |= 1u << 6;
+  if (swz_a == 1) cw |= 1u << 7;
+  cw |= (swz_a & 7u) << 17;
+  return cw;
+}
+static std::array<uint32_t, 4> modelYcbcr(const Desc &d, uint32_t uBits,
+                                          uint32_t vBits) {
+  const uint32_t fmt = d.format;
+  const uint32_t bits = yc_bits(fmt);
+  const uint32_t bps = yc_bps(fmt);
+  const uint32_t w = d.width, h = d.height;
+  const bool xsub = yc_xsub(fmt), ysub = yc_ysub(fmt);
+  const bool p3 = yc_3plane(fmt);
+  const uint32_t cw = xsub ? w / 2 : w;
+  const uint32_t ch = ysub ? h / 2 : h;
+  const uint32_t config = d.mipStride;
+  const bool chroma_lin = (config & (1u << 6)) != 0;
+  const bool xcos = (config & (1u << 4)) != 0;
+  const bool ycos = (config & (1u << 5)) != 0;
+  const bool luma_lin = (d.filter & 1u) != 0 ||
+                        ((d.filter & 0x100u) != 0 && (d.filter & 2u) != 0);
+  float fu = 0.0f, fv = 0.0f;
+  std::memcpy(&fu, &uBits, 4);
+  std::memcpy(&fv, &vBits, 4);
+  auto q16Yc = [&](float x) -> uint32_t {
+    const uint32_t floorQ = q16_clamped(x);
+    if (bits == 8 || std::isnan(x) || x <= 0.0f || x >= 1.0f) return floorQ;
+    return static_cast<uint32_t>(
+        std::min(65536.0, std::floor(double(x) * 65536.0 + 0.5)));
+  };
+  const uint32_t qu = q16Yc(fu), qv = q16Yc(fv);
+  const uint64_t luma_u = uint64_t(qu) * w;
+  const uint64_t luma_v = uint64_t(qv) * h;
+  const uint64_t p1 = (uint64_t(d.pitch) * h + 63ull) & ~63ull;
+  const uint64_t p1_bytes = uint64_t(cw) * ch * bps;
+  const uint64_t p2 = p3 ? ((p1 + p1_bytes + 63ull) & ~63ull) : 0ull;
+  const uint64_t p1base = d.base + p1;
+  const uint64_t p2base = d.base + p2;
+  auto readWord = [&](uint64_t base, uint32_t x, uint32_t y, uint32_t pitch)
+      -> uint32_t {
+    const uint64_t a = base + uint64_t(y) * pitch + uint64_t(x) * bps;
+    if (bps == 1) return mem[a];
+    return uint32_t(mem[a]) | (uint32_t(mem[a + 1]) << 8);
+  };
+  auto clampIdx = [](int64_t i, uint32_t n) -> uint32_t {
+    if (i < 0) i = 0;
+    if (uint64_t(i) >= n) i = n - 1;
+    return uint32_t(i);
+  };
+  uint32_t yraw = 0;
+  if (!luma_lin) {
+    const uint32_t x = clampIdx(int64_t(luma_u >> 16), w);
+    const uint32_t y = clampIdx(int64_t(luma_v >> 16), h);
+    yraw = yc_decode(fmt, readWord(d.base, x, y, d.pitch)) << 16;
+  } else {
+    const int64_t fx = int64_t(luma_u) - 32768;
+    const int64_t fy = int64_t(luma_v) - 32768;
+    const int64_t x0 = fx >> 16, y0 = fy >> 16;
+    const uint32_t tx = uint32_t(fx) & 0xffffu;
+    const uint32_t ty = uint32_t(fy) & 0xffffu;
+    const uint32_t ix0 = clampIdx(x0, w), ix1 = clampIdx(x0 + 1, w);
+    const uint32_t iy0 = clampIdx(y0, h), iy1 = clampIdx(y0 + 1, h);
+    yraw = yc_bilinear_q16(
+        yc_decode(fmt, readWord(d.base, ix0, iy0, d.pitch)),
+        yc_decode(fmt, readWord(d.base, ix1, iy0, d.pitch)),
+        yc_decode(fmt, readWord(d.base, ix0, iy1, d.pitch)),
+        yc_decode(fmt, readWord(d.base, ix1, iy1, d.pitch)), tx, ty, bits);
+  }
+  const uint64_t chroma_u =
+      xsub ? ((luma_u + (xcos ? 32768ull : 0ull)) >> 1) : luma_u;
+  const uint64_t chroma_v =
+      ysub ? ((luma_v + (ycos ? 32768ull : 0ull)) >> 1) : luma_v;
+  auto readChroma = [&](uint32_t x, uint32_t y, uint32_t *cb,
+                        uint32_t *cr) {
+    if (p3) {
+      const uint32_t cp = cw * bps;
+      *cb = yc_decode(fmt, readWord(p1base, x, y, cp));
+      *cr = yc_decode(fmt, readWord(p2base, x, y, cp));
+      return;
+    }
+    const uint32_t cp = cw * 2 * bps;
+    const uint64_t a = p1base + uint64_t(y) * cp + uint64_t(x) * 2 * bps;
+    uint32_t low = 0, high = 0;
+    if (bps == 1) {
+      low = mem[a];
+      high = mem[a + 1];
+    } else {
+      low = uint32_t(mem[a]) | (uint32_t(mem[a + 1]) << 8);
+      high = uint32_t(mem[a + 2]) | (uint32_t(mem[a + 3]) << 8);
+    }
+    *cb = yc_decode(fmt, low);
+    *cr = yc_decode(fmt, high);
+  };
+  uint32_t cbr = 0, crr = 0;
+  if (!chroma_lin) {
+    const uint32_t x = clampIdx(int64_t(chroma_u >> 16), cw);
+    const uint32_t y = clampIdx(int64_t(chroma_v >> 16), ch);
+    readChroma(x, y, &cbr, &crr);
+    cbr <<= 16;
+    crr <<= 16;
+  } else {
+    const int64_t fx = int64_t(chroma_u) - 32768;
+    const int64_t fy = int64_t(chroma_v) - 32768;
+    const int64_t x0 = fx >> 16, y0 = fy >> 16;
+    const uint32_t tx = uint32_t(fx) & 0xffffu;
+    const uint32_t ty = uint32_t(fy) & 0xffffu;
+    const uint32_t ix0 = clampIdx(x0, cw), ix1 = clampIdx(x0 + 1, cw);
+    const uint32_t iy0 = clampIdx(y0, ch), iy1 = clampIdx(y0 + 1, ch);
+    uint32_t cb00, cr00, cb10, cr10, cb01, cr01, cb11, cr11;
+    readChroma(ix0, iy0, &cb00, &cr00);
+    readChroma(ix1, iy0, &cb10, &cr10);
+    readChroma(ix0, iy1, &cb01, &cr01);
+    readChroma(ix1, iy1, &cb11, &cr11);
+    cbr = yc_bilinear_q16(cb00, cb10, cb01, cb11, tx, ty, bits);
+    crr = yc_bilinear_q16(cr00, cr10, cr01, cr11, tx, ty, bits);
+  }
+  uint32_t out[4];
+  yc_convert_q16(config, bits, yraw, cbr, crr, out);
+  return {out[0], out[1], out[2], out[3]};
+}
+
 int main(int argc, char **argv) {
   Verilated::commandArgs(argc, argv);
   dut = new VTextureUnit;
@@ -4979,6 +5265,168 @@ int main(int argc, char **argv) {
     }
     std::printf("ok   matrix closure: %zu negative format/flag cases fault "
                 "code 1\n", bads.size());
+  }
+  // High-bit multi-planar YCbCr TMU support (internal IDs 96..116):
+  // 8/10/12/16-bit unpacking, word/pair/plane geometry, shared fixed-point
+  // conversion contract and descriptor negative matrix.
+  {
+    const uint64_t ycBase = 0xa8000;
+    auto put16 = [&](uint64_t a, uint32_t v) {
+      mem[a] = static_cast<uint8_t>(v & 0xffu);
+      mem[a + 1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+    };
+    auto runYcbcrCase = [&](const char *name, uint32_t fmt, uint32_t w,
+                            uint32_t h, uint32_t config, uint32_t filter) {
+      const uint32_t bits = yc_bits(fmt);
+      const uint32_t bps = yc_bps(fmt);
+      const uint32_t maxv = (1u << bits) - 1u;
+      const uint32_t shift = bits >= 16 ? 0 : 16 - bits;
+      const uint32_t resid_mask = bits >= 16 ? 0 : ((1u << shift) - 1u);
+      const bool xsub = yc_xsub(fmt), ysub = yc_ysub(fmt);
+      const bool p3 = yc_3plane(fmt);
+      const uint32_t cw = xsub ? w / 2 : w;
+      const uint32_t ch = ysub ? h / 2 : h;
+      Desc d;
+      d.base = ycBase + 0x1000;
+      d.width = w;
+      d.height = h;
+      d.pitch = w * bps;
+      d.filter = filter;
+      d.wrapU = 0; d.wrapV = 0;
+      d.format = fmt;
+      d.mipCount = 1;
+      d.mipStride = config;
+      d.flags = 0;
+      d.layerCount = 0;
+      auto storeSample = [&](uint64_t addr, uint32_t raw, uint32_t resid) {
+        if (bps == 1) {
+          mem[addr] = static_cast<uint8_t>(raw & 0xffu);
+        } else {
+          put16(addr, (raw << shift) | (resid & resid_mask));
+        }
+      };
+      for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x) {
+          const uint32_t raw = (x * 37u + y * 53u + 17u) % (maxv + 1u);
+          storeSample(d.base + uint64_t(y) * d.pitch + uint64_t(x) * bps,
+                      raw, x * 13u + y * 7u + 3u);
+        }
+      const uint64_t p1 = (uint64_t(d.pitch) * h + 63ull) & ~63ull;
+      const uint64_t p1base = d.base + p1;
+      if (p3) {
+        const uint64_t p1bytes = uint64_t(cw) * ch * bps;
+        const uint64_t p2base =
+            d.base + ((p1 + p1bytes + 63ull) & ~63ull);
+        const uint32_t cp = cw * bps;
+        for (uint32_t y = 0; y < ch; ++y)
+          for (uint32_t x = 0; x < cw; ++x) {
+            const uint32_t cbraw = (x * 61u + y * 29u + 91u) % (maxv + 1u);
+            const uint32_t crraw = (x * 23u + y * 71u + 141u) % (maxv + 1u);
+            storeSample(p1base + uint64_t(y) * cp + uint64_t(x) * bps,
+                        cbraw, x * 5u + y * 11u + 1u);
+            storeSample(p2base + uint64_t(y) * cp + uint64_t(x) * bps,
+                        crraw, x * 7u + y * 3u + 9u);
+          }
+      } else {
+        const uint32_t cp = cw * 2 * bps;
+        for (uint32_t y = 0; y < ch; ++y)
+          for (uint32_t x = 0; x < cw; ++x) {
+            const uint32_t cbraw = (x * 61u + y * 29u + 91u) % (maxv + 1u);
+            const uint32_t crraw = (x * 23u + y * 71u + 141u) % (maxv + 1u);
+            const uint64_t a = p1base + uint64_t(y) * cp +
+                               uint64_t(x) * 2 * bps;
+            storeSample(a, cbraw, x * 5u + y * 11u + 1u);
+            storeSample(a + bps, crraw, x * 7u + y * 3u + 9u);
+          }
+      }
+      writeDesc(0x900, d);
+      pulseInvalidate();
+      uint32_t uu[32]{}, vv[32]{};
+      const float coords[6][2] = {{0.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, 1.0f},
+                                  {1.0f, 1.0f}, {0.31f, 0.42f},
+                                  {0.73f, 0.68f}};
+      for (int l = 0; l < 6; ++l) {
+        std::memcpy(&uu[l], &coords[l][0], 4);
+        std::memcpy(&vv[l], &coords[l][1], 4);
+      }
+      Sample got = runTmu(false, 0x900, 0x3f, uu, vv);
+      bool all = !got.fault;
+      for (int l = 0; l < 6 && all; ++l) {
+        const auto want = modelYcbcr(d, uu[l], vv[l]);
+        if (got.r[l] != want[0] || got.g[l] != want[1] ||
+            got.b[l] != want[2] || got.a[l] != want[3]) {
+          std::printf("FAIL %s lane %d: got (%08x %08x %08x %08x) want "
+                      "(%08x %08x %08x %08x)\n", name, l,
+                      got.r[l], got.g[l], got.b[l], got.a[l],
+                      want[0], want[1], want[2], want[3]);
+          all = false;
+        }
+      }
+      if (got.fault) std::printf("FAIL %s fault code %u\n", name, got.code);
+      check(all, name);
+      return d;
+    };
+    runYcbcrCase("ycbcr 8bit 3plane420 601 nearest", 98, 8, 8,
+                 yc_config(3, false, true, true, false), 0);
+    runYcbcrCase("ycbcr 10bit 2plane420 rgb_identity nearest", 102, 8, 8,
+                 yc_config(0, false, false, false, false), 0);
+    runYcbcrCase("ycbcr 10bit 3plane444 709 narrow linear", 106, 8, 8,
+                 yc_config(2, true, false, false, true), 1);
+    runYcbcrCase("ycbcr 12bit 2plane422 2020 full linear", 108, 8, 8,
+                 yc_config(4, false, false, false, true), 1);
+    runYcbcrCase("ycbcr 12bit 3plane420 601 narrow nearest", 109, 8, 8,
+                 yc_config(3, true, true, true, false), 0);
+    runYcbcrCase("ycbcr 16bit 2plane420 rgb_identity alpha_zero", 112, 8, 8,
+                 yc_config(0, false, false, false, false, 1), 0);
+    runYcbcrCase("ycbcr 16bit 3plane422 709 linear", 115, 8, 8,
+                 yc_config(2, false, true, true, false), 1);
+
+    // Loud descriptor rejects for high-bit YCbCr forms.
+    Desc bad;
+    bad.base = ycBase + 0x1000;
+    bad.width = 8; bad.height = 8; bad.pitch = 8; bad.filter = 0;
+    bad.wrapU = 0; bad.wrapV = 0; bad.format = 102;
+    bad.mipCount = 1;
+    bad.mipStride = yc_config(3, false, true, true, false);
+    bad.flags = 0; bad.layerCount = 0;
+    uint32_t zeroU[32]{}, zeroV[32]{};
+    writeDesc(0x900, bad);
+    pulseInvalidate();
+    {
+      Sample s = runTmu(false, 0x900, 0x1, zeroU, zeroV);
+      check(s.fault && s.code == 1, "ycbcr high-bit rowPitch==width rejected");
+    }
+    Desc badOdd = bad;
+    badOdd.width = 7; badOdd.height = 8; badOdd.pitch = 14;
+    writeDesc(0x900, badOdd);
+    pulseInvalidate();
+    {
+      Sample s = runTmu(false, 0x900, 0x1, zeroU, zeroV);
+      check(s.fault && s.code == 1, "ycbcr high-bit 420 odd width rejected");
+    }
+    Desc badCfg = bad;
+    badCfg.mipStride |= 1u << 20;
+    writeDesc(0x900, badCfg);
+    pulseInvalidate();
+    {
+      Sample s = runTmu(false, 0x900, 0x1, zeroU, zeroV);
+      check(s.fault && s.code == 1,
+            "ycbcr high-bit reserved config bit rejected");
+    }
+    writeDesc(0x900, bad);
+    pulseInvalidate();
+    {
+      Sample s = runTmu(true, 0x900, 0x1, zeroU, zeroV);
+      check(s.fault && s.code == 1, "ycbcr high-bit TLD rejected");
+    }
+    Desc badFmt = bad;
+    badFmt.format = 117;
+    writeDesc(0x900, badFmt);
+    pulseInvalidate();
+    {
+      Sample s = runTmu(false, 0x900, 0x1, zeroU, zeroV);
+      check(s.fault && s.code == 1, "ycbcr format ID above 116 rejected");
+    }
   }
   std::printf("tmu-tb summary: cycles=%llu mem=%llu insts=%u tlds=%u "
               "txl=%u texels=%u bilinear=%u trilinear=%u faults=%u hits=%u "

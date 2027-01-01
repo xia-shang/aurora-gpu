@@ -414,7 +414,7 @@ const FeatureExpect kFeatureTable[] = {
     {VK_FORMAT_R16_SINT, F_S | F_BLS | F_COL | F_BLD | F_STO, F_V | F_U},
     {VK_FORMAT_R16_SFLOAT,
      F_S | F_BLS | F_COL | F_BLD | F_LIN | F_BL | F_STO, F_V | F_U},
-    {VK_FORMAT_R16G16_UNORM, 0, F_V},
+    {VK_FORMAT_R16G16_UNORM, F_S | F_BLS | F_LIN, F_V},
     {VK_FORMAT_R16G16_SNORM, 0, F_V},
     {VK_FORMAT_R16G16_UINT,
      F_S | F_BLS | F_COL | F_BLD | F_STO, F_V | F_U},

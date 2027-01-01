@@ -15,36 +15,153 @@ namespace ycbcr {
 
 // Internal 48-byte TEX descriptor format IDs for the bounded core Vulkan 1.1
 // multi-planar UNORM formats:
-//   96  G8_B8R8_2PLANE_420_UNORM  (luma + interleaved Cb,Cr chroma)
-//   97  G8_B8R8_2PLANE_422_UNORM
-//   98  G8_B8_R8_3PLANE_420_UNORM (separate Y / Cb / Cr planes)
-//   99  G8_B8_R8_3PLANE_422_UNORM
-//   100 G8_B8_R8_3PLANE_444_UNORM
-//   101 G8_B8R8_2PLANE_444_UNORM  (luma + full-size interleaved Cb,Cr)
-// IDs 92..95 remain loud-rejected BC6H/BC7 holes.
+//   8-bit:
+//     96  G8_B8R8_2PLANE_420_UNORM  (luma + interleaved Cb,Cr chroma)
+//     97  G8_B8R8_2PLANE_422_UNORM
+//     98  G8_B8_R8_3PLANE_420_UNORM (separate Y / Cb / Cr planes)
+//     99  G8_B8_R8_3PLANE_422_UNORM
+//     100 G8_B8_R8_3PLANE_444_UNORM
+//     101 G8_B8R8_2PLANE_444_UNORM  (luma + full-size interleaved Cb,Cr)
+//   10-bit (16-bit words, 10 valid MSBs; residual X = 6):
+//     102 G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+//     103 G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16
+//     104 G10X6_B10X6_R10X6_3PLANE_420_UNORM_3PACK16
+//     105 G10X6_B10X6_R10X6_3PLANE_422_UNORM_3PACK16
+//     106 G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16
+//   12-bit (16-bit words, 12 valid MSBs; residual X = 4):
+//     107 G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16
+//     108 G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16
+//     109 G12X4_B12X4_R12X4_3PLANE_420_UNORM_3PACK16
+//     110 G12X4_B12X4_R12X4_3PLANE_422_UNORM_3PACK16
+//     111 G12X4_B12X4_R12X4_3PLANE_444_UNORM_3PACK16
+//   16-bit (16-bit words, residual = 0):
+//     112 G16_B16R16_2PLANE_420_UNORM
+//     113 G16_B16R16_2PLANE_422_UNORM
+//     114 G16_B16_R16_3PLANE_420_UNORM
+//     115 G16_B16_R16_3PLANE_422_UNORM
+//     116 G16_B16_R16_3PLANE_444_UNORM
+// IDs 92..95 remain loud-rejected BC6H/BC7 holes.  The 10/12/16-bit
+// 2-plane 4:4:4 formats (VK_EXT_ycbcr_2plane_444_formats / Vulkan 1.3) are
+// intentionally absent from this core-1.1 ID range.
 constexpr uint32_t TEXTURE_FORMAT_G8_B8R8_2PLANE_420 = 96;
 constexpr uint32_t TEXTURE_FORMAT_G8_B8R8_2PLANE_422 = 97;
 constexpr uint32_t TEXTURE_FORMAT_G8_B8_R8_3PLANE_420 = 98;
 constexpr uint32_t TEXTURE_FORMAT_G8_B8_R8_3PLANE_422 = 99;
 constexpr uint32_t TEXTURE_FORMAT_G8_B8_R8_3PLANE_444 = 100;
 constexpr uint32_t TEXTURE_FORMAT_G8_B8R8_2PLANE_444 = 101;
-constexpr uint32_t TEXTURE_FORMAT_MAX = 101;
+constexpr uint32_t TEXTURE_FORMAT_G10X6_B10X6R10X6_2PLANE_420 = 102;
+constexpr uint32_t TEXTURE_FORMAT_G10X6_B10X6R10X6_2PLANE_422 = 103;
+constexpr uint32_t TEXTURE_FORMAT_G10X6_B10X6_R10X6_3PLANE_420 = 104;
+constexpr uint32_t TEXTURE_FORMAT_G10X6_B10X6_R10X6_3PLANE_422 = 105;
+constexpr uint32_t TEXTURE_FORMAT_G10X6_B10X6_R10X6_3PLANE_444 = 106;
+constexpr uint32_t TEXTURE_FORMAT_G12X4_B12X4R12X4_2PLANE_420 = 107;
+constexpr uint32_t TEXTURE_FORMAT_G12X4_B12X4R12X4_2PLANE_422 = 108;
+constexpr uint32_t TEXTURE_FORMAT_G12X4_B12X4_R12X4_3PLANE_420 = 109;
+constexpr uint32_t TEXTURE_FORMAT_G12X4_B12X4_R12X4_3PLANE_422 = 110;
+constexpr uint32_t TEXTURE_FORMAT_G12X4_B12X4_R12X4_3PLANE_444 = 111;
+constexpr uint32_t TEXTURE_FORMAT_G16_B16R16_2PLANE_420 = 112;
+constexpr uint32_t TEXTURE_FORMAT_G16_B16R16_2PLANE_422 = 113;
+constexpr uint32_t TEXTURE_FORMAT_G16_B16_R16_3PLANE_420 = 114;
+constexpr uint32_t TEXTURE_FORMAT_G16_B16_R16_3PLANE_422 = 115;
+constexpr uint32_t TEXTURE_FORMAT_G16_B16_R16_3PLANE_444 = 116;
+constexpr uint32_t TEXTURE_FORMAT_MAX = 116;
 
 inline bool texture_is_ycbcr_format(uint32_t format) {
-    return format >= TEXTURE_FORMAT_G8_B8R8_2PLANE_420 &&
-           format <= TEXTURE_FORMAT_G8_B8R8_2PLANE_444;
+    return (format >= TEXTURE_FORMAT_G8_B8R8_2PLANE_420 &&
+            format <= TEXTURE_FORMAT_G8_B8R8_2PLANE_444) ||
+           (format >= TEXTURE_FORMAT_G10X6_B10X6R10X6_2PLANE_420 &&
+            format <= TEXTURE_FORMAT_G16_B16_R16_3PLANE_444);
 }
 inline bool texture_ycbcr_is_3plane(uint32_t format) {
-    return format >= TEXTURE_FORMAT_G8_B8_R8_3PLANE_420 &&
-           format <= TEXTURE_FORMAT_G8_B8_R8_3PLANE_444;
+    switch (format) {
+        case TEXTURE_FORMAT_G8_B8_R8_3PLANE_420:
+        case TEXTURE_FORMAT_G8_B8_R8_3PLANE_422:
+        case TEXTURE_FORMAT_G8_B8_R8_3PLANE_444:
+        case TEXTURE_FORMAT_G10X6_B10X6_R10X6_3PLANE_420:
+        case TEXTURE_FORMAT_G10X6_B10X6_R10X6_3PLANE_422:
+        case TEXTURE_FORMAT_G10X6_B10X6_R10X6_3PLANE_444:
+        case TEXTURE_FORMAT_G12X4_B12X4_R12X4_3PLANE_420:
+        case TEXTURE_FORMAT_G12X4_B12X4_R12X4_3PLANE_422:
+        case TEXTURE_FORMAT_G12X4_B12X4_R12X4_3PLANE_444:
+        case TEXTURE_FORMAT_G16_B16_R16_3PLANE_420:
+        case TEXTURE_FORMAT_G16_B16_R16_3PLANE_422:
+        case TEXTURE_FORMAT_G16_B16_R16_3PLANE_444:
+            return true;
+        default:
+            return false;
+    }
 }
 inline bool texture_ycbcr_x_subsampled(uint32_t format) {
-    return format >= TEXTURE_FORMAT_G8_B8R8_2PLANE_420 &&
-           format <= TEXTURE_FORMAT_G8_B8_R8_3PLANE_422;
+    switch (format) {
+        case TEXTURE_FORMAT_G8_B8R8_2PLANE_420:
+        case TEXTURE_FORMAT_G8_B8R8_2PLANE_422:
+        case TEXTURE_FORMAT_G8_B8_R8_3PLANE_420:
+        case TEXTURE_FORMAT_G8_B8_R8_3PLANE_422:
+        case TEXTURE_FORMAT_G10X6_B10X6R10X6_2PLANE_420:
+        case TEXTURE_FORMAT_G10X6_B10X6R10X6_2PLANE_422:
+        case TEXTURE_FORMAT_G10X6_B10X6_R10X6_3PLANE_420:
+        case TEXTURE_FORMAT_G10X6_B10X6_R10X6_3PLANE_422:
+        case TEXTURE_FORMAT_G12X4_B12X4R12X4_2PLANE_420:
+        case TEXTURE_FORMAT_G12X4_B12X4R12X4_2PLANE_422:
+        case TEXTURE_FORMAT_G12X4_B12X4_R12X4_3PLANE_420:
+        case TEXTURE_FORMAT_G12X4_B12X4_R12X4_3PLANE_422:
+        case TEXTURE_FORMAT_G16_B16R16_2PLANE_420:
+        case TEXTURE_FORMAT_G16_B16R16_2PLANE_422:
+        case TEXTURE_FORMAT_G16_B16_R16_3PLANE_420:
+        case TEXTURE_FORMAT_G16_B16_R16_3PLANE_422:
+            return true;
+        default:
+            return false;
+    }
 }
 inline bool texture_ycbcr_y_subsampled(uint32_t format) {
-    return format == TEXTURE_FORMAT_G8_B8R8_2PLANE_420 ||
-           format == TEXTURE_FORMAT_G8_B8_R8_3PLANE_420;
+    switch (format) {
+        case TEXTURE_FORMAT_G8_B8R8_2PLANE_420:
+        case TEXTURE_FORMAT_G8_B8_R8_3PLANE_420:
+        case TEXTURE_FORMAT_G10X6_B10X6R10X6_2PLANE_420:
+        case TEXTURE_FORMAT_G10X6_B10X6_R10X6_3PLANE_420:
+        case TEXTURE_FORMAT_G12X4_B12X4R12X4_2PLANE_420:
+        case TEXTURE_FORMAT_G12X4_B12X4_R12X4_3PLANE_420:
+        case TEXTURE_FORMAT_G16_B16R16_2PLANE_420:
+        case TEXTURE_FORMAT_G16_B16_R16_3PLANE_420:
+            return true;
+        default:
+            return false;
+    }
+}
+inline uint32_t texture_ycbcr_bits(uint32_t format) {
+    if (format >= TEXTURE_FORMAT_G10X6_B10X6R10X6_2PLANE_420 &&
+        format <= TEXTURE_FORMAT_G10X6_B10X6_R10X6_3PLANE_444)
+        return 10u;
+    if (format >= TEXTURE_FORMAT_G12X4_B12X4R12X4_2PLANE_420 &&
+        format <= TEXTURE_FORMAT_G12X4_B12X4_R12X4_3PLANE_444)
+        return 12u;
+    if (format >= TEXTURE_FORMAT_G16_B16R16_2PLANE_420 &&
+        format <= TEXTURE_FORMAT_G16_B16_R16_3PLANE_444)
+        return 16u;
+    return 8u;
+}
+inline uint32_t texture_ycbcr_bytes_per_sample(uint32_t format) {
+    return texture_ycbcr_bits(format) == 8u ? 1u : 2u;
+}
+inline uint32_t texture_ycbcr_word_shift(uint32_t format) {
+    const uint32_t bits = texture_ycbcr_bits(format);
+    if (bits == 8u || bits >= 16u) return 0u;
+    return 16u - bits;
+}
+inline uint32_t texture_ycbcr_sample_mask(uint32_t format) {
+    const uint32_t bits = texture_ycbcr_bits(format);
+    return bits >= 16u ? 0xffffu : ((1u << bits) - 1u);
+}
+// Extract the valid UNORM sample from a little-endian 16-bit storage word;
+// the residual low X bits of 10/12-bit formats are ignored.
+inline uint32_t texture_ycbcr_decode_word(uint32_t format, uint32_t word) {
+    return (word >> texture_ycbcr_word_shift(format)) &
+           texture_ycbcr_sample_mask(format);
+}
+inline uint32_t texture_ycbcr_luma_row_pitch(uint32_t format,
+                                             uint32_t width) {
+    return width * texture_ycbcr_bytes_per_sample(format);
 }
 
 // YCbCr conversion configuration word stored in descriptor MIP_STRIDE
@@ -101,7 +218,8 @@ inline uint32_t texture_ycbcr_chroma_height(uint32_t format, uint32_t height) {
                ? height / 2u
                : height;
 }
-// Plane 1 starts at align64(rowPitch * height) (rowPitch == width for Y).
+// Plane 1 starts at align64(rowPitch * height); rowPitch is the luma byte
+// row pitch (width * bytes_per_sample for 10/12/16-bit formats).
 inline uint64_t texture_ycbcr_plane1_offset(uint32_t width, uint32_t height,
                                              uint32_t row_pitch) {
     return texture_align64(static_cast<uint64_t>(row_pitch) * height);
@@ -114,27 +232,31 @@ inline uint64_t texture_ycbcr_plane2_offset(uint32_t format, uint32_t width,
     const uint64_t p1 = texture_ycbcr_plane1_offset(width, height, row_pitch);
     const uint64_t p1_bytes = static_cast<uint64_t>(
         texture_ycbcr_chroma_width(format, width)) *
-        texture_ycbcr_chroma_height(format, height);
+        texture_ycbcr_chroma_height(format, height) *
+        texture_ycbcr_bytes_per_sample(format);
     return texture_align64(p1 + p1_bytes);
 }
 inline uint32_t texture_ycbcr_chroma_row_pitch(uint32_t format,
                                                 uint32_t width) {
-    if (texture_ycbcr_is_3plane(format))
-        return texture_ycbcr_chroma_width(format, width);
-    // 2-plane chroma is interleaved Cb,Cr (2 bytes per chroma texel):
-    // subsampled x has width/2 texels -> width bytes; 4:4:4 has width texels
-    // -> 2*width bytes.
-    return texture_ycbcr_x_subsampled(format) ? width : width * 2u;
+    const uint32_t bps = texture_ycbcr_bytes_per_sample(format);
+    const uint32_t cw = texture_ycbcr_chroma_width(format, width);
+    if (texture_ycbcr_is_3plane(format)) return cw * bps;
+    // 2-plane chroma is interleaved Cb,Cr (2 samples per chroma texel):
+    // subsampled x has width/2 texels -> width*bps bytes; 4:4:4 has width
+    // texels -> 2*width*bps bytes.
+    return cw * 2u * bps;
 }
 inline uint64_t texture_ycbcr_plane_bytes(uint32_t format, uint32_t width,
                                           uint32_t height, uint32_t plane) {
-    if (plane == 0) return static_cast<uint64_t>(width) * height;
+    const uint32_t bps = texture_ycbcr_bytes_per_sample(format);
+    if (plane == 0)
+        return static_cast<uint64_t>(width) * height * bps;
     const uint32_t cw = texture_ycbcr_chroma_width(format, width);
     const uint32_t ch = texture_ycbcr_chroma_height(format, height);
     if (texture_ycbcr_is_3plane(format))
-        return static_cast<uint64_t>(cw) * ch;
-    // 2-plane chroma: interleaved Cb,Cr pair (2 bytes per chroma texel).
-    return static_cast<uint64_t>(cw) * 2ull * ch;
+        return static_cast<uint64_t>(cw) * ch * bps;
+    // 2-plane chroma: interleaved Cb,Cr pair (2 samples per chroma texel).
+    return static_cast<uint64_t>(cw) * 2ull * ch * bps;
 }
 inline uint64_t texture_ycbcr_plane_offset(uint32_t format, uint32_t width,
                                            uint32_t height, uint32_t row_pitch,
@@ -179,31 +301,76 @@ inline uint32_t texture_ycbcr_q16_to_f32_bits(int32_t q) {
     return sign | (exp << 23) | frac;
 }
 
-inline uint32_t texture_ycbcr_u8_to_f32_bits(uint8_t v) {
-    const float f = static_cast<float>(v) / 255.0f;
-    uint32_t bits = 0;
-    std::memcpy(&bits, &f, sizeof bits);
-    return bits;
+// Exact IEEE-754 binary32 bit pattern for a Q16.16 fixed raw UNORM sample:
+// v_q16 represents raw_sample * 65536, and the normalized value is
+// v_q16 / ((2^bits - 1) * 65536).  Integer round-to-nearest-even division
+// keeps the C++, Python and RTL contracts bit-identical.  Passing exact
+// integer samples as (sample << 16) reproduces the pinned 8/10/12/16-bit
+// normalized conversions.
+inline int texture_ycbcr_msb64(uint64_t v) {
+    int msb = 63;
+    for (uint64_t t = v; (t & 0x8000000000000000ull) == 0; t <<= 1) --msb;
+    return msb;
+}
+inline uint32_t texture_ycbcr_unorm_to_f32_bits_q16(uint32_t v_q16,
+                                                     uint32_t bits) {
+    const uint32_t maxv = bits >= 16u ? 65535u : ((1u << bits) - 1u);
+    const uint64_t den = static_cast<uint64_t>(maxv) << 16;
+    if (v_q16 == 0) return 0u;
+    if (static_cast<uint64_t>(v_q16) >= den) return 0x3f800000u;
+    const uint64_t v64 = v_q16;
+    const int mv = texture_ycbcr_msb64(v64);
+    const int md = texture_ycbcr_msb64(den);
+    int k = 23 + md - mv;
+    uint64_t num = v64 << k;
+    if (num < (den << 23)) {
+        num <<= 1;
+        ++k;
+    }
+    uint64_t q = num / den;
+    const uint64_t rem = num % den;
+    if (rem * 2 > den || (rem * 2 == den && (q & 1ull) != 0)) ++q;
+    uint32_t exp = static_cast<uint32_t>(150 - k);
+    if (q >= (1ull << 24)) {
+        q >>= 1;
+        ++exp;
+    }
+    return (exp << 23) | (static_cast<uint32_t>(q) & 0x7fffffu);
+}
+inline uint32_t texture_ycbcr_unorm_to_f32_bits(uint32_t v, uint32_t bits) {
+    return texture_ycbcr_unorm_to_f32_bits_q16(v << 16, bits);
+}
+inline uint32_t texture_ycbcr_u8_to_f32_bits(uint32_t v) {
+    return texture_ycbcr_unorm_to_f32_bits_q16((v & 0xffu) << 16, 8u);
 }
 
 // Exact integer conversion contract shared by RefBackend, RTL TMU and the
-// Python model.  Inputs are the filtered 8-bit samples (R/Cr, G/Y, B/Cb as
-// stored in the multi-planar image).  The configured component swizzle is
-// applied first, then range expansion, then the model conversion.  Outputs
-// are IEEE-754 binary32 bit patterns (RGB in the sampled model domain, alpha
-// 0/1 or the swizzled raw alpha sample).
-inline void texture_ycbcr_sample_bits(uint32_t config, uint8_t y8,
-                                       uint8_t cb8, uint8_t cr8,
-                                       uint32_t out[4]) {
+// Python model.  Inputs are filtered raw N-bit samples in Q16.16 fixed raw
+// units (raw_sample * 65536; nearest sampling passes sample << 16); the
+// configured component swizzle is applied first, then range expansion, then
+// the model conversion.  Range expansion uses Q16.16 fixed point with
+// K = floor(2^32 / span) and floor(delta_q16 * K / 2^32); for integer 8-bit
+// samples this is bit-identical to the pinned legacy 8-bit contract after
+// the standard clamp.  Outputs are IEEE-754 binary32 bit patterns.
+inline void texture_ycbcr_sample_bits_depth_q16(uint32_t config,
+                                                uint32_t bits,
+                                                uint32_t y_q16,
+                                                uint32_t cb_q16,
+                                                uint32_t cr_q16,
+                                                uint32_t out[4]) {
+    if (bits != 8u && bits != 10u && bits != 12u && bits != 16u) bits = 8u;
+    const uint32_t maxv =
+        bits >= 16u ? 0xffffu : ((1u << bits) - 1u);
+    const uint32_t max_q16 = maxv << 16;
     const uint32_t model =
         (config >> TEXTURE_YCBCR_MODEL_SHIFT) & TEXTURE_YCBCR_MODEL_MASK;
     const bool narrow = (config & TEXTURE_YCBCR_FLAG_NARROW) != 0;
-    const uint8_t raw[4] = {cr8, y8, cb8, 255u};
-    auto apply_swizzle = [&](uint32_t code, uint32_t identity_idx) -> uint8_t {
+    const uint32_t raw[4] = {cr_q16, y_q16, cb_q16, max_q16};
+    auto apply_swizzle = [&](uint32_t code, uint32_t identity_idx) -> uint32_t {
         if (code == TEXTURE_SWIZZLE_IDENTITY) return raw[identity_idx];
         switch (code) {
             case TEXTURE_SWIZZLE_ZERO: return 0u;
-            case TEXTURE_SWIZZLE_ONE: return 255u;
+            case TEXTURE_SWIZZLE_ONE: return max_q16;
             case TEXTURE_SWIZZLE_R: return raw[0];
             case TEXTURE_SWIZZLE_G: return raw[1];
             case TEXTURE_SWIZZLE_B: return raw[2];
@@ -223,37 +390,44 @@ inline void texture_ycbcr_sample_bits(uint32_t config, uint8_t y8,
     if (code_a == TEXTURE_SWIZZLE_IDENTITY &&
         (config & TEXTURE_YCBCR_FLAG_ALPHA_ZERO) != 0)
         code_a = TEXTURE_SWIZZLE_ZERO;
-    const uint8_t sr = apply_swizzle(code_r, 0);
-    const uint8_t sg = apply_swizzle(code_g, 1);
-    const uint8_t sb = apply_swizzle(code_b, 2);
-    const uint8_t sa = apply_swizzle(code_a, 3);
+    const uint32_t sr = apply_swizzle(code_r, 0);
+    const uint32_t sg = apply_swizzle(code_g, 1);
+    const uint32_t sb = apply_swizzle(code_b, 2);
+    const uint32_t sa = apply_swizzle(code_a, 3);
     if (model == TEXTURE_YCBCR_MODEL_RGB_IDENTITY) {
-        out[0] = texture_ycbcr_u8_to_f32_bits(sr);
-        out[1] = texture_ycbcr_u8_to_f32_bits(sg);
-        out[2] = texture_ycbcr_u8_to_f32_bits(sb);
-        out[3] = texture_ycbcr_u8_to_f32_bits(sa);
+        out[0] = texture_ycbcr_unorm_to_f32_bits_q16(sr, bits);
+        out[1] = texture_ycbcr_unorm_to_f32_bits_q16(sg, bits);
+        out[2] = texture_ycbcr_unorm_to_f32_bits_q16(sb, bits);
+        out[3] = texture_ycbcr_unorm_to_f32_bits_q16(sa, bits);
         return;
     }
     auto clamp_s = [](int64_t v, int64_t lo, int64_t hi) {
         return v < lo ? lo : (v > hi ? hi : v);
     };
-    int64_t yq =
-        narrow ? texture_ycbcr_floor_shr((static_cast<int64_t>(sg) - 16) * 76608, 8)
-               : texture_ycbcr_floor_shr(static_cast<int64_t>(sg) * 65793, 8);
-    yq = clamp_s(yq, 0, 65536);
-    int64_t cbq =
-        narrow ? texture_ycbcr_floor_shr((static_cast<int64_t>(sb) - 128) * 74898, 8)
-               : texture_ycbcr_floor_shr((static_cast<int64_t>(sb) - 128) * 65793, 8);
-    int64_t crq =
-        narrow ? texture_ycbcr_floor_shr((static_cast<int64_t>(sr) - 128) * 74898, 8)
-               : texture_ycbcr_floor_shr((static_cast<int64_t>(sr) - 128) * 65793, 8);
-    cbq = clamp_s(cbq, -32768, 32768);
-    crq = clamp_s(crq, -32768, 32768);
+    const uint32_t scale = 1u << (bits - 8u);
+    const int64_t full_span = static_cast<int64_t>((1ull << bits) - 1ull);
+    const int64_t span_y = narrow ? 219ll * scale : full_span;
+    const int64_t span_c = narrow ? 224ll * scale : full_span;
+    const int64_t offset_y = narrow ? 16ll * scale : 0ll;
+    const int64_t offset_c = 1ll << (bits - 1u);
+    const int64_t k_y = static_cast<int64_t>(0x100000000ull /
+                                              static_cast<uint64_t>(span_y));
+    const int64_t k_c = static_cast<int64_t>(0x100000000ull /
+                                              static_cast<uint64_t>(span_c));
+    auto expand = [&](uint32_t s, int64_t off, int64_t k,
+                      int64_t lo, int64_t hi) -> int64_t {
+        const int64_t q = texture_ycbcr_floor_shr(
+            (static_cast<int64_t>(s) - (off << 16)) * k, 32);
+        return clamp_s(q, lo, hi);
+    };
+    int64_t yq = expand(sg, offset_y, k_y, 0, 65536);
+    int64_t cbq = expand(sb, offset_c, k_c, -32768, 32768);
+    int64_t crq = expand(sr, offset_c, k_c, -32768, 32768);
     if (model == TEXTURE_YCBCR_MODEL_YCBCR_IDENTITY) {
         out[0] = texture_ycbcr_q16_to_f32_bits(static_cast<int32_t>(crq));
         out[1] = texture_ycbcr_q16_to_f32_bits(static_cast<int32_t>(yq));
         out[2] = texture_ycbcr_q16_to_f32_bits(static_cast<int32_t>(cbq));
-        out[3] = texture_ycbcr_u8_to_f32_bits(sa);
+        out[3] = texture_ycbcr_unorm_to_f32_bits_q16(sa, bits);
         return;
     }
     int64_t r_q = 0, g_cb = 0, g_cr = 0, b_cb = 0;
@@ -284,7 +458,21 @@ inline void texture_ycbcr_sample_bits(uint32_t config, uint8_t y8,
         static_cast<int32_t>(clamp_s(gq, 0, 65536)));
     out[2] = texture_ycbcr_q16_to_f32_bits(
         static_cast<int32_t>(clamp_s(bq, 0, 65536)));
-    out[3] = texture_ycbcr_u8_to_f32_bits(sa);
+    out[3] = texture_ycbcr_unorm_to_f32_bits_q16(sa, bits);
+}
+
+inline void texture_ycbcr_sample_bits_depth(uint32_t config, uint32_t bits,
+                                            uint32_t y, uint32_t cb,
+                                            uint32_t cr, uint32_t out[4]) {
+    texture_ycbcr_sample_bits_depth_q16(config, bits, y << 16, cb << 16,
+                                         cr << 16, out);
+}
+
+// Pinned 8-bit wrapper preserving the legacy API/contract.
+inline void texture_ycbcr_sample_bits(uint32_t config, uint8_t y8,
+                                       uint8_t cb8, uint8_t cr8,
+                                       uint32_t out[4]) {
+    texture_ycbcr_sample_bits_depth(config, 8u, y8, cb8, cr8, out);
 }
 
 }  // namespace ycbcr

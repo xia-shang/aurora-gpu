@@ -2293,9 +2293,9 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
                 r.extent.depth != 1) {
                 ICD_ERROR("%s: region %u multi-planar copy requires PLANE_0/"
                           "PLANE_1 aspects (or PLANE_2 for 3-plane, or "
-                          "compatible R8_UNORM/R8G8_UNORM/R16_UNORM "
-                          "single-plane endpoints) with matching plane byte "
-                          "size and depth=1", what, i);
+                          "compatible R8/R8G8/R10X6/R10X6G10X6/R12X4/"
+                          "R12X4G12X4/R16/R16G16 single-plane endpoints) with "
+                          "matching plane byte size and depth=1", what, i);
                 return false;
             }
             if (r.src_offset.z != 0 || r.dst_offset.z != 0 ||

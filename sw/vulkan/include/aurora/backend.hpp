@@ -504,6 +504,26 @@ constexpr uint32_t TEXTURE_FORMAT_BC7_SRGB = 95;
 // codec.  Legacy encodings keep their original IDs and byte-exact contracts.
 constexpr uint32_t TEXTURE_FORMAT_VULKAN_MAGIC = 0x40000000u;
 constexpr uint32_t TEXTURE_FORMAT_VULKAN_MASK = 0x0000ffffu;
+// High-bit YCbCr companion formats use VkFormat enum values above 2^16 whose
+// bits 16..17 overlap the bounded input-attachment aspect encoding.  They use
+// a separate high magic bit with the full 30-bit VkFormat payload; existing
+// legacy descriptor encodings are unchanged.
+constexpr uint32_t TEXTURE_FORMAT_VULKAN_MAGIC_LARGE = 0x80000000u;
+constexpr uint32_t TEXTURE_FORMAT_VULKAN_MASK_LARGE = 0x3fffffffu;
+inline uint32_t texture_format_vulkan_magic(uint32_t v) {
+    return (v > TEXTURE_FORMAT_VULKAN_MASK)
+               ? (TEXTURE_FORMAT_VULKAN_MAGIC_LARGE | (v & TEXTURE_FORMAT_VULKAN_MASK_LARGE))
+               : (TEXTURE_FORMAT_VULKAN_MAGIC | v);
+}
+inline bool texture_format_is_vulkan_magic(uint32_t format) {
+    return (format & (TEXTURE_FORMAT_VULKAN_MAGIC |
+                      TEXTURE_FORMAT_VULKAN_MAGIC_LARGE)) != 0;
+}
+inline uint32_t texture_format_vulkan_payload(uint32_t format) {
+    if ((format & TEXTURE_FORMAT_VULKAN_MAGIC_LARGE) != 0)
+        return format & TEXTURE_FORMAT_VULKAN_MASK_LARGE;
+    return format & TEXTURE_FORMAT_VULKAN_MASK;
+}
 // High bits 16..17 of a magic FORMAT word select a bounded depth/stencil
 // input-attachment read aspect (0 = plain colour sampled format, 1 = depth,
 // 2 = stencil).  Used only by input-attachment descriptors; the RefBackend

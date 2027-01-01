@@ -46,15 +46,18 @@ YcbcrCopySide ycbcr_copy_side(const VkImage_T* img,
     if (is_depth_image_format(img->info.format) ||
         is_compressed_image_format(img->info.format))
         return s;
-    // Any supported single-plane format in the same 1-byte/2-byte plane
-    // compatibility class as a Y'CbCr plane is a valid raw-block copy
-    // endpoint (R8_UNORM/R8_UINT/R8_SINT/..., R8G8_*/R16_*/...).
+    // Any supported single-plane format in the same 1-byte/2-byte/4-byte
+    // plane compatibility class as a Y'CbCr plane is a valid raw-block copy
+    // endpoint (R8*, R8G8*/R16*/R10X6*/R12X4*, R16G16_UNORM).
     const uint32_t bpp = format_bytes_per_pixel(img->info.format);
     if (bpp == 1) {
         s.bpp = 1;
         s.plane = 0;
     } else if (bpp == 2) {
         s.bpp = 2;
+        s.plane = 1;
+    } else if (bpp == 4) {
+        s.bpp = 4;
         s.plane = 1;
     } else {
         return s;

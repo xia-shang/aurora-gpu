@@ -862,9 +862,12 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 const uint32_t mip_stride = img.view->ycbcr.config_word;
                 const uint32_t flags = 0u;
                 std::memcpy(d + aurora::abi::TEXTURE_TEXEL_BASE, &base, 8);
+                const uint32_t luma_pitch =
+                    ycbcr_luma_row_pitch(image->info.format, yw);
                 std::memcpy(d + aurora::abi::TEXTURE_WIDTH, &yw, 4);
                 std::memcpy(d + aurora::abi::TEXTURE_HEIGHT, &yh, 4);
-                std::memcpy(d + aurora::abi::TEXTURE_ROW_PITCH, &yw, 4);
+                std::memcpy(d + aurora::abi::TEXTURE_ROW_PITCH, &luma_pitch,
+                            4);
                 std::memcpy(d + aurora::abi::TEXTURE_FILTER, &filter, 4);
                 std::memcpy(d + aurora::abi::TEXTURE_ADDRESS_U, &wrap_u_word,
                             4);
@@ -1070,6 +1073,23 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             // The RTL TMU has no raw-block uncompressed format encoding
             // (generic table formats are RefBackend-only); reject the
             // sampled path loudly instead of dispatching an illegal format.
+            const bool highbit_generic_plane =
+                is_highbit_ycbcr_companion_format(view_format) ||
+                view_format == VK_FORMAT_R10X6_UNORM_PACK16 ||
+                view_format == VK_FORMAT_R12X4_UNORM_PACK16 ||
+                (img.view->ycbcr_plane_view &&
+                 is_ycbcr_planar_format(image->info.format) &&
+                 is_highbit_ycbcr_format(image->info.format));
+            if (device->backend && device->backend->rtl_graphics() &&
+                highbit_generic_plane) {
+                *error = "high-bit YCbCr companion single-plane formats "
+                         "(R10X6/R10X6G10X6/R12X4/R12X4G12X4/R16/R16G16) are "
+                         "RefBackend generic-table plane-view formats; the "
+                         "RTL TMU decodes multi-planar YCbCr descriptor IDs "
+                         "96..116 directly, so sample the multi-planar "
+                         "format or use the RefBackend";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
             if (img.view->block_texel_view &&
                 device->backend->rtl_graphics()) {
                 *error = "uncompressed block-texel image views cannot be "
@@ -1371,8 +1391,8 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     if (aurora::fmt::is_implemented_color_format(
                             view_format) &&
                         aurora::fmt::has_sampled_feature(view_format)) {
-                        format = aurora::abi::TEXTURE_FORMAT_VULKAN_MAGIC |
-                                 static_cast<uint32_t>(view_format);
+                        format = aurora::abi::texture_format_vulkan_magic(
+                            view_format);
                         srgb = false;
                     } else {
                         *error = "sampled image format has no TEX descriptor "

@@ -310,6 +310,13 @@ static VkResult query_image_format_properties_impl(
                  "G8_B8R8_2PLANE_444_UNORM requires Vulkan 1.3");
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
+    if (is_highbit_ycbcr_2plane_444_format(format)) {
+        ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: high-bit "
+                 "2-plane 4:4:4 format %d requires "
+                 "VK_EXT_ycbcr_2plane_444_formats (not advertised)",
+                 static_cast<int>(format));
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
     VkImageFormatProperties out{};
     const VkImageCreateFlags allowed_flags =
         VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |

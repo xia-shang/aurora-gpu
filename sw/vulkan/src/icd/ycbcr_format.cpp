@@ -155,13 +155,13 @@ bool build_ycbcr_config(const VkSamplerYcbcrConversionCreateInfo* ci,
     }
     if (ci->ycbcrRange == VK_SAMPLER_YCBCR_RANGE_ITU_NARROW) {
         // VUID 02748: narrow range requires >=8-bit R/G/B after swizzle; the
-        // supported formats are all 8-bit RGB, so ZERO/ONE/A cannot qualify.
+        // supported formats are all >=8-bit RGB, so ZERO/ONE/A cannot qualify.
         if (!is_rgb_component_swizzle(cm.r) ||
             !is_rgb_component_swizzle(cm.g) ||
             !is_rgb_component_swizzle(cm.b)) {
             if (error)
                 *error = "ITU narrow range requires R/G/B swizzles to select "
-                         "the 8-bit format components";
+                         "format R/G/B components (>=8-bit)";
             return false;
         }
     }

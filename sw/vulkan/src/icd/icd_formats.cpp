@@ -675,6 +675,11 @@ bool format_single_mip_for_usage(VkFormat format, VkImageUsageFlags usage) {
 uint32_t format_bytes_per_pixel(VkFormat format) {
     if (const auto* di = aurora::depthfmt::info(format))
         return di->storage_bytes;
+    // Multi-planar formats report their plane-0 texel size (1 or 2 bytes for
+    // 8-bit vs 10/12/16-bit samples); explicit plane helpers carry the
+    // 2-plane interleaved chroma size.
+    if (is_ycbcr_planar_format(format))
+        return ycbcr_plane_bytes_per_pixel(format, 0);
     const uint32_t table_bpp = aurora::fmt::bytes_per_texel(format);
     if (table_bpp != 0) return table_bpp;
     switch (format) {
@@ -1178,13 +1183,28 @@ bool validate_subpass_dependency(const VkSubpassDependency& d,
     return true;
 }
 
+// High-bit YCbCr companion single-plane formats are generic-table formats
+// sampled on the RefBackend; the RTL TMU decodes only the multi-planar YCbCr
+// descriptor IDs 96..116 directly.  On the sim backend these formats keep
+// their transfer/image-view role (plane views and plane copies) but do not
+// advertise sampled/linear features they cannot execute.
+static VkFormatFeatureFlags color_table_image_features(VkFormat format,
+                                                        const aurora::fmt::FormatDesc* fd) {
+    if (fd && fd->image_supported && sim_backend_requested() &&
+        is_highbit_ycbcr_companion_format(format)) {
+        return VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+               VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    }
+    return fd ? fd->optimal_features : 0;
+}
+
 bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
     if (usage == 0) return false;
     // Mandatory Vulkan 1.1 colour format table: usage bits are exactly those
     // implied by the format's feature flags, and combinations are legal.
     const aurora::fmt::FormatDesc* fd = aurora::fmt::find_format(format);
     if (fd && fd->image_supported) {
-        const VkFormatFeatureFlags f = fd->optimal_features;
+        const VkFormatFeatureFlags f = color_table_image_features(format, fd);
         VkImageUsageFlags allowed = 0;
         if (f & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)
             allowed |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -1435,8 +1455,9 @@ void compute_format_properties_for_api(VkFormat format, uint32_t api_version,
     if (fd) {
         out->bufferFeatures |= fd->buffer_features;
         if (!fd->image_supported) return;
-        out->linearTilingFeatures = fd->linear_features;
-        out->optimalTilingFeatures = fd->optimal_features;
+        const VkFormatFeatureFlags f = color_table_image_features(format, fd);
+        out->linearTilingFeatures = f;
+        out->optimalTilingFeatures = f;
         return;
     }
     // Every VkFormat accepted by the vertex attribute fetch path advertises

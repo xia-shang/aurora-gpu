@@ -49,6 +49,30 @@ object FloatToQ16 {
     mag(16, 0)
   }
 
+  /** round-to-nearest clamp01(bits) * 65536 as an unsigned 17-bit value
+    * (used by high-bit YCbCr implicit coordinates). */
+  def clampedRounded(bits: UInt): UInt = {
+    val sign = bits(31)
+    val one = "h3f800000".U(32.W)
+    val nan = isNaN(bits)
+    val inf = isInf(bits)
+    val aboveOne = bits > one
+    val x = Mux(nan || sign, 0.U(32.W),
+      Mux(inf || aboveOne, one, bits))
+    val exp = x(30, 23)
+    val frac = x(22, 0)
+    val mant = Mux(exp === 0.U, frac, Cat(1.U(1.W), frac))
+    val shift = Mux(exp === 0.U, -133.S(9.W), exp.zext - 134.S)
+    val right = shift < 0.S
+    val shRaw = Mux(right, 0.S - shift, shift).asUInt
+    val sh = Mux(shRaw > 63.U, 63.U, shRaw)
+    val mantW = mant.pad(80)
+    val half = Mux(sh > 0.U, 1.U(80.W) << (sh - 1.U), 0.U(80.W))
+    val rightVal = (mantW + half) >> sh
+    val mag = Mux(right, rightVal, mantW << sh)
+    mag(16, 0)
+  }
+
   /** floor(x * 65536) mod 65536, i.e. the fractional part in Q16.16. */
   def fractional(bits: UInt): UInt = {
     val sign = bits(31)
@@ -870,6 +894,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val texYcbcrPlane2Base = RegInit(0.U(addrBits.W))
   val texYcbcrPlane2Base64 =
     if (c.textureMmu) Some(RegInit(0.U(64.W))) else None
+  // High-bit multi-planar descriptor metadata (8/10/12/16-bit samples).
+  val texYcbcrBps = RegInit(1.U(2.W))
+  val texYcbcrBits = RegInit(8.U(5.W))
+  val texYcbcrMask = RegInit(255.U(16.W))
 
   // Current mip level geometry (set per pass).
   val curBase = Reg(UInt(addrBits.W))
@@ -936,6 +964,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val cHG = Reg(Vec(32, UInt(16.W)))
   val cHB = Reg(Vec(32, UInt(16.W)))
   val cHA = Reg(Vec(32, UInt(16.W)))
+  // Wide raw YCbCr taps (10/12/16-bit samples; 8-bit zero-extended), kept
+  // separate from the 8-bit generic RGBA tap path.
+  val ycY = Reg(Vec(32, UInt(16.W)))
+  val ycCb = Reg(Vec(32, UInt(16.W)))
+  val ycCr = Reg(Vec(32, UInt(16.W)))
 
   // First mip's blended colour, held for the trilinear pass.
   val firstR = Reg(UInt(8.W))
@@ -1372,37 +1405,83 @@ class TextureUnit(c: AuroraConfig) extends Module {
     Cat(Mux(zero, 0.U(1.W), neg.asUInt), Mux(zero, 0.U(8.W), exp),
       Mux(zero, 0.U(23.W), norm))
   }
-  def ycbcrConvert(y8: UInt, cb8: UInt, cr8: UInt):
+  def ycbcrMaxV(bits: UInt): UInt =
+    MuxLookup(bits, 255.U(16.W))(Seq(
+      8.U -> 255.U(16.W), 10.U -> 1023.U(16.W),
+      12.U -> 4095.U(16.W), 16.U -> 65535.U(16.W)))
+  /** Exact Q16.16 fixed raw UNORM sample -> IEEE-754 binary32 bits, matching
+    * the shared C++ integer rounding contract (round-to-nearest-even).  8-bit
+    * reuses the pinned ROM; 10/12/16-bit use the integer divide path. */
+  def ycbcrNormToF32Q16(vQ16: UInt, bits: UInt, maxQ16: UInt): UInt = {
+    val mag = vQ16.pad(32)
+    val msb = Wire(UInt(5.W))
+    msb := 0.U
+    for (i <- 1 to 31) {
+      when(mag(i)) { msb := i.U }
+    }
+    val sh = (39.U(6.W) + bits.pad(6) - msb.pad(6))(5, 0)
+    val numWide = mag.pad(64) << sh
+    val num = numWide(63, 0)
+    val den = maxQ16.pad(33)
+    val q = num / den
+    val rem = num % den
+    val twice = (rem(31, 0).pad(33) << 1).pad(34)
+    val denW = den.pad(34)
+    val roundUp = (twice > denW) || ((twice === denW) && q(0))
+    val qAdj = (Mux(roundUp, q + 1.U, q))(24, 0)
+    val frac = qAdj(22, 0)
+    val exp = (111.U(8.W) + msb.pad(8) - bits.pad(8))(7, 0)
+    val normal = Cat(0.U(1.W), exp, frac)
+    val zero = mag === 0.U
+    val one = mag >= maxQ16
+    val algo = Mux(zero, 0.U(32.W),
+      Mux(one, "h3f800000".U(32.W), normal))
+    Mux(bits === 8.U, u8ToF32((mag >> 16)(7, 0)), algo)
+  }
+  def ycbcrConvertBits(bits: UInt, yQ: UInt, cbQ: UInt, crQ: UInt):
       (UInt, UInt, UInt, UInt) = {
-    def pick(code: UInt, identityByte: UInt): UInt =
-      MuxLookup(code, identityByte)(Seq(
-        1.U -> 0.U(8.W), 2.U -> 255.U(8.W), 3.U -> cr8, 4.U -> y8,
-        5.U -> cb8, 6.U -> 255.U(8.W)))
+    val maxv = ycbcrMaxV(bits)
+    val maxQ = Cat(maxv, 0.U(16.W))
+    def pick(code: UInt, identityVal: UInt): UInt =
+      MuxLookup(code, identityVal)(Seq(
+        1.U -> 0.U(32.W), 2.U -> maxQ, 3.U -> crQ, 4.U -> yQ,
+        5.U -> cbQ, 6.U -> maxQ))
     val effA = Mux((texYcbcrSwzA === 0.U) && texYcbcrAlphaZero,
       1.U(3.W), texYcbcrSwzA)
-    val sr = pick(texYcbcrSwzR, cr8)
-    val sg = pick(texYcbcrSwzG, y8)
-    val sb = pick(texYcbcrSwzB, cb8)
-    val sa = pick(effA, 255.U(8.W))
-    val aOut = u8ToF32(sa)
+    val sr = pick(texYcbcrSwzR, crQ)
+    val sg = pick(texYcbcrSwzG, yQ)
+    val sb = pick(texYcbcrSwzB, cbQ)
+    val sa = pick(effA, maxQ)
+    val aOut = ycbcrNormToF32Q16(sa, bits, maxQ)
     val rgbIdentity = texYcbcrModel === 0.U
-    val yS = sg.pad(32).asSInt
-    val cbS = sb.pad(32).asSInt
-    val crS = sr.pad(32).asSInt
-    val yFull = ycbcrClamp((yS * 65793.S(32.W)) >> 8, 0, 65536)
-    val yNarrow = ycbcrClamp(
-      ((yS - 16.S(32.W)) * 76608.S(32.W)) >> 8, 0, 65536)
-    val yq = Mux(texYcbcrNarrow, yNarrow, yFull)
-    val cbFull = ycbcrClamp(
-      ((cbS - 128.S(32.W)) * 65793.S(32.W)) >> 8, -32768, 32768)
-    val cbNarrow = ycbcrClamp(
-      ((cbS - 128.S(32.W)) * 74898.S(32.W)) >> 8, -32768, 32768)
-    val cbq = Mux(texYcbcrNarrow, cbNarrow, cbFull)
-    val crFull = ycbcrClamp(
-      ((crS - 128.S(32.W)) * 65793.S(32.W)) >> 8, -32768, 32768)
-    val crNarrow = ycbcrClamp(
-      ((crS - 128.S(32.W)) * 74898.S(32.W)) >> 8, -32768, 32768)
-    val crq = Mux(texYcbcrNarrow, crNarrow, crFull)
+    val ycbcrIdentity = texYcbcrModel === 1.U
+    val kFull = MuxLookup(bits, 16843009.S(32.W))(Seq(
+      10.U -> 4198404.S(32.W), 12.U -> 1048832.S(32.W),
+      16.U -> 65537.S(32.W)))
+    val kNarrowY = MuxLookup(bits, 19611722.S(32.W))(Seq(
+      10.U -> 4902930.S(32.W), 12.U -> 1225732.S(32.W),
+      16.U -> 76608.S(32.W)))
+    val kNarrowC = MuxLookup(bits, 19173961.S(32.W))(Seq(
+      10.U -> 4793490.S(32.W), 12.U -> 1198372.S(32.W),
+      16.U -> 74898.S(32.W)))
+    val offYConst = MuxLookup(bits, 16.U(32.W))(Seq(
+      10.U -> 64.U(32.W), 12.U -> 256.U(32.W),
+      16.U -> 4096.U(32.W)))
+    val offCConst = MuxLookup(bits, 128.U(32.W))(Seq(
+      10.U -> 512.U(32.W), 12.U -> 2048.U(32.W),
+      16.U -> 32768.U(32.W)))
+    val kY = Mux(texYcbcrNarrow, kNarrowY, kFull)
+    val kC = Mux(texYcbcrNarrow, kNarrowC, kFull)
+    val offY = Mux(texYcbcrNarrow, offYConst, 0.U(32.W))
+    def rangeQ(sQ: UInt, off: UInt, k: SInt, lo: Int, hi: Int): SInt = {
+      val offQ = (off << 16)(31, 0)
+      val delta = sQ.pad(35).asSInt - offQ.pad(35).asSInt
+      val prod = delta * k
+      ycbcrClamp(prod >> 32, lo, hi)
+    }
+    val yq = rangeQ(sg, offY, kY, 0, 65536)
+    val cbq = rangeQ(sb, offCConst, kC, -32768, 32768)
+    val crq = rangeQ(sr, offCConst, kC, -32768, 32768)
     val rcr = MuxLookup(texYcbcrModel, 0.S(32.W))(Seq(
       3.U -> 91881.S(32.W),
       2.U -> 103206.S(32.W),
@@ -1428,15 +1507,14 @@ class TextureUnit(c: AuroraConfig) extends Module {
     val rMat = ycbcrQ16ToF32(ycbcrClamp(rqRaw2, 0, 65536))
     val gMat = ycbcrQ16ToF32(ycbcrClamp(gqRaw, 0, 65536))
     val bMat = ycbcrQ16ToF32(ycbcrClamp(bqRaw, 0, 65536))
-    val ycbcrIdentity = texYcbcrModel === 1.U
     val rIdentity = ycbcrQ16ToF32(crq)
     val gIdentity = ycbcrQ16ToF32(yq)
     val bIdentity = ycbcrQ16ToF32(cbq)
-    val outR = Mux(rgbIdentity, u8ToF32(sr),
+    val outR = Mux(rgbIdentity, ycbcrNormToF32Q16(sr, bits, maxQ),
       Mux(ycbcrIdentity, rIdentity, rMat))
-    val outG = Mux(rgbIdentity, u8ToF32(sg),
+    val outG = Mux(rgbIdentity, ycbcrNormToF32Q16(sg, bits, maxQ),
       Mux(ycbcrIdentity, gIdentity, gMat))
-    val outB = Mux(rgbIdentity, u8ToF32(sb),
+    val outB = Mux(rgbIdentity, ycbcrNormToF32Q16(sb, bits, maxQ),
       Mux(ycbcrIdentity, bIdentity, bMat))
     (outR, outG, outB, aOut)
   }
@@ -2415,12 +2493,15 @@ class TextureUnit(c: AuroraConfig) extends Module {
     else None
   val curTapBpp = Mux(texYcbcr,
     Mux(curTapIsChroma,
-      Mux(texYcbcr3Plane, 1.U(3.W), 2.U(3.W)), 1.U(3.W)), texBpp)
+      Mux(texYcbcr3Plane, texYcbcrBps.pad(3),
+        (texYcbcrBps << 1).pad(3)), texYcbcrBps.pad(3)), texBpp)
+  val ycbcrChromaW = Mux(texYcbcrXSub, (texWidth >> 1).pad(32), texWidth)
+  val ycbcrChromaGeoPitch = Mux(texYcbcr3Plane, ycbcrChromaW,
+    (ycbcrChromaW << 1)(31, 0))
+  val ycbcrChromaPitch = Mux(texYcbcrBps === 2.U,
+    (ycbcrChromaGeoPitch << 1)(31, 0), ycbcrChromaGeoPitch)
   val curTapPitch = Mux(texYcbcr && curTapIsChroma,
-    Mux(texYcbcr3Plane,
-      Mux(texYcbcrXSub, (texWidth >> 1).pad(32), texWidth),
-      Mux(texYcbcrXSub, texWidth, (texWidth << 1).pad(32))),
-    curPitch)
+    ycbcrChromaPitch, curPitch)
 
   def msCol(x: UInt): UInt = {
     // Multisampled pixels store N samples contiguously per pixel:
@@ -2491,6 +2572,45 @@ class TextureUnit(c: AuroraConfig) extends Module {
   def ycbcrLumaByte(line: UInt): UInt = ycbcrByte(line)
   def ycbcrChromaPair(line: UInt): UInt =
     (line >> (curTapAddr(5, 1) * 16.U))(15, 0)
+  def ycbcrSampleWord(line: UInt): UInt = Mux(texYcbcrBits === 8.U,
+    (line >> (curTapAddr(5, 0) * 8.U))(7, 0).pad(16),
+    (line >> (curTapAddr(5, 1) * 16.U))(15, 0))
+  def ycbcrDecode(raw: UInt): UInt = {
+    val wide = raw.pad(16)
+    val shifted = Mux(texYcbcrBits === 10.U, (wide >> 6).pad(16),
+      Mux(texYcbcrBits === 12.U, (wide >> 4).pad(16), wide))
+    (shifted & texYcbcrMask)(15, 0)
+  }
+  def ycbcrChromaPair8(line: UInt): UInt =
+    (line >> (curTapAddr(5, 1) * 16.U))(15, 0)
+  def ycbcrChromaPair32(line: UInt): UInt =
+    (line >> (curTapAddr(5, 2) * 32.U))(31, 0)
+  def ycbcrCbWord(line: UInt): UInt = Mux(texYcbcrBits === 8.U,
+    ycbcrChromaPair8(line)(7, 0).pad(16),
+    ycbcrChromaPair32(line)(15, 0))
+  def ycbcrCrWord(line: UInt): UInt = Mux(texYcbcrBits === 8.U,
+    ycbcrChromaPair8(line)(15, 8).pad(16),
+    ycbcrChromaPair32(line)(31, 16))
+  def ycbcrTapY16(line: UInt): UInt =
+    Mux(curTapIsChroma, 0.U(16.W),
+      ycbcrDecode(ycbcrSampleWord(line)))
+  def ycbcrTapCb16(line: UInt): UInt =
+    Mux(curTapIsChroma,
+      Mux(texYcbcr3Plane,
+        Mux(curTapIsCb, ycbcrDecode(ycbcrSampleWord(line)), 0.U(16.W)),
+        ycbcrDecode(ycbcrCbWord(line))),
+      0.U(16.W))
+  def ycbcrTapCr16(line: UInt): UInt =
+    Mux(curTapIsChroma,
+      Mux(texYcbcr3Plane,
+        Mux(curTapIsCr, ycbcrDecode(ycbcrSampleWord(line)), 0.U(16.W)),
+        ycbcrDecode(ycbcrCrWord(line))),
+      0.U(16.W))
+  def loadYcbcrTap(line: UInt): Unit = {
+    ycY(tapIdx) := ycbcrTapY16(line)
+    ycCb(tapIdx) := ycbcrTapCb16(line)
+    ycCr(tapIdx) := ycbcrTapCr16(line)
+  }
   def tapR(line: UInt, hr: UInt): UInt =
     Mux(texYcbcr,
       Mux(texYcbcr3Plane,
@@ -2788,10 +2908,18 @@ class TextureUnit(c: AuroraConfig) extends Module {
         85.U -> 6.U(4.W), 86.U -> 5.U(4.W), 87.U -> 6.U(4.W),
         88.U -> 8.U(4.W), 89.U -> 10.U(4.W), 90.U -> 10.U(4.W),
         91.U -> 12.U(4.W)))
-      val ycbcrFormat = (format >= 96.U && format <= 101.U)
-      val ycbcr3Plane = format >= 98.U && format <= 100.U
-      val ycbcrXSub = format >= 96.U && format <= 99.U
-      val ycbcrYSub = format === 96.U || format === 98.U
+      val ycbcrFormat = format >= 96.U && format <= 116.U
+      val ycbcrIs8 = format <= 101.U
+      val ycbcrBps = Mux(ycbcrIs8, 1.U(2.W), 2.U(2.W))
+      val ycbcrBits = Mux(ycbcrIs8, 8.U(5.W),
+        Mux(format <= 106.U, 10.U(5.W),
+          Mux(format <= 111.U, 12.U(5.W), 16.U(5.W))))
+      val ycbcrGeo = Mux(ycbcrIs8, format,
+        Mux(format <= 106.U, format - 6.U,
+          Mux(format <= 111.U, format - 11.U, format - 16.U)))
+      val ycbcr3Plane = ycbcrGeo >= 98.U && ycbcrGeo <= 100.U
+      val ycbcrXSub = ycbcrGeo >= 96.U && ycbcrGeo <= 99.U
+      val ycbcrYSub = ycbcrGeo === 96.U || ycbcrGeo === 98.U
       val ycbcrModel = mipStride(2, 0)
       val ycbcrModelOk = ycbcrModel <= 4.U
       val ycbcrSwzR = mipStride(10, 8)
@@ -2800,10 +2928,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val ycbcrSwzA = mipStride(19, 17)
       val ycbcrSwzOk = ycbcrSwzR <= 6.U && ycbcrSwzG <= 6.U &&
         ycbcrSwzB <= 6.U && ycbcrSwzA <= 6.U
+      val ycbcrExpectedPitch = (width * ycbcrBps.pad(32))(31, 0)
       val ycbcrBad = ycbcrFormat && (
         width === 0.U || height === 0.U || width > 4096.U ||
         height > 4096.U || (ycbcrXSub && (width(0) =/= 0.U)) ||
-        (ycbcrYSub && (height(0) =/= 0.U)) || rowPitch =/= width ||
+        (ycbcrYSub && (height(0) =/= 0.U)) ||
+        rowPitch =/= ycbcrExpectedPitch ||
         filterBad || wrapU =/= 0.U || wrapV =/= 0.U ||
         flags =/= 0.U || layerStrideMode || mipCountRaw =/= 1.U ||
         layerCountRaw =/= 0.U ||
@@ -2811,11 +2941,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
         !ycbcrModelOk || !ycbcrSwzOk ||
         (base(5, 0) =/= 0.U) || reqReg.tld || reqReg.cubeGrad ||
         (if (c.textureMmu) extMode === 1.U else false.B))
-      val bpp = MuxLookup(format, 4.U(3.W))(Seq(
-        12.U -> 1.U(3.W), 13.U -> 2.U(3.W), 14.U -> 2.U(3.W),
-        15.U -> 4.U(3.W), 96.U -> 1.U(3.W), 97.U -> 1.U(3.W),
-        98.U -> 1.U(3.W), 99.U -> 1.U(3.W), 100.U -> 1.U(3.W),
-        101.U -> 1.U(3.W)))
+      val bpp = Mux(ycbcrFormat, ycbcrBps.pad(3),
+        MuxLookup(format, 4.U(3.W))(Seq(
+          12.U -> 1.U(3.W), 13.U -> 2.U(3.W), 14.U -> 2.U(3.W),
+          15.U -> 4.U(3.W))))
       val rowBlocks = MuxLookup(blkW, (width + 3.U) >> 2)(Seq(
         4.U -> ((width + 3.U) >> 2),
         5.U -> ((width + 4.U) / 5.U),
@@ -2840,7 +2969,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val bad = width === 0.U || height === 0.U || width > 4096.U ||
         height > 4096.U || rowPitch < rowBytes || filterBad ||
         addressUWord(15, 8).orR || addressUWord(31, 28).orR ||
-        swizzleBad || wrapU > 4.U || wrapV > 4.U || format > 100.U ||
+        swizzleBad || wrapU > 4.U || wrapV > 4.U || format > 116.U ||
         (format >= 60.U && format <= 63.U) ||
         (format >= 92.U && format <= 95.U) ||
         ycbcrBad ||
@@ -2971,6 +3100,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
       texYcbcrSwzG := ycbcrSwzG
       texYcbcrSwzB := ycbcrSwzB
       texYcbcrSwzA := ycbcrSwzA
+      texYcbcrBps := ycbcrBps
+      texYcbcrBits := ycbcrBits
+      texYcbcrMask := MuxLookup(ycbcrBits, 255.U(16.W))(Seq(
+        8.U -> 255.U(16.W), 10.U -> 1023.U(16.W),
+        12.U -> 4095.U(16.W), 16.U -> 65535.U(16.W)))
       val ycbcrLumaBytes = rowPitch.pad(64) * height.pad(64)
       val ycbcrPlane1Off = ((ycbcrLumaBytes + 63.U) >> 6) << 6
       val ycbcrPlane1P1 = (base + ycbcrPlane1Off)(63, 0)
@@ -2978,9 +3112,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val ycbcrChromaW = Mux(ycbcrXSub, (width >> 1).pad(64), width.pad(64))
       val ycbcrChromaH = Mux(ycbcrYSub, (height >> 1).pad(64),
         height.pad(64))
-      val ycbcrChromaBytes = ycbcrChromaW * ycbcrChromaH
+      val ycbcrChromaPixels = (ycbcrChromaW * ycbcrChromaH)(63, 0)
+      val ycbcrChromaBytes = Mux(ycbcrBps === 2.U,
+        (ycbcrChromaPixels << 1)(63, 0), ycbcrChromaPixels)
       val ycbcrPlane1Bytes = Mux(ycbcr3Plane, ycbcrChromaBytes,
-        ycbcrChromaBytes * 2.U)
+        (ycbcrChromaBytes << 1)(63, 0))
       val ycbcrPlane2Off =
         ((ycbcrPlane1Off + ycbcrPlane1Bytes + 63.U) >> 6) << 6
       val ycbcrPlane2P1 = (base + ycbcrPlane2Off)(63, 0)
@@ -3112,8 +3248,13 @@ class TextureUnit(c: AuroraConfig) extends Module {
           tapZ(0) := Mux(texVolume, tldZ.asUInt, 0.U)
           tapBorder(0) := false.B
         }.elsewhen(texYcbcr) {
-          val yQu = coordQ16(uBitsLane, texWrapU)
-          val yQv = coordQ16(vBitsLane, texWrapV)
+          val ycRound = texYcbcrBits =/= 8.U
+          val yQu = Mux(ycRound,
+            FloatToQ16.clampedRounded(uBitsLane).pad(20),
+            coordQ16(uBitsLane, texWrapU))
+          val yQv = Mux(ycRound,
+            FloatToQ16.clampedRounded(vBitsLane).pad(20),
+            coordQ16(vBitsLane, texWrapV))
           laneQu := yQu
           laneQv := yQv
           laneQw := 0.U(20.W)
@@ -3186,6 +3327,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
           cG(tapIdx) := Mux(tborder, borderByte(1), tapG(cacheHitLine, decG))
           cB(tapIdx) := Mux(tborder, borderByte(2), tapB(cacheHitLine, decB))
           cA(tapIdx) := Mux(tborder, borderByte(3), tapA(cacheHitLine, decA))
+          when(texYcbcr) { loadYcbcrTap(cacheHitLine) }
           cHR(tapIdx) := decR16
           cHG(tapIdx) := decG16
           cHB(tapIdx) := decB16
@@ -3218,6 +3360,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
           cG(tapIdx) := Mux(tborder, borderByte(1), tapG(rline, decG))
           cB(tapIdx) := Mux(tborder, borderByte(2), tapB(rline, decB))
           cA(tapIdx) := Mux(tborder, borderByte(3), tapA(rline, decA))
+          when(texYcbcr) { loadYcbcrTap(rline) }
           cHR(tapIdx) := decR16
           cHG(tapIdx) := decG16
           cHB(tapIdx) := decB16
@@ -3237,25 +3380,29 @@ class TextureUnit(c: AuroraConfig) extends Module {
     }
     is(sBlend) {
       when(texYcbcr) {
-        def bilinear8(a00: UInt, a10: UInt, a01: UInt, a11: UInt,
-                      txv: UInt, tyv: UInt): UInt = {
-          val invx = 65536.U - txv
-          val invy = 65536.U - tyv
-          val h0 = a00 * invx + a10 * txv
-          val h1 = a01 * invx + a11 * txv
-          val v = h0 * invy + h1 * tyv
-          ((v + (1.U << 31)) >> 32)(7, 0)
+        def bilinear16(a00: UInt, a10: UInt, a01: UInt, a11: UInt,
+                       txv: UInt, tyv: UInt): UInt = {
+          val invx = 65536.U(17.W) - txv.pad(17)
+          val invy = 65536.U(17.W) - tyv.pad(17)
+          val h0 = a00.pad(16) * invx + a10.pad(16) * txv.pad(17)
+          val h1 = a01.pad(16) * invx + a11.pad(16) * txv.pad(17)
+          val v = h0 * invy + h1 * tyv.pad(17)
+          val raw8 = ((v + (1.U << 31)) >> 32)(7, 0)
+          val raw8Q = Cat(raw8, 0.U(16.W)).pad(32)
+          val q16 = ((v + (1.U << 15)) >> 16)(31, 0)
+          Mux(texYcbcrBits === 8.U, raw8Q, q16)
         }
-        val y8 = bilinear8(cG(0), cG(1), cG(2), cG(3),
+        val yQ = bilinear16(ycY(0), ycY(1), ycY(2), ycY(3),
           tapTx(0), tapTy(0))
-        val cb8 = bilinear8(cB(4), cB(5), cB(6), cB(7),
+        val cbQ = bilinear16(ycCb(4), ycCb(5), ycCb(6), ycCb(7),
           tapTx(1), tapTy(1))
-        val cr8 = Mux(texYcbcr3Plane,
-          bilinear8(cR(8), cR(9), cR(10), cR(11),
+        val crQ = Mux(texYcbcr3Plane,
+          bilinear16(ycCr(8), ycCr(9), ycCr(10), ycCr(11),
             tapTx(1), tapTy(1)),
-          bilinear8(cR(4), cR(5), cR(6), cR(7),
+          bilinear16(ycCr(4), ycCr(5), ycCr(6), ycCr(7),
             tapTx(1), tapTy(1)))
-        val (rBits0, gBits0, bBits0, aBits0) = ycbcrConvert(y8, cb8, cr8)
+        val (rBits0, gBits0, bBits0, aBits0) =
+          ycbcrConvertBits(texYcbcrBits, yQ, cbQ, crQ)
         val (rBits, gBits, bBits, aBits) =
           swizzleOut(rBits0, gBits0, bBits0, aBits0)
         outR(laneCur(4, 0)) := rBits
@@ -3465,6 +3612,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
           cG(tapIdx) := Mux(tborder, borderByte(1), tapG(cacheHitLine, decG))
           cB(tapIdx) := Mux(tborder, borderByte(2), tapB(cacheHitLine, decB))
           cA(tapIdx) := Mux(tborder, borderByte(3), tapA(cacheHitLine, decA))
+          when(texYcbcr) { loadYcbcrTap(cacheHitLine) }
           cHR(tapIdx) := decR16
           cHG(tapIdx) := decG16
           cHB(tapIdx) := decB16

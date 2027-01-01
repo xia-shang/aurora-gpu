@@ -266,7 +266,7 @@ UNORM/SRGB/UINT/SINT, BGRA8 UNORM/SRGB, R8/R8G8 UNORM, R16/RG16/RGBA16
 UNORM/SFLOAT/UINT/SINT, R32/RG32/RGBA32 SFLOAT/UINT/SINT, RGB10A2 UNORM,
 the depth/stencil formats D16_UNORM, D32_SFLOAT, D24_UNORM_S8_UINT,
 D32_SFLOAT_S8_UINT, X8_D24_UNORM_PACK32 and S8_UINT, the bounded ASTC/BC
-compressed family, and the bounded 2/3-plane YCbCr formats. Colour images
+compressed family, and the bounded 2/3-plane YCbCr formats: 8-bit 2-plane 420/422/444 and 3-plane 420/422/444 plus the core Vulkan 1.1 10/12/16-bit planar set (2-plane 420/422, 3-plane 420/422/444) and companion single-plane plane formats (`R10X6_UNORM_PACK16`, `R10X6G10X6_UNORM_2PACK16`, `R12X4_UNORM_PACK16`, `R12X4G12X4_UNORM_2PACK16`, `R16G16_UNORM`). Colour images
 support the implemented sampling, storage, attachment, clear, blit, resolve
 and transfer roles; RGBA32F colour attachments support 1× and 4× MSAA on
 optimal tiling; multisampled colour images accept COLOR_ATTACHMENT,
@@ -1536,7 +1536,7 @@ or RTL ABI is added.
 
 **Vulkan 1.1 core API / maintenance breadth.** Bounded Vulkan 1.1 core API surface is implemented (`docs/06` §69): single-device-group enumeration and validation, device-group submit/bind/memory queries and KHR aliases, bind-memory2/get-memory-requirements2 families, `vkTrimCommandPool`, descriptor-set-layout support and sparse-image-format-properties2; maintenance1 negative/zero viewport height and ALL_CLIP_PLANES point clipping on host+RTL, maintenance2 view-usage/input-attachment checks, and maintenance3 limits. Multi-device groups, split image bindings and non-zero `vkCmdDispatchBase` base groups remain loud bounded gaps.
 
-**StorageInputOutput16 and YCbCr.** Bounded Vulkan 1.1 `storageInputOutput16` graphics stage I/O (`docs/06` §70; packed f16/i16/u16 vertex-output/fragment-input varyings on host+RTL with integer-expanded f16 conversion) and bounded `VK_KHR_sampler_ycbcr_conversion` (`docs/06` §71; 2-plane 420/422 and 3-plane 420 formats, conversion objects, RGB/BT.601/709/2020 fixed-point sampling on host+RTL TMU) are implemented; unsupported combinations reject loudly.
+**StorageInputOutput16 and YCbCr.** Bounded Vulkan 1.1 `storageInputOutput16` graphics stage I/O (`docs/06` §70; packed f16/i16/u16 vertex-output/fragment-input varyings on host+RTL with integer-expanded f16 conversion) and `VK_KHR_sampler_ycbcr_conversion` (`docs/06` §71/§101) are implemented. The YCbCr slice covers the 8-bit 2/3-plane formats plus the core Vulkan 1.1 10/12/16-bit planar formats (10X6/12X4 bit-packed 16-bit words with residual masking; 2-plane 420/422, 3-plane 420/422/444), conversion objects, RGB/BT.601/709/2020 full/narrow-range fixed-point sampling with nearest/linear chroma reconstruction and cosited/midpoint alignment, plane views/copies and companion single-plane plane formats. High-bit sampling preserves a Q16.16 fractional raw sample contract with generalized integer span expansion (8-bit keeps its pinned round-to-integer bilinear contract). RTL TMU implements high-bit multi-planar sampling; companion single-plane high-bit plane-view sampling is host RefBackend-supported and transfer-only/loudly rejected on the RTL backend, while optional high-bit 2-plane 444, single-plane packed 422/4PACK16, explicit chroma reconstruction, odd subsampled extents, misaligned copies, reserved config bits, TLD and invalid descriptors reject loudly.
 
 **Depth bias slope.** Non-zero `depthBiasSlopeFactor` (with constant factor
 and `depthBiasClamp`) is implemented on host RefBackend and default RTL
@@ -2095,7 +2095,8 @@ RefBackend + RTL SimBackend paths:
 - **Formats/images:** the mandatory Vulkan 1.1 colour format matrix and
   uniform/storage texel formats, depth/stencil formats and aspect rules,
   mutable-format image lists/alias layouts, format clears/blits/resolves,
-  bounded 2/3-plane YCbCr sampling, and KHR `create_renderpass2` aliases.
+  bounded 2/3-plane YCbCr sampling including 10/12/16-bit core planar formats
+  and companion plane formats, and KHR `create_renderpass2` aliases.
 - **Descriptors:** immutable samplers, push descriptors (spec version 2),
   descriptor update templates, layout support queries, pool accounting and
   bounded descriptor-indexing rules (`descriptor_rules.cpp`).
@@ -2201,7 +2202,7 @@ Measured verification, slice-level probes and the remaining honest gaps are
 recorded in `docs/06-verification.md` §77. In particular this remains a
 bounded Vulkan 1.1 completion claim backed by host/RTL tests and targeted CTS
 probes, not a full conformance claim: geometry/tessellation, sparse bindings,
-multi-device groups, protected swapchain/WSI, full YCbCr format coverage,
+multi-device groups, protected swapchain/WSI, remaining YCbCr format/role coverage (the core 1.1 high-bit planar subset lands in §101; optional/per-format forms remain),
 descriptor-indexing/variable-pointer subsets, 23-GPR SSA pressure limits and
 some RTL-format/role restrictions remain documented gaps.
 

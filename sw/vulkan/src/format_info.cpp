@@ -490,7 +490,17 @@ const FormatDesc* find_format(VkFormat format) {
             {16}, {0}, 2, SAIM | BLSR | COAT | BLDS | SIFL | CABL | STIM,
             VERT | UTEX);
         add(VK_FORMAT_R16G16_UNORM, NumericType::UNORM, SpecialLayout::None,
-            {16, 16}, {0, 16}, 4, 0, VERT, false, false);
+            {16, 16}, {0, 16}, 4, SAIM | BLSR | SIFL, VERT);
+        add(VK_FORMAT_R10X6_UNORM_PACK16, NumericType::UNORM,
+            SpecialLayout::None, {10}, {6}, 2, SAIM | BLSR | SIFL, VERT);
+        add(VK_FORMAT_R10X6G10X6_UNORM_2PACK16, NumericType::UNORM,
+            SpecialLayout::None, {10, 10}, {6, 22}, 4, SAIM | BLSR | SIFL,
+            VERT);
+        add(VK_FORMAT_R12X4_UNORM_PACK16, NumericType::UNORM,
+            SpecialLayout::None, {12}, {4}, 2, SAIM | BLSR | SIFL, VERT);
+        add(VK_FORMAT_R12X4G12X4_UNORM_2PACK16, NumericType::UNORM,
+            SpecialLayout::None, {12, 12}, {4, 20}, 4, SAIM | BLSR | SIFL,
+            VERT);
         add(VK_FORMAT_R16G16_SNORM, NumericType::SNORM, SpecialLayout::None,
             {16, 16}, {0, 16}, 4, 0, VERT, false, false);
         add(VK_FORMAT_R16G16_UINT, NumericType::UINT, SpecialLayout::None,

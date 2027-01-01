@@ -925,7 +925,7 @@ bool SimBackendImpl::relocate_constant_addresses(
         const bool ycbcr_fmt = ycbcr::texture_is_ycbcr_format(format);
         uint32_t bw = 4, bh = 4, block_bytes = 0, bpp = 4;
         if (ycbcr_fmt) {
-            bpp = 1;
+            bpp = ycbcr::texture_ycbcr_bytes_per_sample(format);
         } else if (format >= 4 && format <= 11) {
             block_bytes = (format == 6 || format == 7 || format == 8 ||
                            format == 9 || format == 11) ? 16u : 8u;
@@ -937,9 +937,9 @@ bool SimBackendImpl::relocate_constant_addresses(
         } else if (format == abi::TEXTURE_FORMAT_R16_UNORM ||
                    format == abi::TEXTURE_FORMAT_D16_UNORM) {
             bpp = 2;
-        } else if ((format & abi::TEXTURE_FORMAT_VULKAN_MAGIC) != 0) {
+        } else if (abi::texture_format_is_vulkan_magic(format)) {
             const VkFormat vf = static_cast<VkFormat>(
-                format & abi::TEXTURE_FORMAT_VULKAN_MASK);
+                abi::texture_format_vulkan_payload(format));
             const uint32_t fbpp = aurora::fmt::bytes_per_texel(vf);
             if (fbpp != 0) bpp = fbpp;
         }

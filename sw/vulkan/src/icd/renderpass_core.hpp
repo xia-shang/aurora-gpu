@@ -61,8 +61,7 @@ inline bool input_attachment_tex_format(VkFormat format, uint32_t* out) {
             // for every implemented sampled colour format (UNORM/SNORM/float/
             // uint/sint, packed formats, sRGB and compressed formats).
             if (aurora::fmt::is_implemented_color_format(format)) {
-                v = aurora::abi::TEXTURE_FORMAT_VULKAN_MAGIC |
-                    static_cast<uint32_t>(format);
+                v = aurora::abi::texture_format_vulkan_magic(format);
                 break;
             }
             return false;

@@ -591,6 +591,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateSamplerYcbcrConversion(
                   "VK_EXT_ycbcr_2plane_444_formats (not advertised)");
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
+    if (is_highbit_ycbcr_2plane_444_format(pCreateInfo->format)) {
+        ICD_ERROR("vkCreateSamplerYcbcrConversion: high-bit 2-plane 4:4:4 "
+                  "format %d requires VK_EXT_ycbcr_2plane_444_formats "
+                  "(not advertised; unsupported in this core-1.1 subset)",
+                  static_cast<int>(pCreateInfo->format));
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
     if (pCreateInfo->pNext != nullptr) {
         ICD_ERROR("vkCreateSamplerYcbcrConversion: pNext chains are not "
                   "supported (external formats/degamma are outside the "
