@@ -1033,6 +1033,23 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                         : VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceDepthBiasControlFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT;
+                // All four bits are executed by the shared ICD staging on
+                // both RefBackend and RTL SimBackend.
+                const bool available =
+                    find_device_extension("VK_EXT_depth_bias_control") != nullptr;
+                f->depthBiasControl = available ? VK_TRUE : VK_FALSE;
+                f->leastRepresentableValueForceUnormRepresentation =
+                    available ? VK_TRUE : VK_FALSE;
+                f->floatRepresentation = available ? VK_TRUE : VK_FALSE;
+                f->depthBiasExact = available ? VK_TRUE : VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT: {
                 auto* f = reinterpret_cast<
                     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT*>(s);

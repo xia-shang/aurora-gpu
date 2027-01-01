@@ -284,6 +284,7 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdSetDepthBounds),
     AURORA_FN(vkCmdSetDepthBiasEnable),
     AURORA_FN(vkCmdSetDepthBias),
+    AURORA_FN(vkCmdSetDepthBias2EXT),
     AURORA_FN(vkCmdSetPrimitiveTopology),
     AURORA_FN(vkCmdSetPrimitiveRestartEnable),
     AURORA_FN(vkCmdBindVertexBuffers2),

@@ -150,9 +150,17 @@ struct GfxContext {
         dce.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
         dce.depthClipEnable = VK_TRUE;
+        VkPhysicalDeviceDepthBiasControlFeaturesEXT dbc{};
+        dbc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT;
+        dbc.depthBiasControl = VK_TRUE;
+        dbc.leastRepresentableValueForceUnormRepresentation = VK_TRUE;
+        dbc.floatRepresentation = VK_TRUE;
+        dbc.depthBiasExact = VK_TRUE;
         mdf.pNext = &vdf;
         vdf.pNext = &dcc;
         dcc.pNext = &dce;
+        dce.pNext = &dbc;
         hqr.pNext = &mdf;
         VkPhysicalDeviceFeatures feat{};
         feat.depthClamp = VK_TRUE;
@@ -173,12 +181,13 @@ struct GfxContext {
         const char* gfx_exts[] = {"VK_EXT_multi_draw",
                                   "VK_EXT_vertex_attribute_divisor",
                                   "VK_EXT_depth_clip_control",
-                                  "VK_EXT_depth_clip_enable"};
+                                  "VK_EXT_depth_clip_enable",
+                                  "VK_EXT_depth_bias_control"};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 4;
+        dci.enabledExtensionCount = 5;
         dci.ppEnabledExtensionNames = gfx_exts;
         dci.pNext = &features2;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
@@ -611,7 +620,9 @@ bool create_depth_pipeline(GfxContext& ctx, VkRenderPass rp,
                            VkFormat dynamic_depth_format =
                                VK_FORMAT_UNDEFINED,
                            VkResult* create_result = nullptr,
-                           const void* raster_pnext = nullptr) {
+                           const void* raster_pnext = nullptr,
+                           const std::vector<VkDynamicState>* dyn_states =
+                               nullptr) {
     VkShaderModule vs =
         make_module(ctx, std::string(AURORA_SPV_DIR) + "/depth_tri.vert.spv");
     VkShaderModule fs =
@@ -711,12 +722,23 @@ bool create_depth_pipeline(GfxContext& ctx, VkRenderPass rp,
     ci.pDepthStencilState = &ds;
     ci.pColorBlendState = &cbs;
     ci.layout = layout;
+    VkPipelineDynamicStateCreateInfo dyn_ci{};
+    if (dyn_states && !dyn_states->empty()) {
+        dyn_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        dyn_ci.dynamicStateCount =
+            static_cast<uint32_t>(dyn_states->size());
+        dyn_ci.pDynamicStates = dyn_states->data();
+        ci.pDynamicState = &dyn_ci;
+    }
     VkPipelineRenderingCreateInfo rendering{};
     if (dynamic_rendering) {
         rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
         rendering.colorAttachmentCount = 1;
         rendering.pColorAttachmentFormats = &dynamic_color_format;
         rendering.depthAttachmentFormat = dynamic_depth_format;
+        if (dynamic_depth_format == VK_FORMAT_D24_UNORM_S8_UINT ||
+            dynamic_depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+            rendering.stencilAttachmentFormat = dynamic_depth_format;
         ci.pNext = &rendering;
         ci.renderPass = VK_NULL_HANDLE;
     } else {
@@ -11406,6 +11428,496 @@ bool test_depth_clip_control(GfxContext& ctx, VkRenderPass rp,
     return ok;
 }
 
+// VK_EXT_depth_bias_control static/dynamic representation, exact flag,
+// 4x MSAA resolve, reset and secondary command-buffer coverage (host + RTL).
+bool test_depth_bias_control(GfxContext& ctx, const char* outdir) {
+    auto map_bytes = [&](VkDeviceMemory mem, size_t bytes,
+                         std::vector<uint8_t>* out) -> bool {
+        void* p = nullptr;
+        if (vkMapMemory(ctx.device, mem, 0, VK_WHOLE_SIZE, 0, &p) !=
+            VK_SUCCESS)
+            return false;
+        out->assign(static_cast<const uint8_t*>(p),
+                    static_cast<const uint8_t*>(p) + bytes);
+        vkUnmapMemory(ctx.device, mem);
+        return true;
+    };
+    auto write_dump = [&](const std::string& name,
+                          const std::vector<uint8_t>& bytes) {
+        if (!outdir || !*outdir) return;
+        std::ofstream f(std::string(outdir) + "/" + name,
+                        std::ios::binary);
+        if (f)
+            f.write(reinterpret_cast<const char*>(bytes.data()),
+                    static_cast<std::streamsize>(bytes.size()));
+    };
+    auto depth_bpp = [](VkFormat fmt) -> size_t {
+        return fmt == VK_FORMAT_D16_UNORM ? 2u
+               : fmt == VK_FORMAT_D32_SFLOAT_S8_UINT ? 8u
+                                                    : 4u;
+    };
+    auto depth_norm = [](const std::vector<uint8_t>& raw, VkFormat fmt,
+                         uint32_t x, uint32_t y) -> double {
+        const size_t pix = static_cast<size_t>(y) * kW + x;
+        if (fmt == VK_FORMAT_D32_SFLOAT ||
+            fmt == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+            float d = 0.0f;
+            const size_t off =
+                pix * (fmt == VK_FORMAT_D32_SFLOAT_S8_UINT ? 8u : 4u);
+            std::memcpy(&d, raw.data() + off, 4);
+            return d;
+        }
+        if (fmt == VK_FORMAT_D16_UNORM) {
+            uint16_t v = 0;
+            std::memcpy(&v, raw.data() + pix * 2, 2);
+            return static_cast<double>(v) / 65535.0;
+        }
+        uint32_t w = 0;
+        std::memcpy(&w, raw.data() + pix * 4, 4);
+        return static_cast<double>(w & 0xFFFFFFu) / 16777215.0;
+    };
+    auto green_at = [](const std::vector<uint8_t>& px, uint32_t x,
+                       uint32_t y) {
+        const size_t off = (static_cast<size_t>(y) * kW + x) * 4;
+        return px.size() > off + 3 && px[off] == 0 && px[off + 1] == 255 &&
+               px[off + 2] == 0 && px[off + 3] == 255;
+    };
+    DepthVertex quad[6]{};
+    const float qp[6][2] = {{-1, -1}, {1, -1}, {1, 1},
+                            {-1, -1}, {1, 1},  {-1, 1}};
+    for (int i = 0; i < 6; ++i) {
+        quad[i].pos[0] = qp[i][0];
+        quad[i].pos[1] = qp[i][1];
+        quad[i].pos[2] = 0.25f;
+        quad[i].color[0] = 0.0f;
+        quad[i].color[1] = 1.0f;
+        quad[i].color[2] = 0.0f;
+    }
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof quad, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                              &vb_mem);
+    if (!vb) return false;
+    void* vmap = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vmap));
+    std::memcpy(vmap, quad, sizeof quad);
+    vkUnmapMemory(ctx.device, vb_mem);
+
+    auto render_dyn = [&](const std::string& name, VkFormat dfmt,
+                          VkSampleCountFlagBits samples,
+                          const void* raster_pnext, float constant,
+                          bool dynamic_bias, double expect_depth) -> bool {
+        const VkFormat cfmt = VK_FORMAT_R8G8B8A8_UNORM;
+        const bool msaa = samples != VK_SAMPLE_COUNT_1_BIT;
+        const size_t depth_bytes =
+            static_cast<size_t>(kW) * kH * depth_bpp(dfmt);
+        Image color{}, depth{}, cres{}, dres{};
+        if (!create_image_format(ctx, &color, kW, kH, cfmt,
+                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                 VK_IMAGE_ASPECT_COLOR_BIT, samples) ||
+            !create_image_format(ctx, &depth, kW, kH, dfmt,
+                                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                 VK_IMAGE_ASPECT_DEPTH_BIT, samples))
+            return false;
+        if (msaa) {
+            if (!create_image_format(ctx, &cres, kW, kH, cfmt,
+                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                     VK_IMAGE_ASPECT_COLOR_BIT) ||
+                !create_image_format(ctx, &dres, kW, kH, dfmt,
+                                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                     VK_IMAGE_ASPECT_DEPTH_BIT))
+                return false;
+        }
+        VkPipeline pipe = VK_NULL_HANDLE;
+        std::vector<VkDynamicState> dyn;
+        if (dynamic_bias) {
+            dyn = {VK_DYNAMIC_STATE_DEPTH_BIAS,
+                   VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE};
+        }
+        if (!create_depth_pipeline(
+                ctx, VK_NULL_HANDLE, &pipe, true, true,
+                VK_COMPARE_OP_ALWAYS, false, false, {{0, 0}, {kW, kH}},
+                0.0f, 1.0f, false, true, constant, nullptr, samples,
+                nullptr, true, cfmt, dfmt, nullptr, raster_pnext,
+                dynamic_bias ? &dyn : nullptr)) {
+            return false;
+        }
+        if (!run_commands(ctx)) return false;
+        VkRenderingAttachmentInfo ca{};
+        ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        ca.imageView = color.view;
+        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        if (msaa) {
+            ca.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+            ca.resolveImageView = cres.view;
+            ca.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        }
+        ca.clearValue.color.float32[0] = 32.0f / 255.0f;
+        ca.clearValue.color.float32[1] = 64.0f / 255.0f;
+        ca.clearValue.color.float32[2] = 96.0f / 255.0f;
+        ca.clearValue.color.float32[3] = 1.0f;
+        VkRenderingAttachmentInfo da{};
+        da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        da.imageView = depth.view;
+        da.imageLayout =
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        if (msaa) {
+            da.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+            da.resolveImageView = dres.view;
+            da.resolveImageLayout =
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        }
+        da.clearValue.depthStencil.depth = 0.95f;
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = {{0, 0}, {kW, kH}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca;
+        ri.pDepthAttachment = &da;
+        vkCmdBeginRendering(ctx.cb, &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &off);
+        if (dynamic_bias) {
+            VkDepthBiasInfoEXT info{};
+            info.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT;
+            info.depthBiasConstantFactor = constant;
+            VkDepthBiasRepresentationInfoEXT rep{};
+            rep.sType =
+                VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT;
+            rep.depthBiasRepresentation =
+                VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
+            info.pNext = &rep;
+            vkCmdSetDepthBias2EXT(ctx.cb, &info);
+            vkCmdSetDepthBiasEnable(ctx.cb, VK_TRUE);
+        }
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        vkCmdEndRendering(ctx.cb);
+        if (!submit(ctx)) return false;
+        std::vector<uint8_t> px, dp;
+        if (!map_bytes(msaa ? cres.memory : color.memory,
+                       static_cast<size_t>(kW) * kH * 4, &px) ||
+            !map_bytes(msaa ? dres.memory : depth.memory, depth_bytes, &dp))
+            return false;
+        EXPECT(green_at(px, kW / 2, kH / 2),
+               (name + " writes green").c_str());
+        EXPECT(std::fabs(depth_norm(dp, dfmt, kW / 2, kH / 2) -
+                         expect_depth) < 2e-4,
+               (name + " exact depth").c_str());
+        write_dump(name + "_color.bin", px);
+        write_dump(name + "_depth.bin", dp);
+        vkResetCommandBuffer(ctx.cb, 0);
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        vkDestroyImageView(ctx.device, color.view, nullptr);
+        vkDestroyImage(ctx.device, color.image, nullptr);
+        vkFreeMemory(ctx.device, color.memory, nullptr);
+        vkDestroyImageView(ctx.device, depth.view, nullptr);
+        vkDestroyImage(ctx.device, depth.image, nullptr);
+        vkFreeMemory(ctx.device, depth.memory, nullptr);
+        if (msaa) {
+            vkDestroyImageView(ctx.device, cres.view, nullptr);
+            vkDestroyImage(ctx.device, cres.image, nullptr);
+            vkFreeMemory(ctx.device, cres.memory, nullptr);
+            vkDestroyImageView(ctx.device, dres.view, nullptr);
+            vkDestroyImage(ctx.device, dres.image, nullptr);
+            vkFreeMemory(ctx.device, dres.memory, nullptr);
+        }
+        return true;
+    };
+
+    VkDepthBiasRepresentationInfoEXT rep_float{};
+    rep_float.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT;
+    rep_float.depthBiasRepresentation =
+        VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
+    VkDepthBiasRepresentationInfoEXT rep_unorm{};
+    rep_unorm.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT;
+    rep_unorm.depthBiasRepresentation =
+        VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT;
+    VkDepthBiasRepresentationInfoEXT rep_exact{};
+    rep_exact.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT;
+    rep_exact.depthBiasRepresentation =
+        VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+    rep_exact.depthBiasExact = VK_TRUE;
+
+    bool ok = true;
+    ok = render_dyn("dbc_float_d24s8", VK_FORMAT_D24_UNORM_S8_UINT,
+                    VK_SAMPLE_COUNT_1_BIT, &rep_float, 0.125f, false,
+                    0.375) &&
+         ok;
+    ok = render_dyn("dbc_unorm_d32s8", VK_FORMAT_D32_SFLOAT_S8_UINT,
+                    VK_SAMPLE_COUNT_1_BIT, &rep_unorm, 1048576.0f, false,
+                    0.3125) &&
+         ok;
+    ok = render_dyn("dbc_exact_d24s8", VK_FORMAT_D24_UNORM_S8_UINT,
+                    VK_SAMPLE_COUNT_1_BIT, &rep_exact, 0.5f, false,
+                    0.25) &&
+         ok;
+    ok = render_dyn("dbc_msaa4_float_d24s8",
+                    VK_FORMAT_D24_UNORM_S8_UINT, VK_SAMPLE_COUNT_4_BIT,
+                    &rep_float, 0.125f, false, 0.375) &&
+         ok;
+    ok = render_dyn("dbc_msaa4_float_d32s8",
+                    VK_FORMAT_D32_SFLOAT_S8_UINT, VK_SAMPLE_COUNT_4_BIT,
+                    &rep_float, 0.125f, false, 0.375) &&
+         ok;
+    ok = render_dyn("dbc_dynamic_float_d24s8",
+                    VK_FORMAT_D24_UNORM_S8_UINT, VK_SAMPLE_COUNT_1_BIT,
+                    nullptr, 0.125f, true, 0.375) &&
+         ok;
+
+    // Pipeline pNext validation on the extension-enabled device.
+    {
+        VkPipeline bad = VK_NULL_HANDLE;
+        VkResult r = VK_SUCCESS;
+        VkDepthBiasRepresentationInfoEXT badbool = rep_float;
+        badbool.depthBiasExact = static_cast<VkBool32>(2);
+        EXPECT(!create_depth_pipeline(
+                    ctx, VK_NULL_HANDLE, &bad, false, true,
+                    VK_COMPARE_OP_ALWAYS, false, false,
+                    {{0, 0}, {kW, kH}}, 0.0f, 1.0f, false, false, 0.0f,
+                    nullptr, VK_SAMPLE_COUNT_1_BIT, nullptr, true,
+                    VK_FORMAT_R8G8B8A8_UNORM,
+                    VK_FORMAT_D24_UNORM_S8_UINT, &r, &badbool) &&
+                   r == VK_ERROR_INITIALIZATION_FAILED &&
+                   bad == VK_NULL_HANDLE,
+               "non-boolean depthBiasExact pNext rejected");
+        VkDepthBiasRepresentationInfoEXT badenum = rep_float;
+        badenum.depthBiasRepresentation =
+            static_cast<VkDepthBiasRepresentationEXT>(42);
+        bad = VK_NULL_HANDLE;
+        r = VK_SUCCESS;
+        EXPECT(!create_depth_pipeline(
+                    ctx, VK_NULL_HANDLE, &bad, false, true,
+                    VK_COMPARE_OP_ALWAYS, false, false,
+                    {{0, 0}, {kW, kH}}, 0.0f, 1.0f, false, false, 0.0f,
+                    nullptr, VK_SAMPLE_COUNT_1_BIT, nullptr, true,
+                    VK_FORMAT_R8G8B8A8_UNORM,
+                    VK_FORMAT_D24_UNORM_S8_UINT, &r, &badenum) &&
+                   r == VK_ERROR_INITIALIZATION_FAILED &&
+                   bad == VK_NULL_HANDLE,
+               "out-of-range representation enum rejected");
+        VkDepthBiasRepresentationInfoEXT dup = rep_float;
+        VkDepthBiasRepresentationInfoEXT first = rep_float;
+        first.pNext = &dup;
+        bad = VK_NULL_HANDLE;
+        r = VK_SUCCESS;
+        EXPECT(!create_depth_pipeline(
+                    ctx, VK_NULL_HANDLE, &bad, false, true,
+                    VK_COMPARE_OP_ALWAYS, false, false,
+                    {{0, 0}, {kW, kH}}, 0.0f, 1.0f, false, false, 0.0f,
+                    nullptr, VK_SAMPLE_COUNT_1_BIT, nullptr, true,
+                    VK_FORMAT_R8G8B8A8_UNORM,
+                    VK_FORMAT_D24_UNORM_S8_UINT, &r, &first) &&
+                   r == VK_ERROR_INITIALIZATION_FAILED &&
+                   bad == VK_NULL_HANDLE,
+               "duplicate representation pNext rejected");
+    }
+
+    // Reset and secondary command-buffer dynamic depth-bias snapshots.
+    {
+        Image color{}, depth{};
+        if (!create_image_format(ctx, &color, kW, kH,
+                                 VK_FORMAT_R8G8B8A8_UNORM,
+                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                 VK_IMAGE_ASPECT_COLOR_BIT) ||
+            !create_depth_image(ctx, &depth, kW, kH))
+            return false;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        if (!create_depth_render_pass(ctx, &rp) ||
+            !create_depth_framebuffer(ctx, rp, color, depth, &fb))
+            return false;
+        std::vector<VkDynamicState> dyn = {
+            VK_DYNAMIC_STATE_DEPTH_BIAS,
+            VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE};
+        VkPipeline pipe = VK_NULL_HANDLE;
+        if (!create_depth_pipeline(
+                ctx, rp, &pipe, true, true, VK_COMPARE_OP_ALWAYS, false,
+                false, {{0, 0}, {kW, kH}}, 0.0f, 1.0f, false, false, 0.0f,
+                nullptr, VK_SAMPLE_COUNT_1_BIT, nullptr, false,
+                VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, nullptr,
+                nullptr, &dyn))
+            return false;
+        auto begin_pass = [&](VkCommandBuffer cb) {
+            VkClearValue clears[2]{};
+            clears[0].color.float32[0] = 32.0f / 255.0f;
+            clears[0].color.float32[1] = 64.0f / 255.0f;
+            clears[0].color.float32[2] = 96.0f / 255.0f;
+            clears[0].color.float32[3] = 1.0f;
+            clears[1].depthStencil.depth = 0.95f;
+            VkRenderPassBeginInfo rbi{};
+            rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            rbi.renderPass = rp;
+            rbi.framebuffer = fb;
+            rbi.renderArea = {{0, 0}, {kW, kH}};
+            rbi.clearValueCount = 2;
+            rbi.pClearValues = clears;
+            vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        };
+        auto read_out = [&](std::vector<uint8_t>* px,
+                            std::vector<uint8_t>* dp) {
+            return map_bytes(color.memory,
+                             static_cast<size_t>(kW) * kH * 4, px) &&
+                   map_bytes(depth.memory,
+                             static_cast<size_t>(kW) * kH * 4, dp);
+        };
+        auto set_bias = [&](VkCommandBuffer cb) {
+            VkDepthBiasInfoEXT info{};
+            info.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT;
+            info.depthBiasConstantFactor = 0.125f;
+            VkDepthBiasRepresentationInfoEXT rep{};
+            rep.sType =
+                VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT;
+            rep.depthBiasRepresentation =
+                VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
+            info.pNext = &rep;
+            vkCmdSetDepthBias2EXT(cb, &info);
+            vkCmdSetDepthBiasEnable(cb, VK_TRUE);
+        };
+        // Reset clears the dynamic depth bias values: the next draw rejects.
+        if (!run_commands(ctx)) return false;
+        begin_pass(ctx.cb);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &off);
+        set_bias(ctx.cb);
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        vkCmdEndRenderPass(ctx.cb);
+        VK_CHECK(vkEndCommandBuffer(ctx.cb));
+        VK_CHECK(vkResetCommandBuffer(ctx.cb, 0));
+        if (!run_commands(ctx)) return false;
+        begin_pass(ctx.cb);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &off);
+        vkCmdSetDepthBiasEnable(ctx.cb, VK_TRUE);
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        vkCmdEndRenderPass(ctx.cb);
+        if (!submit(ctx)) return false;
+        std::vector<uint8_t> px, dp;
+        if (!read_out(&px, &dp)) return false;
+        EXPECT(!green_at(px, kW / 2, kH / 2),
+               "reset clears dynamic depth bias snapshot");
+        EXPECT(std::fabs(depth_norm(dp, VK_FORMAT_D32_SFLOAT, kW / 2,
+                                    kH / 2) -
+                         0.95) < 2e-4,
+               "reset draw leaves clear depth");
+        vkResetCommandBuffer(ctx.cb, 0);
+        // Command-pool reset also clears the dynamic depth bias snapshot.
+        if (!run_commands(ctx)) return false;
+        begin_pass(ctx.cb);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &off);
+        set_bias(ctx.cb);
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        vkCmdEndRenderPass(ctx.cb);
+        VK_CHECK(vkEndCommandBuffer(ctx.cb));
+        VK_CHECK(vkResetCommandPool(ctx.device, ctx.pool, 0));
+        if (!run_commands(ctx)) return false;
+        begin_pass(ctx.cb);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &off);
+        vkCmdSetDepthBiasEnable(ctx.cb, VK_TRUE);
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        vkCmdEndRenderPass(ctx.cb);
+        if (!submit(ctx)) return false;
+        if (!read_out(&px, &dp)) return false;
+        EXPECT(!green_at(px, kW / 2, kH / 2),
+               "pool reset clears dynamic depth bias snapshot");
+        EXPECT(std::fabs(depth_norm(dp, VK_FORMAT_D32_SFLOAT, kW / 2,
+                                    kH / 2) -
+                         0.95) < 2e-4,
+               "pool reset draw leaves clear depth");
+        vkResetCommandBuffer(ctx.cb, 0);
+        // Secondary command buffer records its own dynamic snapshot.
+        VkCommandBufferAllocateInfo sai{};
+        sai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        sai.commandPool = ctx.pool;
+        sai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+        sai.commandBufferCount = 1;
+        VkCommandBuffer sec = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateCommandBuffers(ctx.device, &sai, &sec));
+        auto record_sec = [&](bool set) -> bool {
+            VkCommandBufferInheritanceInfo ih{};
+            ih.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+            ih.renderPass = rp;
+            ih.subpass = 0;
+            ih.framebuffer = fb;
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bi.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+            bi.pInheritanceInfo = &ih;
+            VK_CHECK(vkBeginCommandBuffer(sec, &bi));
+            vkCmdBindPipeline(sec, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            vkCmdBindVertexBuffers(sec, 0, 1, &vb, &off);
+            if (set)
+                set_bias(sec);
+            else
+                vkCmdSetDepthBiasEnable(sec, VK_TRUE);
+            vkCmdDraw(sec, 6, 1, 0, 0);
+            VK_CHECK(vkEndCommandBuffer(sec));
+            return true;
+        };
+        auto run_sec = [&]() {
+            if (!run_commands(ctx)) return false;
+            VkClearValue clears[2]{};
+            clears[0].color.float32[0] = 32.0f / 255.0f;
+            clears[0].color.float32[1] = 64.0f / 255.0f;
+            clears[0].color.float32[2] = 96.0f / 255.0f;
+            clears[0].color.float32[3] = 1.0f;
+            clears[1].depthStencil.depth = 0.95f;
+            VkRenderPassBeginInfo rbi{};
+            rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            rbi.renderPass = rp;
+            rbi.framebuffer = fb;
+            rbi.renderArea = {{0, 0}, {kW, kH}};
+            rbi.clearValueCount = 2;
+            rbi.pClearValues = clears;
+            vkCmdBeginRenderPass(
+                ctx.cb, &rbi,
+                VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+            vkCmdExecuteCommands(ctx.cb, 1, &sec);
+            vkCmdEndRenderPass(ctx.cb);
+            if (!submit(ctx)) return false;
+            return true;
+        };
+        if (!record_sec(false)) return false;
+        if (!run_sec()) return false;
+        if (!read_out(&px, &dp)) return false;
+        EXPECT(!green_at(px, kW / 2, kH / 2),
+               "secondary missing dynamic depth bias rejects draw");
+        vkResetCommandBuffer(sec, 0);
+        if (!record_sec(true)) return false;
+        if (!run_sec()) return false;
+        if (!read_out(&px, &dp)) return false;
+        EXPECT(green_at(px, kW / 2, kH / 2),
+               "secondary dynamic depth bias snapshot writes green");
+        EXPECT(std::fabs(depth_norm(dp, VK_FORMAT_D32_SFLOAT, kW / 2,
+                                    kH / 2) -
+                         0.375) < 2e-4,
+               "secondary FLOAT depth bias snapshot writes biased depth");
+        write_dump("dbc_secondary_color.bin", px);
+        write_dump("dbc_secondary_depth.bin", dp);
+        vkResetCommandBuffer(ctx.cb, 0);
+        vkFreeCommandBuffers(ctx.device, ctx.pool, 1, &sec);
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyImageView(ctx.device, color.view, nullptr);
+        vkDestroyImage(ctx.device, color.image, nullptr);
+        vkFreeMemory(ctx.device, color.memory, nullptr);
+        vkDestroyImageView(ctx.device, depth.view, nullptr);
+        vkDestroyImage(ctx.device, depth.image, nullptr);
+        vkFreeMemory(ctx.device, depth.memory, nullptr);
+    }
+    vkDestroyBuffer(ctx.device, vb, nullptr);
+    vkFreeMemory(ctx.device, vb_mem, nullptr);
+    return ok;
+}
+
 int main() {
     // Optional square target size for the directed early-Z mode.  The RTL
     // full-GPU model is slow (~400-800 cycles/s on the -O0 build), so the
@@ -11449,6 +11961,20 @@ int main() {
                "all ICD objects released (no leaks)");
         if (!ok || g_failures) return 1;
         std::printf("test_graphics depth_clip_control: PASS\n");
+        return 0;
+    }
+    if (std::getenv("AURORA_VK_DEPTH_BIAS_CONTROL")) {
+        const char* out = std::getenv("AURORA_VK_DEPTH_BIAS_CONTROL_OUT");
+        ok = ok && test_depth_bias_control(ctx, out);
+        if (depth_rp) vkDestroyRenderPass(ctx.device, depth_rp, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
+        vkDestroyDevice(ctx.device, nullptr);
+        vkDestroyInstance(ctx.instance, nullptr);
+        EXPECT(aurora_icd_live_objects() == 0,
+               "all ICD objects released (no leaks)");
+        if (!ok || g_failures) return 1;
+        std::printf("test_graphics depth_bias_control: PASS\n");
         return 0;
     }
     if (std::getenv("AURORA_VK_INSTANCING")) {

@@ -1566,7 +1566,8 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
             slope_m = static_cast<double>(sample_info[fi].depth_slope);
         return effective_depth_bias_units(
             p->graphics.depth_bias_constant, p->graphics.depth_bias_clamp,
-            depth_format, p->graphics.depth_bias_slope, slope_m);
+            depth_format, p->graphics.depth_bias_slope, slope_m,
+            p->graphics.depth_bias_representation, p->graphics.depth_bias_exact);
     };
 
     // SPIR-V EarlyFragmentTests: depth bounds/stencil/depth tests, attachment

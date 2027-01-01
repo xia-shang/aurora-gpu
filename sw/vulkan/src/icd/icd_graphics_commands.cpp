@@ -2775,7 +2775,144 @@ vkCmdSetDepthBias(VkCommandBuffer commandBuffer, float depthBiasConstantFactor,
     commandBuffer->dyn_depth_bias_constant = depthBiasConstantFactor;
     commandBuffer->dyn_depth_bias_clamp = depthBiasClamp;
     commandBuffer->dyn_depth_bias_slope = depthBiasSlopeFactor;
+    // vkCmdSetDepthBias is equivalent to vkCmdSetDepthBias2EXT without a
+    // VkDepthBiasRepresentationInfoEXT chain: reset to the format default.
+    commandBuffer->dyn_depth_bias_representation =
+        VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+    commandBuffer->dyn_depth_bias_exact = false;
     commandBuffer->dyn_has_depth_bias = true;
+}
+
+// Validate a VkDepthBiasRepresentationInfoEXT in isolation.  The pNext chain
+// walk is owned by the caller so duplicate/unknown structures are rejected
+// atomically.  On success the selected representation and exact flag are
+// written to the out parameters.
+static bool validate_depth_bias_representation_info(
+    VkDevice_T* device, const VkDepthBiasRepresentationInfoEXT* br,
+    const char* what, VkDepthBiasRepresentationEXT* rep_out,
+    bool* exact_out) {
+    if (br->depthBiasExact != VK_FALSE && br->depthBiasExact != VK_TRUE) {
+        ICD_ERROR("%s: depthBiasExact must be a boolean value", what);
+        return false;
+    }
+    if (br->depthBiasRepresentation !=
+            VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT &&
+        br->depthBiasRepresentation !=
+            VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT &&
+        br->depthBiasRepresentation !=
+            VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT) {
+        ICD_ERROR("%s: invalid depthBiasRepresentation %d", what,
+                  static_cast<int>(br->depthBiasRepresentation));
+        return false;
+    }
+    if (!device ||
+        !device->enabled_extensions.count("VK_EXT_depth_bias_control")) {
+        ICD_ERROR("%s: VkDepthBiasRepresentationInfoEXT requires the "
+                  "VK_EXT_depth_bias_control extension to be enabled", what);
+        return false;
+    }
+    if (!device->depth_bias_control) {
+        ICD_ERROR("%s: VkDepthBiasRepresentationInfoEXT requires the "
+                  "depthBiasControl feature to be enabled", what);
+        return false;
+    }
+    if (br->depthBiasRepresentation ==
+            VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT &&
+        !device->least_representable_value_force_unorm_representation) {
+        ICD_ERROR("%s: LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT requires "
+                  "the leastRepresentableValueForceUnormRepresentation "
+                  "feature to be enabled", what);
+        return false;
+    }
+    if (br->depthBiasRepresentation ==
+            VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT &&
+        !device->float_representation) {
+        ICD_ERROR("%s: FLOAT_EXT requires the floatRepresentation feature "
+                  "to be enabled", what);
+        return false;
+    }
+    if (br->depthBiasExact == VK_TRUE && !device->depth_bias_exact) {
+        ICD_ERROR("%s: depthBiasExact requires the depthBiasExact feature to "
+                  "be enabled", what);
+        return false;
+    }
+    *rep_out = br->depthBiasRepresentation;
+    *exact_out = br->depthBiasExact != VK_FALSE;
+    return true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthBias2EXT(
+    VkCommandBuffer commandBuffer, const VkDepthBiasInfoEXT* pDepthBiasInfo) {
+    if (!check_recording(commandBuffer, "vkCmdSetDepthBias2EXT")) return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!cb->device ||
+        !cb->device->enabled_extensions.count("VK_EXT_depth_bias_control")) {
+        ICD_ERROR("vkCmdSetDepthBias2EXT: requires the "
+                  "VK_EXT_depth_bias_control extension to be enabled");
+        return;
+    }
+    if (!cb->device->depth_bias_control) {
+        ICD_ERROR("vkCmdSetDepthBias2EXT: requires the depthBiasControl "
+                  "feature to be enabled");
+        return;
+    }
+    if (!pDepthBiasInfo) {
+        ICD_ERROR("vkCmdSetDepthBias2EXT: pDepthBiasInfo must not be null");
+        return;
+    }
+    if (pDepthBiasInfo->sType != VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT) {
+        ICD_ERROR("vkCmdSetDepthBias2EXT: pDepthBiasInfo->sType must be "
+                  "VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT (got %u)",
+                  static_cast<unsigned>(pDepthBiasInfo->sType));
+        return;
+    }
+    if (!std::isfinite(pDepthBiasInfo->depthBiasConstantFactor) ||
+        !std::isfinite(pDepthBiasInfo->depthBiasClamp) ||
+        !std::isfinite(pDepthBiasInfo->depthBiasSlopeFactor) ||
+        pDepthBiasInfo->depthBiasClamp < 0.0f) {
+        ICD_ERROR("vkCmdSetDepthBias2EXT: finite constant/clamp/slope factors "
+                  "and non-negative clamp are required");
+        return;
+    }
+    if (pDepthBiasInfo->depthBiasClamp != 0.0f &&
+        !cb->device->depth_bias_clamp) {
+        ICD_ERROR("vkCmdSetDepthBias2EXT: non-zero depthBiasClamp requires "
+                  "the depthBiasClamp feature to be enabled");
+        return;
+    }
+    VkDepthBiasRepresentationEXT representation =
+        VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+    bool exact = false;
+    bool representation_seen = false;
+    for (const VkBaseInStructure* s =
+             reinterpret_cast<const VkBaseInStructure*>(
+                 pDepthBiasInfo->pNext);
+         s; s = s->pNext) {
+        if (s->sType != VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT) {
+            ICD_ERROR("vkCmdSetDepthBias2EXT: unsupported pNext structure "
+                      "sType %u", static_cast<unsigned>(s->sType));
+            return;
+        }
+        if (representation_seen) {
+            ICD_ERROR("vkCmdSetDepthBias2EXT: duplicate "
+                      "VkDepthBiasRepresentationInfoEXT in pNext");
+            return;
+        }
+        const auto* br = reinterpret_cast<
+            const VkDepthBiasRepresentationInfoEXT*>(s);
+        if (!validate_depth_bias_representation_info(
+                cb->device, br, "vkCmdSetDepthBias2EXT", &representation,
+                &exact))
+            return;
+        representation_seen = true;
+    }
+    cb->dyn_depth_bias_constant =
+        pDepthBiasInfo->depthBiasConstantFactor;
+    cb->dyn_depth_bias_clamp = pDepthBiasInfo->depthBiasClamp;
+    cb->dyn_depth_bias_slope = pDepthBiasInfo->depthBiasSlopeFactor;
+    cb->dyn_depth_bias_representation = representation;
+    cb->dyn_depth_bias_exact = exact;
+    cb->dyn_has_depth_bias = true;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL

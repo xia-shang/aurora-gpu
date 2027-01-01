@@ -574,6 +574,7 @@ void test_default_api13() {
              "VK_KHR_shader_atomic_int64", "VK_KHR_spirv_1_4",
              "VK_EXT_pipeline_protected_access",
              "VK_KHR_shader_subgroup_rotate",
+             "VK_EXT_depth_bias_control",
              "VK_EXT_depth_clip_control",
              "VK_EXT_primitive_topology_list_restart",
              "VK_EXT_rgba10x6_formats"})
@@ -582,6 +583,10 @@ void test_default_api13() {
     EXPECT(has_ext(dexts, "VK_KHR_shader_subgroup_rotate", &rotate_ver) &&
                rotate_ver == 2,
            "VK_KHR_shader_subgroup_rotate advertised at spec version 2");
+    uint32_t dbc_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_depth_bias_control", &dbc_ver) &&
+               dbc_ver == 1,
+           "VK_EXT_depth_bias_control advertised at spec version 1");
     EXPECT(!has_ext(dexts, "VK_KHR_cooperative_matrix"),
            "cooperative matrix is not advertised");
     {
@@ -591,10 +596,14 @@ void test_default_api13() {
         VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT plr{};
         plr.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT;
+        VkPhysicalDeviceDepthBiasControlFeaturesEXT dbc{};
+        dbc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &rot;
         rot.pNext = &plr;
+        plr.pNext = &dbc;
         vkGetPhysicalDeviceFeatures2(phys, &f2);
         EXPECT(rot.shaderSubgroupRotate == VK_TRUE &&
                    rot.shaderSubgroupRotateClustered == VK_TRUE,
@@ -602,6 +611,12 @@ void test_default_api13() {
         EXPECT(plr.primitiveTopologyListRestart == VK_TRUE &&
                    plr.primitiveTopologyPatchListRestart == VK_FALSE,
                "list restart feature reports list true and patch-list false");
+        EXPECT(dbc.depthBiasControl == VK_TRUE &&
+                   dbc.leastRepresentableValueForceUnormRepresentation ==
+                       VK_TRUE &&
+                   dbc.floatRepresentation == VK_TRUE &&
+                   dbc.depthBiasExact == VK_TRUE,
+               "depth bias control feature struct reports all four bits true");
     }
 
     // Proc-addr global table cases for a non-NULL instance.
@@ -668,6 +683,7 @@ void test_default_api13() {
                  "vkGetDeviceBufferMemoryRequirementsKHR",
                  "vkCmdPushDescriptorSetKHR",
                  "vkCmdPushDescriptorSetWithTemplateKHR",
+                 "vkCmdSetDepthBias2EXT",
                  "vkTrimCommandPoolKHR"})
             EXPECT(vkGetDeviceProcAddr(dev, name) == nullptr, name);
         EXPECT(vkGetDeviceProcAddr(dev, "vkCreateInstance") == nullptr &&
@@ -695,6 +711,7 @@ void test_default_api13() {
                      "vkGetDeviceBufferMemoryRequirementsKHR",
                      "vkCmdPushDescriptorSetKHR",
                      "vkCmdPushDescriptorSetWithTemplateKHR",
+                     "vkCmdSetDepthBias2EXT",
                      "vkTrimCommandPoolKHR", "vkDestroyPrivateDataSlotEXT",
                      "vkSetPrivateDataEXT", "vkGetPrivateDataEXT",
                      "vkGetDeviceImageMemoryRequirementsKHR",
@@ -893,6 +910,53 @@ void test_default_api13() {
             EXPECT_RESULT(create_device(p10, {}, &dcc, &dnoext),
                           VK_ERROR_FEATURE_NOT_PRESENT,
                           "depthClipControl feature requires its extension");
+            if (dnoext) vkDestroyDevice(dnoext, nullptr);
+            vkDestroyInstance(i10p, nullptr);
+        }
+    }
+    // VK_EXT_depth_bias_control dependency: properties2 or Vulkan 1.1 is
+    // required, and its feature bits require the extension.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10, {"VK_EXT_depth_bias_control"}, nullptr,
+                              &dmiss),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 depth-bias-control extension requires "
+                          "properties2 or Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10p));
+        if (i10p) {
+            VkPhysicalDevice p10 = get_single_phys(i10p);
+            VkPhysicalDeviceDepthBiasControlFeaturesEXT dbc{};
+            dbc.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT;
+            dbc.depthBiasControl = VK_TRUE;
+            dbc.leastRepresentableValueForceUnormRepresentation = VK_TRUE;
+            dbc.floatRepresentation = VK_TRUE;
+            dbc.depthBiasExact = VK_TRUE;
+            VkDevice d = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_EXT_depth_bias_control"}, &dbc, &d));
+            if (d) {
+                EXPECT(vkGetDeviceProcAddr(d, "vkCmdSetDepthBias2EXT") !=
+                           nullptr,
+                       "depth-bias-control command resolves with extension");
+                vkDestroyDevice(d, nullptr);
+            }
+            VkDevice dnoext = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(p10, {}, &dbc, &dnoext),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "depth-bias-control features require the extension");
             if (dnoext) vkDestroyDevice(dnoext, nullptr);
             vkDestroyInstance(i10p, nullptr);
         }

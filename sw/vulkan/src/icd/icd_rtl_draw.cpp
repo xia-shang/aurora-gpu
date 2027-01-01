@@ -1041,7 +1041,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         return effective_depth_bias_units(
             p->graphics.depth_bias_constant, p->graphics.depth_bias_clamp,
             rtl_bias_fmt, p->graphics.depth_bias_slope,
-            rtl_slope_for_record(rec));
+            rtl_slope_for_record(rec), p->graphics.depth_bias_representation,
+            p->graphics.depth_bias_exact);
     };
 
     // D32_S8/D16 compare and write wider storage words while the RTL

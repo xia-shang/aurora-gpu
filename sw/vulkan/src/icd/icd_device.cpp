@@ -252,6 +252,10 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool depth_clamp_enabled = false;
     bool depth_clip_control_requested = false;
     bool depth_clip_enable_requested = false;
+    bool depth_bias_control_requested = false;
+    bool least_representable_value_force_unorm_requested = false;
+    bool float_representation_requested = false;
+    bool depth_bias_exact_requested = false;
     bool depth_bias_clamp_enabled = false;
     bool fill_mode_non_solid_enabled = false;
     bool large_points_enabled = false;
@@ -491,6 +495,37 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         return VK_SUCCESS;
     };
+    auto capture_depth_bias_control =
+        [&](const VkPhysicalDeviceDepthBiasControlFeaturesEXT* f)
+        -> VkResult {
+        if ((f->depthBiasControl != VK_FALSE &&
+             f->depthBiasControl != VK_TRUE) ||
+            (f->leastRepresentableValueForceUnormRepresentation != VK_FALSE &&
+             f->leastRepresentableValueForceUnormRepresentation != VK_TRUE) ||
+            (f->floatRepresentation != VK_FALSE &&
+             f->floatRepresentation != VK_TRUE) ||
+            (f->depthBiasExact != VK_FALSE &&
+             f->depthBiasExact != VK_TRUE)) {
+            ICD_ERROR("vkCreateDevice: VkPhysicalDeviceDepthBiasControl"
+                      "FeaturesEXT fields must be boolean values");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->depthBiasControl || f->leastRepresentableValueForceUnormRepresentation ||
+            f->floatRepresentation || f->depthBiasExact) {
+            if (enabled_ext_names.count("VK_EXT_depth_bias_control") == 0) {
+                ICD_ERROR("vkCreateDevice: VkPhysicalDeviceDepthBiasControl"
+                          "FeaturesEXT features require the "
+                          "VK_EXT_depth_bias_control extension to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+        if (f->depthBiasControl) depth_bias_control_requested = true;
+        if (f->leastRepresentableValueForceUnormRepresentation)
+            least_representable_value_force_unorm_requested = true;
+        if (f->floatRepresentation) float_representation_requested = true;
+        if (f->depthBiasExact) depth_bias_exact_requested = true;
+        return VK_SUCCESS;
+    };
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
          s; s = s->pNext) {
@@ -578,6 +613,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RGBA10X6_FORMATS_FEATURES_EXT) {
                         VkResult rr = capture_rgba10x6(
                             reinterpret_cast<const VkPhysicalDeviceRGBA10X6FormatsFeaturesEXT*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT) {
+                        VkResult rr = capture_depth_bias_control(
+                            reinterpret_cast<const VkPhysicalDeviceDepthBiasControlFeaturesEXT*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     }
@@ -1849,6 +1890,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 if (rr != VK_SUCCESS) return rr;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceDepthBiasControlFeaturesEXT*>(s);
+                VkResult rr = capture_depth_bias_control(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceMultiDrawFeaturesEXT*>(s);
@@ -2031,6 +2079,11 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->depth_clamp = depth_clamp_enabled;
     dev->depth_clip_control = depth_clip_control_requested;
     dev->depth_clip_enable = depth_clip_enable_requested;
+    dev->depth_bias_control = depth_bias_control_requested;
+    dev->least_representable_value_force_unorm_representation =
+        least_representable_value_force_unorm_requested;
+    dev->float_representation = float_representation_requested;
+    dev->depth_bias_exact = depth_bias_exact_requested;
     dev->depth_bias_clamp = depth_bias_clamp_enabled;
     dev->fill_mode_non_solid = fill_mode_non_solid_enabled;
     dev->large_points = large_points_enabled;

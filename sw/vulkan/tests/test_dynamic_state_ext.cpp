@@ -54,6 +54,7 @@ constexpr const char* kExtEd2 = "VK_EXT_extended_dynamic_state2";
 constexpr const char* kExtEd3 = "VK_EXT_extended_dynamic_state3";
 constexpr const char* kExtCw = "VK_EXT_color_write_enable";
 constexpr const char* kExtVi = "VK_EXT_vertex_input_dynamic_state";
+constexpr const char* kExtDbc = "VK_EXT_depth_bias_control";
 
 std::vector<uint8_t> read_file(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
@@ -208,12 +209,20 @@ struct Ctx {
         vi.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT;
         vi.vertexInputDynamicState = VK_TRUE;
+        VkPhysicalDeviceDepthBiasControlFeaturesEXT dbc{};
+        dbc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT;
+        dbc.depthBiasControl = VK_TRUE;
+        dbc.leastRepresentableValueForceUnormRepresentation = VK_TRUE;
+        dbc.floatRepresentation = VK_TRUE;
+        dbc.depthBiasExact = VK_TRUE;
         std::vector<const char*> exts;
         if (eds_ext) exts.push_back(kExtEd);
         if (eds2_ext) exts.push_back(kExtEd2);
         exts.push_back(kExtEd3);
         exts.push_back(kExtCw);
         exts.push_back(kExtVi);
+        exts.push_back(kExtDbc);
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
@@ -223,6 +232,7 @@ struct Ctx {
         ed2.pNext = &ed3;
         ed3.pNext = &cw;
         cw.pNext = &vi;
+        vi.pNext = &dbc;
         if (direct_chain) {
             if (eds1_feature) {
                 ed.pNext = &ed2;
@@ -1947,6 +1957,73 @@ bool test_depth_bias_dynamic(Ctx& ctx, Mode mode) {
     return ok;
 }
 
+bool test_depth_bias_control_dynamic(Ctx& ctx, Mode mode) {
+    Buffer vb;
+    if (!make_quad(ctx, 0.5f, 0.0f, 1.0f, 0.0f, &vb)) return false;
+    Target t;
+    if (!create_target(ctx, mode, VK_FORMAT_D32_SFLOAT, false, &t)) return false;
+    PipeSpec spec;
+    spec.dyn = {VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
+                VK_DYNAMIC_STATE_DEPTH_BIAS};
+    spec.use_ds = true;
+    spec.depth_format = VK_FORMAT_D32_SFLOAT;
+    spec.ds.depthTestEnable = VK_TRUE;
+    spec.ds.depthWriteEnable = VK_FALSE;
+    spec.ds.depthCompareOp = VK_COMPARE_OP_LESS;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (create_pipe(ctx, spec, t.rp, &pipe) != VK_SUCCESS) {
+        EXPECT(false, "dynamic depth bias control pipeline created");
+        destroy_target(ctx, &t);
+        destroy_buffer(ctx, &vb);
+        return false;
+    }
+    auto run = [&](int mode_sel, std::vector<uint8_t>* out) -> bool {
+        if (!begin_cb(ctx)) return false;
+        VkRenderingAttachmentInfo ca{}, da{}, sa{};
+        VkRenderingInfo ri{};
+        begin_rendering_mode(ctx, t, mode, false, 0.49f, 0, &ca, &da, &sa,
+                             &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+        vkCmdSetDepthBiasEnable(ctx.cb, VK_TRUE);
+        VkDepthBiasInfoEXT info{};
+        info.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT;
+        info.depthBiasConstantFactor = -0.125f;
+        VkDepthBiasRepresentationInfoEXT rep{};
+        rep.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT;
+        rep.depthBiasRepresentation =
+            mode_sel == 0
+                ? VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT
+                : VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
+        info.pNext = &rep;
+        vkCmdSetDepthBias2EXT(ctx.cb, &info);
+        if (mode_sel == 2) {
+            // Core setter resets the representation to FORMAT/false.
+            vkCmdSetDepthBias(ctx.cb, -0.125f, 0.0f, 0.0f);
+        }
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        end_rendering_mode(ctx, mode);
+        if (!submit(ctx)) return false;
+        *out = read_image(ctx, t.color);
+        return true;
+    };
+    std::vector<uint8_t> fmt_img, float_img, reset_img;
+    bool ok = run(0, &fmt_img) && run(1, &float_img) && run(2, &reset_img);
+    if (ok) {
+        EXPECT(fmt_img == clear_bytes(),
+               "FORMAT dynamic depth bias control stays small at z=0.5");
+        EXPECT(all_pixels_are(float_img, 0, 255, 0, 255),
+               "FLOAT dynamic depth bias control shifts z=0.5 past LESS");
+        EXPECT(reset_img == clear_bytes(),
+               "core vkCmdSetDepthBias resets dynamic representation");
+    }
+    vkDestroyPipeline(ctx.device, pipe, nullptr);
+    destroy_target(ctx, &t);
+    destroy_buffer(ctx, &vb);
+    return ok;
+}
+
 // -----------------------------------------------------------------------------
 // Stencil test enable/op/masks/reference
 // -----------------------------------------------------------------------------
@@ -2595,6 +2672,7 @@ int main() {
         ok = test_depth_dynamic(ctx, Mode::RenderPass, true) && ok;
         ok = test_depth_dynamic(ctx, Mode::DynamicRendering, true) && ok;
         ok = test_depth_bias_dynamic(ctx, Mode::RenderPass) && ok;
+        ok = test_depth_bias_control_dynamic(ctx, Mode::RenderPass) && ok;
         ok = test_stencil_dynamic(ctx, Mode::RenderPass) && ok;
         ok = test_stencil_dynamic(ctx, Mode::DynamicRendering) && ok;
         ok = test_rasterizer_discard_dynamic(ctx, Mode::RenderPass) && ok;
@@ -2610,6 +2688,8 @@ int main() {
         ok = test_equivalence(ctx, Mode::RenderPass, "equiv_rp") && ok;
         ok = test_cull_front(ctx, Mode::DynamicRendering, true) && ok;
         ok = test_depth_dynamic(ctx, Mode::DynamicRendering, true) && ok;
+        ok = test_depth_bias_control_dynamic(ctx, Mode::DynamicRendering) &&
+             ok;
         ok = test_logic_op_dynamic(ctx, Mode::DynamicRendering, true) && ok;
         ok = test_topology_restart_stride(ctx, Mode::DynamicRendering) && ok;
         ok = test_vertex_input_dynamic(ctx, Mode::DynamicRendering) && ok;

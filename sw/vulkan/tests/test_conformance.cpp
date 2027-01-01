@@ -119,12 +119,20 @@ struct Ctx {
         rgba10x6.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RGBA10X6_FORMATS_FEATURES_EXT;
         rgba10x6.formatRgba10x6WithoutYCbCrSampler = VK_TRUE;
+        VkPhysicalDeviceDepthBiasControlFeaturesEXT dbc{};
+        dbc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT;
+        dbc.depthBiasControl = VK_TRUE;
+        dbc.leastRepresentableValueForceUnormRepresentation = VK_TRUE;
+        dbc.floatRepresentation = VK_TRUE;
+        dbc.depthBiasExact = VK_TRUE;
         di.pNext = &m4;
         m4.pNext = &pd;
         pd.pNext = &pccc;
         pccc.pNext = &hqr;
         hqr.pNext = &sds;
         sds.pNext = &rgba10x6;
+        rgba10x6.pNext = &dbc;
         f2.pNext = &di;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -133,8 +141,9 @@ struct Ctx {
         dci.pNext = &f2;
         const char* exts[] = {"VK_EXT_descriptor_indexing",
                               "VK_KHR_buffer_device_address",
-                              "VK_EXT_rgba10x6_formats"};
-        dci.enabledExtensionCount = 3;
+                              "VK_EXT_rgba10x6_formats",
+                              "VK_EXT_depth_bias_control"};
+        dci.enabledExtensionCount = 4;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -701,6 +710,105 @@ bool test_depth_clip_enable(Ctx& ctx) {
         if (nofeat) vkDestroyDevice(nofeat, nullptr);
     }
     std::printf("conformance: VK_EXT_depth_clip_enable feature/gating "
+                "verified\n");
+    return true;
+}
+
+bool test_depth_bias_control(Ctx& ctx) {
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    bool found = false, spec1 = false;
+    for (const VkExtensionProperties& e : exts)
+        if (std::strcmp(e.extensionName, "VK_EXT_depth_bias_control") == 0) {
+            found = true;
+            spec1 = e.specVersion == 1;
+        }
+    EXPECT(found && spec1,
+           "VK_EXT_depth_bias_control advertised at spec version 1");
+    VkPhysicalDeviceDepthBiasControlFeaturesEXT q{};
+    q.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &q;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+    EXPECT(q.depthBiasControl == VK_TRUE &&
+               q.leastRepresentableValueForceUnormRepresentation == VK_TRUE &&
+               q.floatRepresentation == VK_TRUE &&
+               q.depthBiasExact == VK_TRUE,
+           "VK_EXT_depth_bias_control executed feature bits advertised true");
+    EXPECT(vkGetDeviceProcAddr(ctx.device, "vkCmdSetDepthBias2EXT") != nullptr,
+           "vkCmdSetDepthBias2EXT proc address resolves");
+    auto make_dev = [&](const char* ext,
+                        VkPhysicalDeviceDepthBiasControlFeaturesEXT* feat,
+                        bool nested, VkDevice* out) -> VkResult {
+        *out = VK_NULL_HANDLE;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = ext ? 1u : 0u;
+        dci.ppEnabledExtensionNames = ext ? &ext : nullptr;
+        VkPhysicalDeviceFeatures2 wrap{};
+        if (feat && nested) {
+            wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            wrap.pNext = feat;
+            dci.pNext = &wrap;
+        } else if (feat) {
+            dci.pNext = feat;
+        }
+        return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+    };
+    {
+        VkPhysicalDeviceDepthBiasControlFeaturesEXT feat{};
+        feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT;
+        feat.depthBiasControl = VK_TRUE;
+        feat.leastRepresentableValueForceUnormRepresentation = VK_TRUE;
+        feat.floatRepresentation = VK_TRUE;
+        feat.depthBiasExact = VK_TRUE;
+        for (bool nested : {false, true}) {
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(make_dev(nullptr, &feat, nested, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   "depth bias control features without extension rejected");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            VkDevice okay = VK_NULL_HANDLE;
+            VK_CHECK(make_dev("VK_EXT_depth_bias_control", &feat, nested,
+                              &okay));
+            if (okay) {
+                EXPECT(vkGetDeviceProcAddr(okay, "vkCmdSetDepthBias2EXT") !=
+                           nullptr,
+                       "vkCmdSetDepthBias2EXT resolves on probe device");
+                vkDestroyDevice(okay, nullptr);
+            }
+        }
+        feat.floatRepresentation = static_cast<VkBool32>(2);
+        VkDevice badval = VK_NULL_HANDLE;
+        EXPECT(make_dev("VK_EXT_depth_bias_control", &feat, true, &badval) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   badval == VK_NULL_HANDLE,
+               "non-boolean floatRepresentation feature rejected");
+        if (badval) vkDestroyDevice(badval, nullptr);
+        VkDevice nofeat = VK_NULL_HANDLE;
+        EXPECT(make_dev("VK_EXT_depth_bias_control", nullptr, false,
+                        &nofeat) == VK_SUCCESS &&
+                   nofeat != VK_NULL_HANDLE,
+               "VK_EXT_depth_bias_control extension without feature accepted");
+        if (nofeat) vkDestroyDevice(nofeat, nullptr);
+    }
+    std::printf("conformance: VK_EXT_depth_bias_control feature/gating "
                 "verified\n");
     return true;
 }
@@ -3689,8 +3797,8 @@ int main() {
               test_image_query_matrix(ctx) && test_create_negative_matrix(ctx) &&
               test_sampler_limits(ctx) && test_query_consistency_breadth(ctx) &&
               test_depth_clip_control(ctx) &&
-              test_depth_clip_enable(ctx) && test_4444_formats(ctx) &&
-              test_rgba10x6_formats(ctx);
+              test_depth_clip_enable(ctx) && test_depth_bias_control(ctx) &&
+              test_4444_formats(ctx) && test_rgba10x6_formats(ctx);
     if (!ok) ++g_failures;
     test_device_validation(ctx);
     if (!test_update_after_bind_and_lifetime(ctx, &dump)) {

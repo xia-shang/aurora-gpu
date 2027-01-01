@@ -211,6 +211,7 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_shader_subgroup_rotate",
     "VK_KHR_descriptor_update_template",
     "VK_EXT_descriptor_indexing",
+    "VK_EXT_depth_bias_control",
     "VK_EXT_depth_clip_control",
     "VK_EXT_depth_clip_enable",
     "VK_EXT_robustness2",
@@ -308,10 +309,14 @@ int main(int argc, char** argv) {
         EXPECT(has_extension(exts, "VK_EXT_shader_atomic_float") &&
                    has_extension(exts, "VK_EXT_shader_atomic_float2"),
                "bounded scalar float32 atomic extensions are advertised");
+        bool dbc_v1 = false;
         bool dcc_v1 = false;
         bool dce_v1 = false;
         bool rgba10x6_v1 = false;
         for (const auto& e : exts) {
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_depth_bias_control") == 0)
+                dbc_v1 = e.specVersion == 1;
             if (std::strcmp(e.extensionName,
                             "VK_EXT_depth_clip_control") == 0)
                 dcc_v1 = e.specVersion == 1;
@@ -322,6 +327,8 @@ int main(int argc, char** argv) {
                             "VK_EXT_rgba10x6_formats") == 0)
                 rgba10x6_v1 = e.specVersion == 1;
         }
+        EXPECT(dbc_v1,
+               "VK_EXT_depth_bias_control advertised at spec version 1");
         EXPECT(dcc_v1,
                "VK_EXT_depth_clip_control advertised at spec version 1");
         EXPECT(dce_v1,
@@ -452,15 +459,25 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceDepthClipEnableFeaturesEXT dce{};
         dce.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
+        VkPhysicalDeviceDepthBiasControlFeaturesEXT dbc{};
+        dbc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         dcc.pNext = &dce;
+        dce.pNext = &dbc;
         f2.pNext = &dcc;
         vkGetPhysicalDeviceFeatures2(phys, &f2);
         EXPECT(dcc.depthClipControl == VK_TRUE,
                "VK_EXT_depth_clip_control depthClipControl advertised true");
         EXPECT(dce.depthClipEnable == VK_TRUE,
                "VK_EXT_depth_clip_enable depthClipEnable advertised true");
+        EXPECT(dbc.depthBiasControl == VK_TRUE &&
+                   dbc.leastRepresentableValueForceUnormRepresentation ==
+                       VK_TRUE &&
+                   dbc.floatRepresentation == VK_TRUE &&
+                   dbc.depthBiasExact == VK_TRUE,
+               "VK_EXT_depth_bias_control all executed feature bits true");
     }
     {
         VkPhysicalDeviceRGBA10X6FormatsFeaturesEXT rgba10x6{};
@@ -883,7 +900,15 @@ int main(int argc, char** argv) {
     dce.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
     dce.depthClipEnable = VK_TRUE;
+    VkPhysicalDeviceDepthBiasControlFeaturesEXT dbc{};
+    dbc.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT;
+    dbc.depthBiasControl = VK_TRUE;
+    dbc.leastRepresentableValueForceUnormRepresentation = VK_TRUE;
+    dbc.floatRepresentation = VK_TRUE;
+    dbc.depthBiasExact = VK_TRUE;
     dcc.pNext = &dce;
+    dce.pNext = &dbc;
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT fa{};
     fa.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
     fa.shaderBufferFloat32Atomics = VK_TRUE;
@@ -1077,6 +1102,105 @@ int main(int argc, char** argv) {
                    nofeat != VK_NULL_HANDLE,
                "VK_EXT_rgba10x6_formats extension-only device created");
         if (nofeat) vkDestroyDevice(nofeat, nullptr);
+    }
+    // VK_EXT_depth_bias_control feature/extension gating and dependency
+    // metadata: each feature requires the extension, boolean values are
+    // validated, and direct/nested pNext chains both work.
+    {
+        VkPhysicalDeviceDepthBiasControlFeaturesEXT f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT;
+        f.depthBiasControl = VK_TRUE;
+        f.leastRepresentableValueForceUnormRepresentation = VK_TRUE;
+        f.floatRepresentation = VK_TRUE;
+        f.depthBiasExact = VK_TRUE;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &f;
+        VkDeviceCreateInfo probe = dci;
+        probe.pNext = &f2;
+        probe.enabledExtensionCount = 0;
+        probe.ppEnabledExtensionNames = nullptr;
+        VkDevice bad = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   bad == VK_NULL_HANDLE,
+               "depth bias control features require the extension");
+        if (bad) vkDestroyDevice(bad, nullptr);
+        const char* dbc_ext[] = {"VK_EXT_depth_bias_control"};
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = dbc_ext;
+        // Boolean validation for every field.
+        f.depthBiasControl = static_cast<VkBool32>(2);
+        bad = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   bad == VK_NULL_HANDLE,
+               "non-boolean depthBiasControl refused");
+        if (bad) vkDestroyDevice(bad, nullptr);
+        f.depthBiasControl = VK_TRUE;
+        f.leastRepresentableValueForceUnormRepresentation =
+            static_cast<VkBool32>(2);
+        bad = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   bad == VK_NULL_HANDLE,
+               "non-boolean force-unorm feature refused");
+        if (bad) vkDestroyDevice(bad, nullptr);
+        f.leastRepresentableValueForceUnormRepresentation = VK_TRUE;
+        f.floatRepresentation = static_cast<VkBool32>(2);
+        bad = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   bad == VK_NULL_HANDLE,
+               "non-boolean floatRepresentation feature refused");
+        if (bad) vkDestroyDevice(bad, nullptr);
+        f.floatRepresentation = VK_TRUE;
+        f.depthBiasExact = static_cast<VkBool32>(2);
+        bad = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   bad == VK_NULL_HANDLE,
+               "non-boolean depthBiasExact feature refused");
+        if (bad) vkDestroyDevice(bad, nullptr);
+        f.depthBiasExact = VK_TRUE;
+        // Nested VkPhysicalDeviceFeatures2 chain.
+        bad = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) == VK_SUCCESS &&
+                   bad != VK_NULL_HANDLE,
+               "depth bias control full feature nested chain created");
+        if (bad) {
+            EXPECT(vkGetDeviceProcAddr(bad, "vkCmdSetDepthBias2EXT") !=
+                       nullptr,
+                   "vkCmdSetDepthBias2EXT resolves with extension enabled");
+            vkDestroyDevice(bad, nullptr);
+        }
+        // Direct VkDepthBiasControlFeaturesEXT pNext chain.
+        f.pNext = nullptr;
+        VkDeviceCreateInfo direct = dci;
+        direct.pNext = &f;
+        direct.enabledExtensionCount = 1;
+        direct.ppEnabledExtensionNames = dbc_ext;
+        bad = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &direct, nullptr, &bad) == VK_SUCCESS &&
+                   bad != VK_NULL_HANDLE,
+               "depth bias control full feature direct chain created");
+        if (bad) {
+            EXPECT(vkGetDeviceProcAddr(bad, "vkCmdSetDepthBias2EXT") !=
+                       nullptr,
+                   "vkCmdSetDepthBias2EXT resolves on direct chain device");
+            vkDestroyDevice(bad, nullptr);
+        }
+        // Extension only (all features false) still creates a device.
+        f.depthBiasControl = VK_FALSE;
+        f.leastRepresentableValueForceUnormRepresentation = VK_FALSE;
+        f.floatRepresentation = VK_FALSE;
+        f.depthBiasExact = VK_FALSE;
+        bad = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) == VK_SUCCESS &&
+                   bad != VK_NULL_HANDLE,
+               "VK_EXT_depth_bias_control extension without features created");
+        if (bad) vkDestroyDevice(bad, nullptr);
     }
 
     // VK_KHR_shader_atomic_int64 / core 1.2 64-bit atomic feature gating:

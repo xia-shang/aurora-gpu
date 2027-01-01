@@ -45,6 +45,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_descriptor_indexing", 2},
     {"VK_KHR_descriptor_update_template", 1},
     {"VK_EXT_conditional_rendering", 2},
+    {"VK_EXT_depth_bias_control", 1},
     {"VK_EXT_depth_clip_control", 1},
     {"VK_EXT_depth_clip_enable", 1},
     {"VK_EXT_robustness2", 1},
@@ -394,6 +395,7 @@ const DepTerm kDepTerms[] = {
 const DepExtension kDepExtensions[] = {
     {"VK_EXT_color_write_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_conditional_rendering", 2, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_EXT_depth_bias_control", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_depth_clip_control", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_depth_clip_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_descriptor_indexing", 4, 2},  // (VK_KHR_get_physical_device_properties2 & VK_KHR_maintenance3) OR (VK_VERSION_1_1)
@@ -682,6 +684,8 @@ const char* const kOwners_316[] = {"VK_KHR_create_renderpass2"};
 const bool kOwnerIsInstance_316[] = {false};
 const char* const kOwners_317[] = {"VK_EXT_vertex_input_dynamic_state"};
 const bool kOwnerIsInstance_317[] = {false};
+const char* const kOwners_318[] = {"VK_EXT_depth_bias_control"};
+const bool kOwnerIsInstance_318[] = {false};
 
 const CommandEntry kCommands[] = {
     {"vkAllocateCommandBuffers", 0x00400000u, nullptr, nullptr, 0},
@@ -775,6 +779,7 @@ const CommandEntry kCommands[] = {
     {"vkCmdSetCullMode", 0x00403000u, nullptr, nullptr, 0},
     {"vkCmdSetCullModeEXT", 0u, kOwners_86, kOwnerIsInstance_86, 2},
     {"vkCmdSetDepthBias", 0x00400000u, nullptr, nullptr, 0},
+    {"vkCmdSetDepthBias2EXT", 0u, kOwners_318, kOwnerIsInstance_318, 1},
     {"vkCmdSetDepthBiasEnable", 0x00403000u, nullptr, nullptr, 0},
     {"vkCmdSetDepthBiasEnableEXT", 0u, kOwners_89, kOwnerIsInstance_89, 2},
     {"vkCmdSetDepthBounds", 0x00400000u, nullptr, nullptr, 0},

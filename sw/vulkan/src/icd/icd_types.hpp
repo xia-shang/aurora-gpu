@@ -1132,6 +1132,11 @@ struct GraphicsPipelineState {
     // framebuffer space). Applied per fragment with the constant term before
     // clamping; bounded to triangle topology (point/line reject non-zero).
     float depth_bias_slope = 0.0f;
+    // VK_EXT_depth_bias_control representation and exact scaling.  Absent
+    // VkDepthBiasRepresentationInfoEXT keeps the core FORMAT_EXT/false fields.
+    VkDepthBiasRepresentationEXT depth_bias_representation =
+        VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+    bool depth_bias_exact = false;
     // G6.8 ROP v2 state. blend_mode uses the ROP encoding (0 none, 1
     // src-alpha, 2 additive, 3 min, 4 max, 5 subtract, 6 reverse-subtract,
     // 7 dst-alpha, 8 one-minus-src-alpha).
@@ -1830,6 +1835,10 @@ struct VkCommandBuffer_T {
     float dyn_depth_bias_constant = 0.0f;
     float dyn_depth_bias_clamp = 0.0f;
     float dyn_depth_bias_slope = 0.0f;
+    // vkCmdSetDepthBias/vkCmdSetDepthBias2EXT snapshot the representation too.
+    VkDepthBiasRepresentationEXT dyn_depth_bias_representation =
+        VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+    bool dyn_depth_bias_exact = false;
     bool dyn_has_topology = false;
     VkPrimitiveTopology dyn_topology =
         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -2339,6 +2348,11 @@ struct VkDevice_T {
     bool depth_clip_control = false;
     // VK_EXT_depth_clip_enable enabled feature (depthClipEnable).
     bool depth_clip_enable = false;
+    // VK_EXT_depth_bias_control enabled features.
+    bool depth_bias_control = false;
+    bool least_representable_value_force_unorm_representation = false;
+    bool float_representation = false;
+    bool depth_bias_exact = false;
     bool depth_bias_clamp = false;
     bool fill_mode_non_solid = false;
     bool large_points = false;

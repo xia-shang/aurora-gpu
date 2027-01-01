@@ -763,6 +763,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->dyn_has_depth_bounds = false;
     cb->dyn_has_depth_bias_enable = false;
     cb->dyn_has_depth_bias = false;
+    cb->dyn_depth_bias_representation =
+        VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+    cb->dyn_depth_bias_exact = false;
     cb->dyn_has_topology = false;
     cb->dyn_has_primitive_restart = false;
     cb->dyn_has_vertex_strides = false;
@@ -958,6 +961,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->dyn_has_depth_bounds = false;
     cb->dyn_has_depth_bias_enable = false;
     cb->dyn_has_depth_bias = false;
+    cb->dyn_depth_bias_representation =
+        VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+    cb->dyn_depth_bias_exact = false;
     cb->dyn_has_topology = false;
     cb->dyn_has_primitive_restart = false;
     cb->dyn_has_vertex_strides = false;

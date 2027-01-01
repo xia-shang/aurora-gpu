@@ -946,11 +946,17 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
         gs->depth_bias_constant = cb->dyn_depth_bias_constant;
         gs->depth_bias_clamp = cb->dyn_depth_bias_clamp;
         gs->depth_bias_slope = cb->dyn_depth_bias_slope;
+        gs->depth_bias_representation =
+            cb->dyn_depth_bias_representation;
+        gs->depth_bias_exact = cb->dyn_depth_bias_exact;
     }
     if (!gs->depth_bias_enable) {
         gs->depth_bias_constant = 0.0f;
         gs->depth_bias_clamp = 0.0f;
         gs->depth_bias_slope = 0.0f;
+        gs->depth_bias_representation =
+            VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+        gs->depth_bias_exact = false;
     }
     if (gs->depth_bias_enable && gs->depth_bias_clamp != 0.0f &&
         (!cb->device || !cb->device->depth_bias_clamp))

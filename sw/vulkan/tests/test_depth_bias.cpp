@@ -64,6 +64,12 @@ struct Ctx {
     VkPhysicalDeviceMemoryProperties mem{};
 
     bool init(bool depth_bias_clamp = true) {
+        return init_features(depth_bias_clamp, false, false, false, false,
+                             false);
+    }
+    bool init_features(bool depth_bias_clamp, bool enable_dbc_ext,
+                       bool depth_bias_control, bool force_unorm,
+                       bool float_rep, bool exact) {
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.apiVersion = VK_API_VERSION_1_3;
@@ -84,11 +90,34 @@ struct Ctx {
         feat.depthClamp = VK_TRUE;
         feat.depthBiasClamp = depth_bias_clamp ? VK_TRUE : VK_FALSE;
         feat.fillModeNonSolid = VK_TRUE;
+        VkPhysicalDeviceDepthBiasControlFeaturesEXT dbc{};
+        dbc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT;
+        dbc.depthBiasControl = depth_bias_control ? VK_TRUE : VK_FALSE;
+        dbc.leastRepresentableValueForceUnormRepresentation =
+            force_unorm ? VK_TRUE : VK_FALSE;
+        dbc.floatRepresentation = float_rep ? VK_TRUE : VK_FALSE;
+        dbc.depthBiasExact = exact ? VK_TRUE : VK_FALSE;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.features = feat;
+        const char* dbc_ext = "VK_EXT_depth_bias_control";
+        const bool use_f2 = enable_dbc_ext || depth_bias_control ||
+                            force_unorm || float_rep || exact;
+        if (use_f2) f2.pNext = &dbc;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.pEnabledFeatures = &feat;
+        if (use_f2) {
+            dci.pNext = &f2;
+        } else {
+            dci.pEnabledFeatures = &feat;
+        }
+        if (enable_dbc_ext) {
+            dci.enabledExtensionCount = 1;
+            dci.ppEnabledExtensionNames = &dbc_ext;
+        }
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
         VkCommandPoolCreateInfo pci{};
@@ -305,6 +334,11 @@ struct PipeCfg {
     bool dyn_topology = false;
     VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     bool depth_clamp = false;
+    bool use_bias_rep = false;
+    VkDepthBiasRepresentationEXT bias_rep =
+        VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+    bool bias_exact = false;
+    const void* raster_pnext = nullptr;
 };
 
 VkPipeline create_pipe(Ctx& ctx, const PipeCfg& cfg, VkResult* result_out) {
@@ -371,6 +405,13 @@ VkPipeline create_pipe(Ctx& ctx, const PipeCfg& cfg, VkResult* result_out) {
     rs.depthBiasConstantFactor = cfg.constant;
     rs.depthBiasClamp = cfg.clamp;
     rs.depthBiasSlopeFactor = cfg.slope;
+    VkDepthBiasRepresentationInfoEXT rep_info{};
+    rep_info.sType =
+        VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT;
+    rep_info.depthBiasRepresentation = cfg.bias_rep;
+    rep_info.depthBiasExact = cfg.bias_exact ? VK_TRUE : VK_FALSE;
+    rs.pNext = cfg.use_bias_rep ? static_cast<const void*>(&rep_info)
+                                : cfg.raster_pnext;
     VkPipelineMultisampleStateCreateInfo ms{};
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -977,6 +1018,520 @@ void test_clamp_feature_gate() {
     ctx.destroy();
 }
 
+struct ExtFmt {
+    const char* tag;
+    VkFormat fmt;
+    VkFormat stencil;
+    double step;
+    double tol;
+};
+
+void test_extension_exec(Ctx& ctx, const char* outdir) {
+    const float green[3] = {0.0f, 1.0f, 0.0f};
+    const uint8_t clear_c[4] = {32, 64, 96, 255};
+    const auto quad = sloped_quad(0.25f, 0.0625f, 0.0f, green);
+    const ExtFmt formats[] = {
+        {"d32_sfloat", VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED,
+         1.0 / 16777215.0, 3e-7},
+        {"d24s8", VK_FORMAT_D24_UNORM_S8_UINT,
+         VK_FORMAT_D24_UNORM_S8_UINT, 1.0 / 16777215.0, 3e-7},
+        {"d32s8", VK_FORMAT_D32_SFLOAT_S8_UINT,
+         VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0 / 4294967295.0, 3e-7},
+        {"d16", VK_FORMAT_D16_UNORM, VK_FORMAT_UNDEFINED, 1.0 / 65535.0,
+         1.0e-4},
+    };
+    auto base_cfg = [&](const ExtFmt& fc) {
+        PipeCfg c;
+        c.depth_fmt = fc.fmt;
+        c.stencil_fmt = fc.stencil;
+        return c;
+    };
+    auto base_out = [&](const ExtFmt& fc) -> Output {
+        PipeCfg c = base_cfg(fc);
+        c.bias_enable = false;
+        return render(ctx, c, quad, 0.95f, clear_c, nullptr, outdir,
+                      (std::string("ext_base_") + fc.tag).c_str());
+    };
+    for (const ExtFmt& fc : formats) {
+        Output base = base_out(fc);
+        EXPECT(is_color(base.color, 4, 4, 0, 255, 0, 255),
+               "baseline draws on extension depth formats");
+        EXPECT(near(stored_depth(base.depth, fc.fmt, 4, 4), 0.53125,
+                    fc.tol),
+               "baseline depth at pixel centre");
+
+        // FLOAT_EXT: r = 1, constant factor is a direct depth offset.
+        PipeCfg fl = base_cfg(fc);
+        fl.use_bias_rep = true;
+        fl.bias_rep = VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
+        fl.constant = 0.125f;
+        Output fo = render(ctx, fl, quad, 0.95f, clear_c, nullptr, outdir,
+                           (std::string("ext_float_") + fc.tag).c_str());
+        EXPECT(is_color(fo.color, 4, 4, 0, 255, 0, 255),
+               "FLOAT_EXT draw writes colour");
+        EXPECT(near(stored_depth(fo.depth, fc.fmt, 4, 4), 0.65625,
+                    fc.tol),
+               "FLOAT_EXT constant factor is a direct depth offset");
+
+        // FORCE_UNORM_EXT: constant r with n bits (24 for all but D16).
+        PipeCfg fu = base_cfg(fc);
+        fu.use_bias_rep = true;
+        fu.bias_rep =
+            VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT;
+        fu.constant =
+            fc.fmt == VK_FORMAT_D16_UNORM ? 4096.0f : 1048576.0f;
+        Output uo = render(ctx, fu, quad, 0.95f, clear_c, nullptr, outdir,
+                           (std::string("ext_force_unorm_") + fc.tag).c_str());
+        EXPECT(near(stored_depth(uo.depth, fc.fmt, 4, 4),
+                    0.53125 + 0.0625, fc.tol),
+               "FORCE_UNORM_EXT uses constant unorm r");
+    }
+    // D32_S8 FORCE_UNORM differs strongly from the default 32-bit raw step.
+    {
+        PipeCfg fu;
+        fu.depth_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        fu.stencil_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        fu.use_bias_rep = true;
+        fu.bias_rep =
+            VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT;
+        fu.constant = 1048576.0f;
+        Output uo = render(ctx, fu, quad, 0.95f, clear_c, nullptr, outdir,
+                           "ext_force_unorm_contrast_d32s8");
+        PipeCfg def = fu;
+        def.use_bias_rep = false;
+        Output dop = render(ctx, def, quad, 0.95f, clear_c, nullptr, outdir,
+                            "ext_default_contrast_d32s8");
+        EXPECT(near(stored_depth(uo.depth, fu.depth_fmt, 4, 4),
+                    0.59375, 3e-7),
+               "FORCE_UNORM_EXT D32S8 is 24-bit linear r");
+        EXPECT(near(stored_depth(dop.depth, fu.depth_fmt, 4, 4),
+                    0.53125 + 1048576.0 / 4294967295.0, 3e-7),
+               "default D32S8 FORMAT representation preserves raw u32 r");
+    }
+    // depthBiasExact on fixed-point D24S8: r = 2^-24 rounds a 0.5 constant
+    // factor to zero raw units, while the legacy 1/(2^24-1) step is one unit.
+    {
+        Output base = base_out(formats[1]);
+        PipeCfg exact = base_cfg(formats[1]);
+        exact.use_bias_rep = true;
+        exact.bias_rep = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+        exact.bias_exact = true;
+        exact.constant = 0.5f;
+        Output eo = render(ctx, exact, quad, 0.95f, clear_c, nullptr, outdir,
+                           "ext_exact_format_d24s8");
+        EXPECT(eo.depth == base.depth,
+               "FORMAT_EXT exact r=2^-24 rounds 0.5 raw unit to zero");
+        PipeCfg legacy = base_cfg(formats[1]);
+        legacy.use_bias_rep = true;
+        legacy.bias_rep = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+        legacy.bias_exact = false;
+        legacy.constant = 0.5f;
+        Output lo = render(ctx, legacy, quad, 0.95f, clear_c, nullptr, outdir,
+                           "ext_legacy_format_d24s8");
+        EXPECT(stored_depth(lo.depth, formats[1].fmt, 4, 4) >
+                   stored_depth(base.depth, formats[1].fmt, 4, 4) +
+                       0.5 * formats[1].step,
+               "FORMAT_EXT non-exact keeps legacy raw step");
+    }
+    // depthBiasExact on D32S8: r=2^-24 is a constant linear step, whereas
+    // default FORMAT keeps the raw u32 step.
+    {
+        Output base = base_out(formats[2]);
+        PipeCfg exact = base_cfg(formats[2]);
+        exact.use_bias_rep = true;
+        exact.bias_rep = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+        exact.bias_exact = true;
+        exact.constant = 16.0f;
+        Output eo = render(ctx, exact, quad, 0.95f, clear_c, nullptr, outdir,
+                           "ext_exact_format_d32s8");
+        EXPECT(near(stored_depth(eo.depth, formats[2].fmt, 4, 4),
+                    0.53125 + 16.0 / 16777216.0, 2e-7),
+               "FORMAT_EXT exact D32S8 uses r=2^-24 linear scaling");
+        PipeCfg legacy = base_cfg(formats[2]);
+        legacy.use_bias_rep = true;
+        legacy.constant = 16.0f;
+        Output lo = render(ctx, legacy, quad, 0.95f, clear_c, nullptr, outdir,
+                           "ext_legacy_format_d32s8");
+        EXPECT(stored_depth(lo.depth, formats[2].fmt, 4, 4) <
+                   0.53125 + 2e-7,
+               "FORMAT_EXT non-exact D32S8 preserves raw step");
+    }
+    // FORCE_UNORM depthBiasExact on D24S8 and FLOAT exact acceptance.
+    {
+        Output base = base_out(formats[1]);
+        PipeCfg ue = base_cfg(formats[1]);
+        ue.use_bias_rep = true;
+        ue.bias_rep =
+            VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT;
+        ue.bias_exact = true;
+        ue.constant = 0.5f;
+        Output ueo = render(ctx, ue, quad, 0.95f, clear_c, nullptr, outdir,
+                            "ext_force_unorm_exact_d24s8");
+        EXPECT(ueo.depth == base.depth,
+               "FORCE_UNORM exact r=2^-24 rounds 0.5 raw unit to zero");
+        PipeCfg unf = ue;
+        unf.bias_exact = false;
+        Output unfo = render(ctx, unf, quad, 0.95f, clear_c, nullptr, outdir,
+                             "ext_force_unorm_nonexact_d24s8");
+        EXPECT(stored_depth(unfo.depth, formats[1].fmt, 4, 4) >
+                   stored_depth(base.depth, formats[1].fmt, 4, 4) +
+                       0.5 * formats[1].step,
+               "FORCE_UNORM non-exact uses 1/(2^24-1) step");
+        // FLOAT_EXT ignores depthBiasExact (r is fixed at 1).
+        PipeCfg fl0 = base_cfg(formats[1]);
+        fl0.use_bias_rep = true;
+        fl0.bias_rep = VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
+        fl0.constant = 0.125f;
+        Output f0 = render(ctx, fl0, quad, 0.95f, clear_c, nullptr, outdir,
+                           "ext_float_exact_false_d24s8");
+        PipeCfg fl1 = fl0;
+        fl1.bias_exact = true;
+        Output f1 = render(ctx, fl1, quad, 0.95f, clear_c, nullptr, outdir,
+                           "ext_float_exact_true_d24s8");
+        EXPECT(f0.depth == f1.depth,
+               "FLOAT_EXT exact flag does not change r=1 representation");
+    }
+    // FLOAT_EXT combined slope + clamp (clamp in depth-value units).
+    {
+        PipeCfg c = base_cfg(formats[1]);
+        c.use_bias_rep = true;
+        c.bias_rep = VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
+        c.constant = 0.125f;
+        c.slope = 1.0f;
+        c.clamp = 0.15f;
+        Output o = render(ctx, c, quad, 0.95f, clear_c, nullptr, outdir,
+                          "ext_float_clamp_slope_d24s8");
+        EXPECT(near(stored_depth(o.depth, formats[1].fmt, 4, 4), 0.68125,
+                    3e-5),
+               "FLOAT_EXT slope + constant clamps in depth units");
+    }
+    // Static vs dynamic vkCmdSetDepthBias2EXT equivalence and core setter
+    // representation reset.
+    {
+        PipeCfg st = base_cfg(formats[1]);
+        st.use_bias_rep = true;
+        st.bias_rep = VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
+        st.constant = 0.125f;
+        Output stat = render(ctx, st, quad, 0.95f, clear_c, nullptr, outdir,
+                             "ext_dynamic_ref_float_d24s8");
+        PipeCfg dyn = base_cfg(formats[1]);
+        dyn.dyn_bias = true;
+        dyn.bias_enable = false;
+        Output dy = render(
+            ctx, dyn, quad, 0.95f, clear_c,
+            [](VkCommandBuffer cb) {
+                VkDepthBiasInfoEXT info{};
+                info.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT;
+                info.depthBiasConstantFactor = 0.125f;
+                info.depthBiasClamp = 0.0f;
+                info.depthBiasSlopeFactor = 0.0f;
+                VkDepthBiasRepresentationInfoEXT rep{};
+                rep.sType =
+                    VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT;
+                rep.depthBiasRepresentation =
+                    VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
+                rep.depthBiasExact = VK_FALSE;
+                info.pNext = &rep;
+                vkCmdSetDepthBias2EXT(cb, &info);
+                vkCmdSetDepthBiasEnable(cb, VK_TRUE);
+            },
+            outdir, "ext_dynamic_float_d24s8");
+        EXPECT(stat.color == dy.color && stat.depth == dy.depth,
+               "dynamic vkCmdSetDepthBias2EXT FLOAT matches static");
+
+        PipeCfg def_st = base_cfg(formats[1]);
+        def_st.constant = 0.125f;
+        Output def_stat = render(ctx, def_st, quad, 0.95f, clear_c, nullptr,
+                                 outdir, "ext_dynamic_ref_default_d24s8");
+        PipeCfg reset = dyn;
+        Output rz = render(
+            ctx, reset, quad, 0.95f, clear_c,
+            [](VkCommandBuffer cb) {
+                VkDepthBiasInfoEXT info{};
+                info.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT;
+                info.depthBiasConstantFactor = 0.125f;
+                VkDepthBiasRepresentationInfoEXT rep{};
+                rep.sType =
+                    VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT;
+                rep.depthBiasRepresentation =
+                    VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
+                info.pNext = &rep;
+                vkCmdSetDepthBias2EXT(cb, &info);
+                vkCmdSetDepthBias(cb, 0.125f, 0.0f, 0.0f);
+                vkCmdSetDepthBiasEnable(cb, VK_TRUE);
+            },
+            outdir, "ext_dynamic_reset_d24s8");
+        EXPECT(def_stat.color == rz.color && def_stat.depth == rz.depth,
+               "core vkCmdSetDepthBias resets representation to FORMAT/false");
+
+        // Dynamic FORCE_UNORM on D32S8.
+        PipeCfg dfu;
+        dfu.depth_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        dfu.stencil_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        dfu.dyn_bias = true;
+        dfu.bias_enable = false;
+        Output dfuo = render(
+            ctx, dfu, quad, 0.95f, clear_c,
+            [](VkCommandBuffer cb) {
+                VkDepthBiasInfoEXT info{};
+                info.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT;
+                info.depthBiasConstantFactor = 1048576.0f;
+                VkDepthBiasRepresentationInfoEXT rep{};
+                rep.sType =
+                    VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT;
+                rep.depthBiasRepresentation =
+                    VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT;
+                info.pNext = &rep;
+                vkCmdSetDepthBias2EXT(cb, &info);
+                vkCmdSetDepthBiasEnable(cb, VK_TRUE);
+            },
+            outdir, "ext_dynamic_force_unorm_d32s8");
+        EXPECT(near(stored_depth(dfuo.depth, dfu.depth_fmt, 4, 4), 0.59375,
+                    3e-7),
+               "dynamic vkCmdSetDepthBias2EXT FORCE_UNORM D32S8");
+        // Invalid dynamic calls are rejected atomically: a valid FLOAT
+        // snapshot remains active after bad structures/enums/booleans.
+        PipeCfg inv = dyn;
+        Output io = render(
+            ctx, inv, quad, 0.95f, clear_c,
+            [](VkCommandBuffer cb) {
+                VkDepthBiasInfoEXT good{};
+                good.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT;
+                good.depthBiasConstantFactor = 0.125f;
+                VkDepthBiasRepresentationInfoEXT rep{};
+                rep.sType =
+                    VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT;
+                rep.depthBiasRepresentation =
+                    VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
+                good.pNext = &rep;
+                vkCmdSetDepthBias2EXT(cb, &good);
+                VkDepthBiasInfoEXT bad = good;
+                bad.depthBiasConstantFactor = std::nanf("");
+                vkCmdSetDepthBias2EXT(cb, &bad);
+                bad = good;
+                bad.depthBiasClamp = -1.0f;
+                vkCmdSetDepthBias2EXT(cb, &bad);
+                bad = good;
+                bad.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+                vkCmdSetDepthBias2EXT(cb, &bad);
+                bad = good;
+                VkDepthBiasRepresentationInfoEXT bad_rep = rep;
+                bad_rep.depthBiasExact = static_cast<VkBool32>(2);
+                bad.pNext = &bad_rep;
+                vkCmdSetDepthBias2EXT(cb, &bad);
+                bad_rep = rep;
+                bad_rep.depthBiasRepresentation =
+                    static_cast<VkDepthBiasRepresentationEXT>(99);
+                bad.pNext = &bad_rep;
+                vkCmdSetDepthBias2EXT(cb, &bad);
+                VkDepthBiasRepresentationInfoEXT dup = rep;
+                bad_rep = rep;
+                bad_rep.pNext = &dup;
+                bad.pNext = &bad_rep;
+                vkCmdSetDepthBias2EXT(cb, &bad);
+                VkPipelineMultisampleStateCreateInfo unknown{};
+                unknown.sType =
+                    VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+                bad.pNext = &unknown;
+                vkCmdSetDepthBias2EXT(cb, &bad);
+                vkCmdSetDepthBias2EXT(cb, nullptr);
+                vkCmdSetDepthBiasEnable(cb, VK_TRUE);
+            },
+            outdir, "ext_dynamic_invalid_atomic_d24s8");
+        EXPECT(stat.color == io.color && stat.depth == io.depth,
+               "invalid vkCmdSetDepthBias2EXT calls are rejected atomically");
+    }
+}
+
+void test_extension_negative() {
+    const float green[3] = {0.0f, 1.0f, 0.0f};
+    const uint8_t clear_c[4] = {32, 64, 96, 255};
+    const auto quad = sloped_quad(0.25f, 0.0625f, 0.0f, green);
+    auto cfg_for = []() {
+        PipeCfg c;
+        c.depth_fmt = VK_FORMAT_D24_UNORM_S8_UINT;
+        c.stencil_fmt = VK_FORMAT_D24_UNORM_S8_UINT;
+        return c;
+    };
+    // Extension disabled: static structure and dynamic setter both rejected.
+    {
+        Ctx ctx;
+        if (!ctx.init_features(true, false, false, false, false, false))
+            return;
+        PipeCfg c = cfg_for();
+        c.use_bias_rep = true;
+        VkResult r = VK_SUCCESS;
+        VkPipeline p = create_pipe(ctx, c, &r);
+        EXPECT(p == VK_NULL_HANDLE && r == VK_ERROR_FEATURE_NOT_PRESENT,
+               "static representation requires extension");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        PipeCfg d = cfg_for();
+        d.dyn_bias = true;
+        d.bias_enable = false;
+        Output o = render(
+            ctx, d, quad, 0.95f, clear_c,
+            [](VkCommandBuffer cb) {
+                VkDepthBiasInfoEXT info{};
+                info.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT;
+                info.depthBiasConstantFactor = 0.125f;
+                vkCmdSetDepthBias2EXT(cb, &info);
+                vkCmdSetDepthBiasEnable(cb, VK_TRUE);
+            });
+        EXPECT(is_color(o.color, 4, 4, 32, 64, 96, 255),
+               "extension-disabled setter leaves draw state missing");
+        EXPECT(near(stored_depth(o.depth, d.depth_fmt, 4, 4), 0.95, 4e-4),
+               "extension-disabled setter leaves clear depth");
+        ctx.destroy();
+    }
+    // Extension enabled without depthBiasControl feature.
+    {
+        Ctx ctx;
+        if (!ctx.init_features(true, true, false, false, false, false))
+            return;
+        PipeCfg c = cfg_for();
+        c.use_bias_rep = true;
+        VkResult r = VK_SUCCESS;
+        VkPipeline p = create_pipe(ctx, c, &r);
+        EXPECT(p == VK_NULL_HANDLE && r == VK_ERROR_FEATURE_NOT_PRESENT,
+               "static representation requires depthBiasControl feature");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        PipeCfg d = cfg_for();
+        d.dyn_bias = true;
+        d.bias_enable = false;
+        Output o = render(
+            ctx, d, quad, 0.95f, clear_c,
+            [](VkCommandBuffer cb) {
+                VkDepthBiasInfoEXT info{};
+                info.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT;
+                info.depthBiasConstantFactor = 0.125f;
+                vkCmdSetDepthBias2EXT(cb, &info);
+                vkCmdSetDepthBiasEnable(cb, VK_TRUE);
+            });
+        EXPECT(near(stored_depth(o.depth, d.depth_fmt, 4, 4), 0.95, 4e-4),
+               "depthBiasControl-disabled setter rejected");
+        ctx.destroy();
+    }
+    // depthBiasControl only: FORMAT/exact=false accepted, all gated bits
+    // rejected without their individual feature bits.
+    {
+        Ctx ctx;
+        if (!ctx.init_features(true, true, true, false, false, false))
+            return;
+        PipeCfg ok = cfg_for();
+        ok.use_bias_rep = true;
+        VkResult r = VK_SUCCESS;
+        VkPipeline p = create_pipe(ctx, ok, &r);
+        EXPECT(p != VK_NULL_HANDLE && r == VK_SUCCESS,
+               "FORMAT/false representation accepted with depthBiasControl");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        PipeCfg un = cfg_for();
+        un.use_bias_rep = true;
+        un.bias_rep =
+            VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT;
+        r = VK_SUCCESS;
+        p = create_pipe(ctx, un, &r);
+        EXPECT(p == VK_NULL_HANDLE && r == VK_ERROR_FEATURE_NOT_PRESENT,
+               "FORCE_UNORM requires its feature bit");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        PipeCfg fl = cfg_for();
+        fl.use_bias_rep = true;
+        fl.bias_rep = VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
+        r = VK_SUCCESS;
+        p = create_pipe(ctx, fl, &r);
+        EXPECT(p == VK_NULL_HANDLE && r == VK_ERROR_FEATURE_NOT_PRESENT,
+               "FLOAT requires its feature bit");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        PipeCfg ex = cfg_for();
+        ex.use_bias_rep = true;
+        ex.bias_exact = true;
+        r = VK_SUCCESS;
+        p = create_pipe(ctx, ex, &r);
+        EXPECT(p == VK_NULL_HANDLE && r == VK_ERROR_FEATURE_NOT_PRESENT,
+               "depthBiasExact TRUE requires its feature bit");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        // Dynamic FLOAT without feature bit rejected; draw state missing.
+        PipeCfg d = cfg_for();
+        d.dyn_bias = true;
+        d.bias_enable = false;
+        Output o = render(
+            ctx, d, quad, 0.95f, clear_c,
+            [](VkCommandBuffer cb) {
+                VkDepthBiasInfoEXT info{};
+                info.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT;
+                info.depthBiasConstantFactor = 0.125f;
+                VkDepthBiasRepresentationInfoEXT rep{};
+                rep.sType =
+                    VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT;
+                rep.depthBiasRepresentation =
+                    VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
+                info.pNext = &rep;
+                vkCmdSetDepthBias2EXT(cb, &info);
+                vkCmdSetDepthBiasEnable(cb, VK_TRUE);
+            });
+        EXPECT(near(stored_depth(o.depth, d.depth_fmt, 4, 4), 0.95, 4e-4),
+               "FLOAT feature gating rejects dynamic setter");
+        ctx.destroy();
+    }
+    // Full features: static pNext validation duplicates/unknown/booleans/enums
+    // and dynamic missing-state rejection.
+    {
+        Ctx ctx;
+        if (!ctx.init_features(true, true, true, true, true, true)) return;
+        VkResult r = VK_SUCCESS;
+        VkPipeline p = VK_NULL_HANDLE;
+        VkDepthBiasRepresentationInfoEXT bad{};
+        bad.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT;
+        bad.depthBiasExact = static_cast<VkBool32>(2);
+        PipeCfg c = cfg_for();
+        c.raster_pnext = &bad;
+        p = create_pipe(ctx, c, &r);
+        EXPECT(p == VK_NULL_HANDLE && r == VK_ERROR_INITIALIZATION_FAILED,
+               "non-boolean static depthBiasExact rejected");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        bad.depthBiasExact = VK_FALSE;
+        bad.depthBiasRepresentation =
+            static_cast<VkDepthBiasRepresentationEXT>(99);
+        r = VK_SUCCESS;
+        p = create_pipe(ctx, c, &r);
+        EXPECT(p == VK_NULL_HANDLE && r == VK_ERROR_INITIALIZATION_FAILED,
+               "out-of-range static representation enum rejected");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        VkDepthBiasRepresentationInfoEXT dup{};
+        dup.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT;
+        dup.depthBiasRepresentation =
+            VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
+        bad.depthBiasRepresentation =
+            VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+        bad.pNext = &dup;
+        r = VK_SUCCESS;
+        p = create_pipe(ctx, c, &r);
+        EXPECT(p == VK_NULL_HANDLE && r == VK_ERROR_INITIALIZATION_FAILED,
+               "duplicate static representation struct rejected");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        VkPipelineMultisampleStateCreateInfo unknown{};
+        unknown.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        bad.pNext = &unknown;
+        r = VK_SUCCESS;
+        p = create_pipe(ctx, c, &r);
+        EXPECT(p == VK_NULL_HANDLE && r == VK_ERROR_FEATURE_NOT_PRESENT,
+               "unknown structure after representation rejected");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        // Missing dynamic depth bias values still reject loudly.
+        PipeCfg d = cfg_for();
+        d.dyn_bias = true;
+        d.bias_enable = false;
+        Output o = render(
+            ctx, d, quad, 0.95f, clear_c,
+            [](VkCommandBuffer cb) { vkCmdSetDepthBiasEnable(cb, VK_TRUE); });
+        EXPECT(is_color(o.color, 4, 4, 32, 64, 96, 255),
+               "missing dynamic depth bias rejects draw");
+        EXPECT(near(stored_depth(o.depth, d.depth_fmt, 4, 4), 0.95, 4e-4),
+               "missing dynamic depth bias leaves clear depth");
+        ctx.destroy();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -997,6 +1552,20 @@ int main() {
     test_clamp_feature_gate();
     EXPECT(aurora_icd_live_objects() == 0,
            "ICD releases all objects after clamp feature gate");
+    {
+        Ctx ext;
+        if (!ext.init_features(true, true, true, true, true, true)) {
+            std::fprintf(stderr, "extension device init failed\n");
+            return 1;
+        }
+        test_extension_exec(ext, outdir);
+        ext.destroy();
+    }
+    EXPECT(aurora_icd_live_objects() == 0,
+           "ICD releases all objects after extension execution");
+    test_extension_negative();
+    EXPECT(aurora_icd_live_objects() == 0,
+           "ICD releases all objects after extension negatives");
     if (g_failures) {
         std::fprintf(stderr, "test_depth_bias: %d failure(s)\n", g_failures);
         return 1;

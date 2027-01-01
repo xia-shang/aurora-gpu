@@ -82,13 +82,47 @@ double depth_bias_raw_max(uint32_t depth_format) {
 // is constantFactor; this function applies the clamp before rounding exactly
 // once. The host ROP and the RTL staging/early-Z/ROP paths consume the same
 // raw offset and saturate the biased depth to [0, raw_max].
-int32_t effective_depth_bias_units(float constant, float clamp,
-                                   uint32_t depth_format, float slope,
-                                   double slope_m) {
+int32_t effective_depth_bias_units(
+    float constant, float clamp, uint32_t depth_format, float slope,
+    double slope_m, VkDepthBiasRepresentationEXT representation,
+    bool exact) {
     const double raw_max = depth_bias_raw_max(depth_format);
     if (!(raw_max > 0.0)) return 0;
     if (constant == 0.0f && slope == 0.0f && clamp == 0.0f) return 0;
-    double bias = static_cast<double>(constant) +
+    // The raw attachment-domain step is 1/raw_max.  The constant factor is
+    // scaled by r/raw_max in raw storage units; slope and clamp stay in
+    // [0,1] depth values and therefore scale by raw_max for every
+    // representation.
+    //   FORMAT_EXT (exact=false): legacy raw step (implementation-dependent
+    //     and at most 2*2^-n for fixed-point formats) preserves core results.
+    //   FORMAT_EXT (exact=true) / FORCE_UNORM: r = 2^-n for exact, or the
+    //     fixed-point 1/(2^n - 1) step for non-exact FORCE_UNORM.  Floating
+    //     point depth formats use n = mantissa bits + 1 = 24.
+    //   FLOAT_EXT: r = 1 (constant factor is a direct depth offset).
+    double constant_scale = 1.0;
+    switch (representation) {
+        case VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT:
+            constant_scale = raw_max;
+            break;
+        case VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT: {
+            const int n = depth_format == 4 ? 16 : 24;
+            const double pow2 = std::ldexp(1.0, n);
+            constant_scale =
+                raw_max / (exact ? pow2 : (pow2 - 1.0));
+            break;
+        }
+        case VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT:
+        default: {
+            if (exact) {
+                const int n = depth_format == 4 ? 16 : 24;
+                constant_scale = raw_max / std::ldexp(1.0, n);
+            } else {
+                constant_scale = 1.0;
+            }
+            break;
+        }
+    }
+    double bias = static_cast<double>(constant) * constant_scale +
                   slope_m * static_cast<double>(slope) * raw_max;
     if (clamp > 0.0f) {
         const double limit = static_cast<double>(clamp) * raw_max;

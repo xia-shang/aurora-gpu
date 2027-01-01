@@ -1195,6 +1195,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         bool pipeline_negative_one_to_one = false;
         bool pipeline_depth_clip_present = false;
         bool pipeline_depth_clip_enable = true;
+        VkDepthBiasRepresentationEXT pipeline_depth_bias_representation =
+            VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+        bool pipeline_depth_bias_exact = false;
         if (ci.pDynamicState) {
             if (ci.pDynamicState->sType !=
                     VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO ||
@@ -1645,6 +1648,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             bool line_state_seen = false;
             bool provoking_state_seen = false;
             bool depth_clip_seen = false;
+            bool depth_bias_rep_seen = false;
             for (const VkBaseInStructure* s =
                      reinterpret_cast<const VkBaseInStructure*>(
                          ci.pRasterizationState->pNext);
@@ -1783,6 +1787,103 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     pipeline_depth_clip_enable =
                         dc->depthClipEnable != VK_FALSE;
                     depth_clip_seen = true;
+                    continue;
+                }
+                if (s->sType ==
+                    VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT) {
+                    const auto* br = reinterpret_cast<
+                        const VkDepthBiasRepresentationInfoEXT*>(s);
+                    if (depth_bias_rep_seen) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
+                                  "VkDepthBiasRepresentationInfoEXT in pNext");
+                        raster_pnext_ok = false;
+                        raster_pnext_result =
+                            VK_ERROR_INITIALIZATION_FAILED;
+                        break;
+                    }
+                    if (br->depthBiasExact != VK_FALSE &&
+                        br->depthBiasExact != VK_TRUE) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "depthBiasExact must be a boolean value");
+                        raster_pnext_ok = false;
+                        raster_pnext_result =
+                            VK_ERROR_INITIALIZATION_FAILED;
+                        break;
+                    }
+                    if (br->depthBiasRepresentation !=
+                            VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT &&
+                        br->depthBiasRepresentation !=
+                            VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT &&
+                        br->depthBiasRepresentation !=
+                            VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: invalid "
+                                  "depthBiasRepresentation %d",
+                                  static_cast<int>(
+                                      br->depthBiasRepresentation));
+                        raster_pnext_ok = false;
+                        raster_pnext_result =
+                            VK_ERROR_INITIALIZATION_FAILED;
+                        break;
+                    }
+                    if (!d ||
+                        !d->enabled_extensions.count(
+                            "VK_EXT_depth_bias_control")) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "VkDepthBiasRepresentationInfoEXT requires "
+                                  "the VK_EXT_depth_bias_control extension to "
+                                  "be enabled");
+                        raster_pnext_ok = false;
+                        raster_pnext_result =
+                            VK_ERROR_FEATURE_NOT_PRESENT;
+                        break;
+                    }
+                    if (!d->depth_bias_control) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "VkDepthBiasRepresentationInfoEXT requires "
+                                  "the depthBiasControl feature to be enabled");
+                        raster_pnext_ok = false;
+                        raster_pnext_result =
+                            VK_ERROR_FEATURE_NOT_PRESENT;
+                        break;
+                    }
+                    if (br->depthBiasRepresentation ==
+                            VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT &&
+                        !d->least_representable_value_force_unorm_representation) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT "
+                                  "requires the leastRepresentableValueForce"
+                                  "UnormRepresentation feature to be enabled");
+                        raster_pnext_ok = false;
+                        raster_pnext_result =
+                            VK_ERROR_FEATURE_NOT_PRESENT;
+                        break;
+                    }
+                    if (br->depthBiasRepresentation ==
+                            VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT &&
+                        !d->float_representation) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: FLOAT_EXT "
+                                  "requires the floatRepresentation feature "
+                                  "to be enabled");
+                        raster_pnext_ok = false;
+                        raster_pnext_result =
+                            VK_ERROR_FEATURE_NOT_PRESENT;
+                        break;
+                    }
+                    if (br->depthBiasExact == VK_TRUE &&
+                        !d->depth_bias_exact) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: depthBiasExact "
+                                  "requires the depthBiasExact feature to be "
+                                  "enabled");
+                        raster_pnext_ok = false;
+                        raster_pnext_result =
+                            VK_ERROR_FEATURE_NOT_PRESENT;
+                        break;
+                    }
+                    pipeline_depth_bias_representation =
+                        br->depthBiasRepresentation;
+                    pipeline_depth_bias_exact =
+                        br->depthBiasExact != VK_FALSE;
+                    depth_bias_rep_seen = true;
                     continue;
                 }
                 ICD_ERROR("vkCreateGraphicsPipelines: unsupported "
@@ -3412,6 +3513,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             dyn_negative_one_to_one ? false : pipeline_negative_one_to_one;
         p->graphics.depth_bias_clamp = rs.depthBiasClamp;
         p->graphics.depth_bias_slope = rs.depthBiasSlopeFactor;
+        p->graphics.depth_bias_representation =
+            dyn_depth_bias
+                ? VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT
+                : pipeline_depth_bias_representation;
+        p->graphics.depth_bias_exact =
+            dyn_depth_bias ? false : pipeline_depth_bias_exact;
         p->graphics.logic_op_enable =
             cbs.logicOpEnable != VK_FALSE && !dyn_logic_op_enable;
         p->graphics.logic_op = cbs.logicOp;

@@ -322,6 +322,8 @@ VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthBounds(VkCommandBuffer, float,
 VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthBiasEnable(VkCommandBuffer, VkBool32);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthBias(VkCommandBuffer, float, float,
                                              float);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthBias2EXT(
+    VkCommandBuffer, const VkDepthBiasInfoEXT*);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetPrimitiveTopology(VkCommandBuffer,
                                                      VkPrimitiveTopology);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetPrimitiveRestartEnable(VkCommandBuffer,
@@ -1893,9 +1895,12 @@ int32_t fixed16_16(double pixels);
 
 double depth_bias_raw_max(uint32_t depth_format);
 
-int32_t effective_depth_bias_units(float constant, float clamp,
-                                   uint32_t depth_format, float slope = 0.0f,
-                                   double slope_m = 0.0);
+int32_t effective_depth_bias_units(
+    float constant, float clamp, uint32_t depth_format, float slope = 0.0f,
+    double slope_m = 0.0,
+    VkDepthBiasRepresentationEXT representation =
+        VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT,
+    bool exact = false);
 
 uint32_t depth_bias_raw_max_u32(uint32_t depth_format);
 
