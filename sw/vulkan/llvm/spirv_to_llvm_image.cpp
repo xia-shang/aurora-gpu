@@ -771,15 +771,13 @@ namespace spirv_detail {
                                            "float");
             }
         }
-        // Integer formats have no filtering or mip LODs: implicit-LOD and
-        // explicit Lod 0 both lower to the single-level integer TEX opcode
-        // (the descriptor layer enforces nearest filtering and mipLevels=1);
-        // Grad and nonzero/dynamic explicit Lod are still rejected loudly
-        // instead of silently returning floats or picking a mip level.
-        if (image.sampled_int && (use_explicit_grad || use_txl))
-            return fail(error,
-                        "integer sampled images support only Lod 0 "
-                        "with nearest filtering (no Grad/nonzero TXL)");
+        // Integer sampled images stay nearest-filtered per Vulkan, but a
+        // multi-mip integer image selects the nearest mip level for explicit
+        // Lod, explicit Grad and implicit LOD.  Fragment implicit sampling
+        // uses the fragment derivative staging area; stages without
+        // derivatives (vertex) evaluate implicit LOD at level 0.
+        const bool fragment_derivatives =
+            graphics_ && exec_model_ == ExecutionModelFragment;
 
         std::vector<Emitted> off_comps;
         bool off_signed = false;
@@ -806,7 +804,8 @@ namespace spirv_detail {
         // (directly or through add/sub/mul/negate and vector composition).
         // Projected implicit sampling additionally applies the quotient rule
         // for values involving q.
-        std::string gxu, gxv, gyu, gyv;
+        std::string gxu = "0.000000e+00", gxv = "0.000000e+00";
+        std::string gyu = "0.000000e+00", gyv = "0.000000e+00";
         std::string gxz = "0.000000e+00", gyz = "0.000000e+00";
         std::string gxw = "0.000000e+00", gyw = "0.000000e+00";
         if (use_explicit_grad) {
@@ -827,7 +826,8 @@ namespace spirv_detail {
                 gxw = gradx.comp(2).text;
                 gyw = grady.comp(2).text;
             }
-        } else if (!explicit_lod && !image.sampled_int) {
+        } else if (!explicit_lod &&
+                   (!image.sampled_int || fragment_derivatives)) {
             bool ok_grad = false;
             if (projected) {
                 ok_grad =
@@ -902,7 +902,8 @@ namespace spirv_detail {
                                 "linear expression of one)");
         }
         if (cube && (use_explicit_grad ||
-                     (!explicit_lod && !image.sampled_int))) {
+                     (!explicit_lod &&
+                      (!image.sampled_int || fragment_derivatives)))) {
             std::string sx, tx, sy, ty;
             cube_face_gradients(coord, gxu, gxv, gxz, gyu, gyv, gyz,
                                 &sx, &tx, &sy, &ty);
@@ -965,15 +966,18 @@ namespace spirv_detail {
             return tmp_expr("fadd float " + a + ", " + b);
         };
 
-        // Level-0 sampling (constant Lod 0 / integer implicit samples) uses
-        // the base mip dimensions, which are exactly the selected-level
-        // dimensions, so a normalized texel offset is exact.  Single-mip
-        // integer sampled images ignore MinLod (all levels clamp to 0).
+        // Level-0 sampling (constant Lod 0, or an implicit sample in a stage
+        // without derivatives) uses the base mip dimensions, which are
+        // exactly the selected-level dimensions, so a normalized texel offset
+        // is exact.  Fragment implicit integer sampling and any MinLod
+        // operand go through the mip-selecting path below.
+        const bool implicit_level0 =
+            !explicit_lod && int_result && !fragment_derivatives;
         const bool simple_level0 =
             has_offset &&
-            ((!explicit_lod && int_result) ||
+            (implicit_level0 ||
              (!use_explicit_grad && explicit_lod && !use_txl &&
-              (!has_min_lod || int_result)));
+              !has_min_lod));
         if (has_offset && simple_level0) {
             const std::string width_i = tmp_expr(
                 "call i32 @aurora.texture_width(i32 " + desc + ")");
@@ -1002,7 +1006,7 @@ namespace spirv_detail {
         // TEX/TEX.GRAD/TXL sample per selected level and blend in the shader.
         // This keeps offsets and MinLod exact across mipmapped/trilinear
         // lookups on both RefBackend and RTL.
-        if ((has_offset || (has_min_lod && !int_result)) && !simple_level0) {
+        if ((has_offset || has_min_lod) && !simple_level0) {
             ImageOffsetDescInfo di;
             if (!image_offset_desc_info(desc, &di, error)) return false;
             const std::string width_i = tmp_expr(
@@ -1178,41 +1182,71 @@ namespace spirv_detail {
                     ", float " + flit(0.0002f));
                 return tmp_expr("fadd float " + base + ", " + tuned);
             };
+            const std::string txl_ret = int_result ? "i32" : "float";
             auto emit_txl = [&](const std::string& x, const std::string& y,
                                 const std::string& z,
                                 const std::string& lod_use,
                                 const std::string& ci) {
                 if (volume)
                     return tmp_expr(
-                        "call float @aurora.texture_sample_lod_3d(i32 " +
+                        "call " + txl_ret +
+                        (int_result ? " @aurora.texture_sample_lod_i32_3d(i32 "
+                                    : " @aurora.texture_sample_lod_3d(i32 ") +
                         desc + ", float " + x + ", float " + y +
                         ", float " + z + ", float " + lod_use +
                         ", i32 " + ci + ")");
                 if (cube)
                     return tmp_expr(
                         arrayed
-                            ? "call float "
-                              "@aurora.texture_sample_lod_cube_array(i32 " +
+                            ? "call " + txl_ret +
+                                  (int_result
+                                       ? " @aurora.texture_sample_lod_i32_cube_array(i32 "
+                                       : " @aurora.texture_sample_lod_cube_array(i32 ") +
                                   desc + ", float " + x + ", float " + y +
                                   ", float " + z + ", float " + layer +
                                   ", float " + lod_use + ", i32 " + ci + ")"
-                            : "call float @aurora.texture_sample_lod_cube("
-                              "i32 " + desc + ", float " + x + ", float " +
+                            : "call " + txl_ret +
+                                  (int_result
+                                       ? " @aurora.texture_sample_lod_i32_cube("
+                                       : " @aurora.texture_sample_lod_cube(") +
+                                  "i32 " + desc + ", float " + x + ", float " +
                                   y + ", float " + z + ", float " + lod_use +
                                   ", i32 " + ci + ")");
                 if (arrayed)
                     return tmp_expr(
-                        "call float @aurora.texture_sample_lod_array(i32 " +
+                        "call " + txl_ret +
+                        (int_result
+                             ? " @aurora.texture_sample_lod_i32_array(i32 "
+                             : " @aurora.texture_sample_lod_array(i32 ") +
                         desc + ", float " + x + ", float " + y +
                         ", float " + layer + ", float " + lod_use +
                         ", i32 " + ci + ")");
                 return tmp_expr(
-                    "call float @aurora.texture_sample_lod(i32 " + desc +
-                    ", float " + x + ", float " + y + ", float " + lod_use +
-                    ", i32 " + ci + ")");
+                    "call " + txl_ret +
+                    (int_result ? " @aurora.texture_sample_lod_i32(i32 "
+                                : " @aurora.texture_sample_lod(i32 ") +
+                    desc + ", float " + x + ", float " + y + ", float " +
+                    lod_use + ", i32 " + ci + ")");
             };
             // Emit each selected mip level in its own phase so only one
-            // level's coordinate/lod live set overlaps the other.
+            // level's coordinate/lod live set overlaps the other.  Integer
+            // formats use nearest mipmapMode (no trilinear flag) so only the
+            // single selected level is fetched and returned as raw i32 words.
+            if (int_result) {
+                std::string xa, ya, za;
+                level_coord(lv.a_i, &xa, &ya, &za);
+                const std::string lod_a = target_lod(lv.a_i);
+                for (uint32_t c = 0; c < 4; ++c) {
+                    Emitted ce;
+                    ce.ty = "i32";
+                    ce.uniform = false;
+                    ce.text = emit_txl(xa, ya, za, lod_a,
+                                       std::to_string(c));
+                    out.comps.push_back(ce);
+                }
+                values_[result_id] = out;
+                return true;
+            }
             std::string xa, ya, za;
             level_coord(lv.a_i, &xa, &ya, &za);
             const std::string lod_a = target_lod(lv.a_i);
@@ -1245,7 +1279,86 @@ namespace spirv_detail {
             ce.uniform = false;
             const std::string ci = std::to_string(c);
             if (int_result) {
-                if (volume) {
+                const bool grad_form =
+                    use_explicit_grad ||
+                    (!explicit_lod && fragment_derivatives);
+                if (use_txl) {
+                    if (volume) {
+                        ce.text = tmp_expr(
+                            "call i32 @aurora.texture_sample_lod_i32_3d(i32 " +
+                            desc + ", float " + cx + ", float " + cy +
+                            ", float " + cz + ", float " + lod + ", i32 " +
+                            ci + ")");
+                    } else if (cube) {
+                        ce.text = tmp_expr(
+                            arrayed
+                                ? "call i32 "
+                                  "@aurora.texture_sample_lod_i32_cube_array("
+                                  "i32 " + desc + ", float " + cx +
+                                      ", float " + cy + ", float " + cz +
+                                      ", float " + layer + ", float " + lod +
+                                      ", i32 " + ci + ")"
+                                : "call i32 @aurora.texture_sample_lod_i32_cube("
+                                  "i32 " + desc + ", float " + cx +
+                                      ", float " + cy + ", float " + cz +
+                                      ", float " + lod + ", i32 " + ci + ")");
+                    } else if (arrayed) {
+                        ce.text = tmp_expr(
+                            "call i32 @aurora.texture_sample_lod_i32_array("
+                            "i32 " + desc + ", float " + cx + ", float " +
+                            cy + ", float " + layer + ", float " + lod +
+                            ", i32 " + ci + ")");
+                    } else {
+                        ce.text = tmp_expr(
+                            "call i32 @aurora.texture_sample_lod_i32(i32 " +
+                            desc + ", float " + cx + ", float " + cy +
+                            ", float " + lod + ", i32 " + ci + ")");
+                    }
+                } else if (grad_form) {
+                    if (volume) {
+                        ce.text = tmp_expr(
+                            "call i32 @aurora.texture_sample_grad_i32_3d(i32 " +
+                            desc + ", float " + cx + ", float " + cy +
+                            ", float " + cz + ", float " + gxu +
+                            ", float " + gxv + ", float " + gyu +
+                            ", float " + gyv + ", float " + gxw +
+                            ", float " + gyw + ", i32 " + ci + ", float " +
+                            bias_arg + ")");
+                    } else if (cube) {
+                        ce.text = tmp_expr(
+                            arrayed
+                                ? "call i32 "
+                                  "@aurora.texture_sample_grad_i32_cube_array("
+                                  "i32 " + desc + ", float " + cx +
+                                      ", float " + cy + ", float " + cz +
+                                      ", float " + layer + ", float " + gxu +
+                                      ", float " + gxv + ", float " + gyu +
+                                      ", float " + gyv + ", i32 " + ci +
+                                      ", float " + bias_arg + ")"
+                                : "call i32 "
+                                  "@aurora.texture_sample_grad_i32_cube(i32 " +
+                                  desc + ", float " + cx + ", float " + cy +
+                                  ", float " + cz + ", float " + gxu +
+                                  ", float " + gxv + ", float " + gyu +
+                                  ", float " + gyv + ", i32 " + ci +
+                                  ", float " + bias_arg + ")");
+                    } else if (arrayed) {
+                        ce.text = tmp_expr(
+                            "call i32 @aurora.texture_sample_grad_i32_array("
+                            "i32 " + desc + ", float " + cx + ", float " +
+                            cy + ", float " + layer + ", float " + gxu +
+                            ", float " + gxv + ", float " + gyu +
+                            ", float " + gyv + ", i32 " + ci + ", float " +
+                            bias_arg + ")");
+                    } else {
+                        ce.text = tmp_expr(
+                            "call i32 @aurora.texture_sample_grad_i32(i32 " +
+                            desc + ", float " + cx + ", float " + cy +
+                            ", float " + gxu + ", float " + gxv +
+                            ", float " + gyu + ", float " + gyv +
+                            ", i32 " + ci + ", float " + bias_arg + ")");
+                    }
+                } else if (volume) {
                     ce.text = tmp_expr(
                         "call i32 @aurora.texture_sample_i32_3d(i32 " +
                         desc + ", float " + cx + ", float " + cy + ", float " +
@@ -1558,7 +1671,8 @@ namespace spirv_detail {
             has_offset = !off_all_zero;
         }
 
-        std::string gxu, gxv, gyu, gyv;
+        std::string gxu = "0.000000e+00", gxv = "0.000000e+00";
+        std::string gyu = "0.000000e+00", gyv = "0.000000e+00";
         std::string gxz = "0.000000e+00", gyz = "0.000000e+00";
         std::string gxw = "0.000000e+00", gyw = "0.000000e+00";
         if (use_explicit_grad) {
@@ -2971,10 +3085,6 @@ namespace spirv_detail {
                                  image.sampled_signed, "OpImageFetch", error))
             return false;
         std::string ms_sample;
-        if (image.sampled_int && fetch_lod_nonzero)
-            return fail(error,
-                        "integer sampled images support only Lod 0 with "
-                        "nearest filtering (no nonzero/dynamic fetch Lod)");
         if (image.sampled_ms) {
             if (fetch_lod_nonzero)
                 return fail(error,

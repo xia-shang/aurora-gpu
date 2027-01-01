@@ -2460,11 +2460,33 @@ void test_integer_textures() {
                     c.use_fetch ? "TLD" : "TEX");
     }
     aurora::LlvmCompileResult imp = llvm_compile(shader("integer_implicit.frag.spv"));
-    CHECK(imp.result.ok, "integer implicit-LOD sampling lowers to Lod-0 TEX");
-    CHECK(imp.spirv_ir.find("@aurora.texture_sample_i32") != std::string::npos,
-          "integer implicit-LOD uses the i32 TEX intrinsic");
+    CHECK(imp.result.ok, "integer implicit-LOD sampling compiles");
+    CHECK(imp.spirv_ir.find("@aurora.texture_sample_grad_i32") !=
+              std::string::npos,
+          "integer implicit-LOD uses the i32 TEX.GRAD intrinsic");
+    CHECK(imp.result.listing.find("TEX.GRAD") != std::string::npos,
+          "integer implicit-LOD lowers to TEX.GRAD nearest mip selection");
+
+    // Multi-mip integer sampled images: dynamic explicit-Lod texelFetch
+    // (TLD imm18 Lod) and explicit constant/dynamic Lod textureLod (TXL i32) compile
+    // without a float conversion.
+    for (const char* name : {"integer_mip_u.spv", "integer_mip_i.spv"}) {
+        aurora::LlvmCompileResult mr = llvm_compile(shader(name));
+        CHECK(mr.result.ok, (std::string(name) + ": " +
+                             mr.result.error).c_str());
+        if (!mr.result.ok) continue;
+        CHECK(mr.spirv_ir.find("@aurora.texture_fetch_lod_i32") !=
+                  std::string::npos,
+              (std::string(name) + ": fetch Lod lowers to i32 TLD Lod").c_str());
+        CHECK(mr.spirv_ir.find("@aurora.texture_sample_lod_i32") !=
+                  std::string::npos,
+              (std::string(name) + ": textureLod lowers to i32 TXL").c_str());
+        CHECK(mr.result.listing.find("TLD") != std::string::npos &&
+                  mr.result.listing.find("TXL") != std::string::npos,
+              (std::string(name) + ": emits TLD and TXL").c_str());
+    }
     std::printf("  integer textures/LLVM: uvec4/ivec4 fetch + Lod-0/implicit "
-                "sample\n");
+                "sample + multi-mip TLD/TXL/TEX.GRAD\n");
 }
 
 void test_coopmat() {
@@ -13413,11 +13435,24 @@ void test_image_fetch_lod() {
     FetchLodFixtureOpts flod;
     flod.float_lod = true;
     flod.const_lod = 1;
+    // Integer rect/array/3D fetch now supports the same explicit Lod path
+    // with i32 return words.
+    for (const auto& ic : {std::make_pair("integer constant fetch Lod",
+                                          int_c),
+                           std::make_pair("integer dynamic fetch Lod",
+                                          int_d)}) {
+        auto lr = llvm_compile_blob(make_image_fetch_lod_fixture(ic.second));
+        CHECK(lr.result.ok, (std::string(ic.first) + ": " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.spirv_ir.find("call i32 @aurora.texture_fetch_lod_i32(") !=
+                      std::string::npos,
+                  (std::string(ic.first) + " uses i32 fetch Lod").c_str());
+            CHECK(has_tld_lod_imm(lr.result),
+                  (std::string(ic.first) + " sets TLD imm18 Lod").c_str());
+        }
+    }
     NegativeCase negatives[] = {
-        {"integer constant fetch Lod rejected", int_c,
-         "integer sampled images support only Lod 0"},
-        {"integer dynamic fetch Lod rejected", int_d,
-         "integer sampled images support only Lod 0"},
         {"cube fetch Lod rejected", cube, "cube images"},
         {"texel buffer fetch Lod rejected", tbuf,
          "uniform texel buffers"},

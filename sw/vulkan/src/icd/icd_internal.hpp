@@ -1218,7 +1218,8 @@ bool depth_copy_aspect_layout(VkFormat fmt, VkImageAspectFlags aspect,
                               uint32_t* copy_bpp);  // defined below;
 
 // True when the format/usage combination is bounded to a single mip level
-// (sampled integer/numeric/RGBA32F and sampled/attachment depth formats).
+// (non-legacy sampled integer/numeric/RGBA32F and sampled/attachment depth
+// formats).
 bool format_single_mip_for_usage(VkFormat format, VkImageUsageFlags usage);
 
 bool is_bc_image_format(VkFormat format);
@@ -1247,6 +1248,8 @@ uint32_t format_row_count(VkFormat format, uint32_t height);
 bool is_sampled_color_format(VkFormat format);
 
 bool is_integer_sampled_format(VkFormat format);
+
+bool is_multimip_integer_sampled_format(VkFormat format);
 
 bool is_storage_r32_integer_format(VkFormat format);
 

@@ -365,12 +365,23 @@ bool is_sampled_color_format(VkFormat format) {
 }
 
 // G6.6g: integer sampled formats.  The RTL/emulator TMU implements RGBA8
-// UINT/SINT (nearest-only, mip 0, raw 32-bit lanes); R8/RG8 integer formats
-// are not expressible by the 4-bit RGBA8 TEX format encoding and stay
-// rejected loudly.
+// UINT/SINT (nearest-only, raw 32-bit lanes); R8/RG8 integer formats are not
+// expressible by the 4-bit RGBA8 TEX format encoding and stay rejected
+// loudly.
 bool is_integer_sampled_format(VkFormat format) {
     return aurora::fmt::is_integer_format(format) &&
            aurora::fmt::has_sampled_feature(format);
+}
+
+// Bounded multi-mip integer sampled-image slice: only the legacy RGBA8
+// UINT/SINT descriptor encodings (including the A8B8G8R8 packed aliases that
+// share them) have a packed mip ladder on both RefBackend and the RTL TMU.
+// Other integer sampled formats stay single-mip and reject mips>1 loudly.
+bool is_multimip_integer_sampled_format(VkFormat format) {
+    return format == VK_FORMAT_R8G8B8A8_UINT ||
+           format == VK_FORMAT_R8G8B8A8_SINT ||
+           format == VK_FORMAT_A8B8G8R8_UINT_PACK32 ||
+           format == VK_FORMAT_A8B8G8R8_SINT_PACK32;
 }
 
 // G5.xa/G5.xc/S6.1/Batch-14: bounded storage-image-only formats.
@@ -650,8 +661,11 @@ bool format_single_mip_for_usage(VkFormat format, VkImageUsageFlags usage) {
         (usage & (VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
                   VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) != 0;
     if (is_depth_image_format(format)) return sampled || depth_attachment;
-    if (is_integer_sampled_format(format) || is_numeric_color_format(format))
+    if (is_integer_sampled_format(format)) {
+        if (is_multimip_integer_sampled_format(format)) return false;
         return sampled;
+    }
+    if (is_numeric_color_format(format)) return sampled;
     return false;
 }
 

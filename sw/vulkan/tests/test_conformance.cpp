@@ -1864,8 +1864,8 @@ bool test_image_query_matrix(Ctx& ctx) {
     }
     EXPECT(query(VK_FORMAT_R8G8B8A8_UINT, VK_IMAGE_TYPE_2D,
                  VK_IMAGE_TILING_LINEAR, sampled, 0, &ifp) == VK_SUCCESS &&
-               ifp.maxMipLevels == 1,
-           "integer sampled query maxMipLevels=1");
+               ifp.maxMipLevels == 13,
+           "integer sampled query maxMipLevels=13");
     EXPECT(query(VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK, VK_IMAGE_TYPE_2D,
                  VK_IMAGE_TILING_LINEAR, sampled, 0, &ifp) == VK_SUCCESS &&
                ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 1 &&
@@ -1909,8 +1909,8 @@ bool test_image_query_matrix(Ctx& ctx) {
            "1D colour-attachment query is single-layer 1x");
     EXPECT(query(VK_FORMAT_R8G8B8A8_UINT, VK_IMAGE_TYPE_1D,
                  VK_IMAGE_TILING_LINEAR, sampled, 0, &ifp) == VK_SUCCESS &&
-               ifp.maxMipLevels == 1,
-           "1D integer sampled query maxMipLevels=1");
+               ifp.maxMipLevels == 13,
+           "1D integer sampled query maxMipLevels=13");
     EXPECT(query(VK_FORMAT_R8_UNORM, VK_IMAGE_TYPE_1D,
                  VK_IMAGE_TILING_LINEAR,
                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT |

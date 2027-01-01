@@ -1119,8 +1119,8 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         format_single_mip_for_usage(pCreateInfo->format,
                                     pCreateInfo->usage)) {
         ICD_ERROR("vkCreateImage: %d mip levels are not supported for this "
-                  "format/usage (sampled numeric/RGBA32F/integer or "
-                  "sampled/attachment depth images require mipLevels=1)",
+                  "format/usage (sampled numeric/RGBA32F/non-legacy integer "
+                  "or sampled/attachment depth images require mipLevels=1)",
                   pCreateInfo->mipLevels);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }

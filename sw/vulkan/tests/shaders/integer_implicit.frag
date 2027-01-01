@@ -1,7 +1,7 @@
 #version 450
-// Implicit-LOD sampling of an integer sampled image lowers to the single-mip
-// nearest integer TEX path (Vulkan requires nearest filtering and this ICD
-// rejects integer mipLevels>1 at image/descriptor creation).
+// Implicit-LOD sampling of an integer sampled image lowers to the nearest-mip
+// integer TEX.GRAD path (Vulkan requires nearest filtering and nearest
+// mipmapMode; multi-mip RGBA8_UINT/SINT is supported with a packed ladder).
 layout(location = 0) in vec2 vUV;
 layout(location = 0) out vec4 oColor;
 

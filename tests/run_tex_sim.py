@@ -1420,6 +1420,13 @@ def main() -> int:
          dict(filt=1, mip_count=1, wu=0, wv=0, flags=(2 << 4) | (1 << 16))),
         ("aniso 4x linear MAX reduction",
          dict(filt=1, mip_count=1, wu=0, wv=0, flags=(2 << 4) | (2 << 16))),
+        # Multi-mip integer RGBA8 UINT/SINT: nearest filtering with nearest
+        # mipmapMode selects the mip via the existing TEX/TXL path; TEX stays
+        # level 0 and TXL follows the per-lane explicit Lod.
+        ("integer RGBA8_UINT TXL mip ladder",
+         dict(filt=0, mip_count=4, fmt=2, flags=15 << 23)),
+        ("integer RGBA8_SINT TXL mip ladder",
+         dict(filt=0, mip_count=4, fmt=3, flags=15 << 23)),
     ]
     for name, desc in mip_cases:
         image = bytearray(mbase_image)
@@ -1685,18 +1692,55 @@ def main() -> int:
               f"cycles={cycles} status=0x{status:x} fault={code}")
         faults += 1
 
-    # Integer formats reject implicit-LOD (TEX.GRAD) sampling loudly.
-    image = bytearray(gbase_image)
-    bank = bytearray(gbase_bank)
-    put_desc(image, bank, wu=0, wv=0, width=8, height=8, pitch=32,
-             mip_count=1, base=GRAD_TEX, filt=0, fmt=2)
-    run_emulator(gprog, bytes(image), bank, expect_fault=True, tld_oob=False)
-    dump = os.path.join(build, "tex_grad_int_bad.dump")
-    cycles, status, code, out = run_rtl(args.sim, bytes(image), dump, build)
-    total_cycles += cycles
-    check("integer implicit LOD faults", status & 0x4 != 0 and code == 1,
-          f"cycles={cycles} status=0x{status:x} fault={code}")
-    faults += 1
+    # Integer RGBA8 UINT/SINT implicit LOD (TEX.GRAD) selects the nearest
+    # mip level exactly like the float path but returns raw integer words.
+    for int_fmt in (2, 3):
+        image = bytearray(gbase_image)
+        bank = bytearray(gbase_bank)
+        put_desc(image, bank, wu=0, wv=0, width=8, height=8, pitch=32,
+                 mip_count=4, base=GRAD_TEX, filt=0, fmt=int_fmt,
+                 flags=15 << 23,
+                 desc_image=GRAD_DESC, desc_bank=GRAD_BANK)
+        ref = run_emulator(gprog, bytes(image), bank, expect_fault=False,
+                           tld_oob=False)
+        dump = os.path.join(build, f"tex_grad_int_{int_fmt}.dump")
+        cycles, status, code, out = run_rtl(args.sim, bytes(image), dump,
+                                            build)
+        total_cycles += cycles
+        label = "RGBA8_UINT" if int_fmt == 2 else "RGBA8_SINT"
+        check(f"integer implicit LOD {label} RTL completes",
+              status & 0x2 != 0 and status & 0x4 == 0,
+              f"cycles={cycles} status=0x{status:x} fault={code}")
+        with open(dump, "rb") as fh:
+            got = fh.read()
+        want = bytes(ref.memory[GRAD_OUT:GRAD_OUT + DUMP_SIZE])
+        if got != want:
+            for off in range(0, DUMP_SIZE, 4):
+                g = int.from_bytes(got[off:off + 4], "little")
+                w = int.from_bytes(want[off:off + 4], "little")
+                if g != w:
+                    raise SystemExit(
+                        f"FAIL integer implicit LOD {label}: RTL/emulator "
+                        f"mismatch at 0x{GRAD_OUT + off:04x}: "
+                        f"{g:08x} != {w:08x}")
+        # Independent directed check: descriptor 0 is nearest-mip integer
+        # sampling, so each lane must return the raw bytes of the selected
+        # GRAD_LEVELS mip (zero- or sign-extended to 32-bit words).
+        for lane in range(32):
+            level, _weight = grad_sample_mip(0, lane % 8)
+            c = GRAD_LEVELS[level]
+            exp = tuple(
+                (b - 256) & M32 if int_fmt == 3 and b >= 128 else b
+                for b in c)
+            words = struct.unpack_from("<IIII", got, lane * 80)
+            if words != exp:
+                raise SystemExit(
+                    f"FAIL integer implicit LOD {label} lane {lane}: "
+                    f"{words} != {exp} (mip {level})")
+        check(f"integer implicit LOD {label} exact", True,
+              "0x%x bytes match the fixed model and directed mip words" %
+              len(got))
+        positive += 1
 
     image = bytearray(mbase_image)
     bank = bytearray(mbase_bank)
@@ -1885,7 +1929,6 @@ def main() -> int:
     bad_mip = [
         ("unsupported format", dict(filt=0, fmt=12)),
         ("integer format with linear filtering", dict(filt=1, fmt=2)),
-        ("integer format with mip levels", dict(filt=0, fmt=2, mip_count=2)),
         ("integer format with trilinear flag", dict(filt=0, fmt=3, flags=2)),
         ("BC unaligned row pitch", dict(filt=0, fmt=4, pitch=20)),
         ("ASTC unaligned row pitch", dict(filt=0, fmt=16, pitch=20)),

@@ -2157,13 +2157,11 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX BC base/pitch/mip stride must be aligned to "
                          f"{block_bytes} bytes")
-        if integer and (any_linear or (flags & 0x3) or
-                        (1 if mip_count <= 1 else mip_count) > 1 or
-                        txl or grad or aniso_code != 0):
+        if integer and (any_linear or (flags & 0x3) or aniso_code != 0):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                         "TEX integer formats need nearest filtering, one mip "
-                         "level and no sRGB/anisotropy/LOD sampling "
-                         "(TEX/TLD only)")
+                         "TEX integer formats need nearest filtering, nearest "
+                         "mipmapMode and no sRGB/anisotropy sampling "
+                         "(TEX/TLD/TXL/TEX.GRAD nearest-mip only)")
         if depth_fmt and not (flags & (1 << 6)):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX depth formats need compareEnable")

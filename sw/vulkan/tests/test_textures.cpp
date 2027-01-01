@@ -1919,6 +1919,259 @@ bool test_integer(Ctx& ctx, const char* out_path) {
         destroy_int_pipeline(ctx, &p);
     }
 
+    // ---- positive: multi-mip integer RGBA8_UINT/SINT sampled images ----
+    // Packed two-level ladder (8x8 -> 4x4), layout query, dynamic explicit
+    // Lod texelFetch (TLD), explicit Lod nearest textureLod (TXL), and a
+    // single-level view from baseMipLevel=1.
+    {
+        const uint32_t kMipW[2] = {kIntTex, kIntTex / 2};
+        const uint32_t kMipH[2] = {kIntTex, kIntTex / 2};
+        auto mip_byte = [](uint32_t mip, uint32_t x, uint32_t y, uint32_t c)
+            -> uint8_t {
+            return static_cast<uint8_t>(
+                (x * 37u + y * 53u + mip * 101u + c * 97u + 19u) & 0xFFu);
+        };
+        auto upload_mips = [&](const Image& img) -> bool {
+            std::vector<uint8_t> pixels;
+            for (uint32_t m = 0; m < 2; ++m)
+                for (uint32_t y = 0; y < kMipH[m]; ++y)
+                    for (uint32_t x = 0; x < kMipW[m]; ++x)
+                        for (uint32_t c = 0; c < 4; ++c)
+                            pixels.push_back(mip_byte(m, x, y, c));
+            VkDeviceMemory staging_mem = VK_NULL_HANDLE;
+            VkBuffer staging = make_buffer(
+                ctx, pixels.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                &staging_mem);
+            if (!staging) return false;
+            void* mapped = nullptr;
+            VK_CHECK(vkMapMemory(ctx.device, staging_mem, 0, VK_WHOLE_SIZE,
+                                 0, &mapped));
+            std::memcpy(mapped, pixels.data(), pixels.size());
+            vkUnmapMemory(ctx.device, staging_mem);
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bool good = vkBeginCommandBuffer(ctx.cb, &bi) == VK_SUCCESS;
+            size_t off = 0;
+            for (uint32_t m = 0; good && m < 2; ++m) {
+                VkBufferImageCopy r{};
+                r.bufferOffset = off;
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1};
+                r.imageExtent = {kMipW[m], kMipH[m], 1};
+                vkCmdCopyBufferToImage(ctx.cb, staging, img.image,
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                       1, &r);
+                off += static_cast<size_t>(kMipW[m]) * kMipH[m] * 4;
+            }
+            VkImageMemoryBarrier bar{};
+            bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            bar.image = img.image;
+            bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 0, 1};
+            vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &bar);
+            if (good)
+                good = vkEndCommandBuffer(ctx.cb) == VK_SUCCESS;
+            if (good) {
+                VkSubmitInfo si{};
+                si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &ctx.cb;
+                good = vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE) ==
+                           VK_SUCCESS &&
+                       vkQueueWaitIdle(ctx.queue) == VK_SUCCESS;
+            }
+            destroy_buffer(ctx, staging, staging_mem);
+            return good;
+        };
+        constexpr size_t kMipOutBytes = 128 * 16;
+        VkDeviceMemory mout_mem = VK_NULL_HANDLE;
+        VkBuffer mout =
+            make_buffer(ctx, kMipOutBytes,
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &mout_mem);
+        VkSampler smp_mip = VK_NULL_HANDLE;
+        {
+            VkSamplerCreateInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+            si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+            si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            si.addressModeU = si.addressModeV = si.addressModeW =
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            si.borderColor = VK_BORDER_COLOR_INT_TRANSPARENT_BLACK;
+            si.minLod = 0.0f;
+            si.maxLod = 15.0f;
+            EXPECT(vkCreateSampler(ctx.device, &si, nullptr, &smp_mip) ==
+                       VK_SUCCESS,
+                   "integer multi-mip nearest sampler created");
+        }
+        bool mok = mout != VK_NULL_HANDLE && smp_mip != VK_NULL_HANDLE;
+        for (uint32_t fi = 0; fi < 2 && mok; ++fi) {
+            const bool is_signed = fi == 1;
+            const VkFormat fmt = is_signed ? VK_FORMAT_R8G8B8A8_SINT
+                                           : VK_FORMAT_R8G8B8A8_UINT;
+            Image mimg{};
+            VkImageView mip1_view = VK_NULL_HANDLE;
+            IntPipeline mp{}, vp{};
+            bool good = create_image_format(ctx, &mimg, kIntTex, kIntTex,
+                                            usage, fmt, 2) &&
+                        upload_mips(mimg);
+            EXPECT(good, is_signed ? "RGBA8_SINT multi-mip upload"
+                                   : "RGBA8_UINT multi-mip upload");
+            if (good) {
+                VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 1, 0};
+                VkSubresourceLayout lay{};
+                vkGetImageSubresourceLayout(ctx.device, mimg.image, &sub,
+                                            &lay);
+                EXPECT(lay.offset == kIntTex * kIntTex * 4 &&
+                           lay.rowPitch == (kIntTex / 2) * 4 &&
+                           lay.size == (kIntTex / 2) * (kIntTex / 2) * 4,
+                       "multi-mip integer layout reports packed mip 1");
+            }
+            good = good &&
+                   create_int_pipeline(ctx,
+                                       is_signed ? "integer_mip_i.spv"
+                                                 : "integer_mip_u.spv",
+                                       &mp);
+            EXPECT(good, is_signed ? "RGBA8_SINT multi-mip pipeline"
+                                   : "RGBA8_UINT multi-mip pipeline");
+            VkResult submit = VK_SUCCESS;
+            if (good) {
+                void* m = nullptr;
+                if (vkMapMemory(ctx.device, mout_mem, 0, VK_WHOLE_SIZE, 0,
+                                &m) == VK_SUCCESS) {
+                    std::memset(m, 0, kMipOutBytes);
+                    vkUnmapMemory(ctx.device, mout_mem);
+                }
+                update_int_desc(ctx, mp, mimg.view, smp_mip, mout,
+                                kMipOutBytes);
+                good = dispatch_int(ctx, mp, &submit) &&
+                       submit == VK_SUCCESS;
+            }
+            uint32_t mismatches = 0;
+            void* m = nullptr;
+            if (good && vkMapMemory(ctx.device, mout_mem, 0, VK_WHOLE_SIZE,
+                                    0, &m) == VK_SUCCESS) {
+                const uint8_t* got = static_cast<const uint8_t*>(m);
+                uint32_t words[128 * 4] = {0};
+                for (uint32_t i = 0; i < 64; ++i) {
+                    const uint32_t x = i & 7u, y = i >> 3;
+                    const uint32_t lod = i & 1u;
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        const uint8_t bf =
+                            mip_byte(lod, x & 1u, y & 1u, c);
+                        const uint8_t bl = mip_byte(
+                            lod, lod ? (x >> 1) : x,
+                            lod ? (y >> 1) : y, c);
+                        const auto wv = [&](uint8_t b) -> uint32_t {
+                            return is_signed
+                                ? static_cast<uint32_t>(static_cast<int32_t>(
+                                      static_cast<int8_t>(b)))
+                                : static_cast<uint32_t>(b);
+                        };
+                        words[(i * 4 + c)] = wv(bf);
+                        words[((64 + i) * 4 + c)] = wv(bl);
+                    }
+                }
+                for (size_t k = 0; k < 128 * 4; ++k) {
+                    uint32_t g = 0;
+                    std::memcpy(&g, got + k * 4, 4);
+                    if (g != words[k]) {
+                        if (mismatches < 4)
+                            std::fprintf(stderr,
+                                         "  multi-mip %s word %zu: got %08x "
+                                         "want %08x\n",
+                                         is_signed ? "SINT" : "UINT", k, g,
+                                         words[k]);
+                        ++mismatches;
+                    }
+                }
+                vkUnmapMemory(ctx.device, mout_mem);
+            } else {
+                good = false;
+            }
+            EXPECT(good && mismatches == 0,
+                   is_signed ? "RGBA8_SINT multi-mip fetch/lod exact"
+                             : "RGBA8_UINT multi-mip fetch/lod exact");
+            if (good && mismatches == 0)
+                std::printf("ok   %s multi-mip texelFetch Lod + textureLod "
+                            "nearest: 512/512 words exact\n",
+                            is_signed ? "RGBA8_SINT" : "RGBA8_UINT");
+            mok = mok && good && mismatches == 0;
+            destroy_int_pipeline(ctx, &mp);
+
+            // Single-level view from baseMipLevel=1 (image mip 1) samples the
+            // 4x4 level through the existing integer_sample shader.
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = mimg.image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = fmt;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, 1};
+            good = vkCreateImageView(ctx.device, &vi, nullptr, &mip1_view) ==
+                       VK_SUCCESS &&
+                   create_int_pipeline(ctx,
+                                       is_signed ? "integer_sample_i.spv"
+                                                 : "integer_sample_u.spv",
+                                       &vp);
+            EXPECT(good, is_signed ? "RGBA8_SINT baseMipLevel=1 view"
+                                   : "RGBA8_UINT baseMipLevel=1 view");
+            if (good) {
+                void* mm = nullptr;
+                if (vkMapMemory(ctx.device, out_mem, 0, VK_WHOLE_SIZE, 0,
+                                &mm) == VK_SUCCESS) {
+                    std::memset(mm, 0, kOutBytes);
+                    vkUnmapMemory(ctx.device, out_mem);
+                }
+                update_int_desc(ctx, vp, mip1_view, smp_mip, out_buf,
+                                kOutBytes);
+                VkResult vs = VK_SUCCESS;
+                good = dispatch_int(ctx, vp, &vs) && vs == VK_SUCCESS;
+            }
+            uint32_t vm = 0;
+            if (good && vkMapMemory(ctx.device, out_mem, 0, VK_WHOLE_SIZE, 0,
+                                    &m) == VK_SUCCESS) {
+                const uint8_t* got = static_cast<const uint8_t*>(m);
+                for (uint32_t i = 0; i < kIntTex * kIntTex; ++i) {
+                    const uint32_t x = i & 7u, y = i >> 3;
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        const uint8_t b =
+                            mip_byte(1, x >> 1, y >> 1, c);
+                        const uint32_t wv =
+                            is_signed
+                                ? static_cast<uint32_t>(static_cast<int32_t>(
+                                      static_cast<int8_t>(b)))
+                                : static_cast<uint32_t>(b);
+                        uint32_t g = 0;
+                        std::memcpy(&g, got + (i * 4 + c) * 4, 4);
+                        if (g != wv) ++vm;
+                    }
+                }
+                vkUnmapMemory(ctx.device, out_mem);
+            } else {
+                good = false;
+            }
+            EXPECT(good && vm == 0,
+                   is_signed ? "RGBA8_SINT baseMipLevel=1 sample exact"
+                             : "RGBA8_UINT baseMipLevel=1 sample exact");
+            if (good && vm == 0)
+                std::printf("ok   %s baseMipLevel=1 view sample exact\n",
+                            is_signed ? "RGBA8_SINT" : "RGBA8_UINT");
+            mok = mok && good && vm == 0;
+            if (mip1_view)
+                vkDestroyImageView(ctx.device, mip1_view, nullptr);
+            destroy_int_pipeline(ctx, &vp);
+            destroy_image(ctx, &mimg);
+        }
+        destroy_buffer(ctx, mout, mout_mem);
+        if (smp_mip) vkDestroySampler(ctx.device, smp_mip, nullptr);
+        ok = ok && mok;
+    }
+
     // ---- negative: linear filtering / mipmap linear / float border / ----
     // ---- format mismatch.  A failed submit marks the synchronous ICD device
     // ---- lost, so each rejection runs on its own fresh device context; the
@@ -2048,7 +2301,8 @@ bool test_integer(Ctx& ctx, const char* out_path) {
                             VK_BORDER_COLOR_INT_TRANSPARENT_BLACK);
     }
 
-    // ---- positive: implicit-LOD integer sampling lowers to Lod-0 TEX --
+    // ---- positive: implicit-LOD integer sampling lowers to nearest-mip --
+    // ---- TEX.GRAD (single-mip descriptors clamp to mip 0) ----------------
     {
         VkRenderPass imp_rp = VK_NULL_HANDLE;
         bool rp_ok = create_render_pass(ctx, &imp_rp);
@@ -2060,7 +2314,7 @@ bool test_integer(Ctx& ctx, const char* out_path) {
         EXPECT(made && pipe_result == VK_SUCCESS,
                "integer implicit-LOD shader accepted at pipeline creation");
         if (made && pipe_result == VK_SUCCESS)
-            std::printf("ok   integer implicit-LOD shader accepted (Lod-0)\n");
+            std::printf("ok   integer implicit-LOD shader accepted (TEX.GRAD)\n");
         destroy_pipeline(ctx, &imp);
         if (imp_rp) vkDestroyRenderPass(ctx.device, imp_rp, nullptr);
     }
@@ -2105,9 +2359,17 @@ bool test_integer(Ctx& ctx, const char* out_path) {
         ii.mipLevels = 2;
         ii.usage = usage;
         EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad_img) ==
+                   VK_SUCCESS,
+               "legacy RGBA8_UINT multi-mip image accepted");
+        if (bad_img != VK_NULL_HANDLE)
+            vkDestroyImage(ctx.device, bad_img, nullptr);
+        bad_img = VK_NULL_HANDLE;
+        ii.format = VK_FORMAT_R8_UINT;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad_img) ==
                    VK_ERROR_FEATURE_NOT_PRESENT,
-               "integer image with mipLevels > 1 rejected loudly");
+               "non-legacy R8_UINT multi-mip image still rejected loudly");
         ii.mipLevels = 1;
+        ii.format = VK_FORMAT_R8G8B8A8_UINT;
         ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         VkImage int_att_img = VK_NULL_HANDLE;
         EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &int_att_img) ==
@@ -2201,8 +2463,8 @@ bool test_1d(Ctx& ctx, const char* out_path) {
     EXPECT(vkGetPhysicalDeviceImageFormatProperties(
                ctx.phys, VK_FORMAT_R8G8B8A8_UINT, VK_IMAGE_TYPE_1D,
                VK_IMAGE_TILING_LINEAR, sampled_usage, 0, &ifp) == VK_SUCCESS &&
-               ifp.maxMipLevels == 1,
-           "1D integer sampled query advertises one mip");
+               ifp.maxMipLevels == 13,
+           "1D integer sampled query advertises the packed mip ladder");
     EXPECT(vkGetPhysicalDeviceImageFormatProperties(
                ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
                VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_STORAGE_BIT, 0,
@@ -3491,9 +3753,28 @@ bool test_1d(Ctx& ctx, const char* out_path) {
                                  sampled_usage);
     ok = ok && expect_image_fail("1D mipLevels 5", 8, 1, 1, 5, 1, one, 0,
                                  sampled_usage);
-    ok = ok && expect_image_fail("1D integer mipLevels 2", 8, 1, 1, 2, 1,
-                                 one, 0, sampled_usage,
-                                 VK_FORMAT_R8G8B8A8_UINT);
+    {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_1D;
+        ii.format = VK_FORMAT_R8G8B8A8_UINT;
+        ii.extent = {8, 1, 1};
+        ii.mipLevels = 2;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = sampled_usage;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage img = VK_NULL_HANDLE;
+        const VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &img);
+        EXPECT(r == VK_SUCCESS,
+               "1D integer mipLevels 2 accepted");
+        if (r == VK_SUCCESS)
+            std::printf("ok   1D integer mipLevels 2 accepted\n");
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        ok = ok && r == VK_SUCCESS;
+    }
 
     auto make_view_fail = [&](const char* what, const Image& img,
                               VkImageViewType vt, VkFormat fmt,
@@ -11781,9 +12062,28 @@ bool test_volume(Ctx& ctx, const char* out_path) {
             "3D extent depth 257", k3D, 257, 1,
             VK_SAMPLE_COUNT_1_BIT, 0, vol_usage,
             VK_FORMAT_R8G8B8A8_UNORM);
-        ok = ok && expect_image_fail(
-            "3D integer mipLevels 2", k3D, 4, 1,
-            VK_SAMPLE_COUNT_1_BIT, 0, vol_usage, VK_FORMAT_R8G8B8A8_UINT, 2);
+        {
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = k3D;
+            ii.format = VK_FORMAT_R8G8B8A8_UINT;
+            ii.extent = {4, 4, 4};
+            ii.mipLevels = 2;
+            ii.arrayLayers = 1;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = vol_usage;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage img = VK_NULL_HANDLE;
+            const VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &img);
+            EXPECT(r == VK_SUCCESS,
+                   "3D integer mipLevels 2 accepted");
+            if (r == VK_SUCCESS)
+                std::printf("ok   3D integer mipLevels 2 accepted\n");
+            if (img) vkDestroyImage(ctx.device, img, nullptr);
+            ok = ok && r == VK_SUCCESS;
+        }
 
         auto make_view_fail = [&](const char* what, Image& img,
                                   VkImageViewType vt, uint32_t levels,

@@ -1,0 +1,17 @@
+#version 450
+// Multi-mip signed integer sampled image: dynamic explicit-Lod texelFetch
+// (TLD) and textureLod (TXL nearest mip) over a 2-level RGBA8_SINT ladder.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform isampler2D iTex;
+layout(std430, set = 0, binding = 1) buffer Out { ivec4 data[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int x = int(i & 7u);
+    int y = int(i >> 3u);
+    int lod = int(i & 1u);
+    data[i] = texelFetch(iTex, ivec2(x & 1, y & 1), lod);
+    vec2 uv = (vec2(float(x), float(y)) + 0.5) * 0.125;
+    data[64u + i] = textureLod(iTex, uv, float(lod));
+}

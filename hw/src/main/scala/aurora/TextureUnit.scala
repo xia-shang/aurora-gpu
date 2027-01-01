@@ -2857,12 +2857,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
         (volume && (arrayed || cube || astcHdr ||
           (compressed && !(bcFmt || astcVolumeFmt)))) ||
         (!volume && wrapW =/= 0.U) ||
-        // Integer formats support only unfiltered texel fetch (TLD) and
-        // nearest coordinate sampling (TEX) with a single mip level: no
-        // linear filtering, no sRGB decode, and no explicit/implicit LOD or
-        // mip sampling.
-        (integer && (anyLinear || flags(0) || flags(1) ||
-          mips > 1.U || reqReg.txl || reqReg.grad)) ||
+        // Integer formats use nearest filtering only (no linear filtering,
+        // sRGB decode or trilinear blending), but support the packed mip
+        // ladder: TEX/TLD explicit Lod, TXL explicit Lod and TEX.GRAD
+        // implicit LOD all select the nearest mip level.
+        (integer && (anyLinear || flags(0) || flags(1))) ||
         // G6.6e/G6.6p: depth formats are compare-only except R8_UNORM, which
         // may be sampled as a single-channel colour texture (Y'CbCr plane
         // views) when compareEnable is off; compare needs a depth format, no

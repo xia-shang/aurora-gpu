@@ -1873,6 +1873,97 @@ int main(int argc, char **argv) {
     }
   }
 
+  // Multi-mip integer sampled images (RGBA8_UINT/SINT): nearest filtering
+  // with nearest mipmapMode selects the nearest mip for implicit TEX.GRAD,
+  // explicit TXL and TLD explicit Lod.  Distinct content per level makes a
+  // wrong-mip selection visible.
+  for (uint32_t ifmt = 2; ifmt <= 3; ifmt++) {
+    Desc di;
+    di.base = 0x30000;
+    di.width = 4;
+    di.height = 4;
+    di.pitch = 16;
+    di.format = ifmt;
+    di.mipCount = 3;
+    di.flags = 15u << 23;  // no maxLod clamp
+    for (uint32_t mip = 0; mip < 3; mip++) {
+      Level lv = levelOf(di, mip, 0);
+      for (uint32_t y = 0; y < lv.h; y++)
+        for (uint32_t x = 0; x < lv.w; x++)
+          for (uint32_t c = 0; c < 4; c++)
+            mem[lv.base + y * lv.pitch + x * 4 + c] =
+                static_cast<uint8_t>((31 + ifmt * 17 + mip * 61 +
+                                      x * 13 + y * 29 + c * 47) & 0xff);
+    }
+    writeDesc(0x900, di);
+    pulseInvalidate();
+    for (int l = 0; l < 8; l++) {
+      float fu = 0.125f + 0.125f * l;
+      float fv = 0.25f;
+      std::memcpy(&u[l], &fu, 4);
+      std::memcpy(&v[l], &fv, 4);
+    }
+    auto ifmt_tag = [&](const char *what) {
+      static char names[8][96];
+      static int idx = 0;
+      char *nm = names[idx++ & 7];
+      std::snprintf(nm, 96, "RGBA8_%s %s", ifmt == 2 ? "UINT" : "SINT",
+                    what);
+      return nm;
+    };
+    // Explicit TXL LOD 0/1/2 selects each mip level.
+    {
+      uint32_t lodb[4];
+      float lods[4] = {0.0f, 1.0f, 2.0f, 0.49f};
+      for (int l = 0; l < 4; l++) std::memcpy(&lodb[l], &lods[l], 4);
+      runModelCase(ifmt_tag("TXL explicit mip 0/1/2"), di, false, false,
+                   0xf, u, v, true, lodb);
+    }
+    // Implicit TEX.GRAD: 0.5 texel/px derivative at width 4 -> LOD 1,
+    // 0.125 -> LOD 0, 1.0 -> LOD 2 (nearest mip, no trilinear blend).
+    {
+      uint32_t gdx[4] = {0, 0, 0, 0};
+      float d0 = 0.125f, d1 = 0.5f, d2 = 1.0f;
+      std::memcpy(&gdx[0], &d0, 4);
+      std::memcpy(&gdx[1], &d1, 4);
+      std::memcpy(&gdx[2], &d2, 4);
+      uint32_t zero[4] = {0, 0, 0, 0};
+      runModelCase(ifmt_tag("TEX.GRAD implicit nearest mip"), di, false,
+                   false, 0x7, u, v, false, nullptr, nullptr, true, gdx,
+                   zero, zero, zero);
+    }
+    // TLD explicit Lod 0/1/2 with per-level coordinate bounds.
+    {
+      uint32_t txy_u[4], txy_v[4], tl[4];
+      int32_t xs[4] = {1, 1, 0, 0};
+      int32_t ys[4] = {1, 1, 0, 0};
+      int32_t ls[4] = {0, 1, 2, 0};
+      for (int l = 0; l < 4; l++) {
+        txy_u[l] = static_cast<uint32_t>(xs[l]);
+        txy_v[l] = static_cast<uint32_t>(ys[l]);
+        tl[l] = static_cast<uint32_t>(ls[l]);
+      }
+      runModelCase(ifmt_tag("TLD explicit Lod 0/1/2"), di, true, false,
+                   0x7, txy_u, txy_v, false, nullptr, nullptr, false,
+                   nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                   false, nullptr, nullptr, tl);
+    }
+    // Trilinear/mipmap-linear flag still rejects integer formats loudly.
+    {
+      Desc dtr = di;
+      dtr.flags |= 2u;
+      writeDesc(0x900, dtr);
+      pulseInvalidate();
+      Sample r = runTmu(false, 0x900, 0x1, u, v);
+      check(r.fault && r.code == 1,
+            ifmt == 2 ? "RGBA8_UINT trilinear flag faults"
+                      : "RGBA8_SINT trilinear flag faults");
+    }
+  }
+  // Restore the original descriptor for the following sections.
+  writeDesc(0x900, d);
+  pulseInvalidate();
+
   // BC1: an 8x8 image with four distinct blocks (four-colour, three-colour
   // and transparent-index cases).  pitch = 2 blocks * 8 bytes = 16.
   {
@@ -2855,8 +2946,6 @@ int main(int argc, char **argv) {
     Desc dctld = dnc; dctld.flags = 1u << 6;  // D16 compare + TLD/TXL
     Desc dctld32 = dnc; dctld32.format = 15; dctld32.pitch = 16;
     dctld32.flags = 1u << 6;  // D32 compare + TXL
-    Desc dintm = d; dintm.format = 2; dintm.mipCount = 2;  // integer + mips
-    Desc dintx = d; dintx.format = 3;  // integer + TXL
     struct Bad2 { Desc d; bool tld; bool txl; const char *what; };
     Bad2 bads2[] = {{dcmp, false, false, "compare on RGBA8 faults"},
                     {dnc, false, false, "depth without compare faults"},
@@ -2865,11 +2954,7 @@ int main(int argc, char **argv) {
                     {daniso, true, false, "anisotropy with TLD faults"},
                     {dctld, true, false, "compare with TLD faults"},
                     {dctld, false, true, "compare with TXL faults"},
-                    {dctld32, false, true, "D32 compare with TXL faults"},
-                    {dintm, false, false, "integer format with mips faults"},
-                    {dintm, true, false,
-                     "integer format with mips faults on TLD"},
-                    {dintx, false, true, "integer format with TXL faults"}};
+                    {dctld32, false, true, "D32 compare with TXL faults"}};
     for (const Bad2 &b : bads2) {
       writeDesc(0x900, b.d);
       pulseInvalidate();
@@ -2877,13 +2962,6 @@ int main(int argc, char **argv) {
                         nullptr);
       check(r.fault && r.code == 1, b.what);
     }
-    Desc dintg = d; dintg.format = 2;  // integer + TEX.GRAD
-    writeDesc(0x900, dintg);
-    pulseInvalidate();
-    Sample rg = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
-                       nullptr, true, u, v, u, v);
-    check(rg.fault && rg.code == 1,
-          "integer format with implicit LOD faults");
     // G6.6p: compare+anisotropy is accepted (exact cases are checked in the
     // dedicated volume/compare anisotropy section below).
     Desc dcga = dnc;

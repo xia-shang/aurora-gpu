@@ -971,14 +971,21 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             if (integer_image && !view_ms) {
-                const bool single_view_mip =
-                    img.view->block_texel_view &&
-                    (img.view->mip_levels ? img.view->mip_levels : 1u) == 1u;
-                if ((image->info.mipLevels != 1 && !single_view_mip) ||
-                    (img.view->mip_levels && img.view->mip_levels != 1)) {
-                    *error = "integer sampled images support exactly one mip "
-                             "level (no mip/LOD sampling)";
-                    return VK_ERROR_INITIALIZATION_FAILED;
+                const uint32_t view_mips =
+                    img.view->mip_levels ? img.view->mip_levels : 1u;
+                const bool multi_mip_ok =
+                    is_multimip_integer_sampled_format(view_format) &&
+                    !img.view->block_texel_view;
+                if (!multi_mip_ok) {
+                    const bool single_view_mip =
+                        img.view->block_texel_view && view_mips == 1u;
+                    if ((image->info.mipLevels != 1 && !single_view_mip) ||
+                        view_mips != 1u) {
+                        *error = "integer sampled image format supports only "
+                                 "one mip level (multi-mip integer sampling "
+                                 "is bounded to RGBA8_UINT/SINT)";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
                 }
                 if (!img.sampler) {
                     *error = "integer sampled image is missing its sampler";

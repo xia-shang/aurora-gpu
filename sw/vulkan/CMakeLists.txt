@@ -1181,7 +1181,7 @@ endforeach()
 
 # ----- integer sampled-image shaders (G6.6g) --------------------------------
 foreach(shader integer_fetch_u integer_fetch_i integer_sample_u
-               integer_sample_i)
+               integer_sample_i integer_mip_u integer_mip_i)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -1920,6 +1920,7 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_storage_image_1d_unorm shader_storage_image_1d_u32
   shader_storage_image_1d_array_r32i shader_storage_image_1d_formats
   shader_integer_fetch_u shader_integer_fetch_i
+  shader_integer_mip_u shader_integer_mip_i
   shader_texel_buffer_uniform shader_texel_buffer_storage_u32
   shader_texel_buffer_storage_s32 shader_texel_buffer_storage_rgba8
   shader_texel_buffer_storage_rgba16f shader_texel_buffer_storage_r32f
@@ -2951,7 +2952,8 @@ add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
   shader_texture_wrap_frag shader_texture_fetch_frag shader_shadow_frag
   shader_shadow_aniso_frag
   shader_integer_fetch_u shader_integer_fetch_i shader_integer_sample_u
-  shader_integer_sample_i shader_integer_implicit
+  shader_integer_sample_i shader_integer_mip_u shader_integer_mip_i
+  shader_integer_implicit
   shader_array_sample_frag shader_array_fetch shader_array_fetch_i
   shader_filter_minmax_2d shader_filter_minmax_mip
   shader_filter_minmax_aniso shader_filter_minmax_array

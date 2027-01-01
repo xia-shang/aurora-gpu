@@ -3204,8 +3204,11 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         return true;
     }
     if (name == "@aurora.texture_sample_grad_cube" ||
-        name == "@aurora.texture_sample_grad_cube_array") {
-        const bool arr = name == "@aurora.texture_sample_grad_cube_array";
+        name == "@aurora.texture_sample_grad_cube_array" ||
+        name == "@aurora.texture_sample_grad_i32_cube" ||
+        name == "@aurora.texture_sample_grad_i32_cube_array") {
+        const bool arr = name == "@aurora.texture_sample_grad_cube_array" ||
+                         name == "@aurora.texture_sample_grad_i32_cube_array";
         int64_t comp = 0;
         if (!int_arg(arr ? 9 : 8, &comp)) return false;
         if (comp < 0 || comp > 3)
@@ -3367,6 +3370,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         return true;
     }
     if (name == "@aurora.texture_sample_grad_array" ||
+        name == "@aurora.texture_sample_grad_i32_array" ||
         name == "@aurora.texture_sample_dref_grad_array") {
         // ra+0=u, +1=v, +2..+5=gradients, +6=reference (dref), +7=layer.
         const bool dref = name == "@aurora.texture_sample_dref_grad_array";
@@ -3411,6 +3415,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         return true;
     }
     if (name == "@aurora.texture_sample_grad_3d" ||
+        name == "@aurora.texture_sample_grad_i32_3d" ||
         name == "@aurora.texture_sample_dref_grad_3d") {
         // G6.6p volume gradient form: ra+0=u, +1=v, +2..+5=UV gradients,
         // +6=reference (dref), +7=W; rc names a two-register pair holding the
@@ -3480,15 +3485,26 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         name == "@aurora.texture_sample_lod_array" ||
         name == "@aurora.texture_sample_lod_3d" ||
         name == "@aurora.texture_sample_lod_cube" ||
-        name == "@aurora.texture_sample_lod_cube_array") {
+        name == "@aurora.texture_sample_lod_cube_array" ||
+        name == "@aurora.texture_sample_lod_i32" ||
+        name == "@aurora.texture_sample_lod_i32_array" ||
+        name == "@aurora.texture_sample_lod_i32_3d" ||
+        name == "@aurora.texture_sample_lod_i32_cube" ||
+        name == "@aurora.texture_sample_lod_i32_cube_array") {
         // G6.6r explicit-LOD (TXL) sampling: ra+0/1=(u,v) or (x,y), ra+2=LOD,
         // ra+6=cube direction z, ra+7=array layer or volume W.  The descriptor
         // offset uses the free ra+3 slot.
-        const bool arr = name == "@aurora.texture_sample_lod_array";
-        const bool vol = name == "@aurora.texture_sample_lod_3d";
+        const bool arr = name == "@aurora.texture_sample_lod_array" ||
+                         name == "@aurora.texture_sample_lod_i32_array";
+        const bool vol = name == "@aurora.texture_sample_lod_3d" ||
+                         name == "@aurora.texture_sample_lod_i32_3d";
         const bool cube = name == "@aurora.texture_sample_lod_cube" ||
-                          name == "@aurora.texture_sample_lod_cube_array";
-        const bool cube_arr = name == "@aurora.texture_sample_lod_cube_array";
+                          name == "@aurora.texture_sample_lod_cube_array" ||
+                          name == "@aurora.texture_sample_lod_i32_cube" ||
+                          name == "@aurora.texture_sample_lod_i32_cube_array";
+        const bool cube_arr =
+            name == "@aurora.texture_sample_lod_cube_array" ||
+            name == "@aurora.texture_sample_lod_i32_cube_array";
         const bool plain2d = !arr && !vol && !cube;
         // Intrinsic arguments: (desc, u, v, [layer|z], [lod], component).
         // Plain 2D has no layer/z slot, so Lod/component shift down by one.
@@ -3634,6 +3650,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         return true;
     }
     if (name == "@aurora.texture_sample_grad" ||
+        name == "@aurora.texture_sample_grad_i32" ||
         name == "@aurora.texture_sample_dref_grad") {
         // G6.6f implicit LOD: ra..ra+5 = u, v, ddx_u, ddx_v, ddy_u, ddy_v
         // (F32 bits); a Dref form carries the reference at ra+6.  The RTL TMU

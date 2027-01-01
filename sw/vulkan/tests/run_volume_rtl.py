@@ -75,7 +75,7 @@ MARKERS = (
     "3D 2D_ARRAY compatible flag rejected loudly",
     "3D extent depth 0 rejected loudly",
     "3D extent depth 257 rejected loudly",
-    "3D integer mipLevels 2 rejected loudly",
+    "3D integer mipLevels 2 accepted",
     "3D view on 2D image rejected loudly",
     "2D view on 3D image rejected loudly",
     "2D_ARRAY view on 3D image rejected loudly",

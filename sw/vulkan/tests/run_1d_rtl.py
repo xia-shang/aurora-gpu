@@ -57,7 +57,7 @@ MARKERS = (
     "1D 4x MSAA rejected loudly",
     "1D cube-compatible flag rejected loudly",
     "1D colour-attachment array rejected loudly",
-    "1D integer mipLevels 2 rejected loudly",
+    "1D integer mipLevels 2 accepted",
     "1D view on 2D image rejected loudly",
     "2D view on 1D image rejected loudly",
     "1D_ARRAY partial mip range rejected loudly",

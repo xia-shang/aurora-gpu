@@ -144,8 +144,6 @@ def validate_1d_image(*, width: int, height: int = 1, depth: int = 1,
             raise ValueError(f"1D usage {sorted(u)} is not colour-attachment")
         if layers != 1:
             raise ValueError("1D colour attachments are single-layer")
-    if format in {"RGBA8_UINT", "RGBA8_SINT"} and mips != 1:
-        raise ValueError("1D integer sampled images require mipLevels=1")
     if format == "D32_SFLOAT" and mips != 1:
         raise ValueError("1D D32 shadow images require mipLevels=1")
     max_mips = max(1, width.bit_length())
@@ -423,6 +421,9 @@ class Image1DModelTest(unittest.TestCase):
                           usage=("TRANSFER_SRC", "TRANSFER_DST"))
         validate_1d_image(width=8, format="R16_UNORM", mips=4)
         validate_1d_image(width=8, format="D16_UNORM", mips=4)
+        validate_1d_image(width=8, format="RGBA8_UINT", mips=4)
+        validate_1d_image(width=8, format="RGBA8_SINT", mips=4,
+                          usage=("SAMPLED", "TRANSFER_SRC", "TRANSFER_DST"))
 
     def test_create_negative_matrix_is_loud(self):
         with self.assertRaises(ValueError):
@@ -458,8 +459,7 @@ class Image1DModelTest(unittest.TestCase):
             validate_1d_image(width=8, layers=257)
         with self.assertRaises(ValueError):
             validate_1d_image(width=8, mips=5)
-        with self.assertRaises(ValueError):
-            validate_1d_image(width=8, format="RGBA8_UINT", mips=2)
+        validate_1d_image(width=8, format="RGBA8_UINT", mips=2)
         with self.assertRaises(ValueError):
             validate_1d_image(width=8, usage=("COLOR_ATTACHMENT",),
                               format="R8_UNORM")

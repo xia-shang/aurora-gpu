@@ -264,6 +264,27 @@ class EmulatorMinMaxTests(unittest.TestCase):
                 got = struct.unpack_from("<IIII", ref.memory,
                                          rts.OUT_TEX + lane * 16)
                 self.assertEqual(got, tuple(want), f"flag {flag:#x} lane {lane}")
+        # Multi-mip integer implicit LOD (TEX.GRAD) selects the nearest mip
+        # and returns raw zero-/sign-extended integer words.
+        gprog, gimage, gbank = rts.build_grad_data()
+        for int_fmt in (2, 3):
+            image = bytearray(gimage)
+            bank = bytearray(gbank)
+            rts.put_desc(image, bank, wu=0, wv=0, width=8, height=8,
+                         pitch=32, mip_count=4, base=rts.GRAD_TEX, filt=0,
+                         fmt=int_fmt, flags=15 << 23,
+                         desc_image=rts.GRAD_DESC, desc_bank=rts.GRAD_BANK)
+            ref = self._run(gprog, bytes(image), bank)
+            for lane in range(32):
+                level, _weight = rts.grad_sample_mip(0, lane % 8)
+                c = rts.GRAD_LEVELS[level]
+                want = tuple(
+                    (v - 256) & 0xFFFFFFFF
+                    if (int_fmt == 3 and v >= 128) else v for v in c)
+                got = struct.unpack_from("<IIII", ref.memory,
+                                         rts.GRAD_OUT + lane * 80)
+                self.assertEqual(got, want,
+                                 f"int {int_fmt} lane {lane}")
 
     def test_mip_trilinear_min_max_matches_reference(self):
         prog, base_image, base_bank = rts.build_mip_data()
@@ -279,6 +300,13 @@ class EmulatorMinMaxTests(unittest.TestCase):
                   flags=2 | (2 << 16) | (15 << 23)), True, True),
             (dict(filt=0, mip_count=4, wu=0, wv=0,
                   flags=2 | (1 << 16) | (15 << 23)), False, False),
+            # Multi-mip RGBA8_UINT/SINT: TEX stays level 0 and TXL selects the
+            # nearest mip from the per-lane explicit Lod; maxLod=minmax bit
+            # stays the integer identity footprint.
+            (dict(filt=0, mip_count=4, fmt=2, wu=0, wv=0,
+                  flags=(1 << 16) | (15 << 23)), False, False),
+            (dict(filt=0, mip_count=4, fmt=3, wu=0, wv=0,
+                  flags=(2 << 16) | (15 << 23)), False, False),
         ]
         for desc, linear, is_max in cases:
             image = bytearray(base_image)
@@ -286,13 +314,20 @@ class EmulatorMinMaxTests(unittest.TestCase):
             rts.put_desc(image, bank, **desc)
             ref = self._run(prog, bytes(image), bank)
             tri = bool(desc["flags"] & 2)
+            int_fmt = desc.get("fmt") in (2, 3)
             for lane in range(32):
                 ub, vb = struct.unpack_from("<II", image, 0x1100 + lane * 8)
                 lod = bits_f32(struct.unpack_from(
                     "<I", image, rts.LOD_ADDR + lane * 8)[0])
-                want = words_of_bytes(
-                    sample_mip(tex, q16_clamped(ub), q16_clamped(vb), 0, 0,
-                               lod, linear, is_max, tri))
+                sample = sample_mip(tex, q16_clamped(ub), q16_clamped(vb),
+                                    0, 0, lod, linear, is_max, tri)
+                if int_fmt:
+                    want = tuple(
+                        (v - 256) & 0xFFFFFFFF
+                        if (desc["fmt"] == 3 and v >= 128) else v
+                        for v in sample)
+                else:
+                    want = words_of_bytes(sample)
                 got = struct.unpack_from("<IIII", ref.memory,
                                          rts.OUT_TLD + lane * 16)
                 self.assertEqual(got, want, f"{desc} lane {lane}")

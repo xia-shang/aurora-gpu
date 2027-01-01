@@ -373,8 +373,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                           op == aisa::tex::TXL || grad_op ||
                           (flags & abi::TEXTURE_FLAG_TRILINEAR) != 0)) {
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                         "TEX integer formats need nearest filtering, one "
-                         "mip and no LOD sampling");
+                         "TEX generic integer formats need nearest filtering, "
+                         "one mip and no LOD sampling");
         }
         if (!g_integer && any_linear &&
             !aurora::fmt::has_linear_filter_feature(vkfmt)) {
@@ -1556,11 +1556,11 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     if (integer_fmt &&
         (any_linear ||
          (flags & (abi::TEXTURE_FLAG_SRGB | abi::TEXTURE_FLAG_TRILINEAR)) !=
-             0 ||
-         mips > 1 || op == aisa::tex::TXL || grad_op)) {
+             0)) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                     "TEX integer formats need nearest filtering, one mip "
-                     "level and no sRGB/LOD sampling (TEX/TLD only)");
+                     "TEX integer formats need nearest filtering, nearest "
+                     "mipmapMode and no sRGB/trilinear sampling "
+                     "(TEX/TLD/TXL/TEX.GRAD nearest-mip only)");
     }
     if (mips > abi::TEXTURE_MAX_MIPS) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,

@@ -132,6 +132,26 @@ class TldLodEmulatorTests(unittest.TestCase):
             x, y = self._coords_for_lod(lod)
             self.assertEqual(got, self._expected_xy(lod, x, y),
                              f"lane {lane} lod {lod}")
+        # The same multi-mip TLD ladder is valid for legacy RGBA8_UINT/SINT
+        # descriptors and returns raw zero-/sign-extended integer words.
+        for ifmt in (2, 3):
+            bank = bytearray(self.bank)
+            struct.pack_into("<I", bank, DESC_BANK + 32, ifmt)
+            prog = patch_tld_lod(self.prog, 0x20 | TLD_LOD_REG)
+            res = self._run(prog, bank=bank)
+            self.assertTrue(res.ok, str(res.fault) if res.fault else "")
+            for lane, lod in enumerate(lods):
+                got = struct.unpack_from("<IIII", res.memory,
+                                         OUT_ADDR + lane * 16)
+                x, y = self._coords_for_lod(lod)
+                _w, _h, pitch, off = self.levels[lod]
+                p = TEX_ADDR + off + y * pitch + x * 4
+                raw = [self.mem[p + c] for c in range(4)]
+                want = tuple(
+                    (v - 256) & M32 if ifmt == 3 and v >= 128 else v
+                    for v in raw)
+                self.assertEqual(got, want,
+                                 f"ifmt {ifmt} lane {lane} lod {lod}")
 
     def test_all_levels_distinct_colors(self):
         # Every lane runs one mip level; output differs per level.
