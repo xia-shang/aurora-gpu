@@ -641,6 +641,20 @@ allocation and AISA words are unchanged. `workgroupMemoryExplicitLayout8BitAcces
 capabilities/members reject loudly, as do runtime arrays, arrays of Blocks
 and `OpPtrAccessChain` on Workgroup pointers.
 
+`VK_EXT_shader_replicated_composites` (spec 1, properties2/1.1 dependency) is
+accepted with `SPV_EXT_replicated_composites` capability
+`ReplicatedCompositesEXT` (6024) and replicate instructions 4461/4462/4463.
+The front end validates four-word `Result Type/Result/Value` layout,
+homogeneous composite operand type identity, constant-class requirements
+(non-specialization constant or `OpUndef` for constants; specialization
+constant/constant/`OpUndef` for spec constants), ID bounds/order/duplicates,
+and pipeline extension/feature gating. Supported forms expand to ordinary
+composite/constant construction with AISA byte-identical to equivalent
+ordinary shaders; empty structs, zero-length arrays, non-basic matrix types and
+>4096-scalar expansions reject loudly, and composite specialization
+constants decorated `SpecId` remain rejected under the existing bounded
+specialization policy.
+
 Clustered/partitioned subgroup operations (`OpCapability
 GroupNonUniformClustered`, `ClusteredReduce`, partitioned forms), non-Subgroup
 scopes, subgroup use in vertex/fragment shaders, and 64-bit subgroup
