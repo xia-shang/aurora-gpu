@@ -147,6 +147,15 @@ analysis so non-semantic-only image references do not create bindings.
 `DenormPreserve`, `RoundingModeRTE` and `SignedZeroInfNanPreserve` execution
 modes for 16/32-bit floats are accepted as declaration-only IEEE-default
 modes; flush-to-zero/RTZ modes and capabilities reject loudly.
+`VK_KHR_shader_float_controls2` additionally accepts `SPV_KHR_float_controls2`
+on SPIR-V 1.2+ with capability `FloatControls2` (6029),
+`OpExecutionModeId FPFastMathDefault` (6028) and `FPFastMathMode` decoration
+(40): scalar float16/32 targets, constant 32-bit integer mode operands,
+supported mask bits with `AllowTransform` coupling, duplicate rejection and
+`NoContraction`/`SignedZeroInfNanPreserve`/`Fast` interaction checks.
+Fast-math modes are permissions only; the compiler keeps strict IEEE
+per-operation lowering, which is valid for every accepted mask and preserves
+AISA byte-identically.
 
 Descriptor slots use `CompileOptions::binding_offsets` when the ICD supplies a
 pipeline layout, otherwise ascending `(set, binding)` slots at `0x100 + 16*i`.
