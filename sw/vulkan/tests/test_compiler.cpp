@@ -3115,6 +3115,166 @@ void test_workgroup_memory_explicit_layout() {
                 "metadata ok\n");
 }
 
+
+void test_shader_stencil_export() {
+    using aurora_spirv13_test::StencilExportOptions;
+    using aurora_spirv13_test::stencil_export_module;
+    const std::vector<uint8_t> valid = stencil_export_module();
+    aurora::CompileResult cr =
+        aurora::compile_spirv(valid.data(), valid.size(), {});
+    CHECK(cr.ok, ("stencil export fragment: " + cr.error).c_str());
+    if (cr.ok) {
+        CHECK(cr.uses_shader_stencil_export &&
+                  cr.uses_shader_stencil_export_extension,
+              "stencil export records capability/extension metadata");
+        CHECK(cr.graphics.stage == aurora::GraphicsInfo::Fragment &&
+                  cr.graphics.has_stencil_ref,
+              "stencil export records fragment output metadata");
+        CHECK(cr.graphics.stencil_ref_offset % 16 == 0 &&
+                  cr.graphics.output_stride ==
+                      cr.graphics.stencil_ref_offset + 16,
+              "stencil reference occupies its own trailing 16-byte slot");
+        std::vector<aurora::StageVarying> no_extra = cr.graphics.fragment_outputs;
+        CHECK(no_extra.size() == 1 && no_extra[0].location == 0,
+              "FragStencilRefEXT does not enter location outputs");
+    }
+    // Widths 16 and 64 are valid arbitrary-sized scalar integer outputs.
+    for (uint32_t width : {16u, 64u}) {
+        StencilExportOptions o;
+        o.width = width;
+        o.ref_value = width == 16 ? 0x5Au : 0x12345678A5ull;
+        o.with_color = false;
+        const std::vector<uint8_t> blob = stencil_export_module(o);
+        aurora::CompileResult wr =
+            aurora::compile_spirv(blob.data(), blob.size(), {});
+        CHECK(wr.ok, ("stencil export width " + std::to_string(width) + ": " +
+                      wr.error)
+                         .c_str());
+        if (wr.ok)
+            CHECK(wr.graphics.has_stencil_ref &&
+                      wr.uses_shader_stencil_export,
+                  "stencil export width metadata recorded");
+    }
+    // Existing fragment shaders without the extension keep the old layout
+    // and metadata/AISA stream.
+    const std::string plain_path =
+        std::string(AURORA_SPV_DIR) + "/depth_tri.frag.spv";
+    aurora::CompileResult plain = compile_file(plain_path);
+    CHECK(plain.ok, ("plain fragment shader: " + plain.error).c_str());
+    if (plain.ok) {
+        CHECK(!plain.uses_shader_stencil_export &&
+                  !plain.uses_shader_stencil_export_extension &&
+                  !plain.graphics.has_stencil_ref &&
+                  plain.graphics.output_stride == 16,
+              "fragment shader without stencil export keeps legacy layout");
+    }
+
+    auto expect_reject = [&](const StencilExportOptions& o,
+                             const char* needle, const char* label) {
+        const std::vector<uint8_t> blob = stencil_export_module(o);
+        aurora::CompileResult r =
+            aurora::compile_spirv(blob.data(), blob.size(), {});
+        CHECK(!r.ok, label);
+        if (!r.ok)
+            CHECK(r.error.find(needle) != std::string::npos,
+                  (std::string(label) + ": " + r.error).c_str());
+    };
+    {
+        StencilExportOptions o;
+        o.with_capability = false;
+        expect_reject(o, "StencilExportEXT",
+                      "FragStencilRefEXT without capability rejected");
+    }
+    {
+        StencilExportOptions o;
+        o.with_extension = false;
+        expect_reject(o, "SPV_EXT_shader_stencil_export",
+                      "stencil export capability without extension rejected");
+    }
+    {
+        StencilExportOptions o;
+        o.with_mode = false;
+        expect_reject(o, "StencilRefReplacingEXT",
+                      "write FragStencilRefEXT without mode rejected");
+    }
+    {
+        StencilExportOptions o;
+        o.execution_model = 0u;
+        o.with_mode = false;
+        o.with_color = false;
+        o.write_ref = false;
+        expect_reject(o, "Fragment execution model",
+                      "FragStencilRefEXT in vertex shader rejected");
+    }
+    {
+        StencilExportOptions o;
+        o.execution_model = 5u;
+        o.with_mode = false;
+        o.with_color = false;
+        o.write_ref = false;
+        expect_reject(o, "Fragment execution model",
+                      "FragStencilRefEXT in compute shader rejected");
+    }
+    {
+        StencilExportOptions o;
+        o.execution_model = 0u;
+        o.with_color = false;
+        o.write_ref = false;
+        expect_reject(o, "only valid in fragment shaders",
+                      "StencilRefReplacingEXT in vertex shader rejected");
+    }
+    {
+        StencilExportOptions o;
+        o.storage_class = 1u;
+        o.write_ref = false;
+        expect_reject(o, "Output storage class",
+                      "FragStencilRefEXT in Input storage rejected");
+    }
+    for (int kind : {1, 2, 3}) {
+        StencilExportOptions o;
+        o.type_kind = kind;
+        o.with_color = false;
+        o.write_ref = false;
+        expect_reject(o, "scalar integer",
+                      "non-integer FragStencilRefEXT type rejected");
+    }
+    {
+        StencilExportOptions o;
+        o.width = 8;
+        o.ref_value = 7;
+        o.with_color = false;
+        expect_reject(o, "8-bit integer",
+                      "8-bit FragStencilRefEXT output rejected (VUID 10980)");
+    }
+    {
+        StencilExportOptions o;
+        o.duplicate_output = true;
+        expect_reject(o, "multiple FragStencilRefEXT outputs",
+                      "duplicate FragStencilRefEXT outputs rejected");
+    }
+    {
+        StencilExportOptions o;
+        o.duplicate_mode = true;
+        expect_reject(o, "declared more than once",
+                      "duplicate StencilRefReplacingEXT mode rejected");
+    }
+    {
+        StencilExportOptions o;
+        o.mode_extra_operand = true;
+        o.duplicate_mode = false;
+        expect_reject(o, "malformed StencilRefReplacingEXT",
+                      "StencilRefReplacingEXT with extra operand rejected");
+    }
+    {
+        StencilExportOptions o;
+        o.branch_partial_write = true;
+        expect_reject(o, "every non-helper execution path",
+                      "partial-path FragStencilRefEXT write rejected");
+    }
+    std::printf("  shader_stencil_export: metadata/layout/types and "
+                "negative matrix ok\n");
+}
+
 int main() {
     std::printf("test_compiler: demo shaders from %s\n", AURORA_SPV_DIR);
     test_vecadd();
@@ -3133,6 +3293,7 @@ int main() {
     test_shader_replicated_composites();
     test_shader_float_controls2();
     test_workgroup_memory_explicit_layout();
+    test_shader_stencil_export();
     test_storage_image_1d();
     test_texel_buffers();
     test_viewport_index();

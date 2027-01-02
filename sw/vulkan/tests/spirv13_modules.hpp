@@ -1304,4 +1304,159 @@ inline std::vector<uint8_t> workgroup_explicit_layout_declaration_module(
     return m.bytes();
 }
 
+
+// SPV_EXT_shader_stencil_export test module builder.  Default options produce
+// a spec-valid fragment shader writing FragStencilRefEXT (BuiltIn 5014) and a
+// constant colour output; fields allow the compiler/ICD negative matrix
+// (missing extension/capability/mode/type/storage/stage, duplicates, partial
+// writes) to be synthesized inline without new shader files.
+struct StencilExportOptions {
+    uint32_t ref_value = 0xA5u;
+    uint32_t width = 32u;
+    bool is_signed = true;
+    bool with_color = true;
+    bool with_capability = true;
+    bool with_extension = true;
+    bool with_mode = true;
+    bool duplicate_mode = false;
+    bool mode_extra_operand = false;
+    uint32_t execution_model = 4u;  // Fragment=4, Vertex=0, GLCompute=5
+    uint32_t storage_class = 3u;    // Output=3, Input=1
+    bool write_ref = true;
+    bool duplicate_output = false;
+    bool branch_partial_write = false;
+    // 0 scalar int, 1 float32 scalar, 2 vec4 int, 3 bool
+    int type_kind = 0;
+};
+
+inline std::vector<uint8_t> stencil_export_module(
+    const StencilExportOptions& o = StencilExportOptions()) {
+    Module m(kVersion13);
+    uint32_t next = 1;
+    const uint32_t idVoid = next++;
+    const uint32_t idFn = next++;
+    const uint32_t idS = next++;
+    const uint32_t idElem = (o.type_kind == 2) ? next++ : 0u;
+    const uint32_t idFloat = next++;
+    const uint32_t idVec4 = next++;
+    const uint32_t idPtrS = next++;
+    const uint32_t idPtrC = next++;
+    const uint32_t idOutS = next++;
+    const uint32_t idOutC = next++;
+    const uint32_t idOutS2 = next++;
+    const uint32_t idMain = next++;
+    const uint32_t idEntry = next++;
+    const uint32_t idThen = next++;
+    const uint32_t idElse = next++;
+    const uint32_t idMerge = next++;
+    const uint32_t idRef = next++;
+    const uint32_t idF0 = next++;
+    const uint32_t idF1 = next++;
+    const uint32_t idC4 = next++;
+    const uint32_t idBool = next++;
+    const uint32_t idTrue = next++;
+
+    m.ins(17, {1});  // OpCapability Shader
+    if (o.width == 8) m.ins(17, {39});
+    if (o.width == 16) {
+        m.ins(17, {22});    // Int16
+        m.ins(17, {4436});  // StorageInputOutput16
+    }
+    if (o.width == 64) m.ins(17, {11});
+    if (o.width == 32 && o.type_kind == 0 && o.is_signed)
+        {}  // 32-bit signed needs no capability
+    if (o.with_capability) m.ins(17, {5013});  // StencilExportEXT
+    if (o.with_extension)
+        m.ins(10, Module::str_words("SPV_EXT_shader_stencil_export"));
+    m.ins(14, {0, 1});  // OpMemoryModel Logical GLSL450
+    std::vector<uint32_t> iface;
+    iface.reserve(3);
+    iface.push_back(idOutS);
+    if (o.duplicate_output) iface.push_back(idOutS2);
+    if (o.with_color) iface.push_back(idOutC);
+    m.entry_point_vec(o.execution_model, idMain, "main", iface);
+    if (o.execution_model == 4u)
+        m.ins(16, {idMain, 7});  // OriginUpperLeft
+    if (o.execution_model == 5u)
+        m.ins(16, {idMain, 17, 1, 1, 1});  // LocalSize 1 1 1
+    if (o.with_mode) {
+        m.ins(16, {idMain, 5027});  // StencilRefReplacingEXT
+        if (o.mode_extra_operand) m.ins(16, {idMain, 5027, 0});
+        if (o.duplicate_mode) m.ins(16, {idMain, 5027});
+    }
+    // Annotations / decorations.
+    m.ins(71, {idOutS, 11, 5014});  // BuiltIn FragStencilRefEXT
+    if (o.duplicate_output) m.ins(71, {idOutS2, 11, 5014});
+    if (o.with_color) m.ins(71, {idOutC, 30, 0});  // Location 0
+    // Types.
+    m.ins(19, {idVoid});
+    m.ins(33, {idFn, idVoid});
+    if (o.type_kind == 0) {
+        m.ins(21, {idS, o.width, o.is_signed ? 1u : 0u});
+    } else if (o.type_kind == 1) {
+        m.ins(22, {idS, 32});
+    } else if (o.type_kind == 2) {
+        m.ins(21, {idElem, 32, 1});
+        m.ins(23, {idS, idElem, 4});
+    } else {
+        m.ins(20, {idS});
+    }
+    m.ins(22, {idFloat, 32});
+    m.ins(23, {idVec4, idFloat, 4});
+    m.ins(32, {idPtrS, o.storage_class, idS});
+    m.ins(32, {idPtrC, 3, idVec4});
+    // Constants used for the stencil value and colour output.
+    if (o.type_kind == 0) {
+        if (o.width == 64) {
+            m.ins(43, {idS, idRef,
+                       static_cast<uint32_t>(o.ref_value & 0xFFFFFFFFu),
+                       static_cast<uint32_t>(0u)});
+        } else {
+            const uint32_t mask = o.width >= 32
+                                      ? 0xFFFFFFFFu
+                                      : ((1u << o.width) - 1u);
+            m.ins(43, {idS, idRef, o.ref_value & mask});
+        }
+    } else if (o.type_kind == 1) {
+        m.ins(43, {idS, idRef, 0x3F800000u});
+    } else if (o.type_kind == 2) {
+        m.ins(46, {idS, idRef});
+    } else {
+        m.ins(41, {idS, idRef});
+    }
+    m.ins(43, {idFloat, idF0, 0u});
+    m.ins(43, {idFloat, idF1, 0x3F800000u});
+    m.ins(44, {idVec4, idC4, idF1, idF0, idF0, idF1});
+    m.ins(20, {idBool});
+    m.ins(41, {idBool, idTrue});
+    // Variables.
+    m.ins(59, {idPtrS, idOutS, o.storage_class});
+    if (o.duplicate_output) m.ins(59, {idPtrS, idOutS2, o.storage_class});
+    if (o.with_color) m.ins(59, {idPtrC, idOutC, 3});
+    // Function body.
+    m.ins(54, {idVoid, idMain, 0, idFn});
+    m.ins(248, {idEntry});
+    if (o.with_color) m.ins(62, {idOutC, idC4});
+    if (o.branch_partial_write) {
+        m.ins(247, {idMerge, 0});  // OpSelectionMerge
+        m.ins(250, {idTrue, idThen, idElse});
+        m.ins(248, {idThen});
+        if (o.type_kind == 0 && o.write_ref)
+            m.ins(62, {idOutS, idRef});
+        m.ins(249, {idMerge});
+        m.ins(248, {idElse});
+        m.ins(249, {idMerge});
+        m.ins(248, {idMerge});
+    } else {
+        if (o.write_ref && o.type_kind == 0 && o.storage_class == 3u) {
+            m.ins(62, {idOutS, idRef});
+            if (o.duplicate_output) m.ins(62, {idOutS2, idRef});
+        }
+    }
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(next + 1);
+    return m.bytes();
+}
+
 }  // namespace aurora_spirv13_test

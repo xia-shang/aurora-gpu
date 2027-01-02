@@ -329,6 +329,16 @@ bool validate_vulkan12_shader_features(VkDevice_T* d,
         *error = VK_ERROR_FEATURE_NOT_PRESENT;
         return false;
     }
+    if ((cr.uses_shader_stencil_export ||
+         cr.uses_shader_stencil_export_extension) &&
+        d->enabled_extensions.count("VK_EXT_shader_stencil_export") == 0) {
+        ICD_ERROR("%s: %s stage '%s' uses SPV_EXT_shader_stencil_export/"
+                  "StencilExportEXT/FragStencilRefEXT but the "
+                  "VK_EXT_shader_stencil_export extension is not enabled",
+                  api, stage, entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
     if (cr.uses_non_semantic_info &&
         d->instance_api_version < VK_API_VERSION_1_3 &&
         d->enabled_extensions.count("VK_KHR_shader_non_semantic_info") == 0) {

@@ -151,6 +151,9 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
     r.uses_shader_float_controls2 = fe.uses_shader_float_controls2;
     r.uses_shader_float_controls2_extension =
         fe.uses_shader_float_controls2_extension;
+    r.uses_shader_stencil_export = fe.uses_shader_stencil_export;
+    r.uses_shader_stencil_export_extension =
+        fe.uses_shader_stencil_export_extension;
     r.uses_workgroup_memory_explicit_layout =
         fe.uses_workgroup_memory_explicit_layout;
     r.uses_workgroup_memory_explicit_layout_extension =

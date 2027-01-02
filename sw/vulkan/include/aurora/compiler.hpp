@@ -549,6 +549,13 @@ struct GraphicsInfo {
     // path; EarlyFragmentTests keeps the interpolated early depth.
     bool has_frag_depth = false;
     uint32_t frag_depth_offset = 0;
+    // SPV_EXT_shader_stencil_export: the fragment shader writes BuiltIn
+    // FragStencilRefEXT.  The 32-bit little-endian scalar word lives in its
+    // own 16-byte output slot at `stencil_ref_offset` after the frag_depth
+    // slot; draw execution masks its least-significant 8 bits into the
+    // stencil reference for stencil test/ops on the late-Z path.
+    bool has_stencil_ref = false;
+    uint32_t stencil_ref_offset = 0;
     // Highest byte offset used by OpLoad/OpStore on a PushConstant variable.
     // The ICD checks this against the VkPipelineLayout push-constant ranges.
     uint32_t push_constant_bytes = 0;
@@ -698,6 +705,13 @@ struct CompileResult {
     // The module declares OpExtension "SPV_KHR_float_controls2"; pipeline
     // creation requires VK_KHR_shader_float_controls2 to be enabled.
     bool uses_shader_float_controls2_extension = false;
+    // VK_EXT_shader_stencil_export gating (featureless): the module declares
+    // the SPIR-V StencilExportEXT capability, BuiltIn FragStencilRefEXT or
+    // StencilRefReplacingEXT execution mode.  Pipeline creation requires the
+    // VK_EXT_shader_stencil_export device extension to be enabled.
+    bool uses_shader_stencil_export = false;
+    // The module declares OpExtension "SPV_EXT_shader_stencil_export".
+    bool uses_shader_stencil_export_extension = false;
     // VK_KHR_workgroup_memory_explicit_layout shader metadata.  The base
     // capability covers the extension's explicit Workgroup Block layout;
     // scalar layout is tracked separately when a block's offsets/strides

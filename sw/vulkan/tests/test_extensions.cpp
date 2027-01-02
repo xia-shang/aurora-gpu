@@ -280,6 +280,7 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_shader_expect_assume",
     "VK_KHR_shader_relaxed_extended_instruction",
     "VK_EXT_shader_replicated_composites",
+    "VK_EXT_shader_stencil_export",
     "VK_KHR_workgroup_memory_explicit_layout",
     "VK_KHR_line_rasterization",
     "VK_EXT_line_rasterization",
@@ -526,6 +527,37 @@ int main(int argc, char** argv) {
                          "FAIL: shader-replicated-composites extension "
                          "missing at Vulkan 1.0 with properties2\n");
             ++failures;
+        }
+        if (!has_extension(exts, "VK_EXT_shader_stencil_export")) {
+            std::fprintf(stderr,
+                         "FAIL: shader-stencil-export extension missing at "
+                         "Vulkan 1.0 with properties2\n");
+            ++failures;
+        }
+        {
+            const char* se_ext[] = {"VK_EXT_shader_stencil_export"};
+            float seprio = 1.0f;
+            VkDeviceQueueCreateInfo seqci{};
+            seqci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            seqci.queueFamilyIndex = 0;
+            seqci.queueCount = 1;
+            seqci.pQueuePriorities = &seprio;
+            VkDeviceCreateInfo sedci{};
+            sedci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            sedci.queueCreateInfoCount = 1;
+            sedci.pQueueCreateInfos = &seqci;
+            sedci.enabledExtensionCount = 1;
+            sedci.ppEnabledExtensionNames = se_ext;
+            VkDevice sedev = VK_NULL_HANDLE;
+            if (vkCreateDevice(phys, &sedci, nullptr, &sedev) !=
+                    VK_SUCCESS || !sedev) {
+                std::fprintf(stderr,
+                             "FAIL: 1.0 extension-only stencil-export device "
+                             "creation failed\n");
+                ++failures;
+            } else {
+                vkDestroyDevice(sedev, nullptr);
+            }
         }
         {
             const char* rep_ext[] = {
@@ -930,6 +962,8 @@ int main(int argc, char** argv) {
         uint32_t relaxed_ext_inst_count = 0;
         bool replicated_composites_v1 = false;
         uint32_t replicated_composites_count = 0;
+        bool shader_stencil_export_v1 = false;
+        uint32_t shader_stencil_export_count = 0;
         bool float_controls2_v1 = false;
         uint32_t float_controls2_count = 0;
         bool workgroup_explicit_layout_v1 = false;
@@ -1041,6 +1075,11 @@ int main(int argc, char** argv) {
                 ++replicated_composites_count;
             }
             if (std::strcmp(e.extensionName,
+                            "VK_EXT_shader_stencil_export") == 0) {
+                shader_stencil_export_v1 = e.specVersion == 1;
+                ++shader_stencil_export_count;
+            }
+            if (std::strcmp(e.extensionName,
                             "VK_KHR_shader_float_controls2") == 0) {
                 float_controls2_v1 = e.specVersion == 1;
                 ++float_controls2_count;
@@ -1122,6 +1161,13 @@ int main(int argc, char** argv) {
         EXPECT(replicated_composites_v1 && replicated_composites_count == 1,
                "VK_EXT_shader_replicated_composites advertised once at spec "
                "version 1");
+        EXPECT(shader_stencil_export_v1 &&
+                   shader_stencil_export_count == 1 &&
+                   VK_EXT_SHADER_STENCIL_EXPORT_SPEC_VERSION == 1 &&
+                   std::strcmp(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME,
+                               "VK_EXT_shader_stencil_export") == 0,
+               "VK_EXT_shader_stencil_export advertised once at spec version "
+               "1 with no feature struct");
         EXPECT(float_controls2_v1 && float_controls2_count == 1,
                "VK_KHR_shader_float_controls2 advertised once at spec "
                "version 1");

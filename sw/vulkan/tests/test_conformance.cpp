@@ -258,6 +258,7 @@ struct Ctx {
                               "VK_KHR_shader_expect_assume",
                               "VK_KHR_shader_relaxed_extended_instruction",
                               "VK_EXT_shader_replicated_composites",
+                              "VK_EXT_shader_stencil_export",
                               "VK_KHR_shader_float_controls",
                               "VK_KHR_shader_float_controls2",
                               "VK_EXT_image_view_min_lod",
@@ -269,7 +270,7 @@ struct Ctx {
                               "VK_KHR_maintenance6",
                               "VK_EXT_image_compression_control",
                               "VK_KHR_push_descriptor"};
-        dci.enabledExtensionCount = 28;
+        dci.enabledExtensionCount = 29;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -373,6 +374,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_KHR_shader_expect_assume",
         "VK_KHR_shader_relaxed_extended_instruction",
         "VK_EXT_shader_replicated_composites",
+        "VK_EXT_shader_stencil_export",
         "VK_KHR_shader_float_controls2",
         "VK_KHR_workgroup_memory_explicit_layout",
         "VK_KHR_driver_properties",
@@ -3939,6 +3941,247 @@ bool test_shader_replicated_composites(Ctx& ctx) {
     vkDestroyPipelineLayout(ctx.device, glayout, nullptr);
     vkDestroyShaderModule(ctx.device, vs, nullptr);
     vkDestroyShaderModule(ctx.device, fs, nullptr);
+    return true;
+}
+
+
+bool test_shader_stencil_export_contract(Ctx& ctx) {
+    // VK_EXT_shader_stencil_export metadata, featureless device gating and
+    // SPIR-V validation at pipeline creation.  Execution is covered by the
+    // dedicated graphics fragment/depth-stencil test on both backends.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    uint32_t found = 0;
+    uint32_t version = 0;
+    for (const VkExtensionProperties& e : exts)
+        if (std::strcmp(e.extensionName,
+                        "VK_EXT_shader_stencil_export") == 0) {
+            ++found;
+            version = e.specVersion;
+        }
+    EXPECT(found == 1 && version == 1 &&
+               VK_EXT_SHADER_STENCIL_EXPORT_SPEC_VERSION == 1 &&
+               std::strcmp(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME,
+                           "VK_EXT_shader_stencil_export") == 0,
+           "VK_EXT_shader_stencil_export advertised once at spec version 1");
+
+    const std::vector<uint8_t> vs_blob =
+        read_file(std::string(AURORA_SPV_DIR) + "/depth_tri.vert.spv");
+    const std::vector<uint8_t> fs_blob =
+        aurora_spirv13_test::stencil_export_module();
+    EXPECT(!vs_blob.empty() && !fs_blob.empty(),
+           "stencil export graphics shaders available");
+    if (vs_blob.empty() || fs_blob.empty()) return false;
+
+    VkShaderModuleCreateInfo smi{};
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    auto make_module = [&](VkDevice dev, const std::vector<uint8_t>& blob,
+                           VkShaderModule* out) -> VkResult {
+        VkShaderModuleCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        ci.codeSize = blob.size();
+        ci.pCode = reinterpret_cast<const uint32_t*>(blob.data());
+        return vkCreateShaderModule(dev, &ci, nullptr, out);
+    };
+    auto try_pipeline = [&](VkDevice dev,
+                            const std::vector<uint8_t>& fs_data) -> VkResult {
+        VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+        VkResult rr = make_module(dev, vs_blob, &vs);
+        if (rr != VK_SUCCESS) return rr;
+        rr = make_module(dev, fs_data, &fs);
+        if (rr != VK_SUCCESS) {
+            vkDestroyShaderModule(dev, vs, nullptr);
+            return rr;
+        }
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        rr = vkCreatePipelineLayout(dev, &pli, nullptr, &layout);
+        if (rr != VK_SUCCESS) {
+            vkDestroyShaderModule(dev, vs, nullptr);
+            vkDestroyShaderModule(dev, fs, nullptr);
+            return rr;
+        }
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0].sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vs;
+        stages[0].pName = "main";
+        stages[1].sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = fs;
+        stages[1].pName = "main";
+        VkVertexInputBindingDescription bind{
+            0, 6u * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription attrs[2] = {
+            {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+            {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 3u * sizeof(float)}};
+        VkPipelineVertexInputStateCreateInfo vis{};
+        vis.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        vis.vertexBindingDescriptionCount = 1;
+        vis.pVertexBindingDescriptions = &bind;
+        vis.vertexAttributeDescriptionCount = 2;
+        vis.pVertexAttributeDescriptions = attrs;
+        VkPipelineInputAssemblyStateCreateInfo ias{};
+        ias.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkViewport vp{0, 0, 8.0f, 8.0f, 0.0f, 1.0f};
+        VkRect2D sc{{0, 0}, {8, 8}};
+        VkPipelineViewportStateCreateInfo vps{};
+        vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vps.viewportCount = 1;
+        vps.pViewports = &vp;
+        vps.scissorCount = 1;
+        vps.pScissors = &sc;
+        VkPipelineRasterizationStateCreateInfo rs{};
+        rs.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{};
+        ms.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState cba{};
+        cba.colorWriteMask = 0xF;
+        VkPipelineColorBlendStateCreateInfo cbs{};
+        cbs.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cbs.attachmentCount = 1;
+        cbs.pAttachments = &cba;
+        VkFormat cfmt = VK_FORMAT_R8G8B8A8_UNORM;
+        VkPipelineRenderingCreateInfo pri{};
+        pri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        pri.colorAttachmentCount = 1;
+        pri.pColorAttachmentFormats = &cfmt;
+        VkGraphicsPipelineCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        ci.pNext = &pri;
+        ci.stageCount = 2;
+        ci.pStages = stages;
+        ci.pVertexInputState = &vis;
+        ci.pInputAssemblyState = &ias;
+        ci.pViewportState = &vps;
+        ci.pRasterizationState = &rs;
+        ci.pMultisampleState = &ms;
+        ci.pColorBlendState = &cbs;
+        ci.layout = layout;
+        VkPipeline p = VK_NULL_HANDLE;
+        rr = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr,
+                                       &p);
+        if (p) vkDestroyPipeline(dev, p, nullptr);
+        vkDestroyPipelineLayout(dev, layout, nullptr);
+        vkDestroyShaderModule(dev, vs, nullptr);
+        vkDestroyShaderModule(dev, fs, nullptr);
+        return rr;
+    };
+
+    // Extension-enabled device accepts the valid fragment shader.
+    EXPECT(try_pipeline(ctx.device, fs_blob) == VK_SUCCESS,
+           "stencil-export graphics pipeline accepted with extension");
+
+    // Extension-only and plain probe devices gate the module on the enabled
+    // featureless extension (no dependency metadata).
+    const char* se_ext[] = {"VK_EXT_shader_stencil_export"};
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{};
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = 0;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+    for (bool with_ext : {true, false}) {
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = with_ext ? 1u : 0u;
+        dci.ppEnabledExtensionNames = with_ext ? se_ext : nullptr;
+        VkDevice dev = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(ctx.phys, &dci, nullptr, &dev) == VK_SUCCESS &&
+                   dev != VK_NULL_HANDLE,
+               with_ext ? "stencil-export extension-only device created"
+                        : "plain probe device created");
+        if (!dev) continue;
+        const VkResult r = try_pipeline(dev, fs_blob);
+        if (with_ext)
+            EXPECT(r == VK_SUCCESS,
+                   "extension-only device accepts stencil-export pipeline");
+        else
+            EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT,
+                   "stencil-export pipeline rejected without enabled "
+                   "extension");
+        vkDestroyDevice(dev, nullptr);
+    }
+
+    // Malformed/unsupported SPIR-V forms fail pipeline creation loudly.
+    auto bad = [&](const aurora_spirv13_test::StencilExportOptions& o,
+                   const char* what) {
+        const std::vector<uint8_t> blob =
+            aurora_spirv13_test::stencil_export_module(o);
+        const VkResult r = try_pipeline(ctx.device, blob);
+        EXPECT(r != VK_SUCCESS,
+               (std::string("stencil-export pipeline rejects ") + what)
+                   .c_str());
+    };
+    {
+        aurora_spirv13_test::StencilExportOptions o;
+        o.with_capability = false;
+        bad(o, "missing StencilExportEXT capability");
+    }
+    {
+        aurora_spirv13_test::StencilExportOptions o;
+        o.with_extension = false;
+        bad(o, "missing SPIR-V extension");
+    }
+    {
+        aurora_spirv13_test::StencilExportOptions o;
+        o.with_mode = false;
+        bad(o, "missing StencilRefReplacingEXT mode");
+    }
+    {
+        aurora_spirv13_test::StencilExportOptions o;
+        o.execution_model = 0u;
+        o.with_mode = false;
+        o.with_color = false;
+        o.write_ref = false;
+        bad(o, "FragStencilRefEXT in vertex stage");
+    }
+    {
+        aurora_spirv13_test::StencilExportOptions o;
+        o.storage_class = 1u;
+        o.write_ref = false;
+        bad(o, "FragStencilRefEXT in Input storage");
+    }
+    {
+        aurora_spirv13_test::StencilExportOptions o;
+        o.type_kind = 1;
+        o.with_color = false;
+        o.write_ref = false;
+        bad(o, "float FragStencilRefEXT");
+    }
+    {
+        aurora_spirv13_test::StencilExportOptions o;
+        o.duplicate_output = true;
+        bad(o, "duplicate FragStencilRefEXT outputs");
+    }
+    {
+        aurora_spirv13_test::StencilExportOptions o;
+        o.branch_partial_write = true;
+        bad(o, "partial-path FragStencilRefEXT write");
+    }
+    (void)smi;
+    std::printf("conformance: VK_EXT_shader_stencil_export metadata/gating "
+                "and negative SPIR-V matrix verified\n");
     return true;
 }
 
@@ -10417,6 +10660,7 @@ int main() {
               test_shader_expect_assume(ctx) &&
               test_shader_relaxed_extended_instruction(ctx) &&
               test_shader_replicated_composites(ctx) &&
+              test_shader_stencil_export_contract(ctx) &&
               test_shader_float_controls2(ctx) &&
               test_workgroup_memory_explicit_layout(ctx) &&
               test_subgroup_uniform_control_flow(ctx) &&

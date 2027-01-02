@@ -169,6 +169,9 @@ namespace spirv_detail {
         r.uses_shader_float_controls2 = uses_shader_float_controls2_;
         r.uses_shader_float_controls2_extension =
             uses_shader_float_controls2_extension_;
+        r.uses_shader_stencil_export = uses_shader_stencil_export_;
+        r.uses_shader_stencil_export_extension =
+            uses_shader_stencil_export_extension_;
         r.uses_workgroup_memory_explicit_layout =
             uses_workgroup_memory_explicit_layout_;
         r.uses_workgroup_memory_explicit_layout_extension =
@@ -269,6 +272,8 @@ namespace spirv_detail {
             r.graphics.discard_offset = discard_offset_;
             r.graphics.has_frag_depth = has_frag_depth_;
             r.graphics.frag_depth_offset = frag_depth_offset_;
+            r.graphics.has_stencil_ref = has_stencil_ref_;
+            r.graphics.stencil_ref_offset = stencil_ref_offset_;
             r.graphics.early_fragment_tests = early_fragment_tests_;
             r.graphics.has_storage_side_effects = has_storage_side_effects_;
         }
@@ -588,6 +593,28 @@ namespace spirv_detail {
                                 "DepthReplacing execution mode is only valid "
                                 "in fragment shaders");
                 return true;
+            case ExecutionModeStencilRefReplacingEXT:
+                if (exec_model_ != ExecutionModelFragment)
+                    return fail(error,
+                                "StencilRefReplacingEXT execution mode is "
+                                "only valid in fragment shaders");
+                if (!env_.has_capability(CapStencilExportEXT))
+                    return fail(error,
+                                "StencilRefReplacingEXT execution mode "
+                                "requires the StencilExportEXT capability");
+                if (!env_.has_extension(
+                        "SPV_EXT_shader_stencil_export"))
+                    return fail(error,
+                                "StencilRefReplacingEXT execution mode "
+                                "requires OpExtension "
+                                "\"SPV_EXT_shader_stencil_export\"");
+                if (stencil_ref_replacing_)
+                    return fail(error,
+                                "StencilRefReplacingEXT execution mode is "
+                                "declared more than once");
+                stencil_ref_replacing_ = true;
+                uses_shader_stencil_export_ = true;
+                return true;
             case 14:
             case 15:
             case 16:
@@ -819,6 +846,8 @@ namespace spirv_detail {
                     uses_shader_replicated_composites_ = true;
                 if (a[0] == CapFloatControls2)
                     uses_shader_float_controls2_ = true;
+                if (a[0] == CapStencilExportEXT)
+                    uses_shader_stencil_export_ = true;
                 if (a[0] == CapWorkgroupMemoryExplicitLayoutKHR) {
                     uses_workgroup_memory_explicit_layout_ = true;
                 } else if (a[0] ==
@@ -929,7 +958,8 @@ namespace spirv_detail {
                     if (a.size() != 5)
                         return fail(error, "malformed LocalSize execution mode");
                 } else if (a[1] == 7 || a[1] == 8 || a[1] == 9 || a[1] == 12 ||
-                           a[1] == 14 || a[1] == 15 || a[1] == 16) {
+                           a[1] == 14 || a[1] == 15 || a[1] == 16 ||
+                           a[1] == ExecutionModeStencilRefReplacingEXT) {
                     if (target_model != ExecutionModelFragment) {
                         const std::string name =
                             a[1] == 7
@@ -940,9 +970,12 @@ namespace spirv_detail {
                                               ? "EarlyFragmentTests"
                                               : (a[1] == 12
                                                      ? "DepthReplacing"
-                                                     : "depth relation " +
-                                                           std::to_string(
-                                                               a[1]))));
+                                                     : (a[1] ==
+                                                                ExecutionModeStencilRefReplacingEXT
+                                                            ? "StencilRefReplacingEXT"
+                                                            : "depth relation " +
+                                                                  std::to_string(
+                                                                      a[1])))));
                         return fail(error,
                                     name +
                                         " execution mode is only valid in "
@@ -952,6 +985,33 @@ namespace spirv_detail {
                         return fail(error,
                                     "OriginLowerLeft execution mode is not "
                                     "allowed in the Vulkan SPIR-V environment");
+                    if (a[1] == ExecutionModeStencilRefReplacingEXT) {
+                        if (a.size() != 2)
+                            return fail(error,
+                                        "malformed StencilRefReplacingEXT "
+                                        "execution mode");
+                        if (!env_.has_capability(CapStencilExportEXT))
+                            return fail(error,
+                                        "StencilRefReplacingEXT execution "
+                                        "mode requires the StencilExportEXT "
+                                        "capability");
+                        if (!env_.has_extension(
+                                "SPV_EXT_shader_stencil_export"))
+                            return fail(error,
+                                        "StencilRefReplacingEXT execution "
+                                        "mode requires OpExtension "
+                                        "\"SPV_EXT_shader_stencil_export\"");
+                        for (const ExecutionModeSpec& existing :
+                             execution_modes_) {
+                            if (existing.target == a[0] &&
+                                existing.mode ==
+                                    ExecutionModeStencilRefReplacingEXT)
+                                return fail(error,
+                                            "StencilRefReplacingEXT "
+                                            "execution mode is declared more "
+                                            "than once");
+                        }
+                    }
                 } else if (a[1] == 4461) {
                     if (!env_.has_capability(4466))
                         return fail(error,
@@ -1168,6 +1228,8 @@ namespace spirv_detail {
                     uses_non_semantic_info_ = true;
                 if (ext == "SPV_KHR_float_controls2")
                     uses_shader_float_controls2_extension_ = true;
+                if (ext == "SPV_EXT_shader_stencil_export")
+                    uses_shader_stencil_export_extension_ = true;
                 if (ext == "SPV_KHR_workgroup_memory_explicit_layout")
                     uses_workgroup_memory_explicit_layout_extension_ = true;
                 return env_.add_extension(ext, error);

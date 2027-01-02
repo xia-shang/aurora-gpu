@@ -2879,6 +2879,24 @@ namespace spirv_detail {
         if (!robust_guard_ptr(q, static_cast<uint32_t>(size_bytes(type_id)),
                               true, &store_ptr, &guard_ok))
             return false;
+        if (q.space == Ptr::Space::StageOut &&
+            q.builtin == BuiltInFragStencilRefEXT) {
+            // SPV_EXT_shader_stencil_export allows an arbitrary-sized integer
+            // scalar; only the least-significant stencil-attachment bits are
+            // later used, so stage a 32-bit word containing the low bits.
+            std::string word = v.text;
+            if (v.ty == "i64")
+                word = tmp_expr("trunc i64 " + v.text + " to i32");
+            else if (v.ty == "i16" || v.ty == "i8")
+                word = tmp_expr("zext " + v.ty + " " + v.text + " to i32");
+            else if (v.ty != "i32")
+                return fail(error,
+                            "FragStencilRefEXT store requires a scalar "
+                            "integer value");
+            emit_line("store i32 " + word + ", ptr " + store_ptr +
+                      ", align 4");
+            return true;
+        }
         if (t && t->kind == Type::Bool) {
             std::string lit = v.text;
             if (v.integer_constant) lit = v.integer ? "true" : "false";

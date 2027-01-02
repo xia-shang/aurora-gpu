@@ -1719,6 +1719,12 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
         }
         const uint32_t frag_out_stride = fi.output_stride ? fi.output_stride
                                                           : 16;
+        if (fi.has_stencil_ref &&
+            fi.stencil_ref_offset + 4u > frag_out_stride) {
+            *error = "fragment output staging: FragStencilRefEXT slot does "
+                     "not fit the fragment output record";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         const size_t color_bytes =
             static_cast<size_t>(fpad) * frag_out_stride;
         if (!color_out.alloc(&device->memory, color_bytes, &err)) {
@@ -1833,6 +1839,12 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                 }
                 const VkStencilOpState& st = p->graphics.stencil;
                 const bool late = !fi.early_fragment_tests;
+                uint32_t stencil_ref = st.reference;
+                if (late && fi.has_stencil_ref) {
+                    std::memcpy(&stencil_ref,
+                                out_rec + fi.stencil_ref_offset, 4);
+                    stencil_ref &= 0xFFu;
+                }
                 const int32_t frag_bias_units = fragment_bias_units(i);
                 const bool passed = host_rop_1x(
                     target.colors, color_ptrs, color_formats, bmodes, masks,
@@ -1843,7 +1855,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                     late && effective_depth_bounds,
                     depth_bounds_min_raw, depth_bounds_max_raw,
                     frag_bias_units, late && effective_stencil,
-                    static_cast<uint32_t>(st.compareOp), st.reference,
+                    static_cast<uint32_t>(st.compareOp), stencil_ref,
                     st.compareMask, st.writeMask,
                     static_cast<uint32_t>(st.failOp),
                     static_cast<uint32_t>(st.depthFailOp),
@@ -1939,6 +1951,12 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                 const bool stencil_active =
                     late && depth_bytes && effective_stencil;
                 const VkStencilOpState& st_state = p->graphics.stencil;
+                uint32_t stencil_ref = st_state.reference;
+                if (late && fi.has_stencil_ref) {
+                    std::memcpy(&stencil_ref,
+                                out_rec + fi.stencil_ref_offset, 4);
+                    stencil_ref &= 0xFFu;
+                }
                 const int32_t frag_bias_units = fragment_bias_units(i);
                 for (uint32_t s = 0; s < samples; ++s) {
                     if ((coverage & (1u << s)) == 0) continue;
@@ -2018,8 +2036,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                     if (stencil_active) {
                         stencil_ok = host_stencil_pass(
                             static_cast<uint32_t>(st_state.compareOp),
-                            st_state.reference, st_state.compareMask,
-                            stencil_val);
+                            stencil_ref, st_state.compareMask, stencil_val);
                         const uint32_t op =
                             !stencil_ok ? static_cast<uint32_t>(st_state.failOp)
                             : (depth_ok
@@ -2027,7 +2044,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                                    : static_cast<uint32_t>(
                                          st_state.depthFailOp));
                         const uint8_t raw = host_stencil_apply(
-                            op, st_state.reference, stencil_val);
+                            op, stencil_ref, stencil_val);
                         const uint8_t merged = static_cast<uint8_t>(
                             (raw & st_state.writeMask) |
                             (stencil_val & ~st_state.writeMask));

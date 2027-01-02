@@ -1009,6 +1009,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  "fragment output record";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if (fi.has_stencil_ref &&
+        fi.stencil_ref_offset + 4u > fout_stride) {
+        *error = "vkCmdDraw: FragStencilRefEXT output staging does not fit the "
+                 "fragment output record";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     rj.protected_operation = g_protected_operation;
     const aurora::DispatchResult raster_result =
         device->backend->rasterize(rj, device->memory);
@@ -1260,7 +1266,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // EarlyFragmentTests is required semantic early testing, not an optional
     // optimization.
     const bool ez_allowed =
-        early_tests || (!fi.has_storage_side_effects && !fi.has_frag_depth);
+        early_tests || (!fi.has_storage_side_effects &&
+                        !fi.has_frag_depth && !fi.has_stencil_ref);
     const bool ez_eligible =
         produced != 0 && (samples == 1 || msaa) && depth_image != nullptr &&
         ez_test_enabled && ez_allowed &&
@@ -1410,6 +1417,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                          "aurora-gfx-rtl: early-Z deferred for gl_FragDepth "
                          "writes (late-Z semantics); shading every rasterized "
                          "fragment\n");
+        } else if (fi.has_stencil_ref) {
+            std::fprintf(stderr,
+                         "aurora-gfx-rtl: early-Z deferred for "
+                         "FragStencilRefEXT writes (late-Z semantics); "
+                         "shading every rasterized fragment\n");
         }
     }
 
@@ -2091,6 +2103,21 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         if (fi.has_sample_mask && msaa) {
             std::memcpy(dst_rec + 64, &masked_coverage, 4);
         }
+        if (fi.has_stencil_ref && stencil_used && !fi.early_fragment_tests) {
+            // Internal ROP fragment-record word 4 (documented ignored by the
+            // ROP outside atomic mode) carries the exported stencil reference
+            // low 8 bits when the ROP job opts in via the clear-colour magic
+            // pair set below.
+            uint32_t exported_ref = 0;
+            if (fi.stencil_ref_offset + 4u > fout_stride) {
+                *error = "vkCmdDraw: FragStencilRefEXT output staging does "
+                         "not fit the fragment output record";
+                return VK_ERROR_DEVICE_LOST;
+            }
+            std::memcpy(&exported_ref, crec + fi.stencil_ref_offset, 4);
+            exported_ref &= 0xFFu;
+            std::memcpy(dst_rec + 16, &exported_ref, 4);
+        }
         if (use_frag_depth) {
             uint32_t depth_raw =
                 depth_format == 2 ? depth32_from_float(shader_depth)
@@ -2329,6 +2356,15 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         rj2.stencil_sfail = static_cast<uint32_t>(st.failOp);
         rj2.stencil_zfail = static_cast<uint32_t>(st.depthFailOp);
         rj2.stencil_zpass = static_cast<uint32_t>(st.passOp);
+        if (fi.has_stencil_ref) {
+            // Non-clear jobs do not use the clear-colour registers; carry a
+            // 128-bit magic pair so the RTL ROP reads per-fragment stencil
+            // reference word 4 from each record (no new port/MMIO field).
+            rj2.clear_color0 = 0x5354454Eu;       // "NE TS"
+            rj2.clear_color0_hi = 0x43494C52u;    // "RC IL"
+            rj2.clear_color1 = 0x52454630u;       // "0FE R"
+            rj2.clear_color1_hi = 0x4D414749u;    // "IG AM"
+        }
     }
     // The render-pass resolve attachment(s) are produced by the RTL ROP from
     // each target's per-sample colour storage (the host duplicates the same

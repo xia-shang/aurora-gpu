@@ -963,6 +963,7 @@ void test_default_api13() {
              "VK_KHR_shader_expect_assume",
              "VK_KHR_shader_relaxed_extended_instruction",
              "VK_EXT_shader_replicated_composites",
+             "VK_EXT_shader_stencil_export",
              "VK_KHR_shader_float_controls2",
              "VK_KHR_workgroup_memory_explicit_layout",
              "VK_KHR_line_rasterization",
@@ -1091,6 +1092,15 @@ void test_default_api13() {
                    &replicated_ver) &&
                replicated_ver == 1,
            "VK_EXT_shader_replicated_composites advertised at spec version 1");
+    uint32_t stencil_export_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_shader_stencil_export",
+                   &stencil_export_ver) &&
+               stencil_export_ver == 1 &&
+               VK_EXT_SHADER_STENCIL_EXPORT_SPEC_VERSION == 1 &&
+               std::strcmp(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME,
+                           "VK_EXT_shader_stencil_export") == 0,
+           "VK_EXT_shader_stencil_export advertised at spec version 1 with "
+           "no feature struct or dependency");
     uint32_t float_controls2_ver = 0;
     EXPECT(has_ext(dexts, "VK_KHR_shader_float_controls2",
                    &float_controls2_ver) &&
@@ -3451,6 +3461,7 @@ void test_profile11() {
                has_ext(dexts,
                        "VK_KHR_shader_relaxed_extended_instruction") &&
                has_ext(dexts, "VK_EXT_shader_replicated_composites") &&
+               has_ext(dexts, "VK_EXT_shader_stencil_export") &&
                has_ext(dexts, "VK_KHR_shader_float_controls2") &&
                has_ext(dexts, "VK_KHR_maintenance6") &&
                has_ext(dexts, "VK_KHR_workgroup_memory_explicit_layout") &&

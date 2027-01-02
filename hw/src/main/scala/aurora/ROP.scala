@@ -752,6 +752,12 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val stencilEnable = RegInit(false.B)
   val stencilFunc = RegInit(0.U(3.W))
   val stencilRef = RegInit(0.U(8.W))
+  // Internal per-fragment stencil reference mode (VK_EXT_shader_stencil_export
+  // RTL SimBackend path): non-clear jobs opt in with a magic pair in the
+  // otherwise-unused clear-colour registers, then read the exported reference
+  // low 8 bits from fragment-record word 4 (documented ignored by the ROP).
+  // Existing jobs leave the magic absent and keep the static stencilRef.
+  val stencilRefPerFrag = RegInit(false.B)
   val stencilReadMask = RegInit(0.U(8.W))
   val stencilWriteMask = RegInit(0.U(8.W))
   val stencilSfail = RegInit(0.U(3.W))
@@ -3078,21 +3084,24 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   }
 
   // ---------------------------------------------------------- test functions
-  def stencilPass(value: UInt): Bool =
+  def stencilRefOf(line: UInt): UInt =
+    Mux(stencilRefPerFrag, wordOf(line, 4)(7, 0), stencilRef)
+
+  def stencilPass(value: UInt, ref: UInt = stencilRef): Bool =
     MuxLookup(stencilFunc, false.B)(Seq(
-      1.U -> ((stencilRef & stencilReadMask) < (value & stencilReadMask)),
-      2.U -> ((stencilRef & stencilReadMask) === (value & stencilReadMask)),
-      3.U -> ((stencilRef & stencilReadMask) <= (value & stencilReadMask)),
-      4.U -> ((stencilRef & stencilReadMask) > (value & stencilReadMask)),
-      5.U -> ((stencilRef & stencilReadMask) =/= (value & stencilReadMask)),
-      6.U -> ((stencilRef & stencilReadMask) >= (value & stencilReadMask)),
+      1.U -> ((ref & stencilReadMask) < (value & stencilReadMask)),
+      2.U -> ((ref & stencilReadMask) === (value & stencilReadMask)),
+      3.U -> ((ref & stencilReadMask) <= (value & stencilReadMask)),
+      4.U -> ((ref & stencilReadMask) > (value & stencilReadMask)),
+      5.U -> ((ref & stencilReadMask) =/= (value & stencilReadMask)),
+      6.U -> ((ref & stencilReadMask) >= (value & stencilReadMask)),
       7.U -> true.B
     ))
 
-  def stencilApply(op: UInt, value: UInt): UInt =
+  def stencilApply(op: UInt, value: UInt, ref: UInt = stencilRef): UInt =
     MuxLookup(op, value)(Seq(
       1.U -> 0.U(8.W),
-      2.U -> stencilRef,
+      2.U -> ref,
       3.U -> Mux(value === 255.U, 255.U(8.W), value + 1.U),
       4.U -> Mux(value === 0.U, 0.U(8.W), value - 1.U),
       5.U -> (~value)(7, 0),
@@ -3236,6 +3245,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
 
   // ---------------------------------------------------------- configuration
   val isClear = io.cfg.clearMask.orR
+  // Per-fragment exported stencil reference opt-in (VK_EXT_shader_stencil_export).
+  val cfgStencilRefPerFrag = !isClear &&
+    (io.cfg.clearColor0 === "h43494C525354454E".U(64.W)) &&
+    (io.cfg.clearColor1 === "h4D41474952454630".U(64.W))
   // G6.5j.4b opt-in atomic config locals: zero/ignored in the default build.
   val atomMode = if (c.ropAtom) io.cfg.atomMode else 0.U(2.W)
   val atomFormat = if (c.ropAtom) io.cfg.atomFormat else 0.U(3.W)
@@ -3957,6 +3970,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         stencilEnable := io.cfg.stencilEnable
         stencilFunc := io.cfg.stencilFunc
         stencilRef := io.cfg.stencilRef
+        stencilRefPerFrag := cfgStencilRefPerFrag
         stencilReadMask := io.cfg.stencilReadMask
         stencilWriteMask := io.cfg.stencilWriteMask
         stencilSfail := io.cfg.stencilSfail
@@ -4057,7 +4071,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         val fullGroupJob = c.ropWide.B && (fullGroupLanes =/= 0.U)
         val fullShadowJob = c.ropWide.B && fullStencilShadow
         val cfgWideEligible =
-          cfgWideOk &&
+          cfgWideOk && !cfgStencilRefPerFrag &&
           !isClear && !io.cfg.earlyZ && !io.cfg.hizEnable &&
           !msaaMode && !io.cfg.resolveEnable &&
           !cfgDepthResolve && !cfgStencilResolve &&
@@ -4077,7 +4091,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         val cfgWide3Ok = c.ropWide.B && (io.cfg.wideMode === 1.U) &&
           (io.cfg.wide3Mode =/= 0.U)
         val cfgWide3Eligible =
-          cfgWide3Ok && io.cfg.earlyZ && !isClear &&
+          cfgWide3Ok && !cfgStencilRefPerFrag && io.cfg.earlyZ && !isClear &&
           (io.cfg.samples === 1.U) && !io.cfg.hizEnable &&
           !io.cfg.resolveEnable && !cfgDepthResolve && !cfgStencilResolve &&
           (io.cfg.colorFormat =/= 4.U) &&
@@ -4099,7 +4113,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         val cfgWide4Ok = cfgWide4EarlyOk || cfgWide4NormalOk ||
           (c.ropWide.B && (io.cfg.wideMode === 1.U) && wide4Reserved)
         val cfgWide4Eligible =
-          cfgWide4EarlyOk && (wide4NormalMode === 0.U) &&
+          cfgWide4EarlyOk && !cfgStencilRefPerFrag &&
+          (wide4NormalMode === 0.U) &&
           io.cfg.earlyZ && !isClear &&
           msaaMode && !io.cfg.resolveEnable &&
           !cfgDepthResolve && !cfgStencilResolve &&
@@ -4120,7 +4135,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         // early-Z/Hi-Z, clear, resolve, MRT, alpha-to-coverage/one, 1x/4x
         // and ineligible tails stay on the exact serial path.
         val cfgWide8Eligible =
-          cfgWide4NormalOk && (io.cfg.wide4Mode === 0.U) &&
+          cfgWide4NormalOk && !cfgStencilRefPerFrag &&
+          (io.cfg.wide4Mode === 0.U) &&
           !io.cfg.earlyZ && !io.cfg.hizEnable && !isClear &&
           msaaMode && !io.cfg.resolveEnable &&
           !cfgDepthResolve && !cfgStencilResolve &&
@@ -4145,7 +4161,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         val cfgAtomJobOk = cfgAtomModeValid
         val cfgAtomAccepted = cfgAtomModeValid && !badConfig && !unsupported
         val cfgAtomFallback = false.B
-        val cfgAtomGroup = cfgAtomAccepted &&
+        val cfgAtomGroup = cfgAtomAccepted && !cfgStencilRefPerFrag &&
           !io.cfg.depthEnable && !io.cfg.stencilEnable &&
           (io.cfg.fragCount >= 4.U)
         atomJobs := Mux(cfgAtomAccepted, 1.U, 0.U)
@@ -4216,11 +4232,13 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
           (fullAliasCheck && fullAliasBad)), 1.U, 0.U)
         fullJobEnabled := fullJobOn
         val fullOctNormalNow = c.ropWide.B && (fullGroupLanes === 1.U) &&
+          !cfgStencilRefPerFrag &&
           !io.cfg.earlyZ && !isClear && (io.cfg.samples === 1.U) &&
           (io.cfg.colorCount === 1.U) && (io.cfg.colorFormat =/= 4.U) &&
           !isNarrowColorFormat(io.cfg.colorFormat) &&
           (io.cfg.fragCount >= 8.U)
         val fullOctEarlyNow = c.ropWide.B && (fullGroupLanes === 2.U) &&
+          !cfgStencilRefPerFrag &&
           io.cfg.earlyZ && !isClear && (io.cfg.samples === 1.U) &&
           (io.cfg.colorFormat =/= 4.U) &&
           !isNarrowColorFormat(io.cfg.colorFormat) &&
@@ -4229,6 +4247,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         // Ineligible attachments/jobs fall back to the serial path with
         // fullFallbackFrags evidence.
         val fullOctMsaaEligible = c.ropWide.B && (fullGroupLanes === 3.U) &&
+          !cfgStencilRefPerFrag &&
           !io.cfg.earlyZ && !io.cfg.hizEnable && !isClear && msaaMode &&
           !io.cfg.resolveEnable && !cfgDepthResolve && !cfgStencilResolve &&
           !io.cfg.alphaToCoverage && !io.cfg.alphaToOne
@@ -4597,7 +4616,9 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       val srcDepth = finalDepth(fragDepth)
       val stencilVal = Mux(sepStencilFmt,
                            readByte(stencilLine, stencilByteIdx), depthWord(31, 24))
-      val stencilOk = Mux(stencilEnable, stencilPass(stencilVal), true.B)
+      val stRefEff = stencilRefOf(fragLine)
+      val stencilOk = Mux(stencilEnable,
+                          stencilPass(stencilVal, stRefEff), true.B)
       val depthOk = Mux(depthEnable,
         depthPass(srcDepth, dstDepth) && depthBoundsPass(srcDepth), true.B)
       val pass = stencilOk && depthOk
@@ -4623,9 +4644,9 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         val dOk = Mux(depthEnable,
           depthPass(sd, sampleDst(s)) && depthBoundsPass(sd), true.B)
         val sv = sampleStencilVal(s)
-        val sOk = Mux(stencilEnable, stencilPass(sv), true.B)
+        val sOk = Mux(stencilEnable, stencilPass(sv, stRefEff), true.B)
         val op = Mux(!sOk, stencilSfail, Mux(dOk, stencilZpass, stencilZfail))
-        val raw = stencilApply(op, sv)
+        val raw = stencilApply(op, sv, stRefEff)
         val merged = (raw & stencilWriteMask) | (sv & ~stencilWriteMask)
         sampleStencilMergedW(s) := merged
         sampleStencilDirtyW(s) :=
@@ -4638,7 +4659,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       val msaaDepthDirty = depthEnable && depthWrite && anyPass
       val stencilOp1x = Mux(!stencilOk, stencilSfail,
                             Mux(depthOk, stencilZpass, stencilZfail))
-      val rawSt1x = stencilApply(stencilOp1x, stencilVal)
+      val rawSt1x = stencilApply(stencilOp1x, stencilVal, stRefEff)
       val mergedSt1x = (rawSt1x & stencilWriteMask) |
         (stencilVal & ~stencilWriteMask)
       val sDirty1x = stencilEnable && (mergedSt1x =/= stencilVal)

@@ -1798,6 +1798,12 @@ namespace spirv_detail {
                                odit->second.builtin == BuiltInFragDepth) {
                         p.builtin = BuiltInFragDepth;
                         base = frag_depth_offset_;
+                    } else if (odit != decorations_.end() &&
+                               odit->second.has_builtin &&
+                               odit->second.builtin ==
+                                   BuiltInFragStencilRefEXT) {
+                        p.builtin = BuiltInFragStencilRefEXT;
+                        base = stencil_ref_offset_;
                     } else if (pt->kind != Type::Struct ||
                                stage_var_base_loc_.count(kv.first) != 0) {
                         uint32_t loc = 0;

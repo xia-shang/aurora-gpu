@@ -372,6 +372,7 @@ enum SpvBuiltIn : uint32_t {
     BuiltInFragCoord = 15,
     BuiltInFrontFacing = 17,
     BuiltInFragDepth = 22,
+    BuiltInFragStencilRefEXT = 5014,
     BuiltInSampleId = 18,
     BuiltInSamplePosition = 19,
     BuiltInSampleMask = 20,
@@ -523,6 +524,7 @@ constexpr uint32_t kSemanticsOrderMask = 0x1E;  // Acquire/Release/AcqRel/SC
 
 enum ExecutionMode : uint32_t {
     ExecutionModeSubgroupUniformControlFlowKHR = 4421,
+    ExecutionModeStencilRefReplacingEXT = 5027,
     ExecutionModeMaximallyReconvergesKHR = 6023,
     ExecutionModeFPFastMathDefault = 6028,
 };
@@ -2325,6 +2327,14 @@ private:
     bool uses_shader_replicated_composites_extension_ = false;
     bool uses_shader_float_controls2_ = false;
     bool uses_shader_float_controls2_extension_ = false;
+    // SPV_EXT_shader_stencil_export (VK_EXT_shader_stencil_export).
+    bool uses_shader_stencil_export_ = false;
+    bool uses_shader_stencil_export_extension_ = false;
+    bool stencil_ref_replacing_ = false;
+    bool stencil_ref_declared_ = false;
+    uint32_t stencil_ref_var_id_ = 0;
+    bool has_stencil_ref_ = false;
+    uint32_t stencil_ref_offset_ = 0;
     bool uses_fp_fast_math_default_ = false;
     bool uses_signed_zero_inf_nan_preserve_ = false;
     std::set<uint32_t> fp_fast_math_default_types_;

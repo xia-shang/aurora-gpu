@@ -127,6 +127,7 @@ enum SpirvCapabilityId : uint32_t {
     CapExpectAssumeKHR = 5629,
     CapReplicatedCompositesEXT = 6024,
     CapFloatControls2 = 6029,
+    CapStencilExportEXT = 5013,
     CapWorkgroupMemoryExplicitLayoutKHR = 4428,
     CapWorkgroupMemoryExplicitLayout8BitAccessKHR = 4429,
     CapWorkgroupMemoryExplicitLayout16BitAccessKHR = 4430,

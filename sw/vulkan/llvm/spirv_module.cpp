@@ -126,6 +126,7 @@ const CapabilityName kCapabilityNames[] = {
     {6017, "DotProductInput4x8Bit"},
     {6018, "DotProductInput4x8BitPacked"},
     {6019, "DotProduct"},
+    {5013, "StencilExportEXT"},
     {6022, "CooperativeMatrixKHR"},
     {6024, "ReplicatedCompositesEXT"},
     {6026, "GroupNonUniformRotateKHR"},
@@ -218,6 +219,7 @@ bool capability_supported(uint32_t cap) {
         case 6018:  // DotProductInput4x8BitPacked
         case 6019:  // DotProduct
         case 6022:  // CooperativeMatrixKHR
+        case 5013:  // StencilExportEXT (SPV_EXT_shader_stencil_export)
         case 6024:  // ReplicatedCompositesEXT
         case 6026:  // GroupNonUniformRotateKHR
         case 5612:  // AtomicFloat32MinMaxEXT
@@ -265,6 +267,7 @@ const char* const kSupportedExtensions[] = {
     "SPV_KHR_no_integer_wrap_decoration",
     "SPV_KHR_expect_assume",
     "SPV_EXT_replicated_composites",
+    "SPV_EXT_shader_stencil_export",
     "SPV_KHR_workgroup_memory_explicit_layout",
 };
 
@@ -444,6 +447,11 @@ bool SpirvEnvironment::finalize(std::string* error) {
         return fail("SPIR-V capability FloatControls2 requires the "
                     "SPV_KHR_float_controls2 extension "
                     "(OpExtension \"SPV_KHR_float_controls2\")");
+    if (has_capability(CapStencilExportEXT) &&
+        !has_extension("SPV_EXT_shader_stencil_export"))
+        return fail("SPIR-V capability StencilExportEXT requires the "
+                    "SPV_EXT_shader_stencil_export extension "
+                    "(OpExtension \"SPV_EXT_shader_stencil_export\")");
     if (has_extension("SPV_KHR_float_controls2") &&
         header_.version < kSpirvVersion12)
         return fail("SPV_KHR_float_controls2 requires SPIR-V 1.2 or later");

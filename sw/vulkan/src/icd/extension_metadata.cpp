@@ -68,6 +68,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_KHR_shader_expect_assume", 1},
     {"VK_KHR_shader_relaxed_extended_instruction", 1},
     {"VK_EXT_shader_replicated_composites", 1},
+    {"VK_EXT_shader_stencil_export", 1},
     {"VK_KHR_workgroup_memory_explicit_layout", 1},
     {"VK_KHR_line_rasterization", 1},
     {"VK_EXT_line_rasterization", 1},

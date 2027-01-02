@@ -102,6 +102,10 @@ struct FrontendResult {
     // Module declares OpExtension "SPV_KHR_float_controls2"; pipeline creation
     // requires the VK_KHR_shader_float_controls2 extension to be enabled.
     bool uses_shader_float_controls2_extension = false;
+    // VK_EXT_shader_stencil_export gating metadata (featureless): capability,
+    // builtin or execution-mode use vs the SPIR-V extension declaration.
+    bool uses_shader_stencil_export = false;
+    bool uses_shader_stencil_export_extension = false;
     // VK_KHR_workgroup_memory_explicit_layout metadata (base capability,
     // extension declaration, optional 8/16-bit capability declarations and
     // whether a Workgroup Block actually needs scalar alignment).

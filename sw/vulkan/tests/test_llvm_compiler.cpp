@@ -16369,6 +16369,95 @@ void test_atomic_float() {
                 "+ negatives ok\n");
 }
 
+
+// SPV_EXT_shader_stencil_export: LLVM pipeline metadata/lowering and loud
+// negative matrix for malformed/unsupported FragStencilRefEXT forms.
+void test_shader_stencil_export() {
+    using aurora_spirv13_test::StencilExportOptions;
+    using aurora_spirv13_test::stencil_export_module;
+    const std::vector<uint8_t> valid = stencil_export_module();
+    aurora::LlvmCompileResult lr =
+        aurora::compile_spirv_llvm(valid.data(), valid.size(), {});
+    CHECK(lr.result.ok,
+          ("stencil export LLVM: " + lr.result.error).c_str());
+    CHECK(lr.result.ok && lr.result.uses_shader_stencil_export &&
+              lr.result.uses_shader_stencil_export_extension &&
+              lr.result.graphics.has_stencil_ref &&
+              lr.result.graphics.stage == aurora::GraphicsInfo::Fragment &&
+              lr.result.graphics.stencil_ref_offset % 16 == 0 &&
+              lr.result.graphics.output_stride ==
+                  lr.result.graphics.stencil_ref_offset + 16,
+          "stencil export LLVM metadata and slot layout");
+    for (uint32_t width : {16u, 64u}) {
+        StencilExportOptions o;
+        o.width = width;
+        o.ref_value = width == 16 ? 0x5Au : 0x12345678A5ull;
+        o.with_color = false;
+        const std::vector<uint8_t> blob = stencil_export_module(o);
+        aurora::LlvmCompileResult wr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(wr.result.ok,
+              ("stencil export width " + std::to_string(width) + " LLVM: " +
+               wr.result.error)
+                  .c_str());
+        CHECK(wr.result.ok && wr.result.graphics.has_stencil_ref &&
+                  wr.result.uses_shader_stencil_export,
+              "stencil export LLVM width metadata");
+    }
+    auto check_bad = [&](const StencilExportOptions& o, const char* needle,
+                         const char* label) {
+        const std::vector<uint8_t> blob = stencil_export_module(o);
+        aurora::LlvmCompileResult r =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(!r.result.ok, label);
+        if (!r.result.ok)
+            CHECK(r.result.error.find(needle) != std::string::npos,
+                  (std::string(label) + ": " + r.result.error).c_str());
+    };
+    {
+        StencilExportOptions o;
+        o.with_capability = false;
+        check_bad(o, "StencilExportEXT", "missing capability rejected");
+    }
+    {
+        StencilExportOptions o;
+        o.with_extension = false;
+        check_bad(o, "SPV_EXT_shader_stencil_export",
+                  "missing extension rejected");
+    }
+    {
+        StencilExportOptions o;
+        o.with_mode = false;
+        check_bad(o, "StencilRefReplacingEXT",
+                  "missing StencilRefReplacingEXT rejected");
+    }
+    {
+        StencilExportOptions o;
+        o.execution_model = 0u;
+        o.with_mode = false;
+        o.with_color = false;
+        o.write_ref = false;
+        check_bad(o, "Fragment execution model",
+                  "wrong-stage FragStencilRefEXT rejected");
+    }
+    {
+        StencilExportOptions o;
+        o.type_kind = 1;
+        o.with_color = false;
+        o.write_ref = false;
+        check_bad(o, "scalar integer",
+                  "float FragStencilRefEXT rejected");
+    }
+    {
+        StencilExportOptions o;
+        o.branch_partial_write = true;
+        check_bad(o, "every non-helper execution path",
+                  "partial write path rejected");
+    }
+    std::printf("  shader_stencil_export: LLVM metadata/lowering and "
+                "negatives ok\n");
+}
+
 int main() {
     const std::string opt = [] {
         std::string p;
@@ -16434,6 +16523,7 @@ int main() {
     test_shader_relaxed_extended_instruction();
     test_shader_replicated_composites();
     test_shader_float_controls2();
+    test_shader_stencil_export();
     test_workgroup_memory_explicit_layout();
     test_sparse_layout();
     test_storage_images();

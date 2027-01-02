@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+#include "spirv13_modules.hpp"
+
 extern "C" int aurora_icd_live_objects(void);
 
 namespace {
@@ -136,6 +138,9 @@ struct Ctx {
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
+        const char* enabled[] = {"VK_EXT_shader_stencil_export"};
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = enabled;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
         VkCommandPoolCreateInfo pci{};
@@ -277,6 +282,21 @@ VkShaderModule make_module(Ctx& ctx, const std::string& name) {
     return m;
 }
 
+VkShaderModule make_module_blob(Ctx& ctx, const std::vector<uint8_t>& blob) {
+    if (blob.empty()) {
+        ++g_failures;
+        return VK_NULL_HANDLE;
+    }
+    VkShaderModuleCreateInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    si.codeSize = blob.size();
+    si.pCode = reinterpret_cast<const uint32_t*>(blob.data());
+    VkShaderModule m = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(ctx.device, &si, nullptr, &m) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    return m;
+}
+
 bool create_rp(Ctx& ctx, VkFormat color_fmt, VkFormat ds_fmt,
                VkAttachmentLoadOp color_load, VkAttachmentStoreOp color_store,
                VkAttachmentLoadOp depth_load, VkAttachmentStoreOp depth_store,
@@ -344,10 +364,12 @@ bool make_pipeline(Ctx& ctx, VkRenderPass rp,
                    uint32_t samples, const char* vert, const char* frag,
                    bool fd_vertex, bool depth_test, bool depth_write,
                    VkCompareOp compare, bool stencil_test,
-                   const VkStencilOpState& stencil, VkPipeline* out) {
+                   const VkStencilOpState& stencil, VkPipeline* out,
+                   const std::vector<uint8_t>* inline_frag = nullptr) {
     *out = VK_NULL_HANDLE;
     VkShaderModule vs = make_module(ctx, vert);
-    VkShaderModule fs = make_module(ctx, frag);
+    VkShaderModule fs = inline_frag ? make_module_blob(ctx, *inline_frag)
+                                    : make_module(ctx, frag);
     if (!vs || !fs) return false;
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -1513,6 +1535,347 @@ bool case_stencil_only(Ctx& ctx) {
     return true;
 }
 
+
+// SPV_EXT_shader_stencil_export: FragStencilRefEXT writes replace the
+// stencil reference used by late-Z stencil test/ops on D24S8, D32S8 and S8.
+bool case_stencil_export(Ctx& ctx) {
+    using aurora_spirv13_test::StencilExportOptions;
+    using aurora_spirv13_test::stencil_export_module;
+    const VkFormat cfmt = VK_FORMAT_R8G8B8A8_UNORM;
+    const VkRect2D area{{0, 0}, {kW, kH}};
+    const uint32_t red = rgba8_word(1, 0, 0, 1);
+
+    // D24S8 late-Z stencil compare/op using the shader-exported reference:
+    // exported 0xA5 passes EQUAL against 0xA5 and INCR_SAT -> 0xA6; the
+    // pipeline reference 0x11 would fail, apply failOp REPLACE (0x11) and
+    // skip the colour write, so colour+stencil distinguish the two.
+    {
+        Image color, depth;
+        if (!create_image(ctx, &color, cfmt, 1) ||
+            !create_image(ctx, &depth, VK_FORMAT_D24_UNORM_S8_UINT, 1))
+            return false;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        if (!create_rp(ctx, cfmt, VK_FORMAT_D24_UNORM_S8_UINT,
+                       VK_ATTACHMENT_LOAD_OP_CLEAR,
+                       VK_ATTACHMENT_STORE_OP_STORE,
+                       VK_ATTACHMENT_LOAD_OP_CLEAR,
+                       VK_ATTACHMENT_STORE_OP_STORE,
+                       VK_ATTACHMENT_LOAD_OP_CLEAR,
+                       VK_ATTACHMENT_STORE_OP_STORE, &rp) ||
+            !make_framebuffer(ctx, rp, color.view, depth.view, &fb))
+            return false;
+        StencilExportOptions opt;
+        opt.ref_value = 0xA5u;
+        const std::vector<uint8_t> fs = stencil_export_module(opt);
+        VkStencilOpState st =
+            stencil_state(VK_COMPARE_OP_EQUAL, 0x11, 0xFF, 0xFF,
+                          VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP,
+                          VK_STENCIL_OP_INCREMENT_AND_CLAMP);
+        if (!make_pipeline(ctx, rp, {cfmt}, VK_FORMAT_D24_UNORM_S8_UINT,
+                           VK_FORMAT_D24_UNORM_S8_UINT, 1,
+                           "depth_tri.vert.spv", "", false, false, false,
+                           VK_COMPARE_OP_ALWAYS, true, st, &pipe, &fs))
+            return false;
+        VkClearValue clears[2]{};
+        clears[0].color.float32[3] = 1.0f;
+        clears[1].depthStencil.depth = 0.25f;
+        clears[1].depthStencil.stencil = 0xA5u;
+        Buffer vb{};
+        auto v = depth_vertices(0.5f, 1, 0, 0);
+        if (!create_buffer(ctx, v.data(), v.size() * sizeof(Vertex3), &vb) ||
+            !render_pass_draw(ctx, rp, fb, pipe, vb.buffer, clears, 2, area,
+                              6))
+            return false;
+        auto c = read_image(ctx, color);
+        auto d = read_image(ctx, depth);
+        bool cok = c.size() == kW * kH * 4;
+        for (uint32_t i = 0; i < kW * kH && cok; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, c.data() + 4 * i, 4);
+            if (w != red) cok = false;
+        }
+        bool dok = d.size() == kW * kH * 4;
+        for (uint32_t i = 0; i < kW * kH && dok; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, d.data() + 4 * i, 4);
+            if ((w & 0xFFFFFFu) != depth24_from_float(0.25f) ||
+                (w >> 24) != 0xA6u)
+                dok = false;
+        }
+        EXPECT(cok, "stencil export D24S8 compare/pass colour exact");
+        EXPECT(dok, "stencil export D24S8 exported ref test/INCR_SAT exact");
+        write_dump("se_color_d24s8.bin", c);
+        write_dump("se_depth_d24s8.bin", d);
+        destroy_buffer(ctx, &vb);
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        // Write-mask case: exported 0x5A, REPLACE under writeMask 0x0F over
+        // old 0xA0 -> 0xAA, and colour green proves the test passed.
+        opt.ref_value = 0x5Au;
+        const std::vector<uint8_t> fs2 = stencil_export_module(opt);
+        st = stencil_state(VK_COMPARE_OP_ALWAYS, 0x00, 0xFF, 0x0F,
+                           VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+                           VK_STENCIL_OP_REPLACE);
+        VkPipeline pipe2 = VK_NULL_HANDLE;
+        if (!make_pipeline(ctx, rp, {cfmt}, VK_FORMAT_D24_UNORM_S8_UINT,
+                           VK_FORMAT_D24_UNORM_S8_UINT, 1,
+                           "depth_tri.vert.spv", "", false, false, false,
+                           VK_COMPARE_OP_ALWAYS, true, st, &pipe2, &fs2))
+            return false;
+        clears[1].depthStencil.stencil = 0xA0u;
+        v = depth_vertices(0.75f, 0, 1, 0);
+        destroy_buffer(ctx, &vb);
+        if (!create_buffer(ctx, v.data(), v.size() * sizeof(Vertex3), &vb) ||
+            !render_pass_draw(ctx, rp, fb, pipe2, vb.buffer, clears, 2, area,
+                              6))
+            return false;
+        c = read_image(ctx, color);
+        d = read_image(ctx, depth);
+        cok = c.size() == kW * kH * 4;
+        for (uint32_t i = 0; i < kW * kH && cok; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, c.data() + 4 * i, 4);
+            if (w != red) cok = false;
+        }
+        dok = d.size() == kW * kH * 4;
+        for (uint32_t i = 0; i < kW * kH && dok; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, d.data() + 4 * i, 4);
+            if ((w & 0xFFFFFFu) != depth24_from_float(0.25f) ||
+                (w >> 24) != 0xAAu)
+                dok = false;
+        }
+        EXPECT(cok, "stencil export write-mask colour exact");
+        EXPECT(dok, "stencil export write-mask merged stencil exact");
+        write_dump("se_color_write_mask.bin", c);
+        write_dump("se_depth_write_mask.bin", d);
+        destroy_buffer(ctx, &vb);
+        vkDestroyPipeline(ctx.device, pipe2, nullptr);
+        vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        vkDestroyRenderPass(ctx.device, rp, nullptr);
+        destroy_image(ctx, &color);
+        destroy_image(ctx, &depth);
+    }
+
+    // D32_SFLOAT_S8_UINT: separate stencil scratch path with exported 0x3C.
+    {
+        Image color, depth;
+        if (!create_image(ctx, &color, cfmt, 1) ||
+            !create_image(ctx, &depth, VK_FORMAT_D32_SFLOAT_S8_UINT, 1))
+            return false;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        if (!create_rp(ctx, cfmt, VK_FORMAT_D32_SFLOAT_S8_UINT,
+                       VK_ATTACHMENT_LOAD_OP_CLEAR,
+                       VK_ATTACHMENT_STORE_OP_STORE,
+                       VK_ATTACHMENT_LOAD_OP_CLEAR,
+                       VK_ATTACHMENT_STORE_OP_STORE,
+                       VK_ATTACHMENT_LOAD_OP_CLEAR,
+                       VK_ATTACHMENT_STORE_OP_STORE, &rp) ||
+            !make_framebuffer(ctx, rp, color.view, depth.view, &fb))
+            return false;
+        StencilExportOptions opt;
+        opt.ref_value = 0x3Cu;
+        const std::vector<uint8_t> fs = stencil_export_module(opt);
+        VkStencilOpState st =
+            stencil_state(VK_COMPARE_OP_EQUAL, 0x00, 0xFF, 0xFF,
+                          VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP,
+                          VK_STENCIL_OP_INCREMENT_AND_WRAP);
+        if (!make_pipeline(ctx, rp, {cfmt},
+                           VK_FORMAT_D32_SFLOAT_S8_UINT,
+                           VK_FORMAT_D32_SFLOAT_S8_UINT, 1,
+                           "depth_tri.vert.spv", "", false, false, false,
+                           VK_COMPARE_OP_ALWAYS, true, st, &pipe, &fs))
+            return false;
+        VkClearValue clears[2]{};
+        clears[0].color.float32[3] = 1.0f;
+        clears[1].depthStencil.depth = 0.5f;
+        clears[1].depthStencil.stencil = 0x3Cu;
+        Buffer vb{};
+        auto v = depth_vertices(0.5f, 1, 1, 0);
+        if (!create_buffer(ctx, v.data(), v.size() * sizeof(Vertex3), &vb) ||
+            !render_pass_draw(ctx, rp, fb, pipe, vb.buffer, clears, 2, area,
+                              6))
+            return false;
+        auto c = read_image(ctx, color);
+        auto d = read_image(ctx, depth);
+        bool cok = c.size() == kW * kH * 4;
+        for (uint32_t i = 0; i < kW * kH && cok; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, c.data() + 4 * i, 4);
+            if (w != red) cok = false;
+        }
+        bool dok = d.size() == kW * kH * 8;
+        for (uint32_t i = 0; i < kW * kH && dok; ++i) {
+            float f = 0.0f;
+            std::memcpy(&f, d.data() + 8 * i, 4);
+            const int delta =
+                static_cast<int>(std::floor(
+                    static_cast<double>(f) * 16777215.0 + 0.5)) -
+                static_cast<int>(depth24_from_float(0.5f));
+            if (delta < -1 || delta > 1 || d[8 * i + 4] != 0x3Du) dok = false;
+        }
+        EXPECT(cok, "stencil export D32S8 colour exact");
+        EXPECT(dok, "stencil export D32S8 separate stencil INCR_WRAP exact");
+        write_dump("se_color_d32s8.bin", c);
+        write_dump("se_depth_d32s8.bin", d);
+        destroy_buffer(ctx, &vb);
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        vkDestroyRenderPass(ctx.device, rp, nullptr);
+        destroy_image(ctx, &color);
+        destroy_image(ctx, &depth);
+    }
+
+    // S8_UINT stencil-only zero-colour pass with exported 0x77 -> DECR_SAT.
+    {
+        Image s8;
+        if (!create_image(ctx, &s8, VK_FORMAT_S8_UINT, 1)) return false;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        if (!create_rp(ctx, VK_FORMAT_UNDEFINED, VK_FORMAT_S8_UINT,
+                       VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                       VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                       VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                       VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                       VK_ATTACHMENT_LOAD_OP_CLEAR,
+                       VK_ATTACHMENT_STORE_OP_STORE, &rp) ||
+            !make_framebuffer(ctx, rp, VK_NULL_HANDLE, s8.view, &fb))
+            return false;
+        StencilExportOptions opt;
+        opt.ref_value = 0x77u;
+        opt.with_color = false;
+        const std::vector<uint8_t> fs = stencil_export_module(opt);
+        VkStencilOpState st =
+            stencil_state(VK_COMPARE_OP_EQUAL, 0x00, 0xFF, 0xFF,
+                          VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP,
+                          VK_STENCIL_OP_DECREMENT_AND_CLAMP);
+        if (!make_pipeline(ctx, rp, {}, VK_FORMAT_UNDEFINED,
+                           VK_FORMAT_S8_UINT, 1, "depth_tri.vert.spv", "",
+                           false, false, false, VK_COMPARE_OP_ALWAYS, true,
+                           st, &pipe, &fs))
+            return false;
+        VkClearValue cv{};
+        cv.depthStencil.stencil = 0x77u;
+        Buffer vb{};
+        auto v = depth_vertices(0.5f, 1, 0, 0);
+        if (!create_buffer(ctx, v.data(), v.size() * sizeof(Vertex3), &vb) ||
+            !render_pass_draw(ctx, rp, fb, pipe, vb.buffer, &cv, 1, area, 6))
+            return false;
+        auto got = read_image(ctx, s8);
+        bool ok = got.size() == kW * kH;
+        for (uint8_t b : got)
+            if (b != 0x76u) ok = false;
+        EXPECT(ok, "stencil export S8_UINT exported ref DECR_SAT exact");
+        write_dump("se_s8_stencil.bin", got);
+        destroy_buffer(ctx, &vb);
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        vkDestroyRenderPass(ctx.device, rp, nullptr);
+        destroy_image(ctx, &s8);
+    }
+
+    // 4x MSAA D24S8: the exported reference applies to every covered sample.
+    {
+        Image mcolor, mdepth;
+        if (!create_image(ctx, &mcolor, cfmt, 4) ||
+            !create_image(ctx, &mdepth, VK_FORMAT_D24_UNORM_S8_UINT, 4))
+            return false;
+        VkAttachmentDescription mat[2]{};
+        mat[0].format = cfmt;
+        mat[0].samples = VK_SAMPLE_COUNT_4_BIT;
+        mat[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        mat[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        mat[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        mat[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        mat[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        mat[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        mat[1].format = VK_FORMAT_D24_UNORM_S8_UINT;
+        mat[1].samples = VK_SAMPLE_COUNT_4_BIT;
+        mat[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        mat[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        mat[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        mat[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+        mat[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        mat[1].finalLayout =
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference mref[2] = {
+            {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+            {1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL}};
+        VkSubpassDescription msub{};
+        msub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        msub.colorAttachmentCount = 1;
+        msub.pColorAttachments = &mref[0];
+        msub.pDepthStencilAttachment = &mref[1];
+        VkRenderPassCreateInfo mrpi{};
+        mrpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        mrpi.attachmentCount = 2;
+        mrpi.pAttachments = mat;
+        mrpi.subpassCount = 1;
+        mrpi.pSubpasses = &msub;
+        VkRenderPass mrp = VK_NULL_HANDLE;
+        VkFramebuffer mfb = VK_NULL_HANDLE;
+        VkPipeline mpipe = VK_NULL_HANDLE;
+        if (vkCreateRenderPass(ctx.device, &mrpi, nullptr, &mrp) !=
+                VK_SUCCESS ||
+            !make_framebuffer(ctx, mrp, mcolor.view, mdepth.view, &mfb))
+            return false;
+        StencilExportOptions opt;
+        opt.ref_value = 0x22u;
+        const std::vector<uint8_t> fs = stencil_export_module(opt);
+        VkStencilOpState st =
+            stencil_state(VK_COMPARE_OP_EQUAL, 0x00, 0xFF, 0xFF,
+                          VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP,
+                          VK_STENCIL_OP_INCREMENT_AND_CLAMP);
+        if (!make_pipeline(ctx, mrp, {cfmt},
+                           VK_FORMAT_D24_UNORM_S8_UINT,
+                           VK_FORMAT_D24_UNORM_S8_UINT, 4,
+                           "depth_tri.vert.spv", "", false, false, false,
+                           VK_COMPARE_OP_ALWAYS, true, st, &mpipe, &fs))
+            return false;
+        VkClearValue mclears[2]{};
+        mclears[0].color.float32[3] = 1.0f;
+        mclears[1].depthStencil.depth = 0.5f;
+        mclears[1].depthStencil.stencil = 0x22u;
+        Buffer vb{};
+        auto v = depth_vertices(0.5f, 1, 0, 0);
+        if (!create_buffer(ctx, v.data(), v.size() * sizeof(Vertex3), &vb) ||
+            !render_pass_draw(ctx, mrp, mfb, mpipe, vb.buffer, mclears, 2,
+                              area, 6))
+            return false;
+        auto c = read_image(ctx, mcolor);
+        auto d = read_image(ctx, mdepth);
+        bool cok = c.size() == kW * kH * 4 * 4;
+        for (uint32_t i = 0; i < kW * kH * 4 && cok; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, c.data() + 4 * i, 4);
+            if (w != red) cok = false;
+        }
+        bool dok = d.size() == kW * kH * 4 * 4;
+        for (uint32_t i = 0; i < kW * kH * 4 && dok; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, d.data() + 4 * i, 4);
+            if ((w & 0xFFFFFFu) != depth24_from_float(0.5f) ||
+                (w >> 24) != 0x23u)
+                dok = false;
+        }
+        EXPECT(cok, "stencil export 4x MSAA colour exact");
+        EXPECT(dok, "stencil export 4x MSAA per-sample stencil exact");
+        write_dump("se_color_msaa.bin", c);
+        write_dump("se_depth_msaa.bin", d);
+        destroy_buffer(ctx, &vb);
+        vkDestroyPipeline(ctx.device, mpipe, nullptr);
+        vkDestroyFramebuffer(ctx.device, mfb, nullptr);
+        vkDestroyRenderPass(ctx.device, mrp, nullptr);
+        destroy_image(ctx, &mcolor);
+        destroy_image(ctx, &mdepth);
+    }
+    return true;
+}
+
 // ----------------------------------------------------------- loud negatives
 bool case_negatives(Ctx& ctx) {
     auto try_pipe = [&](const std::vector<VkFormat>& colors, VkFormat df,
@@ -1646,6 +2009,7 @@ int main() {
     if (ok && want("zero_color")) ok = case_zero_color_dynamic(ctx);
     if (ok && want("depth_only")) ok = case_depth_only_renderpass(ctx);
     if (ok && want("stencil_only")) ok = case_stencil_only(ctx);
+    if (ok && want("stencil_export")) ok = case_stencil_export(ctx);
     if (ok && want("negatives")) ok = case_negatives(ctx);
     ctx.destroy();
     if (ok) EXPECT(aurora_icd_live_objects() == 0, "ICD live objects zero");

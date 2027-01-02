@@ -334,6 +334,30 @@ namespace spirv_detail {
         };
         for (const auto& kv : decorations_) {
             const Decoration& d = kv.second;
+            if (d.has_builtin &&
+                d.builtin == BuiltInFragStencilRefEXT) {
+                if (exec_model_ != ExecutionModelFragment)
+                    return fail(error,
+                                "FragStencilRefEXT decoration is only valid "
+                                "within the Fragment execution model "
+                                "(VUID-FragStencilRefEXT-FragStencilRefEXT-"
+                                "04223)");
+                if (!env_.has_capability(CapStencilExportEXT))
+                    return fail(error,
+                                "FragStencilRefEXT requires the SPIR-V "
+                                "StencilExportEXT capability");
+                auto vit = variables_.find(kv.first);
+                if (vit == variables_.end())
+                    return fail(error,
+                                "FragStencilRefEXT BuiltIn decoration must "
+                                "target an Output variable");
+                if (vit->second.storage != StorageOutput)
+                    return fail(error,
+                                "variable decorated with FragStencilRefEXT "
+                                "must be declared using the Output storage "
+                                "class (VUID-FragStencilRefEXT-FragStencilRef"
+                                "EXT-04224)");
+            }
             if (d.has_builtin && d.builtin == BuiltInPrimitiveId) {
                 auto vit = variables_.find(kv.first);
                 if (vit == variables_.end())
@@ -364,6 +388,10 @@ namespace spirv_detail {
                 }
             }
             for (const auto& mb : d.member_builtins) {
+                if (mb.second == BuiltInFragStencilRefEXT)
+                    return fail(error,
+                                "FragStencilRefEXT must be a standalone Output "
+                                "variable, not a struct member");
                 if (mb.second == BuiltInPrimitiveId)
                     return fail(error,
                                 "PrimitiveId must be a standalone Input "
@@ -3012,6 +3040,36 @@ namespace spirv_detail {
                 has_frag_depth_ = true;
                 return true;
             }
+            if (dec->builtin == BuiltInFragStencilRefEXT) {
+                if (exec_model_ != ExecutionModelFragment)
+                    return fail(error,
+                                "FragStencilRefEXT is a fragment-stage "
+                                "builtin");
+                if (!env_.has_capability(CapStencilExportEXT))
+                    return fail(error,
+                                "FragStencilRefEXT requires the SPIR-V "
+                                "StencilExportEXT capability");
+                if (!pt || pt->kind != Type::Int)
+                    return fail(error,
+                                "FragStencilRefEXT must be a scalar integer "
+                                "value (VUID-FragStencilRefEXT-FragStencilRef"
+                                "EXT-04225)");
+                if (pt->width != 16 && pt->width != 32 && pt->width != 64)
+                    return fail(error,
+                                "FragStencilRefEXT integer width " +
+                                    std::to_string(pt->width) +
+                                    " is not supported (8-bit stage interface "
+                                    "elements are forbidden by "
+                                    "VUID-RuntimeSpirv-None-10980; supported "
+                                    "widths are 16, 32 and 64)");
+                if (stencil_ref_declared_)
+                    return fail(error,
+                                "multiple FragStencilRefEXT outputs");
+                stencil_ref_declared_ = true;
+                stencil_ref_var_id_ = id;
+                uses_shader_stencil_export_ = true;
+                return true;
+            }
             if (dec->builtin == BuiltInLayer) {
                 if (exec_model_ != ExecutionModelVertex)
                     return fail(error,
@@ -3345,6 +3403,114 @@ namespace spirv_detail {
             // secondary render target (legacy single-output shaders keep their
             // byte-16 status word).  A shader-written sample mask gets its own
             // 16-byte slot after that.
+            if (stencil_ref_declared_) {
+                const bool initialized =
+                    variables_.count(stencil_ref_var_id_) != 0 &&
+                    variables_.at(stencil_ref_var_id_).initializer != 0;
+                const bool written =
+                    builtin_output_written(false, stencil_ref_var_id_, 0);
+                if (written || initialized) {
+                    if (!stencil_ref_replacing_)
+                        return fail(error,
+                                    "writing or initializing FragStencilRefEXT "
+                                    "requires the StencilRefReplacingEXT "
+                                    "execution mode");
+                    if (!initialized && entry_fn_) {
+                        std::map<uint32_t, const Block*> block_by_id;
+                        std::map<uint32_t, bool> block_writes;
+                        std::map<uint32_t, std::vector<uint32_t>> succ;
+                        std::set<uint32_t> reachable;
+                        for (const Block& b : entry_fn_->blocks)
+                            block_by_id[b.id] = &b;
+                        const Block* entry_block =
+                            entry_fn_->blocks.empty() ? nullptr
+                                                      : &entry_fn_->blocks[0];
+                        if (entry_block &&
+                            block_by_id.count(entry_block->id) != 0) {
+                            std::vector<uint32_t> work{entry_block->id};
+                            while (!work.empty()) {
+                                const uint32_t bid = work.back();
+                                work.pop_back();
+                                if (!reachable.insert(bid).second) continue;
+                                auto bit = block_by_id.find(bid);
+                                if (bit == block_by_id.end()) continue;
+                                const Block& b = *bit->second;
+                                bool writes = false;
+                                std::vector<uint32_t> s;
+                                for (const Insn& ins : b.insns) {
+                                    if ((ins.op == OpStore ||
+                                         ins.op == OpCopyMemory) &&
+                                        ins.args.size() >= 2 &&
+                                        ins.args[0] == stencil_ref_var_id_)
+                                        writes = true;
+                                    if (ins.op == OpFunctionCall ||
+                                        ins.op ==
+                                            OpDemoteToHelperInvocation)
+                                        writes = true;
+                                    if (ins.op == OpBranch &&
+                                        ins.args.size() >= 1) {
+                                        s.push_back(ins.args[0]);
+                                    } else if (ins.op == OpBranchConditional &&
+                                               ins.args.size() >= 3) {
+                                        s.push_back(ins.args[1]);
+                                        s.push_back(ins.args[2]);
+                                    } else if (ins.op == OpSwitch &&
+                                               ins.args.size() >= 2) {
+                                        s.push_back(ins.args[1]);
+                                        for (size_t k = 3;
+                                             k < ins.args.size(); k += 2)
+                                            s.push_back(ins.args[k]);
+                                    }
+                                }
+                                block_writes[bid] = writes;
+                                succ[bid] = s;
+                                for (uint32_t sid : s) work.push_back(sid);
+                            }
+                            std::map<uint32_t, bool> in;
+                            for (uint32_t bid : reachable)
+                                in[bid] = true;
+                            in[entry_block->id] = false;
+                            bool changed = true;
+                            while (changed) {
+                                changed = false;
+                                for (uint32_t bid : reachable) {
+                                    const bool outst = in[bid] ||
+                                        block_writes[bid];
+                                    for (uint32_t sid : succ[bid]) {
+                                        if (!reachable.count(sid)) continue;
+                                        const bool nv = in[sid] && outst;
+                                        if (nv != in[sid]) {
+                                            in[sid] = nv;
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                            for (uint32_t bid : reachable) {
+                                const Block& b = *block_by_id.at(bid);
+                                const bool outst = in[bid] ||
+                                    block_writes[bid];
+                                bool returns = false;
+                                for (const Insn& ins : b.insns) {
+                                    if (ins.op == OpReturn ||
+                                        ins.op == OpReturnValue)
+                                        returns = true;
+                                }
+                                if (returns && !outst)
+                                    return fail(
+                                        error,
+                                        "FragStencilRefEXT must be written, "
+                                        "initialized, or discarded on every "
+                                        "non-helper execution path "
+                                        "(VUID-VkPipelineShaderStageCreateInfo-"
+                                        "stage-06686)");
+                            }
+                        }
+                    }
+                    has_stencil_ref_ = true;
+                    uses_shader_stencil_export_ = true;
+                }
+            }
             const uint32_t out_count = output_locations_.empty()
                                            ? 1u
                                            : max_out_location_ + 1u;
@@ -3357,6 +3523,8 @@ namespace spirv_detail {
             if (has_sample_mask_) graphics_out_stride_ += 16u;
             frag_depth_offset_ = graphics_out_stride_;
             if (has_frag_depth_) graphics_out_stride_ += 16u;
+            stencil_ref_offset_ = graphics_out_stride_;
+            if (has_stencil_ref_) graphics_out_stride_ += 16u;
         }
         local_size_[0] = opts_.graphics_block;
         local_size_[1] = 1;
