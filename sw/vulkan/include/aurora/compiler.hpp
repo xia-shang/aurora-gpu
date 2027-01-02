@@ -666,6 +666,19 @@ struct CompileResult {
     // The module declares OpExtension "SPV_KHR_expect_assume"; pipeline
     // creation requires VK_KHR_shader_expect_assume to be enabled.
     bool uses_shader_expect_assume_extension = false;
+    // VK_KHR_shader_relaxed_extended_instruction feature gating: the module
+    // uses OpExtInstWithForwardRefsKHR (SPV_KHR_relaxed_extended_instruction).
+    // Pipeline creation requires the shaderRelaxedExtendedInstruction feature;
+    // the ignored non-semantic instruction leaves AISA words byte-identical.
+    bool uses_shader_relaxed_extended_instruction = false;
+    // The module declares OpExtension "SPV_KHR_relaxed_extended_instruction";
+    // pipeline creation requires
+    // VK_KHR_shader_relaxed_extended_instruction to be enabled.
+    bool uses_shader_relaxed_extended_instruction_extension = false;
+    // The module uses non-semantic instruction sets / declares
+    // SPV_KHR_non_semantic_info; pipeline creation requires Vulkan 1.3 or the
+    // VK_KHR_shader_non_semantic_info extension to be enabled.
+    bool uses_non_semantic_info = false;
     // VK_KHR_workgroup_memory_explicit_layout shader metadata.  The base
     // capability covers the extension's explicit Workgroup Block layout;
     // scalar layout is tracked separately when a block's offsets/strides

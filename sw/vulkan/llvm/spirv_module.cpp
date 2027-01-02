@@ -250,6 +250,7 @@ const char* const kSupportedExtensions[] = {
     "SPV_KHR_subgroup_uniform_control_flow",
     "SPV_KHR_maximal_reconvergence",
     "SPV_KHR_non_semantic_info",
+    "SPV_KHR_relaxed_extended_instruction",
     "SPV_EXT_demote_to_helper_invocation",
     "SPV_KHR_demote_to_helper_invocation",
     "SPV_EXT_shader_atomic_float_add",
@@ -439,6 +440,14 @@ bool SpirvEnvironment::finalize(std::string* error) {
         header_.version < kSpirvVersion14)
         return fail("SPV_KHR_workgroup_memory_explicit_layout requires "
                     "SPIR-V 1.4 or later");
+    // SPV_KHR_relaxed_extended_instruction requires SPV_KHR_non_semantic_info;
+    // SPIR-V 1.6 incorporates the non-semantic info rules.
+    if (has_extension("SPV_KHR_relaxed_extended_instruction") &&
+        header_.version < kSpirvVersion16 &&
+        !has_extension("SPV_KHR_non_semantic_info"))
+        return fail("SPV_KHR_relaxed_extended_instruction requires the "
+                    "SPV_KHR_non_semantic_info extension "
+                    "(OpExtension \"SPV_KHR_non_semantic_info\")");
     return true;
 }
 

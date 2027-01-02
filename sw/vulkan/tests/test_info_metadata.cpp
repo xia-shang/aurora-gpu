@@ -231,6 +231,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     VkPhysicalDeviceShaderExpectAssumeFeaturesKHR expect_assume{};
     expect_assume.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR;
+    VkPhysicalDeviceShaderRelaxedExtendedInstructionFeaturesKHR relaxed_feat{};
+    relaxed_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_RELAXED_EXTENDED_INSTRUCTION_FEATURES_KHR;
     VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg_explicit{};
     wg_explicit.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
@@ -275,7 +278,8 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     memory_priority_feat.pNext = &pageable_feat;
     pageable_feat.pNext = &maxreconv;
     smi.pNext = &expect_assume;
-    expect_assume.pNext = &wg_explicit;
+    expect_assume.pNext = &relaxed_feat;
+    relaxed_feat.pNext = &wg_explicit;
     wg_explicit.pNext = &astc_decode_feat;
     maxreconv.pNext = &minlod;
     minlod.pNext = &line_feat;
@@ -393,6 +397,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     EXPECT(expect_assume.shaderExpectAssume == VK_TRUE,
            "VK_KHR_shader_expect_assume feature reports true in this "
            "profile");
+    EXPECT(relaxed_feat.shaderRelaxedExtendedInstruction == VK_TRUE,
+           "VK_KHR_shader_relaxed_extended_instruction feature reports true "
+           "in this profile");
     EXPECT(minlod.minLod == VK_TRUE,
            "VK_EXT_image_view_min_lod feature reports true in this profile");
     EXPECT(wg_explicit.workgroupMemoryExplicitLayout == VK_TRUE &&
@@ -940,6 +947,7 @@ void test_default_api13() {
              "VK_KHR_pipeline_executable_properties",
              "VK_EXT_subpass_merge_feedback",
              "VK_KHR_shader_expect_assume",
+             "VK_KHR_shader_relaxed_extended_instruction",
              "VK_KHR_workgroup_memory_explicit_layout",
              "VK_KHR_line_rasterization",
              "VK_EXT_line_rasterization",
@@ -1056,6 +1064,12 @@ void test_default_api13() {
                    &shader_expect_assume_ver) &&
                shader_expect_assume_ver == 1,
            "VK_KHR_shader_expect_assume advertised at spec version 1");
+    uint32_t relaxed_ext_inst_ver = 0;
+    EXPECT(has_ext(dexts, "VK_KHR_shader_relaxed_extended_instruction",
+                   &relaxed_ext_inst_ver) &&
+               relaxed_ext_inst_ver == 1,
+           "VK_KHR_shader_relaxed_extended_instruction advertised at spec "
+           "version 1");
     uint32_t workgroup_explicit_ver = 0;
     EXPECT(has_ext(dexts, "VK_KHR_workgroup_memory_explicit_layout",
                    &workgroup_explicit_ver) &&
@@ -1321,6 +1335,17 @@ void test_default_api13() {
         vkGetPhysicalDeviceFeatures2(phys, &eaf2);
         EXPECT(ea.shaderExpectAssume == VK_TRUE,
                "VK_KHR_shader_expect_assume feature queried true on 1.3");
+        VkPhysicalDeviceShaderRelaxedExtendedInstructionFeaturesKHR relaxed{};
+        relaxed.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_RELAXED_EXTENDED_INSTRUCTION_FEATURES_KHR;
+        relaxed.shaderRelaxedExtendedInstruction = VK_FALSE;
+        VkPhysicalDeviceFeatures2 relaxedf2{};
+        relaxedf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        relaxedf2.pNext = &relaxed;
+        vkGetPhysicalDeviceFeatures2(phys, &relaxedf2);
+        EXPECT(relaxed.shaderRelaxedExtendedInstruction == VK_TRUE,
+               "VK_KHR_shader_relaxed_extended_instruction feature queried "
+               "true on 1.3");
         VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg{};
         wg.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
@@ -1936,6 +1961,68 @@ void test_default_api13() {
                               &dbad),
                 VK_ERROR_FEATURE_NOT_PRESENT,
                 "non-boolean shaderExpectAssume rejected");
+            if (dbad) vkDestroyDevice(dbad, nullptr);
+            vkDestroyInstance(i10p, nullptr);
+        }
+    }
+    // VK_KHR_shader_relaxed_extended_instruction dependency: properties2 or
+    // Vulkan 1.1.  A 1.0 instance without properties2 rejects the extension;
+    // with properties2 extension-only and extension+feature devices are
+    // created while missing extension and non-boolean values are refused.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(
+                    p10,
+                    {"VK_KHR_shader_relaxed_extended_instruction"},
+                    nullptr, &dmiss),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "1.0 shader-relaxed-extended-instruction extension requires "
+                "properties2 or Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10p));
+        if (i10p) {
+            VkPhysicalDevice p10 = get_single_phys(i10p);
+            VkDevice dextonly = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10,
+                {"VK_KHR_shader_relaxed_extended_instruction"}, nullptr,
+                &dextonly));
+            if (dextonly) vkDestroyDevice(dextonly, nullptr);
+            VkPhysicalDeviceShaderRelaxedExtendedInstructionFeaturesKHR rl{};
+            rl.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_RELAXED_EXTENDED_INSTRUCTION_FEATURES_KHR;
+            rl.shaderRelaxedExtendedInstruction = VK_TRUE;
+            VkDevice dfull = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10,
+                {"VK_KHR_shader_relaxed_extended_instruction"}, &rl,
+                &dfull));
+            if (dfull) vkDestroyDevice(dfull, nullptr);
+            VkDevice dnoext = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(p10, {}, &rl, &dnoext),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "shaderRelaxedExtendedInstruction feature requires "
+                          "the extension");
+            if (dnoext) vkDestroyDevice(dnoext, nullptr);
+            rl.shaderRelaxedExtendedInstruction = static_cast<VkBool32>(2);
+            VkDevice dbad = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(
+                    p10,
+                    {"VK_KHR_shader_relaxed_extended_instruction"}, &rl,
+                    &dbad),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "non-boolean shaderRelaxedExtendedInstruction rejected");
             if (dbad) vkDestroyDevice(dbad, nullptr);
             vkDestroyInstance(i10p, nullptr);
         }
@@ -3243,6 +3330,8 @@ void test_profile11() {
                has_ext(dexts, "VK_KHR_pipeline_executable_properties") &&
                has_ext(dexts, "VK_EXT_subpass_merge_feedback") &&
                has_ext(dexts, "VK_KHR_shader_expect_assume") &&
+               has_ext(dexts,
+                       "VK_KHR_shader_relaxed_extended_instruction") &&
                has_ext(dexts, "VK_KHR_maintenance6") &&
                has_ext(dexts, "VK_KHR_workgroup_memory_explicit_layout") &&
                has_ext(dexts, "VK_KHR_line_rasterization") &&
@@ -3671,6 +3760,13 @@ void test_profile11() {
                shader_expect_assume11_ver == 1,
            "1.1 profile advertises VK_KHR_shader_expect_assume at spec "
            "version 1");
+    uint32_t relaxed_ext_inst11_ver = 0;
+    EXPECT(has_ext(dexts,
+                   "VK_KHR_shader_relaxed_extended_instruction",
+                   &relaxed_ext_inst11_ver) &&
+               relaxed_ext_inst11_ver == 1,
+           "1.1 profile advertises VK_KHR_shader_relaxed_extended_instruction "
+           "at spec version 1");
     uint32_t workgroup_explicit11_ver = 0;
     EXPECT(has_ext(dexts, "VK_KHR_workgroup_memory_explicit_layout",
                    &workgroup_explicit11_ver) &&
@@ -3876,6 +3972,45 @@ void test_profile11() {
             create_device(phys, {"VK_KHR_shader_expect_assume"}, &ea, &dbad),
             VK_ERROR_FEATURE_NOT_PRESENT,
             "1.1 non-boolean shaderExpectAssume rejected");
+        if (dbad) vkDestroyDevice(dbad, nullptr);
+    }
+    {
+        VkPhysicalDeviceShaderRelaxedExtendedInstructionFeaturesKHR rl{};
+        rl.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_RELAXED_EXTENDED_INSTRUCTION_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 rf2{};
+        rf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        rf2.pNext = &rl;
+        vkGetPhysicalDeviceFeatures2(phys, &rf2);
+        EXPECT(rl.shaderRelaxedExtendedInstruction == VK_TRUE,
+               "1.1 profile reports shaderRelaxedExtendedInstruction true");
+        VkDevice dextonly = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys,
+            {"VK_KHR_shader_relaxed_extended_instruction"}, nullptr,
+            &dextonly));
+        if (dextonly) vkDestroyDevice(dextonly, nullptr);
+        rl.shaderRelaxedExtendedInstruction = VK_TRUE;
+        VkDevice dfull = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys,
+            {"VK_KHR_shader_relaxed_extended_instruction"}, &rl, &dfull));
+        if (dfull) vkDestroyDevice(dfull, nullptr);
+        VkDevice dnoext = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {}, &rl, &dnoext),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "1.1 shaderRelaxedExtendedInstruction feature requires "
+                      "extension");
+        if (dnoext) vkDestroyDevice(dnoext, nullptr);
+        rl.shaderRelaxedExtendedInstruction = static_cast<VkBool32>(2);
+        VkDevice dbad = VK_NULL_HANDLE;
+        EXPECT_RESULT(
+            create_device(
+                phys,
+                {"VK_KHR_shader_relaxed_extended_instruction"}, &rl,
+                &dbad),
+            VK_ERROR_FEATURE_NOT_PRESENT,
+            "1.1 non-boolean shaderRelaxedExtendedInstruction rejected");
         if (dbad) vkDestroyDevice(dbad, nullptr);
     }
     {

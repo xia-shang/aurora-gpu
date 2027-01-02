@@ -391,6 +391,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool shader_subgroup_uniform_control_flow_requested = false;
     bool shader_maximal_reconvergence_requested = false;
     bool shader_expect_assume_requested = false;
+    bool shader_relaxed_extended_instruction_requested = false;
     bool workgroup_memory_explicit_layout_requested = false;
     bool workgroup_memory_explicit_layout_scalar_requested = false;
     bool line_rasterization_rectangular_requested = false;
@@ -933,6 +934,28 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         return VK_SUCCESS;
     };
+    auto capture_shader_relaxed_extended_instruction =
+        [&](const VkPhysicalDeviceShaderRelaxedExtendedInstructionFeaturesKHR*
+                f) -> VkResult {
+        if (f->shaderRelaxedExtendedInstruction != VK_FALSE &&
+            f->shaderRelaxedExtendedInstruction != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: shaderRelaxedExtendedInstruction must "
+                      "be a boolean value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->shaderRelaxedExtendedInstruction) {
+            if (enabled_ext_names.count(
+                    "VK_KHR_shader_relaxed_extended_instruction") == 0) {
+                ICD_ERROR("vkCreateDevice: shaderRelaxedExtendedInstruction "
+                          "requires the "
+                          "VK_KHR_shader_relaxed_extended_instruction "
+                          "extension to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            shader_relaxed_extended_instruction_requested = true;
+        }
+        return VK_SUCCESS;
+    };
     auto capture_workgroup_memory_explicit_layout =
         [&](const VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR*
                 f) -> VkResult {
@@ -1334,6 +1357,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_RELAXED_EXTENDED_INSTRUCTION_FEATURES_KHR) {
+                        VkResult rr =
+                            capture_shader_relaxed_extended_instruction(
+                                reinterpret_cast<const VkPhysicalDeviceShaderRelaxedExtendedInstructionFeaturesKHR*>(
+                                    inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR) {
                         VkResult rr = capture_workgroup_memory_explicit_layout(
                             reinterpret_cast<const VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR*>(
@@ -1694,6 +1724,15 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceShaderExpectAssumeFeaturesKHR*>(s);
                 VkResult rr = capture_shader_expect_assume(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_RELAXED_EXTENDED_INSTRUCTION_FEATURES_KHR: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceShaderRelaxedExtendedInstructionFeaturesKHR*>(
+                    s);
+                VkResult rr =
+                    capture_shader_relaxed_extended_instruction(f);
                 if (rr != VK_SUCCESS) return rr;
                 break;
             }
@@ -3154,6 +3193,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->shader_maximal_reconvergence =
         shader_maximal_reconvergence_requested;
     dev->shader_expect_assume = shader_expect_assume_requested;
+    dev->shader_relaxed_extended_instruction =
+        shader_relaxed_extended_instruction_requested;
     dev->workgroup_memory_explicit_layout =
         workgroup_memory_explicit_layout_requested;
     dev->workgroup_memory_explicit_layout_scalar_block_layout =

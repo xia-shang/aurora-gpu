@@ -277,6 +277,34 @@ bool validate_vulkan12_shader_features(VkDevice_T* d,
         *error = VK_ERROR_FEATURE_NOT_PRESENT;
         return false;
     }
+    if (cr.uses_shader_relaxed_extended_instruction_extension &&
+        d->enabled_extensions.count(
+            "VK_KHR_shader_relaxed_extended_instruction") == 0) {
+        ICD_ERROR("%s: %s stage '%s' declares "
+                  "SPV_KHR_relaxed_extended_instruction but the "
+                  "VK_KHR_shader_relaxed_extended_instruction extension is "
+                  "not enabled", api, stage, entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
+    if (cr.uses_shader_relaxed_extended_instruction &&
+        !d->shader_relaxed_extended_instruction) {
+        ICD_ERROR("%s: %s stage '%s' uses OpExtInstWithForwardRefsKHR but "
+                  "the shaderRelaxedExtendedInstruction feature is not "
+                  "enabled", api, stage, entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
+    if (cr.uses_non_semantic_info &&
+        d->instance_api_version < VK_API_VERSION_1_3 &&
+        d->enabled_extensions.count("VK_KHR_shader_non_semantic_info") == 0) {
+        ICD_ERROR("%s: %s stage '%s' uses non-semantic extended instructions "
+                  "but neither Vulkan 1.3 nor the "
+                  "VK_KHR_shader_non_semantic_info extension is enabled",
+                  api, stage, entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
     if (cr.uses_workgroup_memory_explicit_layout_extension &&
         d->enabled_extensions.count(
             "VK_KHR_workgroup_memory_explicit_layout") == 0) {

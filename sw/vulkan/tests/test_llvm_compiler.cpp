@@ -6723,6 +6723,98 @@ void test_shader_expect_assume() {
 }
 
 
+// SPV_KHR_relaxed_extended_instruction: forward-referencing non-semantic
+// instructions are eliminated before LLVM translation, preserving the AISA
+// stream and recording extension/feature metadata for pipeline gating.
+void test_shader_relaxed_extended_instruction() {
+    using aurora_spirv13_test::Module;
+    using aurora_spirv13_test::kVersion13;
+    const std::vector<uint8_t> pos =
+        aurora_spirv13_test::shader_relaxed_extended_instruction_module();
+    const std::vector<uint8_t> base =
+        aurora_spirv13_test::shader_relaxed_extended_instruction_module(
+            false, false, false);
+    const std::vector<uint8_t> ext_only =
+        aurora_spirv13_test::shader_relaxed_extended_instruction_module(
+            false, true, true);
+    aurora::LlvmCompileResult plr =
+        aurora::compile_spirv_llvm(pos.data(), pos.size(), {});
+    aurora::LlvmCompileResult blr =
+        aurora::compile_spirv_llvm(base.data(), base.size(), {});
+    aurora::LlvmCompileResult elr =
+        aurora::compile_spirv_llvm(ext_only.data(), ext_only.size(), {});
+    CHECK(plr.result.ok, ("relaxed LLVM: " + plr.result.error).c_str());
+    CHECK(blr.result.ok, ("relaxed baseline LLVM: " + blr.result.error)
+                             .c_str());
+    CHECK(elr.result.ok, ("relaxed extension-only LLVM: " +
+                          elr.result.error)
+                             .c_str());
+    CHECK(plr.result.ok &&
+              plr.result.uses_shader_relaxed_extended_instruction &&
+              plr.result.uses_shader_relaxed_extended_instruction_extension,
+          "relaxed LLVM metadata records extension and feature");
+    CHECK(blr.result.ok && !blr.result.uses_shader_relaxed_extended_instruction &&
+              !blr.result.uses_shader_relaxed_extended_instruction_extension,
+          "relaxed LLVM baseline leaves metadata clear");
+    CHECK(elr.result.ok &&
+              elr.result.uses_shader_relaxed_extended_instruction_extension &&
+              !elr.result.uses_shader_relaxed_extended_instruction,
+          "relaxed LLVM extension-only module metadata");
+    CHECK(plr.result.ok && blr.result.ok &&
+              plr.result.code == blr.result.code,
+          "relaxed non-semantic instructions preserve LLVM-pipeline AISA");
+    {
+        const std::vector<uint8_t> noext =
+            aurora_spirv13_test::shader_relaxed_extended_instruction_module(
+                true, false, true);
+        aurora::LlvmCompileResult r =
+            aurora::compile_spirv_llvm(noext.data(), noext.size(), {});
+        CHECK(!r.result.ok &&
+                  r.result.error.find("SPV_KHR_relaxed_extended_instruction") !=
+                      std::string::npos,
+              "relaxed opcode without extension rejected by LLVM pipeline");
+        const std::vector<uint8_t> nons =
+            aurora_spirv13_test::shader_relaxed_extended_instruction_module(
+                true, true, false);
+        aurora::LlvmCompileResult n =
+            aurora::compile_spirv_llvm(nons.data(), nons.size(), {});
+        CHECK(!n.result.ok &&
+                  n.result.error.find("SPV_KHR_non_semantic_info") !=
+                      std::string::npos,
+              "relaxed extension without non-semantic extension rejected");
+        Module bad(kVersion13);
+        bad.ins(17, {1});
+        bad.ins(10, Module::str_words("SPV_KHR_relaxed_extended_instruction"));
+        bad.ins(10, Module::str_words("SPV_KHR_non_semantic_info"));
+        std::vector<uint32_t> imp = {10};
+        auto sw = Module::str_words("NonSemantic.Foo");
+        imp.insert(imp.end(), sw.begin(), sw.end());
+        bad.ins(11, imp);
+        bad.ins(14, {0, 1});
+        bad.entry_point(5, 13, "main");
+        bad.ins(16, {13, 17, 1, 1, 1});
+        bad.ins(19, {1});
+        bad.ins(33, {2, 1});
+        bad.ins(21, {3, 32, 0});
+        bad.ins(43, {3, 5, 0});
+        bad.ins(54, {1, 13, 0, 2});
+        bad.ins(248, {14});
+        bad.ins(4433, {1, 15, 10, 1, 5});
+        bad.ins(128, {3, 17, 5, 5});
+        bad.ins(253, {});
+        bad.ins(56, {});
+        bad.set_bound(18);
+        const std::vector<uint8_t> bad_blob = bad.bytes();
+        aurora::LlvmCompileResult br =
+            aurora::compile_spirv_llvm(bad_blob.data(), bad_blob.size(), {});
+        CHECK(!br.result.ok &&
+                  br.result.error.find("forward reference") !=
+                      std::string::npos,
+              "relaxed opcode without forward reference rejected by LLVM "
+              "pipeline");
+    }
+}
+
 // SPV_KHR_workgroup_memory_explicit_layout: explicit Workgroup Block layout
 // with Offset/ArrayStride, scalar-alignment feature, aliasing shared storage
 // and negative validation through the LLVM compiler pipeline.
@@ -16086,6 +16178,7 @@ int main() {
     test_subgroup_rotate();
     test_subgroup_primitive_words();
     test_shader_expect_assume();
+    test_shader_relaxed_extended_instruction();
     test_workgroup_memory_explicit_layout();
     test_sparse_layout();
     test_storage_images();

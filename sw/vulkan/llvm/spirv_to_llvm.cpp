@@ -15,6 +15,89 @@ namespace spirv_detail {
                name.rfind("NonSemantic.", 0) == 0;
     }
 
+    // Result id produced by a SPIR-V instruction, or 0 when the instruction has
+    // no result.  Used to resolve OpExtInstWithForwardRefsKHR forward operands
+    // against the complete module instruction stream.
+    static uint32_t instruction_result_id(uint16_t op,
+                                          const std::vector<uint32_t>& a) {
+        switch (op) {
+            // Result-id-only instructions (no result type operand).
+            case OpString:
+            case OpExtInstImport:
+            case OpLabel:
+            case OpDecorationGroup:
+                return a.empty() ? 0u : a[0];
+            case OpTypeVoid:
+            case OpTypeBool:
+            case OpTypeInt:
+            case OpTypeFloat:
+            case OpTypeVector:
+            case OpTypeMatrix:
+            case OpTypeImage:
+            case OpTypeSampler:
+            case OpTypeSampledImage:
+            case OpTypeArray:
+            case OpTypeRuntimeArray:
+            case OpTypeStruct:
+            case OpTypeOpaque:
+            case OpTypePointer:
+            case OpTypeFunction:
+            case OpTypeCooperativeMatrixKHR:
+                return a.empty() ? 0u : a[0];
+            // Instructions with no result id.
+            case OpNop:
+            case OpSourceContinued:
+            case OpSource:
+            case OpSourceExtension:
+            case OpName:
+            case OpMemberName:
+            case OpLine:
+            case OpExtension:
+            case OpMemoryModel:
+            case OpEntryPoint:
+            case OpExecutionMode:
+            case OpExecutionModeId:
+            case OpCapability:
+            case OpTypeForwardPointer:
+            case OpFunctionEnd:
+            case OpStore:
+            case OpCopyMemory:
+            case OpCopyMemorySized:
+            case OpDecorate:
+            case OpMemberDecorate:
+            case OpGroupDecorate:
+            case OpGroupMemberDecorate:
+            case OpImageWrite:
+            case OpControlBarrier:
+            case OpMemoryBarrier:
+            case OpAtomicStore:
+            case OpAtomicFlagClear:
+            case OpLoopMerge:
+            case OpSelectionMerge:
+            case OpBranch:
+            case OpBranchConditional:
+            case OpSwitch:
+            case OpKill:
+            case OpReturn:
+            case OpReturnValue:
+            case OpUnreachable:
+            case OpNoLine:
+            case OpModuleProcessed:
+            case OpDecorateId:
+            case OpDecorateString:
+            case OpMemberDecorateString:
+            case OpTerminateInvocation:
+            case OpDemoteToHelperInvocation:
+            case OpAssumeTrueKHR:
+                return 0u;
+            default:
+                break;
+        }
+        // Most instructions encode Result Type then Result <id>; this also
+        // covers constants, variables, functions, OpExtInst and value ops.
+        return a.size() >= 2 ? a[1] : 0u;
+    }
+
     Frontend::Frontend(const uint8_t* data, size_t size, const CompileOptions& options)
         : bytes_(data),
           size_(size),
@@ -74,6 +157,11 @@ namespace spirv_detail {
         r.uses_shader_expect_assume = uses_shader_expect_assume_;
         r.uses_shader_expect_assume_extension =
             uses_shader_expect_assume_extension_;
+        r.uses_shader_relaxed_extended_instruction =
+            uses_shader_relaxed_extended_instruction_;
+        r.uses_shader_relaxed_extended_instruction_extension =
+            uses_shader_relaxed_extended_instruction_extension_;
+        r.uses_non_semantic_info = uses_non_semantic_info_;
         r.uses_workgroup_memory_explicit_layout =
             uses_workgroup_memory_explicit_layout_;
         r.uses_workgroup_memory_explicit_layout_extension =
@@ -214,9 +302,17 @@ namespace spirv_detail {
                 op == OpImageSampleProjDrefImplicitLod ||
                 op == OpImageQueryLod)
                 has_derivatives_ = true;
+            current_word_index_ = static_cast<uint32_t>(i);
             if (!handle_instruction(op, args, error)) return false;
+            const uint32_t result_id = instruction_result_id(op, args);
+            if (result_id != 0 &&
+                !defined_at_.emplace(result_id,
+                                     static_cast<uint32_t>(i))
+                     .second)
+                duplicate_defined_ids_.insert(result_id);
             i += wc;
         }
+        if (!validate_non_semantic_ext_insts(error)) return false;
         if (in_function_) return fail(error, "SPIR-V function is not terminated");
         if (!select_entry_point(error)) return false;
         if (!apply_decorations(error)) return false;
@@ -539,6 +635,94 @@ namespace spirv_detail {
                             "Input/Output variable %" + std::to_string(id) +
                                 " is used by the entry point but not listed "
                                 "in the OpEntryPoint interface");
+        return true;
+    }
+
+    bool Frontend::validate_non_semantic_ext_insts(std::string* error) {
+        const uint32_t bound = env_.header().bound;
+        auto id_in_range = [&](uint32_t id) {
+            return id != 0 && id < bound;
+        };
+        for (const NonSemanticExtInstRecord& rec : non_semantic_records_) {
+            const char* name =
+                rec.forward_refs ? "OpExtInstWithForwardRefsKHR"
+                                 : "OpExtInst";
+            if (!id_in_range(rec.result_type))
+                return fail(error,
+                            std::string(name) + " result type <id> " +
+                                std::to_string(rec.result_type) +
+                                " is outside the module bound");
+            if (!id_in_range(rec.result_id) || !id_in_range(rec.set_id))
+                return fail(error,
+                            std::string(name) + " result/set <id> is outside "
+                                                "the module bound");
+            if (duplicate_defined_ids_.count(rec.result_id) != 0)
+                return fail(error,
+                            std::string(name) +
+                                " result id %" +
+                                std::to_string(rec.result_id) +
+                                " duplicates an existing SPIR-V result id");
+            auto tit = defined_at_.find(rec.result_type);
+            if (types_.find(rec.result_type) == types_.end())
+                return fail(error,
+                            std::string(name) + " result type %" +
+                                std::to_string(rec.result_type) +
+                                " is not a type");
+            if (tit == defined_at_.end() ||
+                tit->second >= rec.word_index)
+                return fail(error,
+                            std::string(name) + " result type %" +
+                                std::to_string(rec.result_type) +
+                                " is not defined before the instruction");
+            auto sit = defined_at_.find(rec.set_id);
+            if (sit == defined_at_.end() ||
+                sit->second >= rec.word_index)
+                return fail(error,
+                            std::string(name) + " set id %" +
+                                std::to_string(rec.set_id) +
+                                " is not a previously declared "
+                                "OpExtInstImport");
+            uint32_t forward_count = 0;
+            for (uint32_t id : rec.operands) {
+                if (!id_in_range(id))
+                    return fail(error,
+                                std::string(name) + " operand <id> " +
+                                    std::to_string(id) +
+                                    " is outside the module bound " +
+                                    std::to_string(bound));
+                auto dit = defined_at_.find(id);
+                if (dit == defined_at_.end())
+                    return fail(error,
+                                std::string(name) + " operand %" +
+                                    std::to_string(id) +
+                                    " has no definition (dangling "
+                                    "reference)");
+                if (duplicate_defined_ids_.count(id) != 0)
+                    return fail(error,
+                                std::string(name) + " operand %" +
+                                    std::to_string(id) +
+                                    " names a duplicate SPIR-V result id");
+                if (dit->second == rec.word_index)
+                    return fail(error,
+                                std::string(name) + " operand %" +
+                                    std::to_string(id) +
+                                    " references its own result id");
+                const bool is_forward = dit->second > rec.word_index;
+                if (is_forward && !rec.forward_refs)
+                    return fail(error,
+                                "OpExtInst does not allow forward reference "
+                                "operand %" +
+                                    std::to_string(id) +
+                                    " (use OpExtInstWithForwardRefsKHR with "
+                                    "SPV_KHR_relaxed_extended_instruction)");
+                if (is_forward) ++forward_count;
+            }
+            if (rec.forward_refs && forward_count == 0)
+                return fail(error,
+                            "OpExtInstWithForwardRefsKHR requires at least one "
+                            "forward reference operand (use OpExtInst "
+                            "otherwise)");
+        }
         return true;
     }
 
@@ -873,6 +1057,11 @@ namespace spirv_detail {
                     uses_vulkan_memory_model_ = true;
                 if (ext == "SPV_KHR_expect_assume")
                     uses_shader_expect_assume_extension_ = true;
+                if (ext == "SPV_KHR_relaxed_extended_instruction")
+                    uses_shader_relaxed_extended_instruction_extension_ =
+                        true;
+                if (ext == "SPV_KHR_non_semantic_info")
+                    uses_non_semantic_info_ = true;
                 if (ext == "SPV_KHR_workgroup_memory_explicit_layout")
                     uses_workgroup_memory_explicit_layout_extension_ = true;
                 return env_.add_extension(ext, error);
@@ -934,21 +1123,112 @@ namespace spirv_detail {
                 if (name != "GLSL.std.450" && !is_non_semantic_ext_set(name))
                     return fail(error, "unsupported extended-instruction set '" +
                                            name + "'");
+                // SPV_KHR_non_semantic_info: NonSemantic.* imports require the
+                // OpExtension or SPIR-V 1.6 (where the rules are core).
+                if (name.rfind("NonSemantic.", 0) == 0 &&
+                    spv_version_ < kSpirvVersion16 &&
+                    !env_.has_extension("SPV_KHR_non_semantic_info"))
+                    return fail(error,
+                                "NonSemantic extended-instruction set '" +
+                                    name +
+                                    "' requires OpExtension "
+                                    "\"SPV_KHR_non_semantic_info\" or "
+                                    "SPIR-V 1.6");
+                if (is_non_semantic_ext_set(name))
+                    uses_non_semantic_info_ = true;
                 ext_imports_[a[0]] = name;
                 return true;
             }
             case OpExtInst: {
                 if (a.size() < 4) return fail(error, "malformed OpExtInst");
                 auto eit = ext_imports_.find(a[2]);
-                if (eit != ext_imports_.end() &&
-                    is_non_semantic_ext_set(eit->second)) {
+                if (eit == ext_imports_.end())
+                    return fail(error,
+                                "OpExtInst references an unknown "
+                                "extended-instruction set");
+                if (is_non_semantic_ext_set(eit->second)) {
                     // Drop non-semantic instructions at any module/function
                     // placement.  Their result has no semantic value; record
                     // the id so a semantic use can be rejected loudly.
+                    NonSemanticExtInstRecord rec;
+                    rec.word_index = current_word_index_;
+                    rec.result_type = a[0];
+                    rec.result_id = a[1];
+                    rec.set_id = a[2];
+                    rec.ext_opcode = a[3];
+                    rec.operands.assign(a.begin() + 4, a.end());
+                    rec.forward_refs = false;
+                    non_semantic_records_.push_back(std::move(rec));
                     non_semantic_result_ids_.insert(a[1]);
                     return true;
                 }
-                return append(op, a);
+                if (!append(op, a))
+                    return fail(error,
+                                "semantic OpExtInst appears outside a basic "
+                                "block");
+                return true;
+            }
+            case OpExtInstWithForwardRefsKHR: {
+                if (a.size() < 4)
+                    return fail(error,
+                                "malformed OpExtInstWithForwardRefsKHR");
+                if (!env_.has_extension(
+                        "SPV_KHR_relaxed_extended_instruction"))
+                    return fail(error,
+                                "OpExtInstWithForwardRefsKHR requires "
+                                "OpExtension "
+                                "\"SPV_KHR_relaxed_extended_instruction\"");
+                if (spv_version_ < kSpirvVersion16 &&
+                    !env_.has_extension("SPV_KHR_non_semantic_info"))
+                    return fail(error,
+                                "SPV_KHR_relaxed_extended_instruction requires "
+                                "OpExtension \"SPV_KHR_non_semantic_info\" "
+                                "(or SPIR-V 1.6)");
+                const uint32_t bound = env_.header().bound;
+                auto check_id = [&](uint32_t id, const char* role) -> bool {
+                    if (id == 0 || id >= bound)
+                        return fail(error,
+                                    std::string("OpExtInstWithForwardRefsKHR ") +
+                                        role + " <id> " +
+                                        std::to_string(id) +
+                                        " is outside the module bound " +
+                                        std::to_string(bound));
+                    return true;
+                };
+                if (!check_id(a[0], "result type") ||
+                    !check_id(a[1], "result") ||
+                    !check_id(a[2], "set"))
+                    return false;
+                auto eit = ext_imports_.find(a[2]);
+                if (eit == ext_imports_.end() ||
+                    !is_non_semantic_ext_set(eit->second))
+                    return fail(error,
+                                "OpExtInstWithForwardRefsKHR requires an "
+                                "imported non-semantic extended-instruction "
+                                "set");
+                if (!type_of(a[0]))
+                    return fail(error,
+                                "OpExtInstWithForwardRefsKHR result type %" +
+                                    std::to_string(a[0]) +
+                                    " is not a defined type");
+                if (a.size() < 5)
+                    return fail(error,
+                                "OpExtInstWithForwardRefsKHR requires at "
+                                "least one forward reference operand");
+                for (size_t k = 4; k < a.size(); ++k)
+                    if (!check_id(a[k], "operand")) return false;
+                NonSemanticExtInstRecord rec;
+                rec.word_index = current_word_index_;
+                rec.result_type = a[0];
+                rec.result_id = a[1];
+                rec.set_id = a[2];
+                rec.ext_opcode = a[3];
+                rec.operands.assign(a.begin() + 4, a.end());
+                rec.forward_refs = true;
+                non_semantic_records_.push_back(std::move(rec));
+                non_semantic_result_ids_.insert(a[1]);
+                uses_shader_relaxed_extended_instruction_ = true;
+                return true;
             }
             case OpTypeVoid:
             case OpTypeBool:

@@ -277,6 +277,7 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_shader_subgroup_uniform_control_flow",
     "VK_KHR_shader_maximal_reconvergence",
     "VK_KHR_shader_expect_assume",
+    "VK_KHR_shader_relaxed_extended_instruction",
     "VK_KHR_workgroup_memory_explicit_layout",
     "VK_KHR_line_rasterization",
     "VK_EXT_line_rasterization",
@@ -443,6 +444,44 @@ int main(int argc, char** argv) {
                 ++failures;
             } else {
                 vkDestroyDevice(drd, nullptr);
+            }
+        }
+        if (!has_extension(exts,
+                           "VK_KHR_shader_relaxed_extended_instruction")) {
+            std::fprintf(stderr,
+                         "FAIL: relaxed extended-instruction extension "
+                         "missing at Vulkan 1.0 with properties2\n");
+            ++failures;
+        }
+        {
+            const char* relaxed_ext[] = {
+                "VK_KHR_shader_relaxed_extended_instruction"};
+            float rprio = 1.0f;
+            VkDeviceQueueCreateInfo rqci{};
+            rqci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            rqci.queueFamilyIndex = 0;
+            rqci.queueCount = 1;
+            rqci.pQueuePriorities = &rprio;
+            VkPhysicalDeviceShaderRelaxedExtendedInstructionFeaturesKHR rf{};
+            rf.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_RELAXED_EXTENDED_INSTRUCTION_FEATURES_KHR;
+            rf.shaderRelaxedExtendedInstruction = VK_TRUE;
+            VkDeviceCreateInfo rdci{};
+            rdci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            rdci.queueCreateInfoCount = 1;
+            rdci.pQueueCreateInfos = &rqci;
+            rdci.enabledExtensionCount = 1;
+            rdci.ppEnabledExtensionNames = relaxed_ext;
+            rdci.pNext = &rf;
+            VkDevice rd = VK_NULL_HANDLE;
+            if (vkCreateDevice(phys, &rdci, nullptr, &rd) != VK_SUCCESS ||
+                !rd) {
+                std::fprintf(stderr,
+                             "FAIL: 1.0 properties2 relaxed "
+                             "extension+feature device creation failed\n");
+                ++failures;
+            } else {
+                vkDestroyDevice(rd, nullptr);
             }
         }
         {
@@ -800,6 +839,8 @@ int main(int argc, char** argv) {
         uint32_t subpass_feedback_count = 0;
         bool shader_expect_assume_v1 = false;
         uint32_t shader_expect_assume_count = 0;
+        bool relaxed_ext_inst_v1 = false;
+        uint32_t relaxed_ext_inst_count = 0;
         bool workgroup_explicit_layout_v1 = false;
         uint32_t workgroup_explicit_layout_count = 0;
         bool sliced_v1 = false;
@@ -898,6 +939,12 @@ int main(int argc, char** argv) {
                 ++shader_expect_assume_count;
             }
             if (std::strcmp(e.extensionName,
+                            "VK_KHR_shader_relaxed_extended_instruction") ==
+                0) {
+                relaxed_ext_inst_v1 = e.specVersion == 1;
+                ++relaxed_ext_inst_count;
+            }
+            if (std::strcmp(e.extensionName,
                             "VK_KHR_workgroup_memory_explicit_layout") ==
                 0) {
                 workgroup_explicit_layout_v1 = e.specVersion == 1;
@@ -968,6 +1015,9 @@ int main(int argc, char** argv) {
                "VK_EXT_load_store_op_none advertised once at spec version 1");
         EXPECT(shader_expect_assume_v1 && shader_expect_assume_count == 1,
                "VK_KHR_shader_expect_assume advertised once at spec version 1");
+        EXPECT(relaxed_ext_inst_v1 && relaxed_ext_inst_count == 1,
+               "VK_KHR_shader_relaxed_extended_instruction advertised once at "
+               "spec version 1");
         EXPECT(workgroup_explicit_layout_v1 &&
                    workgroup_explicit_layout_count == 1,
                "VK_KHR_workgroup_memory_explicit_layout advertised once at "
@@ -1068,6 +1118,10 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceShaderExpectAssumeFeaturesKHR expect_assume{};
         expect_assume.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR;
+        VkPhysicalDeviceShaderRelaxedExtendedInstructionFeaturesKHR
+            relaxed_feat{};
+        relaxed_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_RELAXED_EXTENDED_INSTRUCTION_FEATURES_KHR;
         VkPhysicalDeviceImageViewMinLodFeaturesEXT minlod_feat{};
         minlod_feat.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
@@ -1102,7 +1156,8 @@ int main(int argc, char** argv) {
         maxreconv_q.pNext = &mdt;
         mdt.pNext = &ir;
         ir.pNext = &expect_assume;
-        expect_assume.pNext = &wg_explicit;
+        expect_assume.pNext = &relaxed_feat;
+        relaxed_feat.pNext = &wg_explicit;
         wg_explicit.pNext = &smi;
         smi.pNext = &smf_feat;
         smf_feat.pNext = &minlod_feat;
@@ -1199,6 +1254,9 @@ int main(int argc, char** argv) {
                "VK_EXT_subpass_merge_feedback feature advertised true");
         EXPECT(expect_assume.shaderExpectAssume == VK_TRUE,
                "VK_KHR_shader_expect_assume feature advertised true");
+        EXPECT(relaxed_feat.shaderRelaxedExtendedInstruction == VK_TRUE,
+               "VK_KHR_shader_relaxed_extended_instruction feature advertised "
+               "true");
         EXPECT(minlod_feat.minLod == VK_TRUE,
                "VK_EXT_image_view_min_lod feature advertised true");
         EXPECT(pp_feat.pipelinePropertiesIdentifier == VK_TRUE,
@@ -2153,6 +2211,11 @@ int main(int argc, char** argv) {
     expect_assume_create.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR;
     expect_assume_create.shaderExpectAssume = VK_TRUE;
+    VkPhysicalDeviceShaderRelaxedExtendedInstructionFeaturesKHR
+        relaxed_create{};
+    relaxed_create.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_RELAXED_EXTENDED_INSTRUCTION_FEATURES_KHR;
+    relaxed_create.shaderRelaxedExtendedInstruction = VK_TRUE;
     VkPhysicalDeviceImageViewMinLodFeaturesEXT minlod_create{};
     minlod_create.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
@@ -2205,7 +2268,8 @@ int main(int argc, char** argv) {
     plr.pNext = &dcc;
     sliced_dev.pNext = &ir_create;
     ir_create.pNext = &expect_assume_create;
-    expect_assume_create.pNext = &wg_create;
+    expect_assume_create.pNext = &relaxed_create;
+    relaxed_create.pNext = &wg_create;
     wg_create.pNext = &smi_create;
     smi_create.pNext = &minlod_create;
     minlod_create.pNext = &line_create;
@@ -3931,6 +3995,153 @@ int main(int argc, char** argv) {
                    "Vulkan 1.1");
             if (bad_ea) vkDestroyDevice(bad_ea, nullptr);
             vkDestroyInstance(i10, nullptr);
+        }
+    }
+
+    // VK_KHR_shader_relaxed_extended_instruction feature/extension gating:
+    // device creation validates the boolean and requires the extension;
+    // direct and nested VkPhysicalDeviceFeatures2 chains behave identically;
+    // extension-only devices are valid; pipelines using
+    // OpExtInstWithForwardRefsKHR require the enabled feature while
+    // extension-only modules do not, and a device without the extension
+    // rejects a shader that declares it.
+    {
+        const std::vector<uint8_t> blob =
+            aurora_spirv13_test::shader_relaxed_extended_instruction_module();
+        std::vector<uint32_t> spv(blob.size() / sizeof(uint32_t));
+        std::memcpy(spv.data(), blob.data(), blob.size());
+        EXPECT(!spv.empty(), "relaxed extended-instruction SPIR-V available");
+        VkPipeline p_ok = VK_NULL_HANDLE;
+        VkResult rr = create_typed_compute_pipeline(
+            dev, spv, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, &p_ok);
+        EXPECT(rr == VK_SUCCESS && p_ok != VK_NULL_HANDLE,
+               "relaxed non-semantic pipeline accepted when feature enabled");
+        if (p_ok) vkDestroyPipeline(dev, p_ok, nullptr);
+
+        const std::vector<uint8_t> ext_only_blob =
+            aurora_spirv13_test::shader_relaxed_extended_instruction_module(
+                false, true, true);
+        std::vector<uint32_t> ext_only_spv(
+            ext_only_blob.size() / sizeof(uint32_t));
+        std::memcpy(ext_only_spv.data(), ext_only_blob.data(),
+                    ext_only_blob.size());
+
+        const char* relaxed_ext[] = {
+            "VK_KHR_shader_relaxed_extended_instruction"};
+        VkDevice no_feature = VK_NULL_HANDLE;
+        VkDeviceCreateInfo d_no = dci;
+        d_no.pNext = nullptr;
+        d_no.enabledExtensionCount = 1;
+        d_no.ppEnabledExtensionNames = relaxed_ext;
+        EXPECT(vkCreateDevice(phys, &d_no, nullptr, &no_feature) ==
+                   VK_SUCCESS,
+               "relaxed extended-instruction extension-only device created");
+        if (no_feature) {
+            VkPipeline p_bad = VK_NULL_HANDLE;
+            const VkResult badr = create_typed_compute_pipeline(
+                no_feature, spv, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                &p_bad);
+            EXPECT(badr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p_bad == VK_NULL_HANDLE,
+                   "OpExtInstWithForwardRefsKHR pipeline rejected without "
+                   "shaderRelaxedExtendedInstruction");
+            VkPipeline p_ext_only = VK_NULL_HANDLE;
+            const VkResult er = create_typed_compute_pipeline(
+                no_feature, ext_only_spv,
+                {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, &p_ext_only);
+            EXPECT(er == VK_SUCCESS && p_ext_only != VK_NULL_HANDLE,
+                   "extension-only SPIR-V module pipeline does not require "
+                   "shaderRelaxedExtendedInstruction");
+            if (p_ext_only)
+                vkDestroyPipeline(no_feature, p_ext_only, nullptr);
+            vkDestroyDevice(no_feature, nullptr);
+        }
+
+        VkDevice plain = VK_NULL_HANDLE;
+        VkDeviceCreateInfo d_plain = dci;
+        d_plain.pNext = nullptr;
+        d_plain.enabledExtensionCount = 0;
+        d_plain.ppEnabledExtensionNames = nullptr;
+        EXPECT(vkCreateDevice(phys, &d_plain, nullptr, &plain) ==
+                       VK_SUCCESS &&
+                   plain != VK_NULL_HANDLE,
+               "plain device created for relaxed gating");
+        if (plain) {
+            VkPipeline p_noext = VK_NULL_HANDLE;
+            const VkResult nr = create_typed_compute_pipeline(
+                plain, spv, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, &p_noext);
+            EXPECT(nr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p_noext == VK_NULL_HANDLE,
+                   "shader declaring SPV_KHR_relaxed_extended_instruction "
+                   "requires the Vulkan extension enabled");
+            vkDestroyDevice(plain, nullptr);
+        }
+
+        VkPhysicalDeviceShaderRelaxedExtendedInstructionFeaturesKHR f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_RELAXED_EXTENDED_INSTRUCTION_FEATURES_KHR;
+        f.shaderRelaxedExtendedInstruction = VK_TRUE;
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested shaderRelaxedExtendedInstruction feature "
+                            "requires the extension"
+                          : "direct shaderRelaxedExtendedInstruction feature "
+                            "requires the extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = relaxed_ext;
+            bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) == VK_SUCCESS &&
+                       bad != VK_NULL_HANDLE,
+                   nested ? "nested extension+shaderRelaxedExtendedInstruction "
+                            "device created"
+                          : "direct extension+shaderRelaxedExtendedInstruction "
+                            "device created");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        f.shaderRelaxedExtendedInstruction = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = relaxed_ext;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean "
+                            "shaderRelaxedExtendedInstruction refused"
+                          : "direct non-boolean "
+                            "shaderRelaxedExtendedInstruction refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        if (!spv.empty()) {
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = relaxed_ext;
+            probe.pNext = nullptr;
+            VkDevice ext_dev = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &ext_dev) ==
+                           VK_SUCCESS &&
+                       ext_dev != VK_NULL_HANDLE,
+                   "VK_KHR_shader_relaxed_extended_instruction extension-only "
+                   "device created");
+            if (ext_dev) vkDestroyDevice(ext_dev, nullptr);
         }
     }
 

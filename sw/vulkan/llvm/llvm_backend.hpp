@@ -79,6 +79,16 @@ struct FrontendResult {
     // Module declares OpExtension "SPV_KHR_expect_assume" (pipeline creation
     // requires the VK_KHR_shader_expect_assume extension to be enabled).
     bool uses_shader_expect_assume_extension = false;
+    // Module uses OpExtInstWithForwardRefsKHR (SPV_KHR_relaxed_extended_
+    // instruction); pipeline creation requires the
+    // shaderRelaxedExtendedInstruction feature.
+    bool uses_shader_relaxed_extended_instruction = false;
+    // Module declares OpExtension "SPV_KHR_relaxed_extended_instruction"
+    // (pipeline creation requires the corresponding Vulkan extension).
+    bool uses_shader_relaxed_extended_instruction_extension = false;
+    // Module uses non-semantic instruction sets / SPV_KHR_non_semantic_info;
+    // pipeline creation requires Vulkan 1.3 or VK_KHR_shader_non_semantic_info.
+    bool uses_non_semantic_info = false;
     // VK_KHR_workgroup_memory_explicit_layout metadata (base capability,
     // extension declaration, optional 8/16-bit capability declarations and
     // whether a Workgroup Block actually needs scalar alignment).

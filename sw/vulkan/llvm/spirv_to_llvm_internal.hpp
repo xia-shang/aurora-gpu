@@ -40,6 +40,8 @@ enum SpvOp : uint16_t {
     OpExtension = 10,
     OpExtInstImport = 11,
     OpExtInst = 12,
+    // SPV_KHR_relaxed_extended_instruction.
+    OpExtInstWithForwardRefsKHR = 4433,
     OpMemoryModel = 14,
     OpEntryPoint = 15,
     OpExecutionMode = 16,
@@ -2085,6 +2087,26 @@ private:
     // Result ids of ignored non-semantic OpExtInst instructions.  They
     // have no semantic value; using one in a semantic instruction is rejected.
     std::set<uint32_t> non_semantic_result_ids_;
+    // Parsed non-semantic extended instructions (OpExtInst and
+    // OpExtInstWithForwardRefsKHR), dropped from the semantic IR but validated
+    // after module parsing so forward references can be resolved against all
+    // result ids in the module.
+    struct NonSemanticExtInstRecord {
+        uint32_t word_index = 0;
+        uint32_t result_type = 0;
+        uint32_t result_id = 0;
+        uint32_t set_id = 0;
+        uint32_t ext_opcode = 0;
+        std::vector<uint32_t> operands;
+        bool forward_refs = false;
+    };
+    std::vector<NonSemanticExtInstRecord> non_semantic_records_;
+    // Result id -> word index of its first defining instruction; duplicate ids
+    // are recorded separately so non-semantic validation can reject them.
+    std::map<uint32_t, uint32_t> defined_at_;
+    std::set<uint32_t> duplicate_defined_ids_;
+    uint32_t current_word_index_ = 0;
+    bool validate_non_semantic_ext_insts(std::string* error);
     std::map<uint32_t, uint32_t> buffer_slots_;
     std::map<uint32_t, uint32_t> descriptor_counts_;
     std::map<uint32_t, uint32_t> storage_slots_;
@@ -2226,6 +2248,9 @@ private:
     bool uses_maximal_reconvergence_ = false;
     bool uses_shader_expect_assume_ = false;
     bool uses_shader_expect_assume_extension_ = false;
+    bool uses_shader_relaxed_extended_instruction_ = false;
+    bool uses_shader_relaxed_extended_instruction_extension_ = false;
+    bool uses_non_semantic_info_ = false;
     bool uses_workgroup_memory_explicit_layout_ = false;
     bool uses_workgroup_memory_explicit_layout_extension_ = false;
     bool uses_workgroup_memory_explicit_layout_8bit_access_ = false;

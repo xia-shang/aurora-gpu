@@ -13,6 +13,7 @@ constexpr uint32_t kVersion10 = 0x00010000u;
 constexpr uint32_t kVersion12 = 0x00010200u;
 constexpr uint32_t kVersion13 = 0x00010300u;
 constexpr uint32_t kVersion14 = 0x00010400u;
+constexpr uint32_t kVersion16 = 0x00010600u;
 
 struct Module {
     std::vector<uint32_t> w;
@@ -472,6 +473,59 @@ inline std::vector<uint8_t> shader_expect_assume_module(
     m.ins(253, {});
     m.ins(56, {});
     m.set_bound(17);
+    return m.bytes();
+}
+
+// Minimal compute shader using SPV_KHR_relaxed_extended_instruction:
+// two ignored non-semantic OpExtInstWithForwardRefsKHR instructions forward-
+// reference %later defined later in the entry block.  With with_ops=false the
+// shader keeps the identical semantic instruction ids so its AISA stream is
+// byte-identical to the relaxed version.  Flags build negative validation
+// variants (missing OpExtension, missing SPV_KHR_non_semantic_info).
+inline std::vector<uint8_t> shader_relaxed_extended_instruction_module(
+    bool with_ops = true, bool with_extension = true,
+    bool with_non_semantic_extension = true, uint32_t version = kVersion13) {
+    Module m(version);
+    m.ins(17, {1});  // OpCapability Shader
+    if (with_extension)
+        m.ins(10, Module::str_words("SPV_KHR_relaxed_extended_instruction"));
+    if (with_non_semantic_extension)
+        m.ins(10, Module::str_words("SPV_KHR_non_semantic_info"));
+    if (with_ops || with_extension || with_non_semantic_extension) {
+        std::vector<uint32_t> imp = {4};
+        auto sw = Module::str_words("NonSemantic.Foo");
+        imp.insert(imp.end(), sw.begin(), sw.end());
+        m.ins(11, imp);  // %4 = OpExtInstImport "NonSemantic.Foo"
+    }
+    m.ins(14, {0, 1});  // Logical GLSL450
+    m.entry_point(5, 13, "main", {11});  // GLCompute, out
+    m.ins(16, {13, 17, 1, 1, 1});        // LocalSize 1 1 1
+    m.ins(71, {8, 2});          // %out_struct Block
+    m.ins(72, {8, 0, 35, 0});   // member 0 Offset 0
+    m.ins(71, {11, 34, 0});     // DescriptorSet 0
+    m.ins(71, {11, 33, 0});     // Binding 0
+    m.ins(19, {1});             // void
+    m.ins(33, {2, 1});          // fn type
+    m.ins(21, {3, 32, 0});      // uint
+    m.ins(43, {3, 5, 0});       // uint 0
+    m.ins(43, {3, 6, 7});       // uint 7
+    m.ins(30, {8, 3});          // struct { uint }
+    m.ins(32, {9, 12, 8});      // ptr StorageBuffer struct
+    m.ins(32, {10, 12, 3});     // ptr StorageBuffer uint
+    m.ins(59, {9, 11, 12});     // out variable
+    m.ins(54, {1, 13, 0, 2});   // main
+    m.ins(248, {14});           // label
+    if (with_ops) {
+        // Both use forward reference %17; second also has a backward operand.
+        m.ins(4433, {1, 15, 4, 1, 17});
+        m.ins(4433, {1, 16, 4, 2, 5, 17});
+    }
+    m.ins(128, {3, 17, 6, 5});  // %17 = 7 + 0
+    m.ins(65, {10, 18, 11, 5}); // &out.v
+    m.ins(62, {18, 17});        // OpStore
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(19);
     return m.bytes();
 }
 

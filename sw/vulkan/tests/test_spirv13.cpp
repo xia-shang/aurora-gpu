@@ -1770,14 +1770,14 @@ void test_nonsemantic_info() {
         m.ins(16, {5, 17, 1, 1, 1});
         m.ins(19, {1});
         m.ins(33, {2, 1});
-        m.ins(12, {1, 3, 10, 1, 5});
+        m.ins(12, {1, 3, 10, 1, 1});
         m.ins(54, {1, 5, 0, 2});
         m.ins(248, {6});
         m.ins(12, {1, 4, 11, 55, 6});
         m.ins(12, {1, 7, 10, 4294967290u, 4});
         m.ins(253, {});
         m.ins(56, {});
-        m.set_bound(8);
+        m.set_bound(12);
         aurora::CompileResult r = compile_words(m.w);
         CHECK(r.ok, ("non-semantic OpExtInst ignored: " + r.error).c_str());
     }
@@ -1849,10 +1849,230 @@ void test_nonsemantic_info() {
         m.ins(128, {3, 8, 4, 7}); // OpIAdd uses %7 semantically
         m.ins(253, {});
         m.ins(56, {});
-        m.set_bound(9);
+        m.set_bound(11);
         aurora::CompileResult r = compile_words(m.w);
         CHECK(error_has(r, "non-semantic"),
               "semantic use of non-semantic result rejected loudly");
+    }
+    // Normal non-semantic OpExtInst still rejects forward references and
+    // dangling operand ids; only OpExtInstWithForwardRefsKHR relaxes this.
+    {
+        Module m;
+        m.ins(17, {1});
+        m.ins(10, Module::str_words("SPV_KHR_non_semantic_info"));
+        m.ins(11, ns_import(10, "NonSemantic.Foo"));
+        m.ins(14, {0, 1});
+        m.entry_point(5, 5, "main");
+        m.ins(16, {5, 17, 1, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(54, {1, 5, 0, 2});
+        m.ins(248, {6});
+        m.ins(12, {1, 8, 10, 1, 9});
+        m.ins(12, {1, 9, 10, 2, 7});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(11);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(error_has(r, "forward reference"),
+              "normal non-semantic OpExtInst forward reference rejected");
+    }
+}
+
+void test_relaxed_extended_instruction() {
+    const std::vector<uint8_t> valid_blob =
+        aurora_spirv13_test::shader_relaxed_extended_instruction_module();
+    aurora::CompileResult valid = compile_bytes(valid_blob);
+    CHECK(valid.ok, ("relaxed non-semantic shader accepted: " +
+                     valid.error)
+                        .c_str());
+    if (valid.ok) {
+        CHECK(valid.uses_shader_relaxed_extended_instruction,
+              "OpExtInstWithForwardRefsKHR records feature metadata");
+        CHECK(valid.uses_shader_relaxed_extended_instruction_extension,
+              "SPV_KHR_relaxed_extended_instruction extension metadata");
+        uint32_t out = 0;
+        CHECK(run_compute_word(valid, &out) && out == 7u,
+              "relaxed non-semantic shader executes like the baseline (7)");
+    }
+    {
+        const std::vector<uint8_t> baseline_blob =
+            aurora_spirv13_test::shader_relaxed_extended_instruction_module(
+                false, false, false);
+        aurora::CompileResult baseline = compile_bytes(baseline_blob);
+        CHECK(baseline.ok, ("relaxed baseline shader: " + baseline.error)
+                               .c_str());
+        CHECK(!baseline.uses_shader_relaxed_extended_instruction &&
+                  !baseline.uses_shader_relaxed_extended_instruction_extension,
+              "baseline leaves relaxed metadata clear");
+        if (valid.ok && baseline.ok)
+            CHECK(valid.code == baseline.code,
+                  "relaxed non-semantic instructions preserve AISA words");
+    }
+    {
+        const std::vector<uint8_t> ext_only_blob =
+            aurora_spirv13_test::shader_relaxed_extended_instruction_module(
+                false, true, true);
+        aurora::CompileResult r = compile_bytes(ext_only_blob);
+        CHECK(r.ok, ("SPV_KHR_relaxed_extended_instruction declaration-only "
+                     "module accepted: " +
+                     r.error)
+                        .c_str());
+        CHECK(r.uses_shader_relaxed_extended_instruction_extension &&
+                  !r.uses_shader_relaxed_extended_instruction,
+              "extension declaration alone does not require the feature");
+    }
+    {
+        // SPIR-V 1.6 incorporates SPV_KHR_non_semantic_info; the dependency
+        // OpExtension is no longer required there.
+        const std::vector<uint8_t> v16 =
+            aurora_spirv13_test::shader_relaxed_extended_instruction_module(
+                true, true, false, aurora_spirv13_test::kVersion16);
+        aurora::CompileResult r = compile_bytes(v16);
+        CHECK(r.ok, ("SPIR-V 1.6 relaxed non-semantic module accepted: " +
+                     r.error)
+                        .c_str());
+    }
+    {
+        const std::vector<uint8_t> no_ext =
+            aurora_spirv13_test::shader_relaxed_extended_instruction_module(
+                true, false, true);
+        aurora::CompileResult r = compile_bytes(no_ext);
+        CHECK(error_has(r, "SPV_KHR_relaxed_extended_instruction"),
+              "OpExtInstWithForwardRefsKHR without OpExtension rejected");
+    }
+    {
+        const std::vector<uint8_t> no_ns =
+            aurora_spirv13_test::shader_relaxed_extended_instruction_module(
+                true, true, false);
+        aurora::CompileResult r = compile_bytes(no_ns);
+        CHECK(error_has(r, "SPV_KHR_non_semantic_info"),
+              "relaxed extension without SPV_KHR_non_semantic_info rejected");
+    }
+    auto ns_import = [](uint32_t id, const char* name) {
+        std::vector<uint32_t> a = {id};
+        auto w = Module::str_words(name);
+        a.insert(a.end(), w.begin(), w.end());
+        return a;
+    };
+    auto minimal = [&](int mode) {
+        Module m;
+        m.ins(17, {1});  // Shader
+        m.ins(10, Module::str_words("SPV_KHR_relaxed_extended_instruction"));
+        m.ins(10, Module::str_words("SPV_KHR_non_semantic_info"));
+        m.ins(11, ns_import(10, mode == 11 ? "GLSL.std.450"
+                                           : "NonSemantic.Foo"));
+        m.ins(14, {0, 1});
+        m.entry_point(5, 13, "main");
+        m.ins(16, {13, 17, 1, 1, 1});
+        m.ins(19, {1});        // void %1
+        m.ins(33, {2, 1});     // fn %2
+        m.ins(21, {3, 32, 0}); // uint %3
+        m.ins(43, {3, 5, 0});  // uint 0 %5
+        m.ins(54, {1, 13, 0, 2});
+        m.ins(248, {14});
+        switch (mode) {
+            case 0:
+                m.ins(4433, {1, 15, 10, 1, 17});
+                break;
+            case 1:  // no forward reference
+                m.ins(4433, {1, 15, 10, 1, 5});
+                break;
+            case 2:  // dangling forward reference
+                m.ins(4433, {1, 15, 10, 1, 16});
+                break;
+            case 3:  // out-of-range operand
+                m.ins(4433, {1, 15, 10, 1, 99});
+                break;
+            case 4:  // malformed (missing literal/operands)
+                m.ins(4433, {1, 15, 10});
+                break;
+            case 5:  // duplicate result id
+                m.ins(4433, {1, 1, 10, 1, 17});
+                break;
+            case 6:  // self reference
+                m.ins(4433, {1, 15, 10, 1, 15});
+                break;
+            case 7:  // result type is not a type
+                m.ins(4433, {5, 15, 10, 1, 17});
+                break;
+            case 8:  // no operands at all
+                m.ins(4433, {1, 15, 10, 1});
+                break;
+            case 9:  // normal OpExtInst forward reference
+                m.ins(12, {1, 15, 10, 1, 17});
+                break;
+            case 10: // normal OpExtInst dangling operand
+                m.ins(12, {1, 15, 10, 1, 5, 16});
+                break;
+            case 11: // semantic extended-instruction set
+                m.ins(4433, {3, 15, 10, 4, 17});
+                break;
+            default:
+                break;
+        }
+        m.ins(128, {3, 17, 5, 5});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(18);
+        return m.w;
+    };
+    CHECK(compile_words(minimal(0)).ok,
+          "minimal relaxed generic non-semantic forward ref accepted");
+    {
+        auto r = compile_words(minimal(1));
+        CHECK(error_has(r, "forward reference"),
+              "OpExtInstWithForwardRefsKHR requires a forward reference");
+    }
+    {
+        auto r = compile_words(minimal(2));
+        CHECK(error_has(r, "dangling") || error_has(r, "no definition"),
+              "dangling forward reference rejected");
+    }
+    {
+        auto r = compile_words(minimal(3));
+        CHECK(error_has(r, "bound"),
+              "out-of-range forward reference operand rejected");
+    }
+    {
+        auto r = compile_words(minimal(4));
+        CHECK(error_has(r, "malformed"),
+              "truncated OpExtInstWithForwardRefsKHR rejected");
+    }
+    {
+        auto r = compile_words(minimal(5));
+        CHECK(error_has(r, "duplicat"),
+              "duplicate OpExtInstWithForwardRefsKHR result id rejected");
+    }
+    {
+        auto r = compile_words(minimal(6));
+        CHECK(error_has(r, "own result id"),
+              "self-referential forward operand rejected");
+    }
+    {
+        auto r = compile_words(minimal(7));
+        CHECK(error_has(r, "result type"),
+              "non-type result type rejected");
+    }
+    {
+        auto r = compile_words(minimal(8));
+        CHECK(error_has(r, "forward reference") || error_has(r, "malformed"),
+              "OpExtInstWithForwardRefsKHR with no operand rejected");
+    }
+    {
+        auto r = compile_words(minimal(9));
+        CHECK(error_has(r, "forward reference"),
+              "normal OpExtInst forward reference rejected");
+    }
+    {
+        auto r = compile_words(minimal(10));
+        CHECK(error_has(r, "dangling") || error_has(r, "no definition"),
+              "normal OpExtInst dangling operand rejected");
+    }
+    {
+        auto r = compile_words(minimal(11));
+        CHECK(error_has(r, "non-semantic"),
+              "OpExtInstWithForwardRefsKHR in semantic set rejected");
     }
 }
 
@@ -2049,6 +2269,7 @@ int main() {
     test_terminate_extension();
     test_float_controls_modes();
     test_nonsemantic_info();
+    test_relaxed_extended_instruction();
     if (g_failures) {
         std::fprintf(stderr, "test_spirv13: FAIL (%d failures)\n",
                      g_failures);

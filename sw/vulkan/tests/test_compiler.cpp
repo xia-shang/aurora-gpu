@@ -2521,6 +2521,75 @@ void test_shader_expect_assume() {
 }
 
 
+// SPV_KHR_relaxed_extended_instruction: ignored non-semantic
+// OpExtInstWithForwardRefsKHR instructions leave the AISA stream byte-
+// identical to the baseline, record feature/extension metadata and execute
+// identically on the RefBackend.
+void test_shader_relaxed_extended_instruction() {
+    const std::vector<uint8_t> pos_blob =
+        aurora_spirv13_test::shader_relaxed_extended_instruction_module();
+    const std::vector<uint8_t> base_blob =
+        aurora_spirv13_test::shader_relaxed_extended_instruction_module(
+            false, false, false);
+    const std::vector<uint8_t> ext_only_blob =
+        aurora_spirv13_test::shader_relaxed_extended_instruction_module(
+            false, true, true);
+    aurora::CompileResult pos =
+        aurora::compile_spirv(pos_blob.data(), pos_blob.size());
+    aurora::CompileResult base =
+        aurora::compile_spirv(base_blob.data(), base_blob.size());
+    aurora::CompileResult ext_only =
+        aurora::compile_spirv(ext_only_blob.data(), ext_only_blob.size());
+    CHECK(pos.ok, ("relaxed non-semantic shader: " + pos.error).c_str());
+    CHECK(base.ok, ("relaxed baseline shader: " + base.error).c_str());
+    CHECK(ext_only.ok,
+          ("relaxed extension-only shader: " + ext_only.error).c_str());
+    if (!pos.ok || !base.ok) return;
+    CHECK(pos.uses_shader_relaxed_extended_instruction &&
+              pos.uses_shader_relaxed_extended_instruction_extension,
+          "relaxed shader records extension and feature metadata");
+    CHECK(!base.uses_shader_relaxed_extended_instruction &&
+              !base.uses_shader_relaxed_extended_instruction_extension,
+          "baseline leaves relaxed metadata clear");
+    if (ext_only.ok) {
+        CHECK(ext_only.uses_shader_relaxed_extended_instruction_extension &&
+                  !ext_only.uses_shader_relaxed_extended_instruction,
+              "extension-only module records only extension metadata");
+    }
+    CHECK(pos.code == base.code,
+          "relaxed non-semantic instructions preserve AISA words");
+    CHECK(pos.bindings.size() == 1, "relaxed compute shader single buffer");
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t out = mem.allocate(64, 16, &err);
+    CHECK(out != 0, "relaxed output allocation");
+    if (out) {
+        std::vector<uint8_t> zero(64, 0);
+        CHECK(mem.write(out, zero.data(), zero.size(), &err), err.c_str());
+        aurora::Kernel k = make_kernel(pos, 1, addrs({{0, out}}), {});
+        auto backend = aurora::make_ref_backend();
+        aurora::DispatchResult r = backend->dispatch(k, mem);
+        CHECK(r.ok, r.fault.message.c_str());
+        std::vector<uint8_t> result(64, 0);
+        CHECK(mem.read(out, result.data(), result.size(), &err), err.c_str());
+        CHECK(get_u32(result, 0) == 7u,
+              "relaxed non-semantic shader stores baseline value 7");
+    }
+    {
+        const std::vector<uint8_t> no_ext =
+            aurora_spirv13_test::shader_relaxed_extended_instruction_module(
+                true, false, true);
+        aurora::CompileResult r =
+            aurora::compile_spirv(no_ext.data(), no_ext.size());
+        CHECK(!r.ok &&
+                  r.error.find("SPV_KHR_relaxed_extended_instruction") !=
+                      std::string::npos,
+              "OpExtInstWithForwardRefsKHR without extension rejected");
+    }
+    std::printf("  shader_relaxed_extended_instruction: lowering, metadata, "
+                "AISA invariance and dispatch ok\n");
+}
+
 void test_workgroup_memory_explicit_layout() {
     auto run_words = [](const aurora::CompileResult& cr,
                         std::vector<uint32_t>* words) -> bool {
@@ -2632,6 +2701,7 @@ int main() {
     test_storage_image_g5xc();
     test_atomic_float_meta();
     test_shader_expect_assume();
+    test_shader_relaxed_extended_instruction();
     test_workgroup_memory_explicit_layout();
     test_storage_image_1d();
     test_texel_buffers();

@@ -164,6 +164,11 @@ struct Ctx {
         expect_assume.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR;
         expect_assume.shaderExpectAssume = VK_TRUE;
+        VkPhysicalDeviceShaderRelaxedExtendedInstructionFeaturesKHR
+            relaxed_ext_inst{};
+        relaxed_ext_inst.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_RELAXED_EXTENDED_INSTRUCTION_FEATURES_KHR;
+        relaxed_ext_inst.shaderRelaxedExtendedInstruction = VK_TRUE;
         VkPhysicalDeviceImageViewMinLodFeaturesEXT minlod_create{};
         minlod_create.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
@@ -207,7 +212,8 @@ struct Ctx {
         dbc.pNext = &sliced_feat;
         sliced_feat.pNext = &image_2d_view;
         image_2d_view.pNext = &expect_assume;
-        expect_assume.pNext = &wg_explicit;
+        expect_assume.pNext = &relaxed_ext_inst;
+        relaxed_ext_inst.pNext = &wg_explicit;
         wg_explicit.pNext = &smi;
         smi.pNext = &maxreconv;
         maxreconv.pNext = &smf;
@@ -239,6 +245,7 @@ struct Ctx {
                               "VK_KHR_shader_maximal_reconvergence",
                               "VK_EXT_subpass_merge_feedback",
                               "VK_KHR_shader_expect_assume",
+                              "VK_KHR_shader_relaxed_extended_instruction",
                               "VK_EXT_image_view_min_lod",
                               "VK_KHR_workgroup_memory_explicit_layout",
                               "VK_KHR_line_rasterization",
@@ -350,6 +357,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_KHR_shader_subgroup_uniform_control_flow",
         "VK_KHR_shader_maximal_reconvergence",
         "VK_KHR_shader_expect_assume",
+        "VK_KHR_shader_relaxed_extended_instruction",
         "VK_KHR_workgroup_memory_explicit_layout",
         "VK_KHR_driver_properties",
         "VK_KHR_shader_atomic_int64",
@@ -444,6 +452,10 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     VkPhysicalDeviceShaderExpectAssumeFeaturesKHR expect_assume_feat{};
     expect_assume_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR;
+    VkPhysicalDeviceShaderRelaxedExtendedInstructionFeaturesKHR
+        relaxed_ext_inst_feat{};
+    relaxed_ext_inst_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_RELAXED_EXTENDED_INSTRUCTION_FEATURES_KHR;
     VkPhysicalDeviceImageViewMinLodFeaturesEXT minlod_feat{};
     minlod_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
@@ -481,7 +493,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     image_rob.pNext = &smi_feat;
     smi_feat.pNext = &smf_feat;
     smf_feat.pNext = &expect_assume_feat;
-    expect_assume_feat.pNext = &wg_feat;
+    expect_assume_feat.pNext = &relaxed_ext_inst_feat;
+    relaxed_ext_inst_feat.pNext = &wg_feat;
     wg_feat.pNext = &minlod_feat;
     minlod_feat.pNext = &pp_feat;
     pp_feat.pNext = &pipeline_exec_feat;
@@ -535,6 +548,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         pipeline_exec_feat.pipelineExecutableInfo,
         smf_feat.subpassMergeFeedback,
         expect_assume_feat.shaderExpectAssume,
+        relaxed_ext_inst_feat.shaderRelaxedExtendedInstruction,
         wg_feat.workgroupMemoryExplicitLayout,
         wg_feat.workgroupMemoryExplicitLayoutScalarBlockLayout,
         wg_feat.workgroupMemoryExplicitLayout8BitAccess,
@@ -600,6 +614,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
            "VK_EXT_subpass_merge_feedback feature true");
     EXPECT(expect_assume_feat.shaderExpectAssume == VK_TRUE,
            "VK_KHR_shader_expect_assume feature true");
+    EXPECT(relaxed_ext_inst_feat.shaderRelaxedExtendedInstruction == VK_TRUE,
+           "VK_KHR_shader_relaxed_extended_instruction feature true");
     EXPECT(wg_feat.workgroupMemoryExplicitLayout == VK_TRUE &&
                wg_feat.workgroupMemoryExplicitLayoutScalarBlockLayout ==
                    VK_TRUE &&
@@ -3335,6 +3351,133 @@ bool test_shader_expect_assume(Ctx& ctx) {
            "OpExpectKHR/OpAssumeTrueKHR dispatch preserves Value (7)");
     std::printf("conformance: VK_KHR_shader_expect_assume query and "
                 "expect/assume dispatch result %u\n", value);
+    destroy_buffer(ctx, &out);
+    if (pool) vkDestroyDescriptorPool(ctx.device, pool, nullptr);
+    if (pipeline) vkDestroyPipeline(ctx.device, pipeline, nullptr);
+    if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    if (dsl) vkDestroyDescriptorSetLayout(ctx.device, dsl, nullptr);
+    if (module) vkDestroyShaderModule(ctx.device, module, nullptr);
+    return true;
+}
+
+bool test_shader_relaxed_extended_instruction(Ctx& ctx) {
+    // VK_KHR_shader_relaxed_extended_instruction metadata, feature query and
+    // SPIR-V OpExtInstWithForwardRefsKHR non-semantic execution on both
+    // backends.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    uint32_t found = 0;
+    bool spec1 = false;
+    for (const VkExtensionProperties& e : exts)
+        if (std::strcmp(
+                e.extensionName,
+                "VK_KHR_shader_relaxed_extended_instruction") == 0) {
+            ++found;
+            spec1 = e.specVersion == 1;
+        }
+    EXPECT(found == 1 && spec1,
+           "VK_KHR_shader_relaxed_extended_instruction advertised once at "
+           "spec version 1");
+    VkPhysicalDeviceShaderRelaxedExtendedInstructionFeaturesKHR feat{};
+    feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_RELAXED_EXTENDED_INSTRUCTION_FEATURES_KHR;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &feat;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+    EXPECT(feat.shaderRelaxedExtendedInstruction == VK_TRUE,
+           "shaderRelaxedExtendedInstruction feature advertised true on both "
+           "backends");
+
+    const std::vector<uint8_t> bytes =
+        aurora_spirv13_test::shader_relaxed_extended_instruction_module();
+    VkShaderModuleCreateInfo smi{};
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi.codeSize = bytes.size();
+    smi.pCode = reinterpret_cast<const uint32_t*>(bytes.data());
+    VkShaderModule module = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateShaderModule(ctx.device, &smi, nullptr, &module));
+    VkDescriptorSetLayoutBinding binding{};
+    binding.binding = 0;
+    binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binding.descriptorCount = 1;
+    binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo dli{};
+    dli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dli.bindingCount = 1;
+    dli.pBindings = &binding;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &dli, nullptr, &dsl));
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &dsl;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+    VkComputePipelineCreateInfo cpi{};
+    cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = module;
+    cpi.stage.pName = "main";
+    cpi.layout = layout;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &cpi,
+                                      nullptr, &pipeline));
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    VkDescriptorPoolCreateInfo dpi{};
+    dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpi.maxSets = 1;
+    dpi.poolSizeCount = 1;
+    dpi.pPoolSizes = &ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorPool(ctx.device, &dpi, nullptr, &pool));
+    VkDescriptorSetAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &dsl;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &set));
+    Buffer out{};
+    if (!make_buffer(ctx, 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &out))
+        return false;
+    VkDescriptorBufferInfo bi{out.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w{};
+    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w.dstSet = set;
+    w.dstBinding = 0;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w.pBufferInfo = &bi;
+    vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+    VK_CHECK(vkResetCommandBuffer(ctx.cb, 0));
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &cbbi));
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout,
+                            0, 1, &set, 0, nullptr);
+    vkCmdDispatch(ctx.cb, 1, 1, 1);
+    VK_CHECK(vkEndCommandBuffer(ctx.cb));
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &ctx.cb;
+    VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(ctx.queue));
+    uint32_t value = 0;
+    std::memcpy(&value, out.mapped, 4);
+    EXPECT(value == 7u,
+           "relaxed OpExtInstWithForwardRefsKHR dispatch preserves baseline "
+           "value (7)");
+    std::printf("conformance: VK_KHR_shader_relaxed_extended_instruction "
+                "query and relaxed non-semantic dispatch result %u\n",
+                value);
     destroy_buffer(ctx, &out);
     if (pool) vkDestroyDescriptorPool(ctx.device, pool, nullptr);
     if (pipeline) vkDestroyPipeline(ctx.device, pipeline, nullptr);
@@ -9696,6 +9839,7 @@ int main() {
               test_depth_range_unrestricted(ctx) &&
               test_depth_clip_enable(ctx) &&
               test_shader_expect_assume(ctx) &&
+              test_shader_relaxed_extended_instruction(ctx) &&
               test_workgroup_memory_explicit_layout(ctx) &&
               test_subgroup_uniform_control_flow(ctx) &&
               test_maximal_reconvergence(ctx) &&

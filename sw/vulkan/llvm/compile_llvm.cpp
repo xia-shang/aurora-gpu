@@ -139,6 +139,11 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
     r.uses_shader_expect_assume = fe.uses_shader_expect_assume;
     r.uses_shader_expect_assume_extension =
         fe.uses_shader_expect_assume_extension;
+    r.uses_shader_relaxed_extended_instruction =
+        fe.uses_shader_relaxed_extended_instruction;
+    r.uses_shader_relaxed_extended_instruction_extension =
+        fe.uses_shader_relaxed_extended_instruction_extension;
+    r.uses_non_semantic_info = fe.uses_non_semantic_info;
     r.uses_workgroup_memory_explicit_layout =
         fe.uses_workgroup_memory_explicit_layout;
     r.uses_workgroup_memory_explicit_layout_extension =

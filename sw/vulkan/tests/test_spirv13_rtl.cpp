@@ -106,6 +106,10 @@ int main() {
     cases.push_back({"shader_expect_assume",
                      aurora_spirv13_test::shader_expect_assume_module(),
                      7u});
+    cases.push_back(
+        {"shader_relaxed_extended_instruction",
+         aurora_spirv13_test::shader_relaxed_extended_instruction_module(),
+         7u});
     cases.push_back({"workgroup_explicit_layout",
                      aurora_spirv13_test::workgroup_explicit_layout_module(),
                      11u});
