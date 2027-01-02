@@ -2458,6 +2458,39 @@ on cube descriptors), and the emulator; absent the flag, existing seamless
 cube behavior is unchanged. No descriptor layout/ISA/MMIO/ABI/port change is
 added.
 
+**Maintenance 5.** `VK_KHR_maintenance5` (spec version 1; dependency
+`(VK_VERSION_1_1 AND VK_KHR_dynamic_rendering) OR VK_VERSION_1_3`, hidden
+below Vulkan 1.3 while `VK_KHR_dynamic_rendering` is unadvertised) is
+advertised (`docs/06` §161) with standalone `maintenance5=TRUE` query,
+direct/nested extension/boolean gating and extension-only devices. Properties
+report the truthful bounded values (`earlyFragmentMultisampleCoverageAfterSampleCounting=FALSE`,
+`earlyFragmentSampleMaskTestBeforeSampleCounting=FALSE`,
+`depthStencilSwizzleOneSupport=FALSE`, `polygonModePointSize=TRUE`,
+`nonStrictSinglePixelWideLinesUseParallelogram=FALSE`,
+`nonStrictWideLinesUseParallelogram=TRUE`). The ICD implements
+`vkCmdBindIndexBuffer2KHR` with bounded range/alignment validation and
+draw-time robust range enforcement, `vkCmdBindVertexBuffers2`
+`pSizes`/`VK_WHOLE_SIZE`, `VK_REMAINING_ARRAY_LAYERS` resolution/gating,
+1D-as-2D copy gating, `VkBufferUsageFlags2CreateInfoKHR`/`VkPipelineCreateFlags2CreateInfoKHR`
+and chained `VkShaderModuleCreateInfo` validation, and the
+`vkGetDeviceImageSubresourceLayoutKHR`/`vkGetRenderingAreaGranularityKHR`/`vkGetImageSubresourceLayout2KHR`
+queries. Optional formats `VK_FORMAT_A8_UNORM_KHR` and
+`VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR` stay unadvertised with zero properties.
+No RTL/ISA/MMIO/ABI change is added.
+
+**Legacy vertex attributes.** `VK_EXT_legacy_vertex_attributes` (spec version
+1; dependency `VK_EXT_vertex_input_dynamic_state`) is advertised (`docs/06`
+§162) with standalone `legacyVertexAttributes=TRUE` query, truthful
+`nativeUnalignedPerformance=FALSE` property, direct/nested dependency/boolean
+gating and extension-only devices. With the feature off, VUID 10389/10390
+packed/component alignment rejects are unchanged; when enabled, non-64-bit
+packed/unpacked attributes accept legacy alignment/offsets and arbitrary or
+zero vertex strides through static or `vkCmdSetVertexInputEXT` dynamic input
+state, dynamic numeric-type mismatches use deterministic conversions per VUID
+08734, static numeric mismatches enforce VUID 08733, and the shared host
+staging feeds both RefBackend and RTL SimBackend. 64-bit/unknown formats
+remain loudly rejected; no RTL/ISA/MMIO/ABI change is added.
+
 **8-bit stage interface gating.** Vulkan `VUID-RuntimeSpirv-None-10980`
 unconditionally forbids 8-bit integer (and floating-point) elements in SPIR-V
 `Input`/`Output` storage classes; declaring the `Int8` capability or enabling
@@ -2558,7 +2591,7 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_global_priority`/`VK_EXT_global_priority`/`VK_EXT_global_priority_query`, `VK_EXT_pipeline_properties`, `VK_EXT_subgroup_size_control`, `VK_KHR_pipeline_executable_properties`, `VK_EXT_astc_decode_mode`, `VK_KHR_maintenance6`, `VK_EXT_memory_priority`, `VK_EXT_image_compression_control`, `VK_KHR_map_memory2`, `VK_EXT_separate_stencil_usage`, `VK_EXT_depth_range_unrestricted`, `VK_KHR_shader_relaxed_extended_instruction`, `VK_EXT_shader_replicated_composites`, `VK_KHR_shader_float_controls2`, `VK_EXT_depth_clamp_zero_one`/`VK_KHR_depth_clamp_zero_one`, `VK_EXT_depth_clamp_control`, `VK_EXT_shader_stencil_export`, `VK_EXT_ycbcr_image_arrays`, `VK_EXT_discard_rectangles`, `VK_KHR_maintenance7`, `VK_EXT_non_seamless_cube_map`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_global_priority`/`VK_EXT_global_priority`/`VK_EXT_global_priority_query`, `VK_EXT_pipeline_properties`, `VK_EXT_subgroup_size_control`, `VK_KHR_pipeline_executable_properties`, `VK_EXT_astc_decode_mode`, `VK_KHR_maintenance6`, `VK_EXT_memory_priority`, `VK_EXT_image_compression_control`, `VK_KHR_map_memory2`, `VK_EXT_separate_stencil_usage`, `VK_EXT_depth_range_unrestricted`, `VK_KHR_shader_relaxed_extended_instruction`, `VK_EXT_shader_replicated_composites`, `VK_KHR_shader_float_controls2`, `VK_EXT_depth_clamp_zero_one`/`VK_KHR_depth_clamp_zero_one`, `VK_EXT_depth_clamp_control`, `VK_EXT_shader_stencil_export`, `VK_EXT_ycbcr_image_arrays`, `VK_EXT_discard_rectangles`, `VK_KHR_maintenance7`, `VK_EXT_non_seamless_cube_map`, `VK_KHR_maintenance5`, `VK_EXT_legacy_vertex_attributes`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
 `VK_EXT_mesh_shader`, `VK_KHR_variable_pointers` and
