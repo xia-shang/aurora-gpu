@@ -131,6 +131,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(
         cb->dyn_vertex_bindings.clear();
         cb->dyn_vertex_attributes.clear();
         cb->dyn_vertex_divisors.clear();
+        cb->dyn_discard_rectangles.clear();
+        cb->dyn_discard_rectangle_set.clear();
+        cb->dyn_has_discard_rectangle_enable = false;
+        cb->dyn_discard_rectangle_enable = VK_FALSE;
+        cb->dyn_has_discard_rectangle_mode = false;
+        cb->dyn_discard_rectangle_mode =
+            VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT;
         for (int di = 0; di < 4; ++di) {
             cb->dyn_color_blend_enables[di] = false;
             cb->dyn_color_blend_enable_set[di] = false;
@@ -795,6 +802,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->dyn_has_provoking_vertex_mode = false;
     cb->dyn_provoking_vertex_mode =
         VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+    cb->dyn_discard_rectangles.clear();
+    cb->dyn_discard_rectangle_set.clear();
+    cb->dyn_has_discard_rectangle_enable = false;
+    cb->dyn_discard_rectangle_enable = VK_FALSE;
+    cb->dyn_has_discard_rectangle_mode = false;
+    cb->dyn_discard_rectangle_mode =
+        VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT;
     cb->dyn_vertex_strides.clear();
     std::memset(cb->push, 0, sizeof cb->push);
     cb->cmds.clear();
@@ -1000,6 +1014,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->dyn_has_provoking_vertex_mode = false;
     cb->dyn_provoking_vertex_mode =
         VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+    cb->dyn_discard_rectangles.clear();
+    cb->dyn_discard_rectangle_set.clear();
+    cb->dyn_has_discard_rectangle_enable = false;
+    cb->dyn_discard_rectangle_enable = VK_FALSE;
+    cb->dyn_has_discard_rectangle_mode = false;
+    cb->dyn_discard_rectangle_mode =
+        VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT;
     cb->dyn_vertex_strides.clear();
     std::memset(cb->push, 0, sizeof cb->push);
     cb->cmds.clear();

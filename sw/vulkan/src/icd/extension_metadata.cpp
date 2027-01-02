@@ -51,6 +51,9 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_conditional_rendering", 2},
     {"VK_EXT_depth_bias_control", 1},
     {"VK_EXT_depth_range_unrestricted", 1},
+    // VK_EXT_discard_rectangles (registry 100, ratified, spec 2): static and
+    // dynamic framebuffer-space discard rectangles, featureless.
+    {"VK_EXT_discard_rectangles", 2},
     // VK_EXT_depth_clamp_control (registry 583, spec 1); no promoted KHR
     // alias exists in the current Khronos registry.
     {"VK_EXT_depth_clamp_control", 1},
@@ -559,6 +562,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_EXT_depth_clamp_control", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_depth_clamp_zero_one", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_depth_clamp_zero_one", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_EXT_discard_rectangles", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_descriptor_indexing", 4, 2},  // (VK_KHR_get_physical_device_properties2 & VK_KHR_maintenance3) OR (VK_VERSION_1_1)
     {"VK_EXT_extended_dynamic_state", 6, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_extended_dynamic_state2", 8, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
@@ -896,6 +900,9 @@ const char* const kOwners_326[] = {"VK_KHR_maintenance5"};
 const bool kOwnerIsInstance_326[] = {false};
 const char* const kOwners_map_memory2[] = {"VK_KHR_map_memory2"};
 const bool kOwnerIsInstance_map_memory2[] = {false};
+const char* const kOwners_discard_rectangles[] = {
+    "VK_EXT_discard_rectangles"};
+const bool kOwnerIsInstance_discard_rectangles[] = {false};
 
 const CommandEntry kCommands[] = {
     {"vkAllocateCommandBuffers", 0x00400000u, nullptr, nullptr, 0},
@@ -1012,6 +1019,12 @@ const CommandEntry kCommands[] = {
     {"vkCmdSetDepthWriteEnableEXT", 0u, kOwners_101, kOwnerIsInstance_101, 2},
     {"vkCmdSetDeviceMask", 0x00401000u, nullptr, nullptr, 0},
     {"vkCmdSetDeviceMaskKHR", 0u, kOwners_103, kOwnerIsInstance_103, 1},
+    {"vkCmdSetDiscardRectangleEXT", 0u, kOwners_discard_rectangles,
+     kOwnerIsInstance_discard_rectangles, 1},
+    {"vkCmdSetDiscardRectangleEnableEXT", 0u, kOwners_discard_rectangles,
+     kOwnerIsInstance_discard_rectangles, 1},
+    {"vkCmdSetDiscardRectangleModeEXT", 0u, kOwners_discard_rectangles,
+     kOwnerIsInstance_discard_rectangles, 1},
     {"vkCmdSetEvent", 0x00400000u, nullptr, nullptr, 0},
     {"vkCmdSetEvent2", 0x00403000u, nullptr, nullptr, 0},
     {"vkCmdSetEvent2KHR", 0u, kOwners_106, kOwnerIsInstance_106, 1},

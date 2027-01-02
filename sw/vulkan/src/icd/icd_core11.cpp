@@ -2151,6 +2151,143 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthClipNegativeOneToOneEXT(
     cb->dyn_has_depth_clip_negative_one_to_one = true;
 }
 
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDiscardRectangleEXT(
+    VkCommandBuffer commandBuffer, uint32_t firstDiscardRectangle,
+    uint32_t discardRectangleCount, const VkRect2D* pDiscardRectangles) {
+    if (!check_recording(commandBuffer, "vkCmdSetDiscardRectangleEXT"))
+        return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!cb->device ||
+        !cb->device->enabled_extensions.count(
+            "VK_EXT_discard_rectangles")) {
+        ICD_ERROR("vkCmdSetDiscardRectangleEXT: requires the "
+                  "VK_EXT_discard_rectangles extension to be enabled");
+        return;
+    }
+    if (discardRectangleCount == 0) {
+        ICD_ERROR("vkCmdSetDiscardRectangleEXT: discardRectangleCount must "
+                  "be greater than 0 "
+                  "(VUID-vkCmdSetDiscardRectangleEXT-discardRectangleCount-"
+                  "arraylength)");
+        return;
+    }
+    if (!pDiscardRectangles) {
+        ICD_ERROR("vkCmdSetDiscardRectangleEXT: pDiscardRectangles must not "
+                  "be NULL (VUID-vkCmdSetDiscardRectangleEXT-"
+                  "pDiscardRectangles-parameter)");
+        return;
+    }
+    if (static_cast<uint64_t>(firstDiscardRectangle) +
+            static_cast<uint64_t>(discardRectangleCount) >
+        kMaxDiscardRectangles) {
+        ICD_ERROR("vkCmdSetDiscardRectangleEXT: firstDiscardRectangle %u + "
+                  "discardRectangleCount %u exceeds maxDiscardRectangles %u "
+                  "(VUID-vkCmdSetDiscardRectangleEXT-firstDiscardRectangle-"
+                  "00585)",
+                  firstDiscardRectangle, discardRectangleCount,
+                  kMaxDiscardRectangles);
+        return;
+    }
+    for (uint32_t i = 0; i < discardRectangleCount; ++i) {
+        const VkRect2D& r = pDiscardRectangles[i];
+        if (r.offset.x < 0 || r.offset.y < 0) {
+            ICD_ERROR("vkCmdSetDiscardRectangleEXT: rectangle %u offset "
+                      "(%d,%d) must be non-negative "
+                      "(VUID-vkCmdSetDiscardRectangleEXT-x-00587)",
+                      firstDiscardRectangle + i, r.offset.x, r.offset.y);
+            return;
+        }
+        const int64_t x_sum =
+            static_cast<int64_t>(r.offset.x) +
+            static_cast<int64_t>(r.extent.width);
+        const int64_t y_sum =
+            static_cast<int64_t>(r.offset.y) +
+            static_cast<int64_t>(r.extent.height);
+        if (x_sum > std::numeric_limits<int32_t>::max()) {
+            ICD_ERROR("vkCmdSetDiscardRectangleEXT: rectangle %u offset.x + "
+                      "extent.width overflows signed 32-bit "
+                      "(VUID-vkCmdSetDiscardRectangleEXT-offset-00588)",
+                      firstDiscardRectangle + i);
+            return;
+        }
+        if (y_sum > std::numeric_limits<int32_t>::max()) {
+            ICD_ERROR("vkCmdSetDiscardRectangleEXT: rectangle %u offset.y + "
+                      "extent.height overflows signed 32-bit "
+                      "(VUID-vkCmdSetDiscardRectangleEXT-offset-00589)",
+                      firstDiscardRectangle + i);
+            return;
+        }
+    }
+    if (cb->dyn_discard_rectangles.size() < kMaxDiscardRectangles) {
+        cb->dyn_discard_rectangles.resize(kMaxDiscardRectangles);
+        cb->dyn_discard_rectangle_set.resize(kMaxDiscardRectangles, false);
+    }
+    for (uint32_t i = 0; i < discardRectangleCount; ++i) {
+        const uint32_t slot = firstDiscardRectangle + i;
+        cb->dyn_discard_rectangles[slot] = pDiscardRectangles[i];
+        cb->dyn_discard_rectangle_set[slot] = true;
+    }
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDiscardRectangleEnableEXT(
+    VkCommandBuffer commandBuffer, VkBool32 discardRectangleEnable) {
+    if (!check_recording(commandBuffer,
+                         "vkCmdSetDiscardRectangleEnableEXT"))
+        return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    const aurora_icd::ExtensionEntry* ext =
+        find_device_extension("VK_EXT_discard_rectangles");
+    if (!cb->device ||
+        !cb->device->enabled_extensions.count(
+            "VK_EXT_discard_rectangles") ||
+        !ext || ext->spec_version < 2) {
+        ICD_ERROR("vkCmdSetDiscardRectangleEnableEXT: requires the "
+                  "VK_EXT_discard_rectangles extension enabled at spec "
+                  "version >= 2 (VUID-vkCmdSetDiscardRectangleEnableEXT-"
+                  "specVersion-07851)");
+        return;
+    }
+    if (discardRectangleEnable != VK_FALSE &&
+        discardRectangleEnable != VK_TRUE) {
+        ICD_ERROR("vkCmdSetDiscardRectangleEnableEXT: discardRectangleEnable "
+                  "must be a boolean value");
+        return;
+    }
+    cb->dyn_discard_rectangle_enable =
+        discardRectangleEnable == VK_TRUE ? VK_TRUE : VK_FALSE;
+    cb->dyn_has_discard_rectangle_enable = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDiscardRectangleModeEXT(
+    VkCommandBuffer commandBuffer,
+    VkDiscardRectangleModeEXT discardRectangleMode) {
+    if (!check_recording(commandBuffer, "vkCmdSetDiscardRectangleModeEXT"))
+        return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    const aurora_icd::ExtensionEntry* ext =
+        find_device_extension("VK_EXT_discard_rectangles");
+    if (!cb->device ||
+        !cb->device->enabled_extensions.count(
+            "VK_EXT_discard_rectangles") ||
+        !ext || ext->spec_version < 2) {
+        ICD_ERROR("vkCmdSetDiscardRectangleModeEXT: requires the "
+                  "VK_EXT_discard_rectangles extension enabled at spec "
+                  "version >= 2 (VUID-vkCmdSetDiscardRectangleModeEXT-"
+                  "specVersion-07852)");
+        return;
+    }
+    if (discardRectangleMode != VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT &&
+        discardRectangleMode != VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT) {
+        ICD_ERROR("vkCmdSetDiscardRectangleModeEXT: invalid mode %d "
+                  "(VUID-vkCmdSetDiscardRectangleModeEXT-"
+                  "discardRectangleMode-parameter)",
+                  static_cast<int>(discardRectangleMode));
+        return;
+    }
+    cb->dyn_discard_rectangle_mode = discardRectangleMode;
+    cb->dyn_has_discard_rectangle_mode = true;
+}
+
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetPolygonModeEXT(
     VkCommandBuffer commandBuffer, VkPolygonMode polygonMode) {
     if (!check_recording(commandBuffer, "vkCmdSetPolygonModeEXT")) return;

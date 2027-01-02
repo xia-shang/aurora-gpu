@@ -1295,6 +1295,17 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
     aurora::RasterConfig cfg;
     cfg.target_width = target.width;
     cfg.target_height = target.height;
+    // VK_EXT_discard_rectangles: shared bounded discard test applied before
+    // scissor/sample coverage on the host rasterizer.
+    cfg.discard_rectangles_enabled =
+        p->graphics.discard_rectangles_active &&
+        !p->graphics.discard_rectangles.empty();
+    cfg.discard_rectangle_exclusive =
+        p->graphics.discard_rectangle_mode ==
+        VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT;
+    for (const VkRect2D& r : p->graphics.discard_rectangles)
+        cfg.discard_rectangles.push_back({r.offset.x, r.offset.y,
+                                          r.extent.width, r.extent.height});
     // P1: clip the pipeline scissor to the active render area and attachment.
     const EffectiveScissorRect sc0 =
         clip_scissor_to_target(cmd, target.width, target.height, sc);

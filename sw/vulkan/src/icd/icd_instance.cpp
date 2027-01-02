@@ -1968,6 +1968,20 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 p->lineSubPixelPrecisionBits = 4;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DISCARD_RECTANGLE_PROPERTIES_EXT: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceDiscardRectanglePropertiesEXT*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DISCARD_RECTANGLE_PROPERTIES_EXT;
+                // Bounded active discard rectangle limit; the registry
+                // minimum for implementations advertising the extension is 4.
+                p->maxDiscardRectangles =
+                    find_device_extension("VK_EXT_discard_rectangles") != nullptr
+                        ? kMaxDiscardRectangles
+                        : 0;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT: {
                 auto* p = reinterpret_cast<
                     VkPhysicalDeviceProvokingVertexPropertiesEXT*>(s);

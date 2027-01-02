@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -55,6 +56,7 @@ constexpr const char* kExtEd3 = "VK_EXT_extended_dynamic_state3";
 constexpr const char* kExtCw = "VK_EXT_color_write_enable";
 constexpr const char* kExtVi = "VK_EXT_vertex_input_dynamic_state";
 constexpr const char* kExtDbc = "VK_EXT_depth_bias_control";
+constexpr const char* kExtDr = "VK_EXT_discard_rectangles";
 
 std::vector<uint8_t> read_file(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
@@ -223,6 +225,7 @@ struct Ctx {
         exts.push_back(kExtCw);
         exts.push_back(kExtVi);
         exts.push_back(kExtDbc);
+        exts.push_back(kExtDr);
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
@@ -712,6 +715,11 @@ struct PipeSpec {
     VkBlendFactor src_alpha = VK_BLEND_FACTOR_ONE;
     VkBlendFactor dst_alpha = VK_BLEND_FACTOR_ZERO;
     float blend_constants[4] = {0, 0, 0, 0};
+    bool has_discard = false;
+    VkDiscardRectangleModeEXT discard_mode =
+        VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT;
+    uint32_t discard_count = 0;
+    const VkRect2D* discard_rects = nullptr;
 };
 
 VkResult create_pipe(Ctx& ctx, const PipeSpec& spec, VkRenderPass rp,
@@ -806,6 +814,12 @@ VkResult create_pipe(Ctx& ctx, const PipeSpec& spec, VkRenderPass rp,
     pri.pColorAttachmentFormats = &cfmt;
     pri.depthAttachmentFormat = spec.depth_format;
     pri.stencilAttachmentFormat = spec.stencil_format;
+    VkPipelineDiscardRectangleStateCreateInfoEXT discard_ci{};
+    discard_ci.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_DISCARD_RECTANGLE_STATE_CREATE_INFO_EXT;
+    discard_ci.discardRectangleMode = spec.discard_mode;
+    discard_ci.discardRectangleCount = spec.discard_count;
+    discard_ci.pDiscardRectangles = spec.discard_rects;
     VkGraphicsPipelineCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     ci.stageCount = 2;
@@ -823,6 +837,11 @@ VkResult create_pipe(Ctx& ctx, const PipeSpec& spec, VkRenderPass rp,
         ci.renderPass = rp;
     } else {
         ci.renderPass = VK_NULL_HANDLE;
+    }
+    if (spec.has_discard) {
+        if (rp == VK_NULL_HANDLE) discard_ci.pNext = &pri;
+        ci.pNext = &discard_ci;
+    } else if (rp == VK_NULL_HANDLE) {
         ci.pNext = &pri;
     }
     r = vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &ci, nullptr,
@@ -872,6 +891,7 @@ bool test_contract(Ctx& ctx) {
     const auto* e3 = find_ext(kExtEd3);
     const auto* ecw = find_ext(kExtCw);
     const auto* evi = find_ext(kExtVi);
+    const auto* edr = find_ext(kExtDr);
     EXPECT(e1 && e1->specVersion == 1, "VK_EXT_extended_dynamic_state spec 1");
     EXPECT(e2 && e2->specVersion == 1, "VK_EXT_extended_dynamic_state2 spec 1");
     EXPECT(e3 && e3->specVersion == 2, "VK_EXT_extended_dynamic_state3 spec 2");
@@ -879,6 +899,19 @@ bool test_contract(Ctx& ctx) {
            "VK_EXT_color_write_enable spec 1");
     EXPECT(evi && evi->specVersion == 2,
            "VK_EXT_vertex_input_dynamic_state spec 2");
+    EXPECT(edr && edr->specVersion == 2,
+           "VK_EXT_discard_rectangles spec 2");
+    {
+        VkPhysicalDeviceDiscardRectanglePropertiesEXT drp{};
+        drp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DISCARD_RECTANGLE_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 dp2{};
+        dp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        dp2.pNext = &drp;
+        vkGetPhysicalDeviceProperties2(ctx.phys, &dp2);
+        EXPECT(drp.maxDiscardRectangles == 4,
+               "maxDiscardRectangles reports the bounded limit 4");
+    }
 
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT f1{};
     f1.sType =
@@ -980,6 +1013,9 @@ bool test_contract(Ctx& ctx) {
         "vkCmdSetDepthClipEnableEXT",
         "vkCmdSetColorBlendAdvancedEXT",
         "vkCmdSetVertexInputEXT",
+        "vkCmdSetDiscardRectangleEXT",
+        "vkCmdSetDiscardRectangleEnableEXT",
+        "vkCmdSetDiscardRectangleModeEXT",
     };
     for (const char* name : present) {
         EXPECT(vkGetDeviceProcAddr(ctx.device, name) != nullptr,
@@ -2609,6 +2645,415 @@ bool test_vertex_input_dynamic(Ctx& ctx, Mode mode) {
 }
 
 // -----------------------------------------------------------------------------
+// VK_EXT_discard_rectangles: static/dynamic inclusive/exclusive coverage,
+// zero-area rectangles, reset, missing state, scissor and early-depth ordering
+// -----------------------------------------------------------------------------
+bool test_discard_rectangles(Ctx& ctx) {
+    Target target;
+    if (!create_target(ctx, Mode::RenderPass, VK_FORMAT_UNDEFINED, false,
+                       &target))
+        return false;
+    Buffer vb;
+    if (!make_quad(ctx, 0.5f, 0.0f, 1.0f, 0.0f, &vb)) {
+        destroy_target(ctx, &target);
+        return false;
+    }
+    auto inside = [](uint32_t x, uint32_t y, const VkRect2D& r) -> bool {
+        const int64_t x0 = r.offset.x;
+        const int64_t y0 = r.offset.y;
+        const int64_t x1 = x0 + static_cast<int64_t>(r.extent.width);
+        const int64_t y1 = y0 + static_cast<int64_t>(r.extent.height);
+        return static_cast<int64_t>(x) >= x0 &&
+               static_cast<int64_t>(x) < x1 &&
+               static_cast<int64_t>(y) >= y0 &&
+               static_cast<int64_t>(y) < y1;
+    };
+    auto expect_pattern = [&](const std::vector<uint8_t>& img,
+                              auto&& should_green, const char* what) -> bool {
+        bool good = img.size() == kImageBytes;
+        for (uint32_t y = 0; y < kH && good; ++y) {
+            for (uint32_t x = 0; x < kW && good; ++x) {
+                const bool green = should_green(x, y);
+                const size_t i = (static_cast<size_t>(y) * kW + x) * 4;
+                const uint8_t wr = green ? 0 : 32;
+                const uint8_t wg = green ? 255 : 64;
+                const uint8_t wb = green ? 0 : 96;
+                const uint8_t wa = green ? 255 : 128;
+                if (img[i] != wr || img[i + 1] != wg || img[i + 2] != wb ||
+                    img[i + 3] != wa)
+                    good = false;
+            }
+        }
+        EXPECT(good, what);
+        return good;
+    };
+    auto render = [&](VkPipeline pipe, auto&& hook,
+                      std::vector<uint8_t>* out) -> bool {
+        if (!begin_cb(ctx)) return false;
+        VkRenderingAttachmentInfo ca{}, da{}, sa{};
+        VkRenderingInfo ri{};
+        begin_rendering_mode(ctx, target, Mode::RenderPass, false, 1.0f, 0,
+                             &ca, &da, &sa, &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+        hook();
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        end_rendering_mode(ctx, Mode::RenderPass);
+        if (!submit(ctx)) return false;
+        *out = read_image(ctx, target.color);
+        return true;
+    };
+
+    const VkRect2D rectA{{1, 1}, {3, 2}};
+    const VkRect2D rectB{{5, 0}, {2, 3}};
+    const VkRect2D zero_rect{{0, 0}, {0, 0}};
+    std::vector<VkPipeline> pipes;
+    auto make_pipe = [&](PipeSpec spec, VkPipeline* out,
+                         const char* what) -> bool {
+        VkResult r = create_pipe(ctx, spec, target.rp, out);
+        EXPECT(r == VK_SUCCESS && *out != VK_NULL_HANDLE, what);
+        if (*out) pipes.push_back(*out);
+        return r == VK_SUCCESS && *out != VK_NULL_HANDLE;
+    };
+
+    // Static inclusive/exclusive, default, count 0 and zero-area rectangles.
+    PipeSpec sp;
+    sp.has_discard = true;
+    sp.discard_mode = VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT;
+    sp.discard_count = 1;
+    sp.discard_rects = &rectA;
+    VkPipeline p_inc = VK_NULL_HANDLE;
+    if (!make_pipe(sp, &p_inc, "static inclusive discard pipeline")) {
+        destroy_buffer(ctx, &vb);
+        destroy_target(ctx, &target);
+        return false;
+    }
+    sp.discard_mode = VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT;
+    VkPipeline p_exc = VK_NULL_HANDLE;
+    if (!make_pipe(sp, &p_exc, "static exclusive discard pipeline")) {
+        destroy_buffer(ctx, &vb);
+        destroy_target(ctx, &target);
+        return false;
+    }
+    PipeSpec sp_default;
+    VkPipeline p_default = VK_NULL_HANDLE;
+    if (!make_pipe(sp_default, &p_default, "default discard pipeline")) {
+        destroy_buffer(ctx, &vb);
+        destroy_target(ctx, &target);
+        return false;
+    }
+    PipeSpec sp_count0;
+    sp_count0.has_discard = true;
+    sp_count0.discard_count = 0;
+    VkPipeline p_count0 = VK_NULL_HANDLE;
+    if (!make_pipe(sp_count0, &p_count0, "count-0 discard pipeline")) {
+        destroy_buffer(ctx, &vb);
+        destroy_target(ctx, &target);
+        return false;
+    }
+    PipeSpec sp_zero_inc;
+    sp_zero_inc.has_discard = true;
+    sp_zero_inc.discard_mode = VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT;
+    sp_zero_inc.discard_count = 1;
+    sp_zero_inc.discard_rects = &zero_rect;
+    VkPipeline p_zero_inc = VK_NULL_HANDLE;
+    if (!make_pipe(sp_zero_inc, &p_zero_inc, "zero-area inclusive pipeline")) {
+        destroy_buffer(ctx, &vb);
+        destroy_target(ctx, &target);
+        return false;
+    }
+    PipeSpec sp_zero_exc = sp_zero_inc;
+    sp_zero_exc.discard_mode = VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT;
+    VkPipeline p_zero_exc = VK_NULL_HANDLE;
+    if (!make_pipe(sp_zero_exc, &p_zero_exc, "zero-area exclusive pipeline")) {
+        destroy_buffer(ctx, &vb);
+        destroy_target(ctx, &target);
+        return false;
+    }
+
+    std::vector<uint8_t> img;
+    if (!render(p_inc, [] {}, &img)) return false;
+    expect_pattern(img, [&](uint32_t x, uint32_t y) {
+        return inside(x, y, rectA);
+    }, "inclusive discard keeps only samples inside active rectangles");
+    dump_image("discard_inclusive.bin", img);
+
+    if (!render(p_exc, [] {}, &img)) return false;
+    expect_pattern(img, [&](uint32_t x, uint32_t y) {
+        return !inside(x, y, rectA);
+    }, "exclusive discard removes samples inside active rectangles");
+    dump_image("discard_exclusive.bin", img);
+
+    if (!render(p_default, [] {}, &img)) return false;
+    EXPECT(all_pixels_are(img, 0, 255, 0, 255),
+           "pipeline without discard rectangle state is unmodified");
+    if (!render(p_count0, [] {}, &img)) return false;
+    EXPECT(all_pixels_are(img, 0, 255, 0, 255),
+           "discardRectangleCount 0 leaves coverage unmodified");
+    if (!render(p_zero_inc, [] {}, &img)) return false;
+    EXPECT(img == clear_bytes(),
+           "zero-area rectangle is ineffective but active: inclusive discards "
+           "all samples");
+    dump_image("discard_zero_area_inclusive.bin", img);
+    if (!render(p_zero_exc, [] {}, &img)) return false;
+    EXPECT(all_pixels_are(img, 0, 255, 0, 255),
+           "zero-area rectangle is ineffective: exclusive keeps all samples");
+
+    // Dynamic rectangles: per-command-buffer slots update per draw, invalid
+    // setters are ignored, and command-buffer reset clears the slot state.
+    PipeSpec dyn;
+    dyn.dyn = {VK_DYNAMIC_STATE_DISCARD_RECTANGLE_EXT};
+    dyn.has_discard = true;
+    dyn.discard_mode = VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT;
+    dyn.discard_count = 1;
+    dyn.discard_rects = nullptr;
+    VkPipeline p_dyn = VK_NULL_HANDLE;
+    if (!make_pipe(dyn, &p_dyn, "dynamic discard rectangle pipeline")) {
+        destroy_buffer(ctx, &vb);
+        destroy_target(ctx, &target);
+        return false;
+    }
+    if (!render(p_dyn, [&]() {
+            vkCmdSetDiscardRectangleEXT(ctx.cb, 0, 1, &rectA);
+            // Invalid setters must not disturb the valid slot state.
+            const VkRect2D bad_neg{{-1, 0}, {2, 2}};
+            vkCmdSetDiscardRectangleEXT(ctx.cb, 0, 1, &bad_neg);
+            vkCmdSetDiscardRectangleEXT(ctx.cb, 0, 0, &rectA);
+            vkCmdSetDiscardRectangleEXT(ctx.cb, 0, 1, nullptr);
+            vkCmdSetDiscardRectangleEXT(ctx.cb, 4, 1, &rectA);
+            const VkRect2D bad_ov{{1, 0},
+                                  {static_cast<uint32_t>(
+                                       std::numeric_limits<int32_t>::max()),
+                                   2}};
+            vkCmdSetDiscardRectangleEXT(ctx.cb, 0, 1, &bad_ov);
+        }, &img)) return false;
+    expect_pattern(img, [&](uint32_t x, uint32_t y) {
+        return inside(x, y, rectA);
+    }, "dynamic discard rectangle updates per command-buffer state");
+    if (!render(p_dyn, [&]() {
+            vkCmdSetDiscardRectangleEXT(ctx.cb, 0, 1, &rectB);
+        }, &img)) return false;
+    expect_pattern(img, [&](uint32_t x, uint32_t y) {
+        return inside(x, y, rectB);
+    }, "second vkCmdSetDiscardRectangleEXT replaces the active rectangle");
+    dump_image("discard_dynamic_update.bin", img);
+    // submit() reset the command buffer; the dynamic rectangle slot must be
+    // unset and the draw must fail loudly leaving the clear colour.
+    if (!render(p_dyn, [] {}, &img)) return false;
+    EXPECT(img == clear_bytes(),
+           "command buffer reset clears dynamic discard rectangle state and "
+           "rejects the draw loudly");
+
+    // Dynamic mode switch.
+    PipeSpec dm;
+    dm.dyn = {VK_DYNAMIC_STATE_DISCARD_RECTANGLE_EXT,
+              VK_DYNAMIC_STATE_DISCARD_RECTANGLE_MODE_EXT};
+    dm.has_discard = true;
+    dm.discard_mode = VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT;
+    dm.discard_count = 1;
+    dm.discard_rects = nullptr;
+    VkPipeline p_dm = VK_NULL_HANDLE;
+    if (!make_pipe(dm, &p_dm, "dynamic discard mode pipeline")) return false;
+    if (!render(p_dm, [&]() {
+            vkCmdSetDiscardRectangleEXT(ctx.cb, 0, 1, &rectA);
+            vkCmdSetDiscardRectangleModeEXT(
+                ctx.cb, VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT);
+            vkCmdSetDiscardRectangleModeEXT(
+                ctx.cb, static_cast<VkDiscardRectangleModeEXT>(9));
+        }, &img)) return false;
+    expect_pattern(img, [&](uint32_t x, uint32_t y) {
+        return !inside(x, y, rectA);
+    }, "dynamic exclusive discard mode removes inside samples");
+    if (!render(p_dm, [&]() {
+            vkCmdSetDiscardRectangleEXT(ctx.cb, 0, 1, &rectA);
+            vkCmdSetDiscardRectangleModeEXT(
+                ctx.cb, VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT);
+        }, &img)) return false;
+    expect_pattern(img, [&](uint32_t x, uint32_t y) {
+        return inside(x, y, rectA);
+    }, "dynamic inclusive discard mode keeps only inside samples");
+    dump_image("discard_dynamic_mode.bin", img);
+
+    // All-discard dynamic pipeline (structure omitted): count ignored, all
+    // maxDiscardRectangles slots are operational when enabled, and missing
+    // enable/mode/rect slots reject the draw loudly.
+    PipeSpec de;
+    de.dyn = {VK_DYNAMIC_STATE_DISCARD_RECTANGLE_EXT,
+              VK_DYNAMIC_STATE_DISCARD_RECTANGLE_ENABLE_EXT,
+              VK_DYNAMIC_STATE_DISCARD_RECTANGLE_MODE_EXT};
+    de.has_discard = false;
+    VkPipeline p_de = VK_NULL_HANDLE;
+    if (!make_pipe(de, &p_de,
+                   "all-dynamic discard pipeline without struct")) {
+        return false;
+    }
+    const VkRect2D slots[4] = {rectA, zero_rect, zero_rect, zero_rect};
+    if (!render(p_de, [&]() {
+            vkCmdSetDiscardRectangleEXT(ctx.cb, 0, 4, slots);
+            vkCmdSetDiscardRectangleModeEXT(
+                ctx.cb, VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT);
+            vkCmdSetDiscardRectangleEnableEXT(ctx.cb, VK_FALSE);
+        }, &img)) return false;
+    EXPECT(all_pixels_are(img, 0, 255, 0, 255),
+           "dynamically disabled discard rectangles leave coverage unmodified");
+    dump_image("discard_dynamic_disabled.bin", img);
+    if (!render(p_de, [&]() {
+            vkCmdSetDiscardRectangleEXT(ctx.cb, 0, 4, slots);
+            vkCmdSetDiscardRectangleModeEXT(
+                ctx.cb, VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT);
+            vkCmdSetDiscardRectangleEnableEXT(ctx.cb, VK_TRUE);
+        }, &img)) return false;
+    expect_pattern(img, [&](uint32_t x, uint32_t y) {
+        return inside(x, y, rectA);
+    }, "dynamically enabled inclusive discard keeps inside samples");
+    dump_image("discard_dynamic_enabled_inclusive.bin", img);
+    if (!render(p_de, [&]() {
+            vkCmdSetDiscardRectangleEXT(ctx.cb, 0, 4, slots);
+            vkCmdSetDiscardRectangleModeEXT(
+                ctx.cb, VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT);
+            vkCmdSetDiscardRectangleEnableEXT(ctx.cb, VK_TRUE);
+        }, &img)) return false;
+    expect_pattern(img, [&](uint32_t x, uint32_t y) {
+        return !inside(x, y, rectA);
+    }, "dynamically enabled exclusive discard removes inside samples");
+    dump_image("discard_dynamic_enabled_exclusive.bin", img);
+    // Missing enable, missing mode and missing max slots each reject loudly.
+    if (!render(p_de, [&]() {
+            vkCmdSetDiscardRectangleEXT(ctx.cb, 0, 4, slots);
+            vkCmdSetDiscardRectangleModeEXT(
+                ctx.cb, VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT);
+        }, &img)) return false;
+    EXPECT(img == clear_bytes(),
+           "missing dynamic discard enable rejects the draw loudly");
+    if (!render(p_de, [&]() {
+            vkCmdSetDiscardRectangleEXT(ctx.cb, 0, 4, slots);
+            vkCmdSetDiscardRectangleEnableEXT(ctx.cb, VK_TRUE);
+        }, &img)) return false;
+    EXPECT(img == clear_bytes(),
+           "missing dynamic discard mode rejects the draw loudly");
+    if (!render(p_de, [&]() {
+            vkCmdSetDiscardRectangleEXT(ctx.cb, 0, 1, &rectA);
+            vkCmdSetDiscardRectangleModeEXT(
+                ctx.cb, VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT);
+            vkCmdSetDiscardRectangleEnableEXT(ctx.cb, VK_TRUE);
+        }, &img)) return false;
+    EXPECT(img == clear_bytes(),
+           "all-dynamic enable requires every maxDiscardRectangles slot set "
+           "before the draw");
+
+    // Dynamic enable toggles static pipeline rectangles (no dynamic rect
+    // state declared).
+    PipeSpec dse;
+    dse.dyn = {VK_DYNAMIC_STATE_DISCARD_RECTANGLE_ENABLE_EXT};
+    dse.has_discard = true;
+    dse.discard_mode = VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT;
+    dse.discard_count = 1;
+    dse.discard_rects = &rectA;
+    VkPipeline p_dse = VK_NULL_HANDLE;
+    if (!make_pipe(dse, &p_dse, "dynamic enable static rect pipeline"))
+        return false;
+    if (!render(p_dse, [&]() {
+            vkCmdSetDiscardRectangleEnableEXT(ctx.cb, VK_FALSE);
+        }, &img)) return false;
+    EXPECT(all_pixels_are(img, 0, 255, 0, 255),
+           "dynamic enable false disables static discard rectangles");
+    if (!render(p_dse, [&]() {
+            vkCmdSetDiscardRectangleEnableEXT(ctx.cb, VK_TRUE);
+        }, &img)) return false;
+    expect_pattern(img, [&](uint32_t x, uint32_t y) {
+        return inside(x, y, rectA);
+    }, "dynamic enable true enables static discard rectangles");
+
+    // Orthogonality with scissor: both tests intersect coverage.
+    PipeSpec sc;
+    sc.has_discard = true;
+    sc.discard_mode = VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT;
+    sc.discard_count = 1;
+    const VkRect2D sc_rect{{2, 0}, {6, 4}};
+    sc.discard_rects = &sc_rect;
+    sc.sc = {{0, 0}, {4, 4}};
+    VkPipeline p_sc = VK_NULL_HANDLE;
+    if (!make_pipe(sc, &p_sc, "scissor+discard pipeline")) return false;
+    if (!render(p_sc, [] {}, &img)) return false;
+    expect_pattern(img, [&](uint32_t x, uint32_t y) {
+        return inside(x, y, sc_rect) && x < 4 && y < 4;
+    }, "discard rectangles and scissor test intersect independently");
+
+    // Discard runs before early depth tests: a discarded pixel must not
+    // write depth while a surviving pixel does.
+    Target dt;
+    if (!create_target(ctx, Mode::RenderPass, VK_FORMAT_D32_SFLOAT, false,
+                       &dt)) {
+        return false;
+    }
+    Buffer depth_vb;
+    // This bounded rasterizer maps NDC z directly to the [0,1] viewport
+    // depth range, so z=0.5 writes window depth 0.5.
+    if (!make_quad(ctx, 0.5f, 0.0f, 1.0f, 0.0f, &depth_vb)) {
+        destroy_target(ctx, &dt);
+        return false;
+    }
+    VkPipelineDepthStencilStateCreateInfo ds{};
+    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    ds.depthTestEnable = VK_TRUE;
+    ds.depthWriteEnable = VK_TRUE;
+    ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+    PipeSpec dps;
+    dps.use_ds = true;
+    dps.ds = ds;
+    dps.depth_format = VK_FORMAT_D32_SFLOAT;
+    dps.has_discard = true;
+    dps.discard_mode = VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT;
+    dps.discard_count = 1;
+    dps.discard_rects = &rectA;
+    VkPipeline p_depth = VK_NULL_HANDLE;
+    VkResult depth_pr = create_pipe(ctx, dps, dt.rp, &p_depth);
+    EXPECT(depth_pr == VK_SUCCESS && p_depth != VK_NULL_HANDLE,
+           "discard+early-depth pipeline created");
+    if (depth_pr == VK_SUCCESS && p_depth) {
+        if (begin_cb(ctx)) {
+            VkRenderingAttachmentInfo ca{}, da{}, sa{};
+            VkRenderingInfo ri{};
+            begin_rendering_mode(ctx, dt, Mode::RenderPass, false, 1.0f, 0,
+                                 &ca, &da, &sa, &ri);
+            vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              p_depth);
+            VkDeviceSize off = 0;
+            vkCmdBindVertexBuffers(ctx.cb, 0, 1, &depth_vb.buffer, &off);
+            vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+            end_rendering_mode(ctx, Mode::RenderPass);
+            if (submit(ctx)) {
+                const std::vector<uint8_t> dimg = read_image(ctx, dt.depth);
+                bool depth_ok = dimg.size() >= kImageBytes;
+                for (uint32_t y = 0; y < kH && depth_ok; ++y) {
+                    for (uint32_t x = 0; x < kW && depth_ok; ++x) {
+                        const size_t off2 =
+                            (static_cast<size_t>(y) * kW + x) * 4;
+                        float d = 0.0f;
+                        std::memcpy(&d, dimg.data() + off2, 4);
+                        const float want = inside(x, y, rectA) ? 0.5f : 1.0f;
+                        if (std::fabs(d - want) > 0.01f) depth_ok = false;
+                    }
+                }
+                EXPECT(depth_ok,
+                       "discard rectangle test runs before early depth test/"
+                       "write (discarded pixels keep clear depth)");
+            }
+        }
+        vkDestroyPipeline(ctx.device, p_depth, nullptr);
+    }
+    destroy_buffer(ctx, &depth_vb);
+    destroy_target(ctx, &dt);
+
+    for (VkPipeline p : pipes)
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+    destroy_buffer(ctx, &vb);
+    destroy_target(ctx, &target);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
 // Unsupported EDS3 dynamic states remain loud
 // -----------------------------------------------------------------------------
 bool test_eds3_boundary(Ctx& ctx) {
@@ -2663,6 +3108,7 @@ int main() {
 
     bool ok = test_contract(ctx);
     ok = test_pipeline_matrix(ctx) && ok;
+    ok = test_discard_rectangles(ctx) && ok;
     if (!rtl_subset()) {
         ok = test_missing_per_state(ctx) && ok;
         ok = test_equivalence(ctx, Mode::RenderPass, "equiv_rp") && ok;

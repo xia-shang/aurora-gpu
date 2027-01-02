@@ -138,14 +138,15 @@ struct Ctx {
                               "VK_EXT_pipeline_properties",
                               "VK_KHR_pipeline_executable_properties",
                               "VK_EXT_image_compression_control",
-                              "VK_EXT_depth_range_unrestricted"};
+                              "VK_EXT_depth_range_unrestricted",
+                              "VK_EXT_discard_rectangles"};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.pEnabledFeatures = &f;
         dci.pNext = &sync2;
-        dci.enabledExtensionCount = 8;
+        dci.enabledExtensionCount = 9;
         dci.ppEnabledExtensionNames = exts;
         EXPECT_RESULT(vkCreateDevice(phys, &dci, nullptr, &device),
                       VK_SUCCESS, "vkCreateDevice");
@@ -11248,6 +11249,108 @@ bool test_shader_float_controls2(Ctx& ctx) {
 
 }  // namespace
 
+bool test_discard_rectangles(Ctx& ctx) {
+    uint32_t n = 0;
+    vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> exts(n);
+    vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n, exts.data());
+    bool spec2 = false;
+    uint32_t count = 0;
+    for (const auto& e : exts)
+        if (std::strcmp(e.extensionName,
+                        "VK_EXT_discard_rectangles") == 0) {
+            ++count;
+            spec2 = e.specVersion == 2;
+        }
+    EXPECT(count == 1 && spec2,
+           "VK_EXT_discard_rectangles advertised once at spec version 2");
+    VkPhysicalDeviceDiscardRectanglePropertiesEXT dp{};
+    dp.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DISCARD_RECTANGLE_PROPERTIES_EXT;
+    VkPhysicalDeviceProperties2 p2{};
+    p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    p2.pNext = &dp;
+    vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
+    EXPECT(dp.maxDiscardRectangles == 4,
+           "maxDiscardRectangles reports the bounded limit 4");
+    for (const char* cmd : {"vkCmdSetDiscardRectangleEXT",
+                            "vkCmdSetDiscardRectangleEnableEXT",
+                            "vkCmdSetDiscardRectangleModeEXT"})
+        EXPECT(vkGetDeviceProcAddr(ctx.device, cmd) != nullptr,
+               (std::string("discard command resolves: ") + cmd).c_str());
+
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandPoolCreateInfo pci{};
+    pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pci.queueFamilyIndex = 0;
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    EXPECT_RESULT(vkCreateCommandPool(ctx.device, &pci, nullptr, &pool),
+                  VK_SUCCESS, "discard validation command pool");
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandPool = pool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    EXPECT_RESULT(vkAllocateCommandBuffers(ctx.device, &ai, &cb), VK_SUCCESS,
+                  "discard validation command buffer");
+    if (cb) {
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        EXPECT_RESULT(vkBeginCommandBuffer(cb, &bi), VK_SUCCESS,
+                      "discard validation begin");
+        const VkRect2D good{{1, 1}, {2, 2}};
+        const VkRect2D rects4[4] = {
+            {{0, 0}, {1, 1}}, {{0, 0}, {1, 1}},
+            {{0, 0}, {1, 1}}, {{0, 0}, {1, 1}}};
+        vkCmdSetDiscardRectangleEXT(cb, 0, 1, &good);
+        vkCmdSetDiscardRectangleEXT(cb, 0, 4, rects4);  // valid all slots
+        vkCmdSetDiscardRectangleEXT(cb, 3, 2, &good);  // sum > max
+        vkCmdSetDiscardRectangleEXT(cb, 0, 0, &good);  // arraylength
+        vkCmdSetDiscardRectangleEXT(cb, 0, 1, nullptr);
+        const VkRect2D neg{{-1, 0}, {2, 2}};
+        vkCmdSetDiscardRectangleEXT(cb, 0, 1, &neg);
+        const VkRect2D negy{{0, -1}, {2, 2}};
+        vkCmdSetDiscardRectangleEXT(cb, 0, 1, &negy);
+        const VkRect2D ovx{
+            {1, 0},
+            {static_cast<uint32_t>(std::numeric_limits<int32_t>::max()),
+             2}};
+        vkCmdSetDiscardRectangleEXT(cb, 0, 1, &ovx);
+        const VkRect2D ovy{
+            {0, std::numeric_limits<int32_t>::max()}, {2, 1}};
+        vkCmdSetDiscardRectangleEXT(cb, 0, 1, &ovy);
+        const VkRect2D zero_area{{0, 0}, {0, 0}};
+        vkCmdSetDiscardRectangleEXT(cb, 0, 1, &zero_area);  // valid
+        vkCmdSetDiscardRectangleEnableEXT(cb, VK_TRUE);
+        vkCmdSetDiscardRectangleEnableEXT(cb, static_cast<VkBool32>(2));
+        vkCmdSetDiscardRectangleEnableEXT(cb, VK_FALSE);
+        vkCmdSetDiscardRectangleModeEXT(
+            cb, VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT);
+        vkCmdSetDiscardRectangleModeEXT(
+            cb, VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT);
+        vkCmdSetDiscardRectangleModeEXT(
+            cb, static_cast<VkDiscardRectangleModeEXT>(9));
+        EXPECT_RESULT(vkEndCommandBuffer(cb), VK_SUCCESS,
+                      "discard validation end");
+        EXPECT_RESULT(vkResetCommandBuffer(cb, 0), VK_SUCCESS,
+                      "discard validation reset");
+        // After reset dynamic discard rectangle slots must be unset; the
+        // draw-time loud rejection is exercised by test_dynamic_state_ext.
+        EXPECT_RESULT(vkBeginCommandBuffer(cb, &bi), VK_SUCCESS,
+                      "discard validation re-begin");
+        vkCmdSetDiscardRectangleModeEXT(
+            cb, VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT);
+        vkCmdSetDiscardRectangleEnableEXT(cb, VK_FALSE);
+        EXPECT_RESULT(vkEndCommandBuffer(cb), VK_SUCCESS,
+                      "discard validation re-end");
+        vkDestroyCommandPool(ctx.device, pool, nullptr);
+    }
+    std::printf("validation_matrix: VK_EXT_discard_rectangles command "
+                "validation checked\n");
+    return true;
+}
+
 int main() {
     Ctx ctx;
     if (!ctx.init()) return 1;
@@ -11271,6 +11374,7 @@ int main() {
     ok = test_depth_range_unrestricted(ctx) && ok;
     ok = test_depth_clamp_zero_one(ctx) && ok;
     ok = test_shader_float_controls2(ctx) && ok;
+    ok = test_discard_rectangles(ctx) && ok;
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD has no live objects");
     if (g_failures || !ok) {

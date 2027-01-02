@@ -1061,6 +1061,63 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         return VK_SUCCESS;
     }
 
+    // VK_EXT_discard_rectangles: the discard rectangle test is the first
+    // fragment operation, before scissor/sample mask, fragment shading,
+    // early fragment tests and ROP.  VkRect2D bounds are integers, so every
+    // sample of a pixel is either inside or outside each rectangle; filtering
+    // the RTL rasterizer's per-pixel fragment records here (before depth
+    // staging, early-Z and fragment shading) is exactly the per-sample
+    // coverage rule with no RTL port/MMIO/ABI change.  Active zero-area
+    // rectangles remain in the list and still discard in inclusive mode.
+    if (p->graphics.discard_rectangles_active &&
+        !p->graphics.discard_rectangles.empty() && produced != 0) {
+        const size_t bytes = static_cast<size_t>(produced) * frag_stride;
+        std::vector<uint8_t> frecs(bytes);
+        if (!device->memory.read(frag_buf.base, frecs.data(), bytes, &err)) {
+            *error = "RTL discard rectangle fragment staging: " + err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        std::vector<aurora::RasterScissor> rects;
+        rects.reserve(p->graphics.discard_rectangles.size());
+        for (const VkRect2D& r : p->graphics.discard_rectangles)
+            rects.push_back({r.offset.x, r.offset.y, r.extent.width,
+                             r.extent.height});
+        const bool exclusive =
+            p->graphics.discard_rectangle_mode ==
+            VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT;
+        uint32_t kept = 0;
+        for (uint32_t i = 0; i < produced; ++i) {
+            const uint8_t* rec =
+                frecs.data() + static_cast<size_t>(i) * frag_stride;
+            uint32_t x = 0, y = 0;
+            std::memcpy(&x, rec + 0, 4);
+            std::memcpy(&y, rec + 4, 4);
+            if (aurora::raster_discard_rectangles_remove_pixel(
+                    static_cast<int64_t>(x), static_cast<int64_t>(y),
+                    exclusive, rects))
+                continue;
+            if (kept != i)
+                std::memcpy(frecs.data() +
+                                static_cast<size_t>(kept) * frag_stride,
+                            rec, frag_stride);
+            ++kept;
+        }
+        if (kept != produced) {
+            if (kept != 0 &&
+                !device->memory.write(frag_buf.base, frecs.data(),
+                                      static_cast<size_t>(kept) * frag_stride,
+                                      &err)) {
+                *error = "RTL discard rectangle fragment write: " + err;
+                return VK_ERROR_DEVICE_LOST;
+            }
+            if (!device->memory.write(count_buf.base, &kept, 4, &err)) {
+                *error = "RTL discard rectangle count write: " + err;
+                return VK_ERROR_DEVICE_LOST;
+            }
+            produced = kept;
+        }
+    }
+
     // Map the RTL encoding to the host bias-domain encoding (D16 -> raw_max
     // 65535, X8 -> 24-bit domain, S8 -> no depth domain).
     const uint32_t rtl_bias_fmt = depth_format == 3   ? 4u

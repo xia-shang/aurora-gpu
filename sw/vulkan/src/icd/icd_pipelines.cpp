@@ -1558,6 +1558,16 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         const VkPipelineRobustnessCreateInfoEXT* robustness_info = nullptr;
         bool robustness_seen = false;
         uint32_t pipeline_view_mask = 0;
+        // VK_EXT_discard_rectangles pipeline state captured from the
+        // VkGraphicsPipelineCreateInfo pNext chain.  pDiscardRectangles is
+        // only dereferenced when VK_DYNAMIC_STATE_DISCARD_RECTANGLE_EXT is
+        // not declared (VUID 04058).
+        bool pipeline_discard_seen = false;
+        VkDiscardRectangleModeEXT pipeline_discard_mode =
+            VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT;
+        uint32_t pipeline_discard_count = 0;
+        const VkRect2D* pipeline_discard_ptr = nullptr;
+        std::vector<VkRect2D> pipeline_static_discard_rectangles;
         if (!dynamic_pipeline && rp && ci.subpass < rp->subpasses.size())
             pipeline_view_mask = rp->subpasses[ci.subpass].view_mask;
         if (dynamic_pipeline) {
@@ -1611,6 +1621,68 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     robustness_seen = true;
                     robustness_info = reinterpret_cast<
                         const VkPipelineRobustnessCreateInfoEXT*>(b);
+                } else if (b->sType ==
+                           VK_STRUCTURE_TYPE_PIPELINE_DISCARD_RECTANGLE_STATE_CREATE_INFO_EXT) {
+                    const auto* dr = reinterpret_cast<
+                        const VkPipelineDiscardRectangleStateCreateInfoEXT*>(
+                        b);
+                    if (pipeline_discard_seen) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
+                                  "VkPipelineDiscardRectangleStateCreateInfo"
+                                  "EXT in pNext");
+                        overall = VK_ERROR_INITIALIZATION_FAILED;
+                        pnext_ok = false;
+                        break;
+                    }
+                    if (!d || !d->enabled_extensions.count(
+                                  "VK_EXT_discard_rectangles")) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "VkPipelineDiscardRectangleStateCreateInfo"
+                                  "EXT requires the VK_EXT_discard_rectangles "
+                                  "extension to be enabled");
+                        overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                        pnext_ok = false;
+                        break;
+                    }
+                    if (dr->flags != 0) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "VkPipelineDiscardRectangleStateCreateInfo"
+                                  "EXT flags 0x%x must be 0",
+                                  static_cast<unsigned>(dr->flags));
+                        overall = VK_ERROR_INITIALIZATION_FAILED;
+                        pnext_ok = false;
+                        break;
+                    }
+                    if (dr->discardRectangleMode !=
+                            VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT &&
+                        dr->discardRectangleMode !=
+                            VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: invalid "
+                                  "discardRectangleMode %d",
+                                  static_cast<int>(dr->discardRectangleMode));
+                        overall = VK_ERROR_INITIALIZATION_FAILED;
+                        pnext_ok = false;
+                        break;
+                    }
+                    if (dr->discardRectangleCount >
+                        kMaxDiscardRectangles) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "VkPipelineDiscardRectangleStateCreateInfo"
+                                  "EXT discardRectangleCount %u exceeds "
+                                  "maxDiscardRectangles %u "
+                                  "(VUID-VkPipelineDiscardRectangleState"
+                                  "CreateInfoEXT-discardRectangleCount-"
+                                  "00582)",
+                                  dr->discardRectangleCount,
+                                  kMaxDiscardRectangles);
+                        overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                        pnext_ok = false;
+                        break;
+                    }
+                    pipeline_discard_seen = true;
+                    pipeline_discard_mode = dr->discardRectangleMode;
+                    pipeline_discard_count = dr->discardRectangleCount;
+                    pipeline_discard_ptr = dr->pDiscardRectangles;
                 } else if (b->sType ==
                            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT) {
                     ICD_ERROR("vkCreateGraphicsPipelines: transform feedback "
@@ -1787,6 +1859,68 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     robustness_seen = true;
                     robustness_info = reinterpret_cast<
                         const VkPipelineRobustnessCreateInfoEXT*>(b);
+                } else if (b->sType ==
+                           VK_STRUCTURE_TYPE_PIPELINE_DISCARD_RECTANGLE_STATE_CREATE_INFO_EXT) {
+                    const auto* dr = reinterpret_cast<
+                        const VkPipelineDiscardRectangleStateCreateInfoEXT*>(
+                        b);
+                    if (pipeline_discard_seen) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
+                                  "VkPipelineDiscardRectangleStateCreateInfo"
+                                  "EXT in pNext");
+                        overall = VK_ERROR_INITIALIZATION_FAILED;
+                        pnext_ok = false;
+                        break;
+                    }
+                    if (!d || !d->enabled_extensions.count(
+                                  "VK_EXT_discard_rectangles")) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "VkPipelineDiscardRectangleStateCreateInfo"
+                                  "EXT requires the VK_EXT_discard_rectangles "
+                                  "extension to be enabled");
+                        overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                        pnext_ok = false;
+                        break;
+                    }
+                    if (dr->flags != 0) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "VkPipelineDiscardRectangleStateCreateInfo"
+                                  "EXT flags 0x%x must be 0",
+                                  static_cast<unsigned>(dr->flags));
+                        overall = VK_ERROR_INITIALIZATION_FAILED;
+                        pnext_ok = false;
+                        break;
+                    }
+                    if (dr->discardRectangleMode !=
+                            VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT &&
+                        dr->discardRectangleMode !=
+                            VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: invalid "
+                                  "discardRectangleMode %d",
+                                  static_cast<int>(dr->discardRectangleMode));
+                        overall = VK_ERROR_INITIALIZATION_FAILED;
+                        pnext_ok = false;
+                        break;
+                    }
+                    if (dr->discardRectangleCount >
+                        kMaxDiscardRectangles) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "VkPipelineDiscardRectangleStateCreateInfo"
+                                  "EXT discardRectangleCount %u exceeds "
+                                  "maxDiscardRectangles %u "
+                                  "(VUID-VkPipelineDiscardRectangleState"
+                                  "CreateInfoEXT-discardRectangleCount-"
+                                  "00582)",
+                                  dr->discardRectangleCount,
+                                  kMaxDiscardRectangles);
+                        overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                        pnext_ok = false;
+                        break;
+                    }
+                    pipeline_discard_seen = true;
+                    pipeline_discard_mode = dr->discardRectangleMode;
+                    pipeline_discard_count = dr->discardRectangleCount;
+                    pipeline_discard_ptr = dr->pDiscardRectangles;
                 } else {
                     ICD_ERROR("vkCreateGraphicsPipelines: pNext structure "
                               "sType %u is not supported when the pipeline "
@@ -1978,6 +2112,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         bool dyn_color_write_enable = false;
         bool dyn_depth_clip_enable = false;
         bool dyn_negative_one_to_one = false;
+        bool dyn_discard_rectangles = false;
+        bool dyn_discard_rectangle_enable = false;
+        bool dyn_discard_rectangle_mode = false;
         // Static VkPipelineRasterizationProvokingVertexStateCreateInfoEXT.
         // Vulkan's core default is FIRST_VERTEX; the extension can select
         // LAST_VERTEX when the provokingVertexLast feature is enabled.
@@ -2410,6 +2547,67 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                         }
                         dyn_provoking_vertex_mode = true;
                         flag = &dyn_provoking_vertex_mode; break;
+                    case VK_DYNAMIC_STATE_DISCARD_RECTANGLE_EXT:
+                        if (dyn_discard_rectangles) {
+                            dyn_ok = false; break;
+                        }
+                        if (!d ||
+                            !d->enabled_extensions.count(
+                                "VK_EXT_discard_rectangles")) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "VK_DYNAMIC_STATE_DISCARD_RECTANGLE_EXT"
+                                      " requires the "
+                                      "VK_EXT_discard_rectangles extension to "
+                                      "be enabled");
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_discard_rectangles = true;
+                        flag = &dyn_discard_rectangles; break;
+                    case VK_DYNAMIC_STATE_DISCARD_RECTANGLE_ENABLE_EXT: {
+                        if (dyn_discard_rectangle_enable) {
+                            dyn_ok = false; break;
+                        }
+                        const aurora_icd::ExtensionEntry* dre =
+                            find_device_extension(
+                                "VK_EXT_discard_rectangles");
+                        if (!d ||
+                            !d->enabled_extensions.count(
+                                "VK_EXT_discard_rectangles") ||
+                            !dre || dre->spec_version < 2) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "VK_DYNAMIC_STATE_DISCARD_RECTANGLE_"
+                                      "ENABLE_EXT requires "
+                                      "VK_EXT_discard_rectangles specVersion 2 "
+                                      "to be advertised and enabled");
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_discard_rectangle_enable = true;
+                        flag = &dyn_discard_rectangle_enable; break;
+                    }
+                    case VK_DYNAMIC_STATE_DISCARD_RECTANGLE_MODE_EXT: {
+                        if (dyn_discard_rectangle_mode) {
+                            dyn_ok = false; break;
+                        }
+                        const aurora_icd::ExtensionEntry* dre =
+                            find_device_extension(
+                                "VK_EXT_discard_rectangles");
+                        if (!d ||
+                            !d->enabled_extensions.count(
+                                "VK_EXT_discard_rectangles") ||
+                            !dre || dre->spec_version < 2) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "VK_DYNAMIC_STATE_DISCARD_RECTANGLE_"
+                                      "MODE_EXT requires "
+                                      "VK_EXT_discard_rectangles specVersion 2 "
+                                      "to be advertised and enabled");
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_discard_rectangle_mode = true;
+                        flag = &dyn_discard_rectangle_mode; break;
+                    }
                     default:
                         ICD_ERROR("vkCreateGraphicsPipelines: dynamic state %d "
                                   "is not supported by the bounded EDS1/EDS2/"
@@ -2437,6 +2635,24 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 overall = VK_ERROR_FEATURE_NOT_PRESENT;
                 continue;
             }
+        }
+        if (pipeline_discard_seen && !dyn_discard_rectangles &&
+            pipeline_discard_count > 0) {
+            if (!pipeline_discard_ptr) {
+                // VUID-VkGraphicsPipelineCreateInfo-pDynamicStates-04058.
+                ICD_ERROR("vkCreateGraphicsPipelines: "
+                          "VkPipelineDiscardRectangleStateCreateInfoEXT with "
+                          "discardRectangleCount %u requires a non-null "
+                          "pDiscardRectangles when "
+                          "VK_DYNAMIC_STATE_DISCARD_RECTANGLE_EXT is not "
+                          "enabled",
+                          pipeline_discard_count);
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+            pipeline_static_discard_rectangles.assign(
+                pipeline_discard_ptr,
+                pipeline_discard_ptr + pipeline_discard_count);
         }
         const bool static_rasterizer_discard =
             ci.pRasterizationState &&
@@ -4652,6 +4868,22 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->graphics.dyn_color_write_enable = dyn_color_write_enable;
         p->graphics.dyn_depth_clip_enable = dyn_depth_clip_enable;
         p->graphics.dyn_negative_one_to_one = dyn_negative_one_to_one;
+        p->graphics.has_discard_rectangle_state = pipeline_discard_seen;
+        p->graphics.static_discard_rectangle_count = pipeline_discard_count;
+        p->graphics.static_discard_rectangle_mode = pipeline_discard_mode;
+        p->graphics.static_discard_rectangles =
+            std::move(pipeline_static_discard_rectangles);
+        p->graphics.dyn_discard_rectangles = dyn_discard_rectangles;
+        p->graphics.dyn_discard_rectangle_enable =
+            dyn_discard_rectangle_enable;
+        p->graphics.dyn_discard_rectangle_mode = dyn_discard_rectangle_mode;
+        p->graphics.discard_rectangle_mode = pipeline_discard_mode;
+        p->graphics.discard_rectangles_active =
+            pipeline_discard_seen && pipeline_discard_count > 0 &&
+            !dyn_discard_rectangles && !dyn_discard_rectangle_enable;
+        if (p->graphics.discard_rectangles_active)
+            p->graphics.discard_rectangles =
+                p->graphics.static_discard_rectangles;
         p->graphics.rasterization_samples = pipeline_samples;
         p->graphics.line_width =
             static_cast<float>(line_width_fixed) / 65536.0f;
@@ -5120,6 +5352,14 @@ void hash_graphics_state(Sha256& sha,
     hash_bool(sha, gs.dynamic_viewport);
     hash_bool(sha, gs.dynamic_scissor);
     hash_bool(sha, gs.dynamic_line_width);
+    hash_bool(sha, gs.has_discard_rectangle_state);
+    hash_u32(sha, gs.static_discard_rectangle_count);
+    hash_u32(sha, static_cast<uint32_t>(gs.static_discard_rectangle_mode));
+    hash_u32(sha, static_cast<uint32_t>(gs.static_discard_rectangles.size()));
+    for (const VkRect2D& r : gs.static_discard_rectangles) hash_scissor(r);
+    hash_bool(sha, gs.dyn_discard_rectangles);
+    hash_bool(sha, gs.dyn_discard_rectangle_enable);
+    hash_bool(sha, gs.dyn_discard_rectangle_mode);
 }
 
 void compute_pipeline_identifier(const VkPipeline_T* p,

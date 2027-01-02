@@ -121,6 +121,17 @@ struct RasterConfig {
     // (which can lie outside [0,1] with VK_EXT_depth_range_unrestricted)
     // instead of clipping primitives against the near/far depth planes.
     bool depth_clamp = false;
+    // VK_EXT_discard_rectangles: the discard rectangle test runs before the
+    // scissor test and clears the coverage of samples outside (inclusive) or
+    // inside (exclusive) any active rectangle in framebuffer coordinates.
+    // Rectangle bounds are integer VkRect2D values, so every sample of a
+    // pixel is either inside or outside a rectangle; callers apply the test
+    // per pixel.  When discard_rectangles_enabled is false (or the rectangle
+    // list is empty) coverage is unmodified; an explicitly active zero-area
+    // rectangle remains ineffective as Vulkan specifies.
+    bool discard_rectangles_enabled = false;
+    bool discard_rectangle_exclusive = false;
+    std::vector<RasterScissor> discard_rectangles;
     // VK_EXT_depth_clamp_control USER_DEFINED_RANGE_EXT: when depth clamping
     // is enabled, clamp to [depth_clamp_min, depth_clamp_max] instead of the
     // viewport depth range.
@@ -247,6 +258,26 @@ struct RasterSampleInfo {
     // always zero when RasterConfig::layer_count is zero.
     int32_t layer = 0;
 };
+
+// VK_EXT_discard_rectangles pixel test shared by the host rasterizer and the
+// ICD RTL staging filter.  `rects` are integer VkRect2D bounds in framebuffer
+// coordinates.  Returns true when the pixel's samples must have coverage 0.
+inline bool raster_discard_rectangles_remove_pixel(
+    int64_t px, int64_t py, bool exclusive,
+    const std::vector<RasterScissor>& rects) {
+    bool inside = false;
+    for (const RasterScissor& r : rects) {
+        const int64_t x0 = static_cast<int64_t>(r.x);
+        const int64_t y0 = static_cast<int64_t>(r.y);
+        const int64_t x1 = x0 + static_cast<int64_t>(r.width);
+        const int64_t y1 = y0 + static_cast<int64_t>(r.height);
+        if (px >= x0 && px < x1 && py >= y0 && py < y1) {
+            inside = true;
+            break;
+        }
+    }
+    return exclusive ? inside : !inside;
+}
 
 // The fixed 4x sample positions in pixel space (x, y), with (0,0) at the
 // top-left corner of the pixel.  This is the standard 4x pattern used by the

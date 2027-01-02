@@ -298,6 +298,7 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_depth_range_unrestricted",
     "VK_EXT_depth_clamp_control",
     "VK_EXT_depth_clamp_zero_one",
+    "VK_EXT_discard_rectangles",
     "VK_KHR_depth_clamp_zero_one",
     "VK_EXT_ycbcr_image_arrays",
     "VK_EXT_robustness2",
@@ -998,6 +999,8 @@ int main(int argc, char** argv) {
         uint32_t dccl_khr_count = 0;
         bool yia_ext_v1 = false;
         uint32_t yia_ext_count = 0;
+        bool dr_v2 = false;
+        uint32_t dr_count = 0;
         for (const auto& e : exts) {
             if (std::strcmp(e.extensionName,
                             "VK_EXT_depth_bias_control") == 0)
@@ -1147,6 +1150,11 @@ int main(int argc, char** argv) {
                 yia_ext_v1 = e.specVersion == 1;
                 ++yia_ext_count;
             }
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_discard_rectangles") == 0) {
+                dr_v2 = e.specVersion == 2;
+                ++dr_count;
+            }
         }
         EXPECT(dbc_v1,
                "VK_EXT_depth_bias_control advertised at spec version 1");
@@ -1256,6 +1264,11 @@ int main(int argc, char** argv) {
                    std::strcmp(VK_EXT_YCBCR_IMAGE_ARRAYS_EXTENSION_NAME,
                                "VK_EXT_ycbcr_image_arrays") == 0,
                "VK_EXT_ycbcr_image_arrays advertised once at spec version 1");
+        EXPECT(dr_v2 && dr_count == 1 &&
+                   VK_EXT_DISCARD_RECTANGLES_SPEC_VERSION == 2 &&
+                   std::strcmp(VK_EXT_DISCARD_RECTANGLES_EXTENSION_NAME,
+                               "VK_EXT_discard_rectangles") == 0,
+               "VK_EXT_discard_rectangles advertised once at spec version 2");
         EXPECT(n == exts.size(),
                "device extension count matches enumerated entries");
         EXPECT(!has_extension(exts, "VK_EXT_transform_feedback"),
@@ -2999,6 +3012,68 @@ int main(int argc, char** argv) {
                    ext_only != VK_NULL_HANDLE,
                "VK_EXT_ycbcr_image_arrays extension-only device created");
         if (ext_only) vkDestroyDevice(ext_only, nullptr);
+    }
+
+    // VK_EXT_discard_rectangles: featureless spec-2 extension, bounded
+    // maxDiscardRectangles property, exact proc-address gating and
+    // extension-only device creation.
+    {
+        VkPhysicalDeviceDiscardRectanglePropertiesEXT dp{};
+        dp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DISCARD_RECTANGLE_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &dp;
+        vkGetPhysicalDeviceProperties2(phys, &p2);
+        EXPECT(dp.maxDiscardRectangles == 4,
+               "maxDiscardRectangles reports the bounded limit 4");
+        const char* dr_ext[] = {"VK_EXT_discard_rectangles"};
+        for (const char* cmd : {"vkCmdSetDiscardRectangleEXT",
+                                "vkCmdSetDiscardRectangleEnableEXT",
+                                "vkCmdSetDiscardRectangleModeEXT"})
+            EXPECT(vkGetDeviceProcAddr(dev, cmd) != nullptr,
+                   (std::string("discard rectangle command resolves: ") +
+                    cmd)
+                       .c_str());
+        VkDeviceCreateInfo probe = dci;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = dr_ext;
+        probe.pNext = nullptr;
+        VkDevice ext_only = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &ext_only) ==
+                       VK_SUCCESS &&
+                   ext_only != VK_NULL_HANDLE,
+               "discard-rectangles extension-only device created");
+        if (ext_only) {
+            for (const char* cmd : {"vkCmdSetDiscardRectangleEXT",
+                                    "vkCmdSetDiscardRectangleEnableEXT",
+                                    "vkCmdSetDiscardRectangleModeEXT"})
+                EXPECT(vkGetDeviceProcAddr(ext_only, cmd) != nullptr,
+                       (std::string("discard rectangle command resolves on "
+                                    "extension-only device: ") +
+                        cmd)
+                           .c_str());
+            vkDestroyDevice(ext_only, nullptr);
+        }
+        VkDevice noext = VK_NULL_HANDLE;
+        VkDeviceCreateInfo probe_off = dci;
+        probe_off.enabledExtensionCount = 0;
+        probe_off.ppEnabledExtensionNames = nullptr;
+        probe_off.pNext = nullptr;
+        // The main device enabled the extension; a device that does not must
+        // not expose its commands.
+        if (vkCreateDevice(phys, &probe_off, nullptr, &noext) == VK_SUCCESS &&
+            noext) {
+            for (const char* cmd : {"vkCmdSetDiscardRectangleEXT",
+                                    "vkCmdSetDiscardRectangleEnableEXT",
+                                    "vkCmdSetDiscardRectangleModeEXT"})
+                EXPECT(vkGetDeviceProcAddr(noext, cmd) == nullptr,
+                       (std::string("discard rectangle command hidden "
+                                    "without extension: ") +
+                        cmd)
+                           .c_str());
+            vkDestroyDevice(noext, nullptr);
+        }
     }
 
     // VK_EXT_rgba10x6_formats extension/feature gating: the feature request

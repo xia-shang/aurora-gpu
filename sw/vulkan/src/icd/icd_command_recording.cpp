@@ -1263,6 +1263,109 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
         gs->negative_one_to_one =
             cb->dyn_depth_clip_negative_one_to_one;
     }
+    // VK_EXT_discard_rectangles: resolve static/dynamic rectangle enable,
+    // mode and per-index rectangle values.  When both
+    // VK_DYNAMIC_STATE_DISCARD_RECTANGLE_EXT and
+    // VK_DYNAMIC_STATE_DISCARD_RECTANGLE_ENABLE_EXT are declared,
+    // discardRectangleCount is ignored and all maxDiscardRectangles slots
+    // are operational (Vulkan spec v2 dynamic-state rules); otherwise the
+    // pipeline's discardRectangleCount bounds the active rectangle set.
+    {
+        const bool ext_enabled =
+            cb->device &&
+            cb->device->enabled_extensions.count(
+                "VK_EXT_discard_rectangles") != 0;
+        const aurora_icd::ExtensionEntry* dre =
+            find_device_extension("VK_EXT_discard_rectangles");
+        const bool ext_v2 = dre && dre->spec_version >= 2;
+        VkDiscardRectangleModeEXT mode =
+            gs->static_discard_rectangle_mode;
+        if (gs->dyn_discard_rectangle_mode) {
+            if (!ext_enabled || !ext_v2)
+                return reject("dynamic discard rectangle mode requires the "
+                              "VK_EXT_discard_rectangles extension spec "
+                              "version 2");
+            if (!cb->dyn_has_discard_rectangle_mode)
+                return reject("VK_DYNAMIC_STATE_DISCARD_RECTANGLE_MODE_EXT "
+                              "was declared but "
+                              "vkCmdSetDiscardRectangleModeEXT was not "
+                              "recorded before draw "
+                              "(VUID-vkCmdDraw-None-07881)");
+            if (cb->dyn_discard_rectangle_mode !=
+                    VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT &&
+                cb->dyn_discard_rectangle_mode !=
+                    VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT)
+                return reject("dynamic discard rectangle mode is invalid");
+            mode = cb->dyn_discard_rectangle_mode;
+        }
+        bool enabled = gs->has_discard_rectangle_state &&
+                       gs->static_discard_rectangle_count > 0;
+        if (gs->dyn_discard_rectangle_enable) {
+            if (!ext_enabled || !ext_v2)
+                return reject("dynamic discard rectangle enable requires "
+                              "the VK_EXT_discard_rectangles extension spec "
+                              "version 2");
+            if (!cb->dyn_has_discard_rectangle_enable)
+                return reject("VK_DYNAMIC_STATE_DISCARD_RECTANGLE_ENABLE_EXT "
+                              "was declared but "
+                              "vkCmdSetDiscardRectangleEnableEXT was not "
+                              "recorded before draw "
+                              "(VUID-vkCmdDraw-None-07880)");
+            if (cb->dyn_discard_rectangle_enable != VK_FALSE &&
+                cb->dyn_discard_rectangle_enable != VK_TRUE)
+                return reject("dynamic discard rectangle enable must be a "
+                              "boolean value");
+            enabled = cb->dyn_discard_rectangle_enable == VK_TRUE;
+        }
+        const uint32_t declared =
+            gs->has_discard_rectangle_state
+                ? gs->static_discard_rectangle_count
+                : 0u;
+        const uint32_t effective_count =
+            (gs->dyn_discard_rectangles &&
+             gs->dyn_discard_rectangle_enable)
+                ? kMaxDiscardRectangles
+                : declared;
+        std::vector<VkRect2D> active_rects;
+        if (gs->dyn_discard_rectangles) {
+            if (!ext_enabled)
+                return reject("dynamic discard rectangle state requires the "
+                              "VK_EXT_discard_rectangles extension to be "
+                              "enabled");
+            uint32_t required = 0;
+            if (gs->has_discard_rectangle_state) {
+                required = (gs->dyn_discard_rectangle_enable && enabled)
+                               ? kMaxDiscardRectangles
+                               : declared;
+            } else if (gs->dyn_discard_rectangle_enable && enabled) {
+                required = kMaxDiscardRectangles;
+            }
+            for (uint32_t i = 0; i < required; ++i) {
+                if (i >= cb->dyn_discard_rectangle_set.size() ||
+                    !cb->dyn_discard_rectangle_set[i])
+                    return reject(
+                        "VK_DYNAMIC_STATE_DISCARD_RECTANGLE_EXT was declared "
+                        "but vkCmdSetDiscardRectangleEXT was not recorded "
+                        "for discard rectangle index " +
+                        std::to_string(i) + " before draw "
+                        "(VUID-vkCmdDraw-None-07751)");
+            }
+            if (enabled && effective_count > 0) {
+                active_rects.reserve(effective_count);
+                for (uint32_t i = 0; i < effective_count; ++i)
+                    active_rects.push_back(
+                        i < cb->dyn_discard_rectangles.size()
+                            ? cb->dyn_discard_rectangles[i]
+                            : VkRect2D{});
+            }
+        } else if (enabled) {
+            active_rects = gs->static_discard_rectangles;
+        }
+        gs->discard_rectangle_mode = mode;
+        gs->discard_rectangles = std::move(active_rects);
+        gs->discard_rectangles_active =
+            enabled && !gs->discard_rectangles.empty();
+    }
     // VK_EXT_depth_clip_enable: an explicit static or dynamic depth clip
     // state controls depth clipping; without one, depthClampEnable disables
     // depth clipping as in core Vulkan.  Both backends consume the effective

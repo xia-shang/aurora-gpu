@@ -635,6 +635,20 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
         *error = "near-plane epsilon must be positive";
         return false;
     }
+    // VK_EXT_discard_rectangles runs before the scissor test and clears the
+    // coverage of every sample of a pixel outside (inclusive) or inside
+    // (exclusive) any active rectangle.  Integer VkRect2D bounds mean every
+    // sample position in a pixel is on the same side of every rectangle, so
+    // the per-pixel test is exactly equivalent to the per-sample coverage
+    // rule and also feeds centroid/sample-shading selection naturally.
+    auto discard_pixel = [&](int64_t px, int64_t py) -> bool {
+        if (!config.discard_rectangles_enabled ||
+            config.discard_rectangles.empty())
+            return false;
+        return raster_discard_rectangles_remove_pixel(
+            px, py, config.discard_rectangle_exclusive,
+            config.discard_rectangles);
+    };
     auto write_primitive_id = [&](uint8_t* rec, uint32_t prim) {
         if (config.primitive_id_offset == 0) return;
         // Vulkan BuiltIn PrimitiveId is zero-based per instance: the input
@@ -864,6 +878,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                             double frag_w, const std::vector<double>& vary,
                             uint32_t varying_count, double pcx = 0.0,
                             double pcy = 0.0, double psize = 0.0) {
+                if (discard_pixel(px, py)) return true;
                 if (local.fragments >= config.max_fragments) {
                     *error = "fragment budget " +
                              std::to_string(config.max_fragments) +
@@ -1317,6 +1332,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                                      double frag_w, bool facing,
                                      const double* vary, double pcx = 0.0,
                                      double pcy = 0.0, double psize = 0.0) -> bool {
+                    if (discard_pixel(px, py)) return true;
                     if (local.fragments >= config.max_fragments) {
                         *error = "fragment budget " +
                                  std::to_string(config.max_fragments) +
@@ -1537,6 +1553,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             for (int64_t py = by0; py <= by1; ++py) {
                 const double dy = static_cast<double>(py) + 0.5;
                 for (int64_t px = bx0; px <= bx1; ++px) {
+                    if (discard_pixel(px, py)) continue;
                     const double dx = static_cast<double>(px) + 0.5;
                     const double e0 = edge(sv[1].x, sv[1].y, sv[2].x, sv[2].y,
                                            dx, dy);

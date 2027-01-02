@@ -28,6 +28,14 @@ CASES = (
     "logic_op_xor.bin",
     "restart.bin",
     "vertex_input_dynamic.bin",
+    "discard_inclusive.bin",
+    "discard_exclusive.bin",
+    "discard_zero_area_inclusive.bin",
+    "discard_dynamic_update.bin",
+    "discard_dynamic_mode.bin",
+    "discard_dynamic_disabled.bin",
+    "discard_dynamic_enabled_inclusive.bin",
+    "discard_dynamic_enabled_exclusive.bin",
 )
 
 

@@ -269,8 +269,9 @@ struct Ctx {
                               "VK_EXT_astc_decode_mode",
                               "VK_KHR_maintenance6",
                               "VK_EXT_image_compression_control",
-                              "VK_KHR_push_descriptor"};
-        dci.enabledExtensionCount = 29;
+                              "VK_KHR_push_descriptor",
+                              "VK_EXT_discard_rectangles"};
+        dci.enabledExtensionCount = 30;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -394,6 +395,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_KHR_maintenance6",
         "VK_EXT_image_compression_control",
         "VK_EXT_depth_range_unrestricted",
+        "VK_EXT_discard_rectangles",
     };
     for (const char* name : required) {
         const bool found = has_extension(exts, name);
@@ -10984,6 +10986,309 @@ bool test_separate_stencil_usage_contract(Ctx& ctx,
     return true;
 }
 
+bool test_discard_rectangles(Ctx& ctx) {
+    // VK_EXT_discard_rectangles (spec 2) metadata/properties/pipeline gates
+    // shared by the RefBackend and RTL SimBackend.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    uint32_t dr_count = 0;
+    bool dr_spec2 = false;
+    for (const VkExtensionProperties& e : exts) {
+        if (std::strcmp(e.extensionName, "VK_EXT_discard_rectangles") == 0) {
+            ++dr_count;
+            dr_spec2 = e.specVersion == 2;
+        }
+    }
+    EXPECT(dr_count == 1 && dr_spec2 &&
+               VK_EXT_DISCARD_RECTANGLES_SPEC_VERSION == 2 &&
+               std::strcmp(VK_EXT_DISCARD_RECTANGLES_EXTENSION_NAME,
+                           "VK_EXT_discard_rectangles") == 0,
+           "VK_EXT_discard_rectangles advertised once at spec version 2");
+    VkPhysicalDeviceDiscardRectanglePropertiesEXT dp{};
+    dp.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DISCARD_RECTANGLE_PROPERTIES_EXT;
+    VkPhysicalDeviceProperties2 p2{};
+    p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    p2.pNext = &dp;
+    vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
+    EXPECT(dp.maxDiscardRectangles == 4,
+           "maxDiscardRectangles reports the bounded 4-rectangle limit");
+    for (const char* cmd : {"vkCmdSetDiscardRectangleEXT",
+                            "vkCmdSetDiscardRectangleEnableEXT",
+                            "vkCmdSetDiscardRectangleModeEXT"})
+        EXPECT(vkGetDeviceProcAddr(ctx.device, cmd) != nullptr,
+               (std::string("discard rectangle entry point: ") + cmd).c_str());
+
+    auto make_probe = [&](bool with_ext, VkDevice* out) -> VkResult {
+        *out = VK_NULL_HANDLE;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        const char* ext = "VK_EXT_discard_rectangles";
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = with_ext ? 1u : 0u;
+        dci.ppEnabledExtensionNames = with_ext ? &ext : nullptr;
+        return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+    };
+    {
+        VkDevice ok = VK_NULL_HANDLE;
+        VK_CHECK(make_probe(true, &ok));
+        if (ok) vkDestroyDevice(ok, nullptr);
+        VkDevice noext = VK_NULL_HANDLE;
+        VK_CHECK(make_probe(false, &noext));
+        if (noext) {
+            for (const char* cmd : {"vkCmdSetDiscardRectangleEXT",
+                                    "vkCmdSetDiscardRectangleEnableEXT",
+                                    "vkCmdSetDiscardRectangleModeEXT"})
+                EXPECT(vkGetDeviceProcAddr(noext, cmd) == nullptr,
+                       (std::string("discard command hidden without "
+                                    "extension: ") +
+                        cmd)
+                           .c_str());
+            vkDestroyDevice(noext, nullptr);
+        }
+    }
+    // Pipeline create pNext gating and spec VUID rejects (extension enabled
+    // device).  Both dynamic-rendering and render-pass pipelines share the
+    // same validation; a dynamic-rendering pipeline keeps this focused.
+    {
+        auto blob = read_file(std::string(AURORA_SPV_DIR) +
+                              "/depth_tri.vert.spv");
+        auto fblob = read_file(std::string(AURORA_SPV_DIR) +
+                               "/depth_tri.frag.spv");
+        if (blob.empty() || fblob.empty()) {
+            EXPECT(false, "discard rectangle shaders present");
+            return false;
+        }
+        VkShaderModuleCreateInfo vsmi{};
+        vsmi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        vsmi.codeSize = blob.size();
+        vsmi.pCode = reinterpret_cast<const uint32_t*>(blob.data());
+        VkShaderModule vs = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateShaderModule(ctx.device, &vsmi, nullptr, &vs));
+        VkShaderModuleCreateInfo fsmi = vsmi;
+        fsmi.codeSize = fblob.size();
+        fsmi.pCode = reinterpret_cast<const uint32_t*>(fblob.data());
+        VkShaderModule fs = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateShaderModule(ctx.device, &fsmi, nullptr, &fs));
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+        VkPipelineShaderStageCreateInfo st[2]{};
+        st[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        st[0].module = vs;
+        st[0].pName = "main";
+        st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        st[1].module = fs;
+        st[1].pName = "main";
+        VkVertexInputBindingDescription vbind{
+            0, 24, VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription vattrs[2]{};
+        vattrs[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0};
+        vattrs[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12};
+        VkPipelineVertexInputStateCreateInfo vis{};
+        vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        vis.vertexBindingDescriptionCount = 1;
+        vis.pVertexBindingDescriptions = &vbind;
+        vis.vertexAttributeDescriptionCount = 2;
+        vis.pVertexAttributeDescriptions = vattrs;
+        VkPipelineInputAssemblyStateCreateInfo ias{};
+        ias.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkViewport vp{0, 0, 8, 8, 0, 1};
+        VkRect2D sc{{0, 0}, {8, 8}};
+        VkPipelineViewportStateCreateInfo vps{};
+        vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vps.viewportCount = 1;
+        vps.pViewports = &vp;
+        vps.scissorCount = 1;
+        vps.pScissors = &sc;
+        VkPipelineRasterizationStateCreateInfo rs{};
+        rs.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{};
+        ms.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState cba{};
+        cba.colorWriteMask = 0xF;
+        VkPipelineColorBlendStateCreateInfo cbs{};
+        cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cbs.attachmentCount = 1;
+        cbs.pAttachments = &cba;
+        VkPipelineRenderingCreateInfo pri{};
+        pri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        pri.colorAttachmentCount = 1;
+        VkFormat cfmt = VK_FORMAT_R8G8B8A8_UNORM;
+        pri.pColorAttachmentFormats = &cfmt;
+        VkGraphicsPipelineCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        ci.stageCount = 2;
+        ci.pStages = st;
+        ci.pVertexInputState = &vis;
+        ci.pInputAssemblyState = &ias;
+        ci.pViewportState = &vps;
+        ci.pRasterizationState = &rs;
+        ci.pMultisampleState = &ms;
+        ci.pColorBlendState = &cbs;
+        ci.layout = layout;
+        auto try_pipe = [&](VkDevice dev, const void* pnext,
+                            const std::vector<VkDynamicState>& dyn,
+                            VkResult want, const char* what) {
+            VkGraphicsPipelineCreateInfo cfg = ci;
+            cfg.pNext = pnext;
+            VkPipelineDynamicStateCreateInfo dsi{};
+            dsi.sType =
+                VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+            dsi.dynamicStateCount = static_cast<uint32_t>(dyn.size());
+            dsi.pDynamicStates = dyn.empty() ? nullptr : dyn.data();
+            cfg.pDynamicState = dyn.empty() ? nullptr : &dsi;
+            VkPipeline p = VK_NULL_HANDLE;
+            VkResult r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1,
+                                                   &cfg, nullptr, &p);
+            EXPECT(r == want &&
+                       ((r == VK_SUCCESS) == (p != VK_NULL_HANDLE)),
+                   what);
+            if (p) vkDestroyPipeline(dev, p, nullptr);
+        };
+        const VkRect2D rects[2] = {{{0, 0}, {4, 4}}, {{4, 0}, {4, 4}}};
+        VkPipelineDiscardRectangleStateCreateInfoEXT dr{};
+        dr.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_DISCARD_RECTANGLE_STATE_CREATE_INFO_EXT;
+        dr.discardRectangleMode = VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT;
+        dr.discardRectangleCount = 1;
+        dr.pDiscardRectangles = rects;
+        dr.pNext = &pri;
+        try_pipe(ctx.device, &dr, {}, VK_SUCCESS,
+                 "static discard rectangle pipeline accepted");
+        dr.discardRectangleMode = VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT;
+        try_pipe(ctx.device, &dr, {}, VK_SUCCESS,
+                 "static exclusive discard rectangle pipeline accepted");
+        dr.discardRectangleMode = VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT;
+        dr.flags = 1;
+        try_pipe(ctx.device, &dr, {}, VK_ERROR_INITIALIZATION_FAILED,
+                 "discard rectangle flags != 0 rejected (flags-zerobitmask)");
+        dr.flags = 0;
+        dr.discardRectangleMode =
+            static_cast<VkDiscardRectangleModeEXT>(7);
+        try_pipe(ctx.device, &dr, {}, VK_ERROR_INITIALIZATION_FAILED,
+                 "invalid discardRectangleMode rejected (parameter VUID)");
+        dr.discardRectangleMode = VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT;
+        dr.discardRectangleCount = 5;
+        dr.pDiscardRectangles = rects;
+        try_pipe(ctx.device, &dr, {}, VK_ERROR_FEATURE_NOT_PRESENT,
+                 "discardRectangleCount > maxDiscardRectangles rejected "
+                 "(VUID 00582)");
+        dr.discardRectangleCount = 1;
+        dr.pDiscardRectangles = nullptr;
+        try_pipe(ctx.device, &dr, {}, VK_ERROR_INITIALIZATION_FAILED,
+                 "static non-zero discardRectangleCount null pRect rejected "
+                 "(VUID 04058)");
+        dr.discardRectangleCount = 0;
+        dr.pDiscardRectangles = nullptr;
+        try_pipe(ctx.device, &dr, {}, VK_SUCCESS,
+                 "discardRectangleCount 0 accepts null pRect");
+        dr.discardRectangleCount = 1;
+        dr.pDiscardRectangles = rects;
+        try_pipe(ctx.device, &dr,
+                 {VK_DYNAMIC_STATE_DISCARD_RECTANGLE_EXT}, VK_SUCCESS,
+                 "dynamic discard rectangles by pNext struct accepted");
+        dr.pDiscardRectangles = nullptr;
+        try_pipe(ctx.device, &dr,
+                 {VK_DYNAMIC_STATE_DISCARD_RECTANGLE_EXT}, VK_SUCCESS,
+                 "dynamic discard rectangles ignore static pRect");
+        dr.pDiscardRectangles = rects;
+        try_pipe(ctx.device, &dr,
+                 {VK_DYNAMIC_STATE_DISCARD_RECTANGLE_EXT,
+                  VK_DYNAMIC_STATE_DISCARD_RECTANGLE_EXT},
+                 VK_ERROR_FEATURE_NOT_PRESENT,
+                 "duplicate dynamic discard rectangle state rejected");
+        try_pipe(ctx.device, &pri,
+                 {VK_DYNAMIC_STATE_DISCARD_RECTANGLE_EXT,
+                  VK_DYNAMIC_STATE_DISCARD_RECTANGLE_ENABLE_EXT,
+                  VK_DYNAMIC_STATE_DISCARD_RECTANGLE_MODE_EXT},
+                 VK_SUCCESS,
+                 "all-discard-dynamic pipeline omitting pNext struct "
+                 "accepted");
+        // Extension gating on a probe device without VK_EXT_discard_rectangles.
+        VkDevice noext = VK_NULL_HANDLE;
+        VK_CHECK(make_probe(false, &noext));
+        if (noext) {
+            // Create the pipeline's shader modules/layout on the probe device
+            // so pipeline creation reaches the extension gate with valid
+            // device-owned objects.
+            VkShaderModule old_vs = vs, old_fs = fs;
+            VkPipelineLayout old_layout = layout;
+            VkShaderModule vs2 = VK_NULL_HANDLE, fs2 = VK_NULL_HANDLE;
+            VkPipelineLayout layout2 = VK_NULL_HANDLE;
+            VkResult r1 = vkCreateShaderModule(noext, &vsmi, nullptr, &vs2);
+            VkResult r2 = vkCreateShaderModule(noext, &fsmi, nullptr, &fs2);
+            VkResult r3 = vkCreatePipelineLayout(noext, &pli, nullptr,
+                                                 &layout2);
+            EXPECT(r1 == VK_SUCCESS && r2 == VK_SUCCESS &&
+                       r3 == VK_SUCCESS,
+                   "probe device shader/layout objects created");
+            if (r1 == VK_SUCCESS && r2 == VK_SUCCESS &&
+                r3 == VK_SUCCESS) {
+                vs = vs2;
+                fs = fs2;
+                layout = layout2;
+                st[0].module = vs2;
+                st[1].module = fs2;
+                try_pipe(noext, &dr, {}, VK_ERROR_FEATURE_NOT_PRESENT,
+                         "discard rectangle pNext requires extension");
+                try_pipe(noext, &pri,
+                         {VK_DYNAMIC_STATE_DISCARD_RECTANGLE_EXT},
+                         VK_ERROR_FEATURE_NOT_PRESENT,
+                         "dynamic discard rectangle state requires extension");
+                try_pipe(noext, &pri,
+                         {VK_DYNAMIC_STATE_DISCARD_RECTANGLE_ENABLE_EXT},
+                         VK_ERROR_FEATURE_NOT_PRESENT,
+                         "dynamic discard rectangle enable requires "
+                         "extension");
+                try_pipe(noext, &pri,
+                         {VK_DYNAMIC_STATE_DISCARD_RECTANGLE_MODE_EXT},
+                         VK_ERROR_FEATURE_NOT_PRESENT,
+                         "dynamic discard rectangle mode requires extension");
+            }
+            vs = old_vs;
+            fs = old_fs;
+            layout = old_layout;
+            st[0].module = old_vs;
+            st[1].module = old_fs;
+            if (layout2)
+                vkDestroyPipelineLayout(noext, layout2, nullptr);
+            if (vs2) vkDestroyShaderModule(noext, vs2, nullptr);
+            if (fs2) vkDestroyShaderModule(noext, fs2, nullptr);
+            vkDestroyDevice(noext, nullptr);
+        }
+        vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+        vkDestroyShaderModule(ctx.device, vs, nullptr);
+        vkDestroyShaderModule(ctx.device, fs, nullptr);
+    }
+    std::printf("conformance: VK_EXT_discard_rectangles metadata/properties/"
+                "pipeline gates verified\n");
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -11029,7 +11334,8 @@ int main() {
               test_pipeline_creation_feedback(ctx) &&
               test_image_sliced_view(ctx) &&
               test_image_view_min_lod(ctx) &&
-              test_image_2d_view(ctx);
+              test_image_2d_view(ctx) &&
+              test_discard_rectangles(ctx);
     if (!ok) ++g_failures;
     test_device_validation(ctx);
     if (!test_update_after_bind_and_lifetime(ctx, &dump)) {

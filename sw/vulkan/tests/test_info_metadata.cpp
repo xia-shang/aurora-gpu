@@ -572,6 +572,20 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
            "operations");
     EXPECT(line_props.lineSubPixelPrecisionBits == 4,
            "VK_KHR_line_rasterization lineSubPixelPrecisionBits reports 4");
+    {
+        VkPhysicalDeviceDiscardRectanglePropertiesEXT drp{};
+        drp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DISCARD_RECTANGLE_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 dp2{};
+        dp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        dp2.pNext = &drp;
+        vkGetPhysicalDeviceProperties2(phys, &dp2);
+        EXPECT(drp.sType ==
+                   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DISCARD_RECTANGLE_PROPERTIES_EXT &&
+                   drp.maxDiscardRectangles == 4,
+               "VK_EXT_discard_rectangles maxDiscardRectangles reports the "
+               "bounded limit 4 in this profile");
+    }
 
     VkPhysicalDeviceVulkan12Properties p12{};
     p12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
@@ -986,6 +1000,7 @@ void test_default_api13() {
              "VK_EXT_depth_clamp_zero_one",
              "VK_KHR_depth_clamp_zero_one",
              "VK_EXT_ycbcr_image_arrays",
+             "VK_EXT_discard_rectangles",
              "VK_EXT_primitive_topology_list_restart",
              "VK_EXT_texel_buffer_alignment",
              "VK_EXT_image_sliced_view_of_3d",
@@ -1044,6 +1059,14 @@ void test_default_api13() {
                !has_ext(dexts, "VK_KHR_depth_clamp_control"),
            "VK_EXT_depth_clamp_control advertised once at spec version 1 with "
            "no promoted KHR alias");
+    uint32_t discard_rect_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_discard_rectangles",
+                   &discard_rect_ver) &&
+               discard_rect_ver == 2 &&
+               VK_EXT_DISCARD_RECTANGLES_SPEC_VERSION == 2 &&
+               std::strcmp(VK_EXT_DISCARD_RECTANGLES_EXTENSION_NAME,
+                           "VK_EXT_discard_rectangles") == 0,
+           "VK_EXT_discard_rectangles advertised at spec version 2");
     EXPECT(!has_ext(dexts, "VK_EXT_map_memory_placed"),
            "VK_EXT_map_memory_placed not advertised");
     uint32_t tba_ver = 0;
@@ -2134,6 +2157,58 @@ void test_default_api13() {
                                   : "direct depthClampControl feature "
                                     "requires the extension");
                 if (dnoext) vkDestroyDevice(dnoext, nullptr);
+            }
+            vkDestroyInstance(i10p, nullptr);
+        }
+    }
+    // VK_EXT_discard_rectangles dependency: properties2 or Vulkan 1.1.
+    // Featureless extension; 1.0 without properties2 rejects it, while the
+    // properties2 closure accepts extension-only devices, resolves all v2
+    // commands and reports maxDiscardRectangles = 4.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(p10, {"VK_EXT_discard_rectangles"}, nullptr,
+                              &dmiss),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "1.0 discard-rectangles extension requires properties2 or "
+                "Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10p));
+        if (i10p) {
+            VkPhysicalDevice p10 = get_single_phys(i10p);
+            VkPhysicalDeviceDiscardRectanglePropertiesEXT drp{};
+            drp.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DISCARD_RECTANGLE_PROPERTIES_EXT;
+            VkPhysicalDeviceProperties2 dp2{};
+            dp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            dp2.pNext = &drp;
+            vkGetPhysicalDeviceProperties2(p10, &dp2);
+            EXPECT(drp.maxDiscardRectangles == 4,
+                   "1.0 properties2 reports maxDiscardRectangles 4");
+            VkDevice dextonly = VK_NULL_HANDLE;
+            VK_CHECK(create_device(p10, {"VK_EXT_discard_rectangles"},
+                                   nullptr, &dextonly));
+            if (dextonly) {
+                for (const char* cmd :
+                     {"vkCmdSetDiscardRectangleEXT",
+                      "vkCmdSetDiscardRectangleEnableEXT",
+                      "vkCmdSetDiscardRectangleModeEXT"})
+                    EXPECT(vkGetDeviceProcAddr(dextonly, cmd) != nullptr,
+                           (std::string("1.0 properties2 discard command "
+                                        "resolves: ") +
+                            cmd)
+                               .c_str());
+                vkDestroyDevice(dextonly, nullptr);
             }
             vkDestroyInstance(i10p, nullptr);
         }
@@ -3696,6 +3771,11 @@ void test_profile11() {
                dcc_11_ver == 1,
            "1.1 profile advertises VK_EXT_depth_clamp_control at spec "
            "version 1");
+    uint32_t dr_11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_discard_rectangles", &dr_11_ver) &&
+               dr_11_ver == 2,
+           "1.1 profile advertises VK_EXT_discard_rectangles at spec "
+           "version 2");
     {
         VkPhysicalDeviceDepthClampControlFeaturesEXT dcc11{};
         dcc11.sType =
@@ -3754,6 +3834,7 @@ void test_profile11() {
                has_ext(dexts, "VK_EXT_depth_clamp_zero_one") &&
                has_ext(dexts, "VK_KHR_depth_clamp_zero_one") &&
                has_ext(dexts, "VK_EXT_ycbcr_image_arrays") &&
+               has_ext(dexts, "VK_EXT_discard_rectangles") &&
                has_ext(dexts, "VK_EXT_astc_decode_mode") &&
                has_ext(dexts, "VK_EXT_image_compression_control") &&
                has_ext(dexts, "VK_EXT_load_store_op_none"),

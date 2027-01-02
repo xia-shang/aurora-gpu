@@ -241,6 +241,10 @@ constexpr uint32_t kMaxInstancedVertexRecords = 1u << 20;
 constexpr uint32_t kMaxMultiviewViewCount = 8;
 constexpr uint32_t kMaxMultiviewInstanceIndex = 0x07FFFFFFu;
 constexpr uint32_t kMaxViewMask = (1u << kMaxMultiviewViewCount) - 1u;
+// VK_EXT_discard_rectangles bounded active rectangle limit.  The extension
+// requires at least 4 when supported; the host RefBackend and RTL staging
+// pass implement arbitrary per-draw rectangles up to this bound.
+constexpr uint32_t kMaxDiscardRectangles = 4;
 
 // AURORA_VK_BACKEND selects how dispatches execute: unset or "ref" uses the
 // host AISA interpreter, "sim" uses the Verilator RTL model through
@@ -1322,6 +1326,23 @@ struct GraphicsPipelineState {
     bool dyn_color_write_enable = false;
     bool dyn_depth_clip_enable = false;
     bool dyn_negative_one_to_one = false;
+    // VK_EXT_discard_rectangles static pipeline state and v2 dynamic-state
+    // declarations.  static_discard_rectangle_count is the count supplied in
+    // VkPipelineDiscardRectangleStateCreateInfoEXT (0 when omitted); the
+    // effective draw state is snapshotted into discard_rectangles_active /
+    // discard_rectangle_mode / discard_rectangles by apply_dynamic_state.
+    bool has_discard_rectangle_state = false;
+    uint32_t static_discard_rectangle_count = 0;
+    std::vector<VkRect2D> static_discard_rectangles;
+    VkDiscardRectangleModeEXT static_discard_rectangle_mode =
+        VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT;
+    bool dyn_discard_rectangles = false;
+    bool dyn_discard_rectangle_enable = false;
+    bool dyn_discard_rectangle_mode = false;
+    bool discard_rectangles_active = false;
+    VkDiscardRectangleModeEXT discard_rectangle_mode =
+        VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT;
+    std::vector<VkRect2D> discard_rectangles;
     bool depth_bias_enable = false;
     VkSampleCountFlagBits rasterization_samples =
         VK_SAMPLE_COUNT_1_BIT;
@@ -2011,6 +2032,16 @@ struct VkCommandBuffer_T {
     bool dyn_has_scissor_count = false;
     VkRect2D dyn_scissor_count{};
     uint32_t dyn_scissor_count_value = 0;
+    // VK_EXT_discard_rectangles per-command-buffer dynamic slots.  Each
+    // vkCmdSetDiscardRectangleEXT call replaces the indexed rectangle(s) and
+    // marks the slots set; reset clears slots and flags.
+    std::vector<VkRect2D> dyn_discard_rectangles;
+    std::vector<bool> dyn_discard_rectangle_set;
+    bool dyn_has_discard_rectangle_enable = false;
+    VkBool32 dyn_discard_rectangle_enable = VK_FALSE;
+    bool dyn_has_discard_rectangle_mode = false;
+    VkDiscardRectangleModeEXT dyn_discard_rectangle_mode =
+        VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT;
     // Vulkan 1.1/1.3 bounded command state stored on the recording buffer.
     uint32_t initial_device_mask = 1;
     uint32_t active_device_mask = 1;
