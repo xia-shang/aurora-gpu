@@ -2414,6 +2414,22 @@ YCbCr images, cube views, plane 2D_ARRAY views and feature-off arrays reject
 loudly. The RTL `TextureUnit` implements arrayed YCbCr layer selection; no
 new ISA/MMIO/ABI is added.
 
+**Discard rectangles.** `VK_EXT_discard_rectangles` (spec version 2;
+featureless, dependency metadata `(VK_KHR_get_physical_device_properties2) OR
+(VK_VERSION_1_1)`) is advertised (`docs/06` §158) with truthful
+`maxDiscardRectangles = 4`. Static
+`VkPipelineDiscardRectangleStateCreateInfoEXT` (render-pass and
+dynamic-rendering pipelines) and dynamic
+`VK_DYNAMIC_STATE_DISCARD_RECTANGLE_EXT`/`_ENABLE_EXT`/`_MODE_EXT` state,
+spec-version-2 command gating, `vkCmdSetDiscardRectangleEXT`/`Enable`/`Mode`
+dispatch, per-command-buffer state/reset and the spec VUIDs are validated.
+Inclusive/exclusive per-sample discard runs before scissor, sample mask,
+fragment shading, early tests and ROP on the RefBackend rasterizer and RTL
+SimBackend host-staging filter (which compacts per-pixel fragment records
+before RTL shading/ROP). Count-0/disabled/default behavior is unchanged and
+zero-area rectangles are ineffective but active. No RTL source, port, MMIO,
+ISA or ABI change is added.
+
 **8-bit stage interface gating.** Vulkan `VUID-RuntimeSpirv-None-10980`
 unconditionally forbids 8-bit integer (and floating-point) elements in SPIR-V
 `Input`/`Output` storage classes; declaring the `Int8` capability or enabling
@@ -2514,7 +2530,7 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_global_priority`/`VK_EXT_global_priority`/`VK_EXT_global_priority_query`, `VK_EXT_pipeline_properties`, `VK_EXT_subgroup_size_control`, `VK_KHR_pipeline_executable_properties`, `VK_EXT_astc_decode_mode`, `VK_KHR_maintenance6`, `VK_EXT_memory_priority`, `VK_EXT_image_compression_control`, `VK_KHR_map_memory2`, `VK_EXT_separate_stencil_usage`, `VK_EXT_depth_range_unrestricted`, `VK_KHR_shader_relaxed_extended_instruction`, `VK_EXT_shader_replicated_composites`, `VK_KHR_shader_float_controls2`, `VK_EXT_depth_clamp_zero_one`/`VK_KHR_depth_clamp_zero_one`, `VK_EXT_depth_clamp_control`, `VK_EXT_shader_stencil_export`, `VK_EXT_ycbcr_image_arrays`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_global_priority`/`VK_EXT_global_priority`/`VK_EXT_global_priority_query`, `VK_EXT_pipeline_properties`, `VK_EXT_subgroup_size_control`, `VK_KHR_pipeline_executable_properties`, `VK_EXT_astc_decode_mode`, `VK_KHR_maintenance6`, `VK_EXT_memory_priority`, `VK_EXT_image_compression_control`, `VK_KHR_map_memory2`, `VK_EXT_separate_stencil_usage`, `VK_EXT_depth_range_unrestricted`, `VK_KHR_shader_relaxed_extended_instruction`, `VK_EXT_shader_replicated_composites`, `VK_KHR_shader_float_controls2`, `VK_EXT_depth_clamp_zero_one`/`VK_KHR_depth_clamp_zero_one`, `VK_EXT_depth_clamp_control`, `VK_EXT_shader_stencil_export`, `VK_EXT_ycbcr_image_arrays`, `VK_EXT_discard_rectangles`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
 `VK_EXT_mesh_shader`, `VK_KHR_variable_pointers` and
