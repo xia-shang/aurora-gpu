@@ -217,7 +217,7 @@ struct Ctx {
         pp_create.pNext = &subgroup_size_control;
         subgroup_size_control.pNext = &pipeline_exec_create;
         pipeline_exec_create.pNext = &maintenance6;
-        maintenance6.pNext = &image_compression_control;
+        maintenance6.pNext = &memory_priority;
         f2.pNext = &di;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -246,7 +246,7 @@ struct Ctx {
                               "VK_KHR_maintenance6",
                               "VK_EXT_image_compression_control",
                               "VK_KHR_push_descriptor"};
-        dci.enabledExtensionCount = 21;
+        dci.enabledExtensionCount = 22;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
