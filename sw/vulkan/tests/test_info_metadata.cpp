@@ -825,6 +825,9 @@ void test_default_api13() {
              "VK_KHR_workgroup_memory_explicit_layout",
              "VK_KHR_line_rasterization",
              "VK_EXT_line_rasterization",
+             "VK_KHR_global_priority",
+             "VK_EXT_global_priority_query",
+             "VK_EXT_global_priority",
              "VK_EXT_pipeline_robustness",
              "VK_EXT_pipeline_creation_feedback",
              "VK_KHR_shader_subgroup_rotate",
@@ -908,6 +911,21 @@ void test_default_api13() {
                    &line_raster_ext_ver) &&
                line_raster_ext_ver == 1,
            "VK_EXT_line_rasterization alias advertised at spec version 1");
+    uint32_t global_priority_ver = 0;
+    uint32_t global_priority_query_ver = 0;
+    uint32_t global_priority_legacy_ver = 0;
+    EXPECT(has_ext(dexts, "VK_KHR_global_priority",
+                   &global_priority_ver) &&
+               global_priority_ver == 1,
+           "VK_KHR_global_priority advertised at spec version 1");
+    EXPECT(has_ext(dexts, "VK_EXT_global_priority_query",
+                   &global_priority_query_ver) &&
+               global_priority_query_ver == 1,
+           "VK_EXT_global_priority_query advertised at spec version 1");
+    EXPECT(has_ext(dexts, "VK_EXT_global_priority",
+                   &global_priority_legacy_ver) &&
+               global_priority_legacy_ver == 2,
+           "VK_EXT_global_priority advertised at spec version 2");
     uint32_t sliced_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_image_sliced_view_of_3d", &sliced_ver) &&
                sliced_ver == 1,
@@ -1088,6 +1106,53 @@ void test_default_api13() {
         vkGetPhysicalDeviceProperties2(phys, &lrp2);
         EXPECT(lrp.lineSubPixelPrecisionBits == 4,
                "lineSubPixelPrecisionBits queried 4 on 1.3");
+        VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR gpq{};
+        gpq.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 gpqf2{};
+        gpqf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        gpqf2.pNext = &gpq;
+        vkGetPhysicalDeviceFeatures2(phys, &gpqf2);
+        EXPECT(gpq.globalPriorityQuery == VK_TRUE,
+               "globalPriorityQuery feature queried true on 1.3");
+        VkPhysicalDeviceGlobalPriorityQueryFeaturesEXT gpqe{};
+        gpqe.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 gpqef2{};
+        gpqef2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        gpqef2.pNext = &gpqe;
+        vkGetPhysicalDeviceFeatures2(phys, &gpqef2);
+        EXPECT(gpqe.globalPriorityQuery == VK_TRUE,
+               "globalPriorityQuery EXT alias queried true on 1.3");
+        VkQueueFamilyGlobalPriorityPropertiesKHR gprop{};
+        gprop.sType =
+            VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR;
+        VkQueueFamilyProperties2 gqf{};
+        gqf.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+        gqf.pNext = &gprop;
+        uint32_t gqc = 1;
+        vkGetPhysicalDeviceQueueFamilyProperties2(phys, &gqc, &gqf);
+        bool g_unused_zero = true;
+        for (uint32_t i = 1; i < VK_MAX_GLOBAL_PRIORITY_SIZE_KHR; ++i)
+            if (gprop.priorities[i] != 0) g_unused_zero = false;
+        EXPECT(gqc == 1 && gprop.priorityCount == 1 &&
+                   gprop.priorities[0] ==
+                       VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR &&
+                   g_unused_zero,
+               "queue family reports only MEDIUM global priority with zeroed "
+               "unused slots");
+        VkQueueFamilyGlobalPriorityPropertiesEXT gprope{};
+        gprope.sType =
+            VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_EXT;
+        VkQueueFamilyProperties2 gqfe{};
+        gqfe.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+        gqfe.pNext = &gprope;
+        uint32_t gqce = 1;
+        vkGetPhysicalDeviceQueueFamilyProperties2(phys, &gqce, &gqfe);
+        EXPECT(gprope.priorityCount == 1 &&
+                   gprope.priorities[0] ==
+                       VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_EXT,
+               "EXT global priority property alias agrees with KHR");
     }
     {
         VkImageFormatProperties ifp{};
@@ -1847,6 +1912,88 @@ void test_default_api13() {
             }
         }
     }
+    // VK_KHR_global_priority dependency: properties2 or Vulkan 1.1.
+    // VK_EXT_global_priority has no dependencies; VK_EXT_global_priority_query
+    // requires VK_EXT_global_priority AND (properties2 OR Vulkan 1.1).
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10, {"VK_KHR_global_priority"}, nullptr,
+                              &dmiss),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 global-priority extension requires properties2 "
+                          "or Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            VkDevice dlegacy = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_EXT_global_priority"}, nullptr, &dlegacy));
+            if (dlegacy) vkDestroyDevice(dlegacy, nullptr);
+            dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10,
+                              {"VK_EXT_global_priority_query",
+                               "VK_EXT_global_priority"},
+                              nullptr, &dmiss),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 global-priority-query extension requires "
+                          "properties2 or Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10p));
+        if (i10p) {
+            VkPhysicalDevice p10 = get_single_phys(i10p);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10, {"VK_EXT_global_priority_query"},
+                              nullptr, &dmiss),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "global-priority-query requires "
+                          "VK_EXT_global_priority");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            VkDevice dkhr = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_KHR_global_priority"}, nullptr, &dkhr));
+            if (dkhr) vkDestroyDevice(dkhr, nullptr);
+            VkDevice dquery = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10,
+                {"VK_EXT_global_priority_query",
+                 "VK_EXT_global_priority"},
+                nullptr, &dquery));
+            if (dquery) vkDestroyDevice(dquery, nullptr);
+            auto get_qprops2 =
+                reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties2KHR>(
+                    vkGetInstanceProcAddr(
+                        i10p,
+                        "vkGetPhysicalDeviceQueueFamilyProperties2KHR"));
+            EXPECT(get_qprops2 != nullptr,
+                   "1.0 properties2 queue-family KHR alias resolves");
+            if (get_qprops2) {
+                VkQueueFamilyGlobalPriorityPropertiesEXT gprops{};
+                gprops.sType =
+                    VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_EXT;
+                VkQueueFamilyProperties2 qf2{};
+                qf2.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+                qf2.pNext = &gprops;
+                uint32_t qc = 1;
+                get_qprops2(p10, &qc, &qf2);
+                EXPECT(qc == 1 && gprops.priorityCount == 1 &&
+                           gprops.priorities[0] ==
+                               VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_EXT,
+                       "KHR queue-family alias fills EXT global priority "
+                       "properties");
+            }
+            vkDestroyInstance(i10p, nullptr);
+        }
+    }
     // VK_EXT_depth_bias_control dependency: properties2 or Vulkan 1.1 is
     // required, and its feature bits require the extension.
     {
@@ -2470,6 +2617,9 @@ void test_profile11() {
                has_ext(dexts, "VK_KHR_workgroup_memory_explicit_layout") &&
                has_ext(dexts, "VK_KHR_line_rasterization") &&
                has_ext(dexts, "VK_EXT_line_rasterization") &&
+               has_ext(dexts, "VK_KHR_global_priority") &&
+               has_ext(dexts, "VK_EXT_global_priority_query") &&
+               has_ext(dexts, "VK_EXT_global_priority") &&
                has_ext(dexts, "VK_EXT_pipeline_robustness") &&
                has_ext(dexts, "VK_EXT_pipeline_creation_feedback") &&
                has_ext(dexts, "VK_EXT_image_sliced_view_of_3d") &&
@@ -2624,6 +2774,79 @@ void test_profile11() {
                line_ext11_ver == 1,
            "1.1 profile advertises VK_EXT_line_rasterization alias at spec "
            "version 1");
+    uint32_t gp11_ver = 0;
+    uint32_t gpq11_ver = 0;
+    uint32_t gpl11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_KHR_global_priority", &gp11_ver) &&
+               gp11_ver == 1,
+           "1.1 profile advertises VK_KHR_global_priority at spec version 1");
+    EXPECT(has_ext(dexts, "VK_EXT_global_priority_query", &gpq11_ver) &&
+               gpq11_ver == 1,
+           "1.1 profile advertises VK_EXT_global_priority_query at spec "
+           "version 1");
+    EXPECT(has_ext(dexts, "VK_EXT_global_priority", &gpl11_ver) &&
+               gpl11_ver == 2,
+           "1.1 profile advertises VK_EXT_global_priority at spec version 2");
+    {
+        VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR gpq{};
+        gpq.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 gf2{};
+        gf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        gf2.pNext = &gpq;
+        vkGetPhysicalDeviceFeatures2(phys, &gf2);
+        EXPECT(gpq.globalPriorityQuery == VK_TRUE,
+               "1.1 profile reports globalPriorityQuery true");
+        VkQueueFamilyGlobalPriorityPropertiesKHR gprops{};
+        gprops.sType =
+            VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR;
+        VkQueueFamilyProperties2 gqf{};
+        gqf.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+        gqf.pNext = &gprops;
+        uint32_t gqc = 1;
+        vkGetPhysicalDeviceQueueFamilyProperties2(phys, &gqc, &gqf);
+        bool unused_zero = true;
+        for (uint32_t i = 1; i < VK_MAX_GLOBAL_PRIORITY_SIZE_KHR; ++i)
+            if (gprops.priorities[i] != 0) unused_zero = false;
+        EXPECT(gqc == 1 && gprops.priorityCount == 1 &&
+                   gprops.priorities[0] ==
+                       VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR &&
+                   unused_zero,
+               "1.1 profile queue-family global priority list matches "
+               "default profile");
+        VkDevice dgp_khr = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_KHR_global_priority"}, nullptr, &dgp_khr));
+        if (dgp_khr) vkDestroyDevice(dgp_khr, nullptr);
+        VkDevice dgp_ext = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys,
+            {"VK_EXT_global_priority_query",
+             "VK_EXT_global_priority"},
+            nullptr, &dgp_ext));
+        if (dgp_ext) vkDestroyDevice(dgp_ext, nullptr);
+        VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR gpqf{};
+        gpqf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR;
+        gpqf.globalPriorityQuery = VK_TRUE;
+        VkDevice dgp_feat = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_KHR_global_priority"}, &gpqf, &dgp_feat));
+        if (dgp_feat) vkDestroyDevice(dgp_feat, nullptr);
+        VkDevice dgp_noext = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {}, &gpqf, &dgp_noext),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "1.1 globalPriorityQuery feature requires extension");
+        if (dgp_noext) vkDestroyDevice(dgp_noext, nullptr);
+        gpqf.globalPriorityQuery = static_cast<VkBool32>(2);
+        VkDevice dgp_bad = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(
+                          phys, {"VK_KHR_global_priority"}, &gpqf,
+                          &dgp_bad),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "1.1 non-boolean globalPriorityQuery rejected");
+        if (dgp_bad) vkDestroyDevice(dgp_bad, nullptr);
+    }
     {
         VkPhysicalDeviceLineRasterizationFeaturesKHR lf{};
         lf.sType =

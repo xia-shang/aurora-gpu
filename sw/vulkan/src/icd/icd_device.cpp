@@ -125,11 +125,22 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     // Flatten the requested queue list; family 0 advertises queueCount=2 so a
     // device can own one protected-capable queue list and one unprotected queue
     // list (with independent queueIndex spaces per flags value).
+    // VK_KHR_global_priority / VK_EXT_global_priority specifies one
+    // system-wide priority per VkDeviceQueueCreateInfo through its pNext
+    // chain.
     std::vector<VkDeviceQueueCreateFlags> requested_queue_flags;
+    std::vector<VkQueueGlobalPriorityKHR> requested_queue_priorities;
     requested_queue_flags.reserve(2);
+    requested_queue_priorities.reserve(2);
     bool queue_protected_requested = false;
     bool queue_create_unprotected_seen = false;
     bool queue_create_protected_seen = false;
+    bool queue_global_priority_seen = false;
+    VkQueueGlobalPriorityKHR queue_global_priority =
+        VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+    const bool global_priority_create_ext_enabled =
+        enabled_ext_names.count("VK_KHR_global_priority") != 0 ||
+        enabled_ext_names.count("VK_EXT_global_priority") != 0;
     for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; ++i) {
         const VkDeviceQueueCreateInfo& q = pCreateInfo->pQueueCreateInfos[i];
         if (q.sType != VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO) {
@@ -154,6 +165,76 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         if (q.queueCount == 0) {
             ICD_ERROR("vkCreateDevice: queue create info %u requests zero "
                       "queues", i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VkQueueGlobalPriorityKHR ci_priority =
+            VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+        {
+            bool seen_priority_struct = false;
+            int chain_count = 0;
+            std::vector<const void*> visited;
+            visited.push_back(&q);
+            const VkBaseInStructure* qs =
+                reinterpret_cast<const VkBaseInStructure*>(q.pNext);
+            while (qs) {
+                if (++chain_count > 16) {
+                    ICD_ERROR("vkCreateDevice: queue create info %u has a "
+                              "malformed or cyclic pNext chain", i);
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                for (const void* seen : visited) {
+                    if (seen == qs) {
+                        ICD_ERROR("vkCreateDevice: queue create info %u has "
+                                  "a cyclic pNext chain", i);
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                }
+                visited.push_back(qs);
+                if (qs->sType ==
+                    VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR) {
+                    if (seen_priority_struct) {
+                        ICD_ERROR("vkCreateDevice: queue create info %u has "
+                                  "duplicate VkDeviceQueueGlobalPriority"
+                                  "CreateInfoKHR structures in pNext", i);
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    seen_priority_struct = true;
+                    const auto* gp = reinterpret_cast<
+                        const VkDeviceQueueGlobalPriorityCreateInfoKHR*>(qs);
+                    if (!global_priority_create_ext_enabled) {
+                        ICD_ERROR("vkCreateDevice: "
+                                  "VkDeviceQueueGlobalPriorityCreateInfoKHR "
+                                  "requires VK_KHR_global_priority or "
+                                  "VK_EXT_global_priority to be enabled");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    const VkQueueGlobalPriorityKHR p = gp->globalPriority;
+                    if (p != VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR &&
+                        p != VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR &&
+                        p != VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR &&
+                        p != VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR) {
+                        ICD_ERROR("vkCreateDevice: queue create info %u has "
+                                  "invalid globalPriority enum value %d", i,
+                                  static_cast<int>(p));
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    ci_priority = p;
+                } else {
+                    ICD_ERROR("vkCreateDevice: queue create info %u has "
+                              "unsupported pNext structure sType %u", i,
+                              static_cast<unsigned>(qs->sType));
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                qs = qs->pNext;
+            }
+        }
+        if (!queue_global_priority_seen) {
+            queue_global_priority_seen = true;
+            queue_global_priority = ci_priority;
+        } else if (ci_priority != queue_global_priority) {
+            ICD_ERROR("vkCreateDevice: VkDeviceCreateInfo elements sharing "
+                      "queueFamilyIndex 0 must use the same global priority "
+                      "(VUID-VkDeviceCreateInfo-pQueueCreateInfos-06654)");
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         {
@@ -181,8 +262,10 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         if ((q.flags & VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT) != 0)
             queue_protected_requested = true;
-        for (uint32_t k = 0; k < q.queueCount; ++k)
+        for (uint32_t k = 0; k < q.queueCount; ++k) {
             requested_queue_flags.push_back(q.flags);
+            requested_queue_priorities.push_back(ci_priority);
+        }
     }
     const bool core_vk12 =
         reinterpret_cast<VkPhysicalDevice_T*>(physicalDevice)
@@ -307,6 +390,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool workgroup_memory_explicit_layout_requested = false;
     bool workgroup_memory_explicit_layout_scalar_requested = false;
     bool line_rasterization_rectangular_requested = false;
+    bool global_priority_query_requested = false;
     bool shader_image_gather_extended_requested = false;
     bool shader_clip_distance_requested = false;
     bool shader_cull_distance_requested = false;
@@ -779,6 +863,28 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         return VK_SUCCESS;
     };
+    auto capture_global_priority_query =
+        [&](const VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR* f)
+        -> VkResult {
+        if (f->globalPriorityQuery != VK_FALSE &&
+            f->globalPriorityQuery != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: globalPriorityQuery must be a boolean "
+                      "value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->globalPriorityQuery == VK_TRUE) {
+            if (enabled_ext_names.count("VK_KHR_global_priority") == 0 &&
+                enabled_ext_names.count("VK_EXT_global_priority_query") ==
+                    0) {
+                ICD_ERROR("vkCreateDevice: globalPriorityQuery requires "
+                          "VK_KHR_global_priority or "
+                          "VK_EXT_global_priority_query to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            global_priority_query_requested = true;
+        }
+        return VK_SUCCESS;
+    };
     auto capture_depth_bias_control =
         [&](const VkPhysicalDeviceDepthBiasControlFeaturesEXT* f)
         -> VkResult {
@@ -1027,6 +1133,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR) {
                         VkResult rr = capture_line_rasterization(
                             reinterpret_cast<const VkPhysicalDeviceLineRasterizationFeaturesKHR*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR) {
+                        VkResult rr = capture_global_priority_query(
+                            reinterpret_cast<const VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
@@ -1393,6 +1505,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceLineRasterizationFeaturesKHR*>(s);
                 VkResult rr = capture_line_rasterization(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR*>(s);
+                VkResult rr = capture_global_priority_query(f);
                 if (rr != VK_SUCCESS) return rr;
                 break;
             }
@@ -2544,6 +2663,30 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                   "requires the Vulkan 1.1 protectedMemory feature");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    // The single UMA queue family reports only VK_QUEUE_GLOBAL_PRIORITY_
+    // MEDIUM_KHR and accepts only that priority.  When the globalPriorityQuery
+    // feature is enabled the spec requires VK_ERROR_INITIALIZATION_FAILED for
+    // any unreported priority; without it, requests above the default may be
+    // denied with VK_ERROR_NOT_PERMITTED_KHR and other unsupported values fail
+    // queue allocation with VK_ERROR_INITIALIZATION_FAILED.
+    for (VkQueueGlobalPriorityKHR p : requested_queue_priorities) {
+        if (p == VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR) continue;
+        if (global_priority_query_requested) {
+            ICD_ERROR("vkCreateDevice: requested global queue priority %d is "
+                      "not reported by the queue family", static_cast<int>(p));
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (p == VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR ||
+            p == VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR) {
+            ICD_ERROR("vkCreateDevice: global queue priority %d above the "
+                      "default is not permitted by this implementation",
+                      static_cast<int>(p));
+            return VK_ERROR_NOT_PERMITTED_KHR;
+        }
+        ICD_ERROR("vkCreateDevice: unsupported global queue priority %d",
+                  static_cast<int>(p));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     if (shader_draw_parameters_ext_enabled && v11_feature_struct_present &&
         !v11_shader_draw_parameters) {
         ICD_ERROR("vkCreateDevice: VK_KHR_shader_draw_parameters with "
@@ -2766,6 +2909,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->workgroup_memory_explicit_layout_16bit_access = false;
     dev->line_rasterization_rectangular =
         line_rasterization_rectangular_requested;
+    dev->global_priority_query = global_priority_query_requested;
     dev->shader_image_gather_extended =
         shader_image_gather_extended_requested;
     dev->shader_clip_distance = shader_clip_distance_requested;
@@ -2847,7 +2991,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         core_11 || dev->enabled_extensions.count("VK_KHR_maintenance2") != 0;
     {
         uint32_t next_index[2] = {0, 0};
-        for (VkDeviceQueueCreateFlags flags : requested_queue_flags) {
+        for (size_t qi = 0; qi < requested_queue_flags.size(); ++qi) {
+            const VkDeviceQueueCreateFlags flags = requested_queue_flags[qi];
             const uint32_t slot = dev->queue_count++;
             VkQueue_T* q = &dev->queues[slot];
             set_loader_magic_value(q);
@@ -2858,6 +3003,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             q->device = dev;
             q->flags = flags;
             q->family = 0;
+            q->global_priority = requested_queue_priorities[qi];
             const uint32_t list = (flags & VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT)
                                       ? 1u
                                       : 0u;

@@ -505,6 +505,12 @@ struct VkQueue_T {
     VkDeviceQueueCreateFlags flags = 0;
     uint32_t family = 0;
     uint32_t queue_index = 0;
+    // VK_KHR_global_priority / VK_EXT_global_priority creation hint.  Only
+    // VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR is accepted and reported; the
+    // single-UMA-queue implementation records the value without changing
+    // scheduling (the spec makes no ordering or QoS guarantee).
+    VkQueueGlobalPriorityKHR global_priority =
+        VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
     // FIFO of submissions whose waits are not yet satisfied.  Submission is
     // synchronous when every wait is immediately ready; only wait-before-
     // signal submissions (events, timeline/binary semaphores) are parked here
@@ -2420,6 +2426,10 @@ struct VkDevice_T {
     // at device creation.  Other line-rasterization feature bits are never
     // advertised or accepted.
     bool line_rasterization_rectangular = false;
+    // VK_KHR_global_priority / VK_EXT_global_priority_query
+    // VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR::globalPriorityQuery
+    // enabled at device creation.
+    bool global_priority_query = false;
     // Core shaderImageGatherExtended feature enabled at device creation.
     bool shader_image_gather_extended = false;
     // Core Vulkan 1.0 shaderClipDistance / shaderCullDistance features

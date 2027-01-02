@@ -293,6 +293,9 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_subpass_merge_feedback",
         "VK_KHR_line_rasterization",
         "VK_EXT_line_rasterization",
+        "VK_KHR_global_priority",
+        "VK_EXT_global_priority_query",
+        "VK_EXT_global_priority",
         "VK_KHR_buffer_device_address",
         "VK_KHR_shader_subgroup_extended_types",
         "VK_KHR_shader_subgroup_rotate",
@@ -5903,6 +5906,187 @@ bool test_line_rasterization(Ctx& ctx, std::vector<uint32_t>* dump) {
     return true;
 }
 
+bool test_global_priority(Ctx& ctx, std::vector<uint32_t>* dump) {
+    // VK_KHR_global_priority / VK_EXT_global_priority_query /
+    // VK_EXT_global_priority shared RefBackend/RTL contract: metadata,
+    // truthful feature/property reporting, extension-only devices and queue
+    // creation priority pNext validation.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    uint32_t khr_count = 0, query_count = 0, legacy_count = 0;
+    bool khr_v1 = false, query_v1 = false, legacy_v2 = false;
+    for (const VkExtensionProperties& e : exts) {
+        if (std::strcmp(e.extensionName, "VK_KHR_global_priority") == 0) {
+            ++khr_count;
+            khr_v1 = e.specVersion == 1;
+        }
+        if (std::strcmp(e.extensionName,
+                        "VK_EXT_global_priority_query") == 0) {
+            ++query_count;
+            query_v1 = e.specVersion == 1;
+        }
+        if (std::strcmp(e.extensionName, "VK_EXT_global_priority") == 0) {
+            ++legacy_count;
+            legacy_v2 = e.specVersion == 2;
+        }
+    }
+    EXPECT(khr_count == 1 && khr_v1,
+           "VK_KHR_global_priority advertised once at spec version 1");
+    EXPECT(query_count == 1 && query_v1,
+           "VK_EXT_global_priority_query advertised once at spec version 1");
+    EXPECT(legacy_count == 1 && legacy_v2,
+           "VK_EXT_global_priority advertised once at spec version 2");
+
+    VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR feat{};
+    feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &feat;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+    EXPECT(feat.globalPriorityQuery == VK_TRUE,
+           "globalPriorityQuery feature queried true");
+    VkPhysicalDeviceGlobalPriorityQueryFeaturesEXT feat_ext{};
+    feat_ext.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 f2_ext{};
+    f2_ext.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2_ext.pNext = &feat_ext;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &f2_ext);
+    EXPECT(feat_ext.globalPriorityQuery == VK_TRUE,
+           "globalPriorityQuery EXT alias queried true");
+
+    VkQueueFamilyGlobalPriorityPropertiesKHR props{};
+    props.sType =
+        VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR;
+    VkQueueFamilyProperties2 qf{};
+    qf.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+    qf.pNext = &props;
+    uint32_t qcount = 1;
+    vkGetPhysicalDeviceQueueFamilyProperties2(ctx.phys, &qcount, &qf);
+    bool unused_zero = true;
+    for (uint32_t i = 1; i < VK_MAX_GLOBAL_PRIORITY_SIZE_KHR; ++i)
+        if (props.priorities[i] != 0) unused_zero = false;
+    EXPECT(qcount == 1 && props.priorityCount == 1 &&
+               props.priorities[0] == VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR &&
+               unused_zero && qf.pNext == &props,
+           "queue family reports only MEDIUM global priority with zeroed "
+           "unused slots");
+    VkQueueFamilyGlobalPriorityPropertiesEXT props_ext{};
+    props_ext.sType =
+        VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_EXT;
+    VkQueueFamilyProperties2 qf_ext{};
+    qf_ext.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+    qf_ext.pNext = &props_ext;
+    uint32_t qcount_ext = 1;
+    vkGetPhysicalDeviceQueueFamilyProperties2(ctx.phys, &qcount_ext, &qf_ext);
+    EXPECT(props_ext.priorityCount == 1 &&
+               props_ext.priorities[0] ==
+                   VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_EXT,
+           "EXT queue-family priority property alias agrees with KHR");
+
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{};
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = 0;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+    const char* khr_ext[] = {"VK_KHR_global_priority"};
+    const char* ext_pair[] = {"VK_EXT_global_priority_query",
+                              "VK_EXT_global_priority"};
+    const char* legacy_ext[] = {"VK_EXT_global_priority"};
+    VkDeviceQueueGlobalPriorityCreateInfoKHR qgp{};
+    qgp.sType =
+        VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR;
+    qgp.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+    for (uint32_t which = 0; which < 3; ++which) {
+        const char* const* names =
+            which == 0 ? khr_ext : (which == 1 ? legacy_ext : ext_pair);
+        const uint32_t count = which == 2 ? 2u : 1u;
+        VkDeviceQueueCreateInfo qci_p = qci;
+        qci_p.pNext = &qgp;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci_p;
+        dci.enabledExtensionCount = count;
+        dci.ppEnabledExtensionNames = names;
+        VkDevice d = VK_NULL_HANDLE;
+        const VkResult r = vkCreateDevice(ctx.phys, &dci, nullptr, &d);
+        EXPECT(r == VK_SUCCESS && d != VK_NULL_HANDLE,
+               "MEDIUM global priority queue accepted on extension device");
+        if (d) {
+            VkQueue q = VK_NULL_HANDLE;
+            vkGetDeviceQueue(d, 0, 0, &q);
+            EXPECT(q != VK_NULL_HANDLE,
+                   "queue created with global priority is retrievable");
+            vkDestroyDevice(d, nullptr);
+        }
+    }
+    VkDeviceCreateInfo missing_dci{};
+    missing_dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    VkDeviceQueueCreateInfo qci_missing = qci;
+    qci_missing.pNext = &qgp;
+    missing_dci.queueCreateInfoCount = 1;
+    missing_dci.pQueueCreateInfos = &qci_missing;
+    VkDevice missing_dev = VK_NULL_HANDLE;
+    EXPECT(vkCreateDevice(ctx.phys, &missing_dci, nullptr, &missing_dev) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT &&
+               missing_dev == VK_NULL_HANDLE,
+           "global priority queue create info requires extension");
+    if (missing_dev) vkDestroyDevice(missing_dev, nullptr);
+
+    VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR qfeat{};
+    qfeat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR;
+    qfeat.globalPriorityQuery = VK_TRUE;
+    VkDeviceQueueGlobalPriorityCreateInfoKHR qgp_low = qgp;
+    qgp_low.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
+    VkDeviceQueueCreateInfo qci_low = qci;
+    qci_low.pNext = &qgp_low;
+    VkDeviceCreateInfo low_dci{};
+    low_dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    low_dci.pNext = &qfeat;
+    low_dci.queueCreateInfoCount = 1;
+    low_dci.pQueueCreateInfos = &qci_low;
+    low_dci.enabledExtensionCount = 1;
+    low_dci.ppEnabledExtensionNames = khr_ext;
+    VkDevice low_dev = VK_NULL_HANDLE;
+    EXPECT(vkCreateDevice(ctx.phys, &low_dci, nullptr, &low_dev) ==
+                   VK_ERROR_INITIALIZATION_FAILED &&
+               low_dev == VK_NULL_HANDLE,
+           "unreported LOW global priority rejected with query feature");
+    if (low_dev) vkDestroyDevice(low_dev, nullptr);
+    VkDeviceQueueGlobalPriorityCreateInfoKHR qgp_bad = qgp;
+    qgp_bad.globalPriority = static_cast<VkQueueGlobalPriorityKHR>(77);
+    VkDeviceQueueCreateInfo qci_bad = qci;
+    qci_bad.pNext = &qgp_bad;
+    VkDeviceCreateInfo bad_dci = low_dci;
+    bad_dci.pNext = nullptr;
+    bad_dci.pQueueCreateInfos = &qci_bad;
+    VkDevice bad_dev = VK_NULL_HANDLE;
+    EXPECT(vkCreateDevice(ctx.phys, &bad_dci, nullptr, &bad_dev) ==
+                   VK_ERROR_INITIALIZATION_FAILED &&
+               bad_dev == VK_NULL_HANDLE,
+           "invalid global priority enum rejected");
+
+    if (dump) {
+        dump->push_back(khr_count == 1 && khr_v1 ? 1u : 0u);
+        dump->push_back(query_count == 1 && query_v1 ? 1u : 0u);
+        dump->push_back(legacy_count == 1 && legacy_v2 ? 1u : 0u);
+        dump->push_back(feat.globalPriorityQuery == VK_TRUE ? 1u : 0u);
+        dump->push_back(props.priorityCount);
+        dump->push_back(static_cast<uint32_t>(props.priorities[0]));
+        dump->push_back(unused_zero ? 1u : 0u);
+    }
+    std::printf("conformance: VK_KHR_global_priority contract verified\n");
+    return true;
+}
+
 bool test_format_matrix(Ctx& ctx) {
     const VkFormatFeatureFlags kUniformTexel =
         VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
@@ -6946,6 +7130,7 @@ int main() {
     if (!test_shader_module_identifier(ctx)) ++g_failures;
     if (!test_subpass_merge_feedback(ctx, &dump)) ++g_failures;
     if (!test_line_rasterization(ctx, &dump)) ++g_failures;
+    if (!test_global_priority(ctx, &dump)) ++g_failures;
     bool ok = test_limits_and_features(ctx) && test_format_matrix(ctx) &&
               test_image_query_matrix(ctx) && test_create_negative_matrix(ctx) &&
               test_sampler_limits(ctx) && test_query_consistency_breadth(ctx) &&

@@ -679,6 +679,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
         !find_device_extension("VK_KHR_workgroup_memory_explicit_layout");
     const bool line_rasterization_hidden =
         !find_device_extension("VK_KHR_line_rasterization");
+    const bool global_priority_query_hidden =
+        !find_device_extension("VK_KHR_global_priority") &&
+        !find_device_extension("VK_EXT_global_priority_query");
     const bool core13_unavailable = effective_api_version() < VK_API_VERSION_1_3;
     for (VkBaseOutStructure* s = reinterpret_cast<VkBaseOutStructure*>(
              pFeatures->pNext);
@@ -895,6 +898,18 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 // Bresenham, smooth and all stippled modes stay false.
                 f->rectangularLines =
                     line_rasterization_hidden ? VK_FALSE : VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR;
+                // VK_KHR_global_priority and its VK_EXT_global_priority_query
+                // alias expose queue-family global priority queries.
+                f->globalPriorityQuery =
+                    global_priority_query_hidden ? VK_FALSE : VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {
@@ -2136,6 +2151,54 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
     (void)physicalDevice;
 }
 
+static bool validate_queue_family_props2_chain(
+    const VkQueueFamilyProperties2& props) {
+    if (props.sType != VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2) {
+        ICD_ERROR("vkGetPhysicalDeviceQueueFamilyProperties2: bad "
+                  "VkQueueFamilyProperties2 sType %u",
+                  static_cast<unsigned>(props.sType));
+        return false;
+    }
+    std::vector<const void*> visited;
+    visited.push_back(&props);
+    bool seen_global_priority = false;
+    int chain_count = 0;
+    const VkBaseInStructure* s =
+        reinterpret_cast<const VkBaseInStructure*>(props.pNext);
+    while (s) {
+        if (++chain_count > 16) {
+            ICD_ERROR("vkGetPhysicalDeviceQueueFamilyProperties2: malformed "
+                      "or cyclic pNext chain");
+            return false;
+        }
+        for (const void* seen : visited) {
+            if (seen == s) {
+                ICD_ERROR("vkGetPhysicalDeviceQueueFamilyProperties2: cyclic "
+                          "pNext chain");
+                return false;
+            }
+        }
+        visited.push_back(s);
+        if (s->sType ==
+            VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR) {
+            if (seen_global_priority) {
+                ICD_ERROR("vkGetPhysicalDeviceQueueFamilyProperties2: "
+                          "duplicate VkQueueFamilyGlobalPriorityProperties"
+                          "KHR in pNext");
+                return false;
+            }
+            seen_global_priority = true;
+        } else {
+            ICD_ERROR("vkGetPhysicalDeviceQueueFamilyProperties2: "
+                      "unsupported pNext structure sType %u",
+                      static_cast<unsigned>(s->sType));
+            return false;
+        }
+        s = s->pNext;
+    }
+    return true;
+}
+
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties2(
     VkPhysicalDevice physicalDevice, uint32_t* pCount,
     VkQueueFamilyProperties2* pProps) {
@@ -2145,7 +2208,33 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties2(
         return;
     }
     const uint32_t n = *pCount < 1 ? 0u : 1u;
-    if (n == 1) pProps[0].queueFamilyProperties = g_physical.queue_family;
+    if (n == 0) {
+        *pCount = 0;
+        return;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!validate_queue_family_props2_chain(pProps[i])) return;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        pProps[i].queueFamilyProperties = g_physical.queue_family;
+        VkBaseOutStructure* s =
+            reinterpret_cast<VkBaseOutStructure*>(pProps[i].pNext);
+        while (s) {
+            VkBaseOutStructure* next = s->pNext;
+            auto* p = reinterpret_cast<
+                VkQueueFamilyGlobalPriorityPropertiesKHR*>(s);
+            std::memset(p, 0, sizeof *p);
+            p->sType =
+                VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR;
+            // The single UMA queue family accepts and reports only the
+            // default MEDIUM priority.  The supported list is a continuous
+            // ascending sequence (one element); all unused slots stay zero.
+            p->priorityCount = 1;
+            p->priorities[0] = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+            s->pNext = next;
+            s = next;
+        }
+    }
     *pCount = n;
     (void)physicalDevice;
 }

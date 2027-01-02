@@ -658,6 +658,288 @@ bool test_device_and_queries(Ctx& ctx) {
                       "conditional rendering feature without extension "
                       "rejected");
     }
+    // VK_KHR_global_priority / VK_EXT_global_priority_query /
+    // VK_EXT_global_priority contract: properties-query chain validation,
+    // truthful priority list, queue-create pNext validation/gating,
+    // unsupported priority errors and VkDeviceQueueInfo2 pNext restrictions.
+    {
+        // ---- Queue-family properties2 chain validation ------------------
+        uint32_t qc = 1;
+        VkQueueFamilyGlobalPriorityPropertiesKHR gp{};
+        gp.sType =
+            VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR;
+        VkQueueFamilyProperties2 qf{};
+        qf.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+        qf.pNext = &gp;
+        vkGetPhysicalDeviceQueueFamilyProperties2(ctx.phys, &qc, &qf);
+        bool gp_unused_zero = true;
+        for (uint32_t i = 1; i < VK_MAX_GLOBAL_PRIORITY_SIZE_KHR; ++i)
+            if (gp.priorities[i] != 0) gp_unused_zero = false;
+        EXPECT(qc == 1 && gp.priorityCount == 1 &&
+                   gp.priorities[0] ==
+                       VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR &&
+                   gp_unused_zero && qf.pNext == &gp,
+               "queue family properties2 fills truthful global priority "
+               "list");
+        VkQueueFamilyGlobalPriorityPropertiesEXT gpe{};
+        gpe.sType =
+            VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_EXT;
+        VkQueueFamilyProperties2 qfe{};
+        qfe.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+        qfe.pNext = &gpe;
+        uint32_t qce = 1;
+        vkGetPhysicalDeviceQueueFamilyProperties2(ctx.phys, &qce, &qfe);
+        EXPECT(gpe.priorityCount == 1 &&
+                   gpe.priorities[0] ==
+                       VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_EXT,
+               "EXT global priority properties alias matches KHR");
+
+        // Duplicate structure in pNext is rejected without writing output.
+        VkQueueFamilyGlobalPriorityPropertiesKHR gp_dup{};
+        gp_dup.sType =
+            VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR;
+        gp.pNext = &gp_dup;
+        qf.queueFamilyProperties.queueCount = 77;
+        gp.priorityCount = 99;
+        gp_dup.priorityCount = 88;
+        qc = 1;
+        vkGetPhysicalDeviceQueueFamilyProperties2(ctx.phys, &qc, &qf);
+        EXPECT(qf.queueFamilyProperties.queueCount == 77 &&
+                   gp.priorityCount == 99 && gp_dup.priorityCount == 88,
+               "duplicate global priority properties pNext rejected loudly");
+        gp.pNext = nullptr;
+
+        // Unknown pNext structure is rejected without writing output.
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT unknown_prop{};
+        unknown_prop.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        unknown_prop.heapBudget[0] = 1234;
+        VkQueueFamilyProperties2 qf_unk{};
+        qf_unk.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+        qf_unk.queueFamilyProperties.queueCount = 77;
+        qf_unk.pNext = &unknown_prop;
+        qc = 1;
+        vkGetPhysicalDeviceQueueFamilyProperties2(ctx.phys, &qc, &qf_unk);
+        EXPECT(qf_unk.queueFamilyProperties.queueCount == 77 &&
+                   unknown_prop.heapBudget[0] == 1234,
+               "unknown queue-family pNext structure rejected loudly");
+
+        // Cyclic pNext chain is rejected without hanging/writing.
+        VkQueueFamilyGlobalPriorityPropertiesKHR cyc{};
+        cyc.sType =
+            VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR;
+        cyc.priorityCount = 55;
+        cyc.pNext = &cyc;
+        VkQueueFamilyProperties2 qf_cyc{};
+        qf_cyc.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+        qf_cyc.queueFamilyProperties.queueCount = 77;
+        qf_cyc.pNext = &cyc;
+        qc = 1;
+        vkGetPhysicalDeviceQueueFamilyProperties2(ctx.phys, &qc, &qf_cyc);
+        EXPECT(qf_cyc.queueFamilyProperties.queueCount == 77 &&
+                   cyc.priorityCount == 55,
+               "cyclic queue-family pNext chain rejected loudly");
+
+        // Bad outer VkQueueFamilyProperties2 sType rejected loudly.
+        VkQueueFamilyProperties2 qf_bad{};
+        qf_bad.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        qf_bad.queueFamilyProperties.queueCount = 77;
+        qc = 1;
+        vkGetPhysicalDeviceQueueFamilyProperties2(ctx.phys, &qc, &qf_bad);
+        EXPECT(qf_bad.queueFamilyProperties.queueCount == 77,
+               "bad VkQueueFamilyProperties2 sType rejected loudly");
+
+        // ---- Queue creation pNext matrix --------------------------------
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo base_qci{};
+        base_qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        base_qci.queueFamilyIndex = 0;
+        base_qci.queueCount = 1;
+        base_qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo base_dci{};
+        base_dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        base_dci.queueCreateInfoCount = 1;
+        base_dci.pQueueCreateInfos = &base_qci;
+        const char* khr_name[] = {"VK_KHR_global_priority"};
+        const char* legacy_name[] = {"VK_EXT_global_priority"};
+        const char* query_names[] = {"VK_EXT_global_priority_query",
+                                     "VK_EXT_global_priority"};
+        VkDeviceQueueGlobalPriorityCreateInfoKHR qg{};
+        qg.sType =
+            VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR;
+        qg.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+        VkDeviceQueueGlobalPriorityCreateInfoEXT qge{};
+        qge.sType =
+            VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_EXT;
+        qge.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_EXT;
+        auto create_probe = [&](const char* const* names, uint32_t n_ext,
+                                const void* dev_next, const void* queue_next)
+            -> VkResult {
+            VkDeviceQueueCreateInfo q = base_qci;
+            q.pNext = queue_next;
+            VkDeviceCreateInfo d = base_dci;
+            d.pQueueCreateInfos = &q;
+            d.enabledExtensionCount = n_ext;
+            d.ppEnabledExtensionNames = n_ext ? names : nullptr;
+            d.pNext = dev_next;
+            VkDevice dev = VK_NULL_HANDLE;
+            const VkResult r = vkCreateDevice(ctx.phys, &d, nullptr, &dev);
+            if (dev) vkDestroyDevice(dev, nullptr);
+            return r;
+        };
+        EXPECT_RESULT(create_probe(khr_name, 1, nullptr, &qg), VK_SUCCESS,
+                      "KHR global priority MEDIUM queue accepted");
+        EXPECT_RESULT(create_probe(khr_name, 1, nullptr, &qge), VK_SUCCESS,
+                      "EXT alias priority struct accepted on KHR device");
+        EXPECT_RESULT(create_probe(legacy_name, 1, nullptr, &qge),
+                      VK_SUCCESS,
+                      "legacy EXT global priority MEDIUM queue accepted");
+        EXPECT_RESULT(create_probe(legacy_name, 1, nullptr, &qg),
+                      VK_SUCCESS,
+                      "KHR alias priority struct accepted on EXT device");
+        EXPECT_RESULT(create_probe(query_names, 2, nullptr, &qg),
+                      VK_SUCCESS,
+                      "EXT query + global priority device accepted");
+        EXPECT_RESULT(
+            create_probe(nullptr, 0, nullptr, &qg),
+            VK_ERROR_FEATURE_NOT_PRESENT,
+            "global priority queue pNext requires extension");
+        VkDeviceQueueGlobalPriorityCreateInfoKHR qg_bad_enum = qg;
+        qg_bad_enum.globalPriority =
+            static_cast<VkQueueGlobalPriorityKHR>(77);
+        EXPECT_RESULT(create_probe(khr_name, 1, nullptr, &qg_bad_enum),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "invalid globalPriority enum rejected");
+        VkDeviceQueueGlobalPriorityCreateInfoKHR qg_bad_stype = qg;
+        qg_bad_stype.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        EXPECT_RESULT(create_probe(khr_name, 1, nullptr, &qg_bad_stype),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "bad queue pNext sType rejected");
+        VkDeviceQueueGlobalPriorityCreateInfoKHR qg_dup = qg;
+        qg.pNext = &qg_dup;
+        EXPECT_RESULT(create_probe(khr_name, 1, nullptr, &qg),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "duplicate queue priority pNext rejected");
+        qg.pNext = nullptr;
+        VkMemoryAllocateFlagsInfo qg_unknown{};
+        qg_unknown.sType =
+            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+        EXPECT_RESULT(create_probe(khr_name, 1, nullptr, &qg_unknown),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "unknown queue create pNext rejected");
+        VkDeviceQueueGlobalPriorityCreateInfoKHR qg_cycle = qg;
+        qg_cycle.pNext = &qg_cycle;
+        EXPECT_RESULT(create_probe(khr_name, 1, nullptr, &qg_cycle),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "cyclic queue create pNext rejected");
+
+        // Unsupported priorities with and without query feature.
+        VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR gp_feat{};
+        gp_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR;
+        gp_feat.globalPriorityQuery = VK_TRUE;
+        for (VkQueueGlobalPriorityKHR p : {
+                 VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR,
+                 VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR,
+                 VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR}) {
+            VkDeviceQueueGlobalPriorityCreateInfoKHR qp = qg;
+            qp.globalPriority = p;
+            EXPECT_RESULT(create_probe(khr_name, 1, &gp_feat, &qp),
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "unreported global priority fails with query "
+                          "feature");
+        }
+        {
+            VkDeviceQueueGlobalPriorityCreateInfoKHR qp = qg;
+            qp.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
+            EXPECT_RESULT(create_probe(khr_name, 1, nullptr, &qp),
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "unsupported LOW priority rejected without query "
+                          "feature");
+            qp.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
+            EXPECT_RESULT(create_probe(khr_name, 1, nullptr, &qp),
+                          VK_ERROR_NOT_PERMITTED_KHR,
+                          "HIGH priority denied with NOT_PERMITTED");
+            qp.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR;
+            EXPECT_RESULT(create_probe(legacy_name, 1, nullptr, &qp),
+                          VK_ERROR_NOT_PERMITTED_KHR,
+                          "REALTIME priority denied with NOT_PERMITTED on "
+                          "legacy extension");
+        }
+        // Feature extension/boolean validation.
+        EXPECT_RESULT(create_probe(nullptr, 0, &gp_feat, nullptr),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "globalPriorityQuery requires extension");
+        EXPECT_RESULT(create_probe(khr_name, 1, &gp_feat, nullptr),
+                      VK_SUCCESS, "globalPriorityQuery accepted with KHR");
+        VkPhysicalDeviceGlobalPriorityQueryFeaturesEXT gp_feat_ext{};
+        gp_feat_ext.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_EXT;
+        gp_feat_ext.globalPriorityQuery = VK_TRUE;
+        EXPECT_RESULT(create_probe(khr_name, 1, &gp_feat_ext, nullptr),
+                      VK_SUCCESS,
+                      "EXT globalPriorityQuery alias accepted with KHR");
+        EXPECT_RESULT(create_probe(legacy_name, 1, &gp_feat, nullptr),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "globalPriorityQuery requires query extension or KHR");
+        VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR gp_feat_bad{};
+        gp_feat_bad.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR;
+        gp_feat_bad.globalPriorityQuery = static_cast<VkBool32>(2);
+        EXPECT_RESULT(create_probe(khr_name, 1, &gp_feat_bad, nullptr),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "non-boolean globalPriorityQuery rejected");
+
+        // Multiple queue create infos sharing family 0 must have the same
+        // effective global priority (VUID-VkDeviceCreateInfo-
+        // pQueueCreateInfos-06654).
+        {
+            VkDeviceQueueCreateInfo qs[2] = {base_qci, base_qci};
+            qs[0].pNext = &qg;
+            qs[1].flags = VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT;
+            qs[1].pNext = nullptr;  // implicit MEDIUM default
+            VkPhysicalDeviceProtectedMemoryFeatures pm{};
+            pm.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES;
+            pm.protectedMemory = VK_TRUE;
+            VkDeviceCreateInfo d = base_dci;
+            d.queueCreateInfoCount = 2;
+            d.pQueueCreateInfos = qs;
+            d.pNext = &pm;
+            d.enabledExtensionCount = 1;
+            d.ppEnabledExtensionNames = khr_name;
+            VkDevice d_same = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateDevice(ctx.phys, &d, nullptr, &d_same),
+                          VK_SUCCESS,
+                          "explicit MEDIUM and implicit default queue "
+                          "priorities agree");
+            if (d_same) vkDestroyDevice(d_same, nullptr);
+            VkDeviceQueueGlobalPriorityCreateInfoKHR qp_high = qg;
+            qp_high.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
+            qs[0].pNext = &qp_high;
+            qs[1].pNext = nullptr;
+            VkDevice d_mismatch = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateDevice(ctx.phys, &d, nullptr,
+                                         &d_mismatch),
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "conflicting global priorities for shared queue "
+                          "family rejected");
+            if (d_mismatch) vkDestroyDevice(d_mismatch, nullptr);
+        }
+        // VkDeviceQueueInfo2 pNext must be NULL (VUID-VkDeviceQueueInfo2-
+        // pNext-pNext); the global priority create info is not allowed there.
+        {
+            VkDeviceQueueInfo2 qi{};
+            qi.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2;
+            qi.queueFamilyIndex = 0;
+            qi.queueIndex = 0;
+            qi.pNext = &qg;
+            VkQueue q = reinterpret_cast<VkQueue>(1);
+            vkGetDeviceQueue2(ctx.device, &qi, &q);
+            EXPECT(q == VK_NULL_HANDLE,
+                   "vkGetDeviceQueue2 rejects global priority pNext");
+        }
+    }
     return true;
 }
 

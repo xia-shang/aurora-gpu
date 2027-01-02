@@ -522,6 +522,66 @@ bool test_feature_gating(VkPhysicalDevice phys) {
         vkDestroyDevice(duplicate, nullptr);
     }
 
+    // Global priority queue create pNext on a two-list family: explicit
+    // MEDIUM on one list and the implicit MEDIUM default on the other agree,
+    // while conflicting priorities are refused per VUID 06654.
+    {
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qs[2]{};
+        for (int i = 0; i < 2; ++i) {
+            qs[i].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            qs[i].queueFamilyIndex = 0;
+            qs[i].queueCount = 1;
+            qs[i].pQueuePriorities = &prio;
+        }
+        qs[1].flags = VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT;
+        VkDeviceQueueGlobalPriorityCreateInfoKHR qg0{};
+        qg0.sType =
+            VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR;
+        qg0.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+        qs[0].pNext = &qg0;
+        VkPhysicalDeviceProtectedMemoryFeatures pm{};
+        pm.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES;
+        pm.protectedMemory = VK_TRUE;
+        const char* gp_ext[] = {"VK_KHR_global_priority"};
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.pNext = &pm;
+        dci.queueCreateInfoCount = 2;
+        dci.pQueueCreateInfos = qs;
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = gp_ext;
+        VkDevice gp_dev = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDevice(phys, &dci, nullptr, &gp_dev),
+                      VK_SUCCESS,
+                      "MEDIUM global priority accepted for two queue lists");
+        if (gp_dev) {
+            VkDeviceQueueInfo2 qi{};
+            qi.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2;
+            qi.queueFamilyIndex = 0;
+            qi.queueIndex = 0;
+            VkQueue uq = VK_NULL_HANDLE, pq = VK_NULL_HANDLE;
+            vkGetDeviceQueue2(gp_dev, &qi, &uq);
+            qi.flags = VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT;
+            vkGetDeviceQueue2(gp_dev, &qi, &pq);
+            EXPECT(uq != VK_NULL_HANDLE && pq != VK_NULL_HANDLE &&
+                       uq != pq,
+                   "global priority device retrieves both queue lists");
+            vkDestroyDevice(gp_dev, nullptr);
+        }
+        VkDeviceQueueGlobalPriorityCreateInfoKHR qg1 = qg0;
+        qg1.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
+        qs[0].pNext = &qg1;
+        qs[1].pNext = nullptr;  // implicit MEDIUM default conflicts
+        VkDevice mismatch = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDevice(phys, &dci, nullptr, &mismatch),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "conflicting global priorities for two queue lists "
+                      "rejected");
+        if (mismatch) vkDestroyDevice(mismatch, nullptr);
+    }
+
     // Standalone ProtectedMemoryFeatures form is accepted.
     VK_CHECK(create_device_impl(phys, {0}, true, true, false, false, nullptr,
                                 &dev));

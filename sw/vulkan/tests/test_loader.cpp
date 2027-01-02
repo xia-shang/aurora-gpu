@@ -135,6 +135,63 @@ int main() {
             vkDestroyDevice(plain_dev, nullptr);
         }
     }
+    // Loader-level VK_KHR_global_priority metadata and queue create pNext
+    // passthrough.
+    {
+        uint32_t en = 0;
+        r = vkEnumerateDeviceExtensionProperties(phys, nullptr, &en, nullptr);
+        EXPECT(r == VK_SUCCESS && en > 0,
+               "loader enumerates device extensions for global priority");
+        VkExtensionProperties eprops[256]{};
+        if (en > 256) en = 256;
+        r = vkEnumerateDeviceExtensionProperties(phys, nullptr, &en, eprops);
+        bool found_khr = false, found_query = false, found_legacy = false;
+        if (r == VK_SUCCESS) {
+            for (uint32_t i = 0; i < en; ++i) {
+                if (std::strcmp(eprops[i].extensionName,
+                                "VK_KHR_global_priority") == 0 &&
+                    eprops[i].specVersion == 1)
+                    found_khr = true;
+                if (std::strcmp(eprops[i].extensionName,
+                                "VK_EXT_global_priority_query") == 0 &&
+                    eprops[i].specVersion == 1)
+                    found_query = true;
+                if (std::strcmp(eprops[i].extensionName,
+                                "VK_EXT_global_priority") == 0 &&
+                    eprops[i].specVersion == 2)
+                    found_legacy = true;
+            }
+        }
+        EXPECT(found_khr && found_query && found_legacy,
+               "loader exposes global priority extensions at spec versions");
+        const char* gp_ext[] = {"VK_KHR_global_priority"};
+        VkDeviceQueueGlobalPriorityCreateInfoKHR qgp{};
+        qgp.sType =
+            VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR;
+        qgp.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+        VkDeviceQueueCreateInfo gp_qci = qci;
+        gp_qci.pNext = &qgp;
+        VkDeviceCreateInfo gp_dci = dci;
+        gp_dci.pQueueCreateInfos = &gp_qci;
+        gp_dci.enabledExtensionCount = 1;
+        gp_dci.ppEnabledExtensionNames = gp_ext;
+        VkDevice gp_dev = VK_NULL_HANDLE;
+        r = vkCreateDevice(phys, &gp_dci, nullptr, &gp_dev);
+        EXPECT(r == VK_SUCCESS && gp_dev != VK_NULL_HANDLE,
+               "loader creates device with global priority queue pNext");
+        if (gp_dev) {
+            VkDeviceQueueInfo2 qi{};
+            qi.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2;
+            qi.queueFamilyIndex = 0;
+            qi.queueIndex = 0;
+            VkQueue q = VK_NULL_HANDLE;
+            vkGetDeviceQueue2(gp_dev, &qi, &q);
+            EXPECT(q != VK_NULL_HANDLE,
+                   "loader retrieves global priority queue via "
+                   "vkGetDeviceQueue2");
+            vkDestroyDevice(gp_dev, nullptr);
+        }
+    }
     vkDestroyInstance(inst, nullptr);
 
     if (g_failures) {
