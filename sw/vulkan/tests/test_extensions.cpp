@@ -288,6 +288,7 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_depth_bias_control",
     "VK_EXT_memory_budget",
     "VK_EXT_memory_priority",
+    "VK_KHR_map_memory2",
     "VK_EXT_depth_clip_control",
     "VK_EXT_depth_clip_enable",
     "VK_EXT_robustness2",
@@ -404,6 +405,45 @@ int main(int argc, char** argv) {
                          "FAIL: memory priority extension missing at Vulkan "
                          "1.0 with properties2\n");
             ++failures;
+        }
+        if (!has_extension(exts, "VK_KHR_map_memory2")) {
+            std::fprintf(stderr,
+                         "FAIL: map_memory2 extension missing at Vulkan 1.0 "
+                         "(no dependencies)\n");
+            ++failures;
+        }
+        {
+            const char* mm2_ext[] = {"VK_KHR_map_memory2"};
+            float mm2prio = 1.0f;
+            VkDeviceQueueCreateInfo mm2qci{};
+            mm2qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            mm2qci.queueFamilyIndex = 0;
+            mm2qci.queueCount = 1;
+            mm2qci.pQueuePriorities = &mm2prio;
+            VkDeviceCreateInfo mm2dci{};
+            mm2dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            mm2dci.queueCreateInfoCount = 1;
+            mm2dci.pQueueCreateInfos = &mm2qci;
+            mm2dci.enabledExtensionCount = 1;
+            mm2dci.ppEnabledExtensionNames = mm2_ext;
+            VkDevice mm2d = VK_NULL_HANDLE;
+            VkResult mr = vkCreateDevice(phys, &mm2dci, nullptr, &mm2d);
+            if (mr != VK_SUCCESS || !mm2d) {
+                std::fprintf(stderr,
+                             "FAIL: 1.0 map_memory2 extension-only device "
+                             "creation failed (%d)\n",
+                             static_cast<int>(mr));
+                ++failures;
+            } else {
+                if (vkGetDeviceProcAddr(mm2d, "vkMapMemory2KHR") == nullptr ||
+                    vkGetDeviceProcAddr(mm2d, "vkUnmapMemory2KHR") == nullptr) {
+                    std::fprintf(stderr,
+                                 "FAIL: 1.0 map_memory2 commands not "
+                                 "resolved\n");
+                    ++failures;
+                }
+                vkDestroyDevice(mm2d, nullptr);
+            }
         }
         VkPhysicalDeviceMaintenance6FeaturesKHR m6f{};
         m6f.sType =
@@ -636,6 +676,8 @@ int main(int argc, char** argv) {
         uint32_t astc_decode_mode_count = 0;
         bool image_compression_control_v1 = false;
         uint32_t image_compression_control_count = 0;
+        bool map_memory2_v1 = false;
+        uint32_t map_memory2_count = 0;
         for (const auto& e : exts) {
             if (std::strcmp(e.extensionName,
                             "VK_EXT_depth_bias_control") == 0)
@@ -730,6 +772,11 @@ int main(int argc, char** argv) {
                 image_compression_control_v1 = e.specVersion == 1;
                 ++image_compression_control_count;
             }
+            if (std::strcmp(e.extensionName,
+                            "VK_KHR_map_memory2") == 0) {
+                map_memory2_v1 = e.specVersion == 1;
+                ++map_memory2_count;
+            }
         }
         EXPECT(dbc_v1,
                "VK_EXT_depth_bias_control advertised at spec version 1");
@@ -785,6 +832,8 @@ int main(int argc, char** argv) {
                    image_compression_control_count == 1,
                "VK_EXT_image_compression_control advertised once at spec "
                "version 1");
+        EXPECT(map_memory2_v1 && map_memory2_count == 1,
+               "VK_KHR_map_memory2 advertised once at spec version 1");
         EXPECT(n == exts.size(),
                "device extension count matches enumerated entries");
         EXPECT(!has_extension(exts, "VK_EXT_transform_feedback"),
@@ -5106,6 +5155,106 @@ int main(int argc, char** argv) {
                        plain, "vkGetImageSubresourceLayout2EXT") == nullptr,
                    "layout2 EXT command does not resolve without the "
                    "extension");
+            vkDestroyDevice(plain, nullptr);
+        }
+    }
+
+    // VK_KHR_map_memory2 metadata, no feature struct/dependencies, command
+    // resolution through vkGetDeviceProcAddr, and extension-only device
+    // creation even on a Vulkan 1.0 profile (verified in the profile10 child).
+    {
+        uint32_t count = 0;
+        uint32_t version = 0;
+        uint32_t n = 0;
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &n,
+                                                      nullptr));
+        std::vector<VkExtensionProperties> exts(n);
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &n,
+                                                      exts.data()));
+        for (const auto& e : exts) {
+            if (std::strcmp(e.extensionName, "VK_KHR_map_memory2") == 0) {
+                ++count;
+                version = e.specVersion;
+            }
+        }
+        EXPECT(count == 1 && version == 1,
+               "VK_KHR_map_memory2 advertised once at spec version 1");
+        EXPECT(!has_extension(exts, "VK_EXT_map_memory_placed"),
+               "VK_EXT_map_memory_placed not advertised");
+        VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed_feat{};
+        placed_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT;
+        placed_feat.memoryMapPlaced = VK_TRUE;
+        placed_feat.memoryMapRangePlaced = VK_TRUE;
+        placed_feat.memoryUnmapReserve = VK_TRUE;
+        VkPhysicalDeviceFeatures2 placed_f2{};
+        placed_f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        placed_f2.pNext = &placed_feat;
+        vkGetPhysicalDeviceFeatures2(phys, &placed_f2);
+        EXPECT(placed_feat.memoryMapPlaced == VK_FALSE &&
+                   placed_feat.memoryMapRangePlaced == VK_FALSE &&
+                   placed_feat.memoryUnmapReserve == VK_FALSE,
+               "map_memory_placed features report false (extension not "
+               "advertised; VK_KHR_map_memory2 has no feature struct)");
+        EXPECT(vkGetInstanceProcAddr(inst, "vkMapMemory2KHR") != nullptr &&
+                   vkGetInstanceProcAddr(inst, "vkUnmapMemory2KHR") !=
+                       nullptr,
+               "map_memory2 commands resolve through vkGetInstanceProcAddr");
+        const char* mm2_ext[] = {"VK_KHR_map_memory2"};
+        VkDeviceCreateInfo probe = dci;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = mm2_ext;
+        probe.pNext = nullptr;
+        VkDevice ext_only = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &ext_only) ==
+                       VK_SUCCESS &&
+                   ext_only != VK_NULL_HANDLE,
+               "VK_KHR_map_memory2 extension-only device created (no feature "
+               "struct required)");
+        if (ext_only) {
+            EXPECT(vkGetDeviceProcAddr(ext_only, "vkMapMemory2KHR") !=
+                           nullptr &&
+                       vkGetDeviceProcAddr(ext_only,
+                                           "vkUnmapMemory2KHR") != nullptr,
+                   "VK_KHR_map_memory2 commands resolve when extension "
+                   "enabled");
+            vkDestroyDevice(ext_only, nullptr);
+        }
+        VkDevice plain = VK_NULL_HANDLE;
+        VkDeviceCreateInfo plain_dci = dci;
+        plain_dci.enabledExtensionCount = 0;
+        plain_dci.ppEnabledExtensionNames = nullptr;
+        plain_dci.pNext = nullptr;
+        EXPECT(vkCreateDevice(phys, &plain_dci, nullptr, &plain) ==
+                       VK_SUCCESS &&
+                   plain != VK_NULL_HANDLE,
+               "plain device created for map_memory2 gating");
+        if (plain) {
+            EXPECT(vkGetDeviceProcAddr(plain, "vkMapMemory2KHR") == nullptr &&
+                       vkGetDeviceProcAddr(plain,
+                                           "vkUnmapMemory2KHR") == nullptr,
+                   "VK_KHR_map_memory2 commands do not resolve without the "
+                   "extension");
+            VkMemoryAllocateInfo ai{};
+            ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            ai.allocationSize = 4096;
+            ai.memoryTypeIndex = 0;
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            VK_CHECK(vkAllocateMemory(plain, &ai, nullptr, &mem));
+            if (mem) {
+                VkMemoryMapInfoKHR mi{};
+                mi.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR;
+                mi.memory = mem;
+                mi.offset = 0;
+                mi.size = VK_WHOLE_SIZE;
+                void* p = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1));
+                EXPECT(vkMapMemory2KHR(plain, &mi, &p) ==
+                               VK_ERROR_FEATURE_NOT_PRESENT &&
+                           p == reinterpret_cast<void*>(
+                                    static_cast<uintptr_t>(0x1)),
+                       "direct vkMapMemory2KHR rejected without extension");
+                vkFreeMemory(plain, mem, nullptr);
+            }
             vkDestroyDevice(plain, nullptr);
         }
     }

@@ -959,6 +959,85 @@ bool test_alloc_and_bind(VkPhysicalDevice phys, VkDevice dev) {
     return true;
 }
 
+bool test_protected_map_memory2(VkPhysicalDevice phys) {
+    // VK_KHR_map_memory2 on a protected-capable device: protected memory
+    // remains non-host-mappable through both APIs, while ordinary memory
+    // remains interoperable between legacy and *2 map/unmap.
+    VkDevice dev = VK_NULL_HANDLE;
+    EXPECT_RESULT(create_device_impl(phys, {0}, true, false, false, false,
+                                     "VK_KHR_map_memory2", &dev),
+                  VK_SUCCESS, "map2 protected-capable device created");
+    if (!dev) return false;
+    const VkDeviceSize kSize = 4096;
+    VkMemoryAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = kSize;
+    ai.memoryTypeIndex = g_protected_type;
+    VkDeviceMemory pprot = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkAllocateMemory(dev, &ai, nullptr, &pprot), VK_SUCCESS,
+                  "protected allocation for map_memory2 test");
+    if (pprot) {
+        VkMemoryMapInfoKHR mi{};
+        mi.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR;
+        mi.memory = pprot;
+        mi.offset = 0;
+        mi.size = VK_WHOLE_SIZE;
+        void* p = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1));
+        EXPECT_RESULT(vkMapMemory2KHR(dev, &mi, &p),
+                      VK_ERROR_MEMORY_MAP_FAILED,
+                      "protected memory cannot be mapped by map2");
+        EXPECT(p == nullptr,
+               "failed protected map2 leaves pointer null");
+        p = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1));
+        EXPECT_RESULT(vkMapMemory(dev, pprot, 0, VK_WHOLE_SIZE, 0, &p),
+                      VK_ERROR_MEMORY_MAP_FAILED,
+                      "protected memory cannot be mapped by legacy map");
+        EXPECT(p == nullptr,
+               "failed protected legacy map leaves pointer null");
+        VkMemoryUnmapInfoKHR ui{};
+        ui.sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR;
+        ui.memory = pprot;
+        EXPECT_RESULT(vkUnmapMemory2KHR(dev, &ui),
+                      VK_ERROR_MEMORY_MAP_FAILED,
+                      "protected memory is not currently host mapped");
+        vkFreeMemory(dev, pprot, nullptr);
+    }
+    VkDeviceMemory pnorm = VK_NULL_HANDLE;
+    ai.memoryTypeIndex = g_unprotected_type;
+    EXPECT_RESULT(vkAllocateMemory(dev, &ai, nullptr, &pnorm), VK_SUCCESS,
+                  "normal allocation for map_memory2 interoperability");
+    if (pnorm) {
+        VkMemoryMapInfoKHR mi{};
+        mi.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR;
+        mi.memory = pnorm;
+        mi.offset = 0;
+        mi.size = VK_WHOLE_SIZE;
+        void* p = nullptr;
+        EXPECT_RESULT(vkMapMemory2KHR(dev, &mi, &p), VK_SUCCESS,
+                      "map2 normal memory on protected-capable device");
+        if (p) {
+            std::memset(p, 0x4d, static_cast<size_t>(kSize));
+            vkUnmapMemory(dev, pnorm);  // legacy unmap clears map2 mapping
+        }
+        void* leg = nullptr;
+        EXPECT_RESULT(vkMapMemory(dev, pnorm, 0, VK_WHOLE_SIZE, 0, &leg),
+                      VK_SUCCESS, "legacy map after map2/legacy unmap");
+        if (leg) {
+            EXPECT(static_cast<uint8_t*>(leg)[0] == 0x4d &&
+                       static_cast<uint8_t*>(leg)[kSize - 1] == 0x4d,
+                   "map2 bytes visible through legacy mapping");
+            VkMemoryUnmapInfoKHR ui{};
+            ui.sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR;
+            ui.memory = pnorm;
+            EXPECT_RESULT(vkUnmapMemory2KHR(dev, &ui), VK_SUCCESS,
+                          "unmap2 clears legacy mapping");
+        }
+        vkFreeMemory(dev, pnorm, nullptr);
+    }
+    vkDestroyDevice(dev, nullptr);
+    return true;
+}
+
 bool test_submission_matrix(MainCtx& ctx) {
     // Create pools and command buffers.
     VkCommandPoolCreateInfo pci{};
@@ -2116,6 +2195,7 @@ int main() {
     std::vector<uint8_t> dump;
     if (test_queue_selection(phys, ctx)) {
         test_alloc_and_bind(phys, ctx.dev);
+        ok = test_protected_map_memory2(phys) && ok;
         test_submission_matrix(ctx);
         ok = test_protected_compute(ctx, dump) && ok;
         ok = test_protected_draw(ctx, dump) && ok;

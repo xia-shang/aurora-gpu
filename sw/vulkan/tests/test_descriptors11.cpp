@@ -99,7 +99,7 @@ struct PipelineCtx {
     bool create_device(bool descriptor_indexing, bool inline_uniform,
                        bool push_descriptor, bool mutable_descriptor = false,
                        bool robustness2 = false, bool maintenance6 = false) {
-        const char* exts[7];
+        const char* exts[8];
         uint32_t ext_count = 0;
         if (descriptor_indexing)
             exts[ext_count++] = "VK_EXT_descriptor_indexing";
@@ -109,6 +109,7 @@ struct PipelineCtx {
             exts[ext_count++] = "VK_EXT_mutable_descriptor_type";
         if (robustness2) exts[ext_count++] = "VK_EXT_robustness2";
         if (maintenance6) exts[ext_count++] = "VK_KHR_maintenance6";
+        exts[ext_count++] = "VK_KHR_map_memory2";
         VkPhysicalDeviceDescriptorIndexingFeatures di{};
         di.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
@@ -231,8 +232,12 @@ bool make_buffer(PipelineCtx& ctx, VkDeviceSize size, VkBufferUsageFlags usage,
     ai.memoryTypeIndex = 0;
     VK_CHECK(vkAllocateMemory(ctx.device, &ai, nullptr, &out->memory));
     VK_CHECK(vkBindBufferMemory(ctx.device, out->buffer, out->memory, 0));
-    VK_CHECK(vkMapMemory(ctx.device, out->memory, 0, VK_WHOLE_SIZE, 0,
-                         &out->mapped));
+    VkMemoryMapInfoKHR mi{};
+    mi.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR;
+    mi.memory = out->memory;
+    mi.offset = 0;
+    mi.size = VK_WHOLE_SIZE;
+    VK_CHECK(vkMapMemory2KHR(ctx.device, &mi, &out->mapped));
     out->size = size;
     std::memset(out->mapped, 0, static_cast<size_t>(size));
     return true;
@@ -633,6 +638,8 @@ bool test_queries_and_features() {
            "descriptor indexing specVersion 2");
     EXPECT(spec_of("VK_EXT_mutable_descriptor_type") == 1,
            "mutable descriptor type specVersion 1");
+    EXPECT(spec_of("VK_KHR_map_memory2") == 1,
+           "map memory 2 specVersion 1");
     {
         VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mf{};
         mf.sType =

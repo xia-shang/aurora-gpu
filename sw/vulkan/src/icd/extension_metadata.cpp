@@ -51,6 +51,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_depth_bias_control", 1},
     {"VK_EXT_memory_budget", 1},
     {"VK_EXT_memory_priority", 1},
+    {"VK_KHR_map_memory2", 1},
     // VK_EXT_pageable_device_local_memory is intentionally NOT advertised:
     // this UMA implementation exposes one 256 MiB host-backed device-local
     // heap with no OS pageable device-local memory or host-local heap to
@@ -851,6 +852,8 @@ const char* const kOwners_325[] = {"VK_EXT_image_compression_control"};
 const bool kOwnerIsInstance_325[] = {false};
 const char* const kOwners_326[] = {"VK_KHR_maintenance5"};
 const bool kOwnerIsInstance_326[] = {false};
+const char* const kOwners_map_memory2[] = {"VK_KHR_map_memory2"};
+const bool kOwnerIsInstance_map_memory2[] = {false};
 
 const CommandEntry kCommands[] = {
     {"vkAllocateCommandBuffers", 0x00400000u, nullptr, nullptr, 0},
@@ -1161,6 +1164,8 @@ const CommandEntry kCommands[] = {
     {"vkImportSemaphoreFdKHR", 0u, kOwners_286, kOwnerIsInstance_286, 1},
     {"vkInvalidateMappedMemoryRanges", 0x00400000u, nullptr, nullptr, 0},
     {"vkMapMemory", 0x00400000u, nullptr, nullptr, 0},
+    {"vkMapMemory2KHR", 0u, kOwners_map_memory2, kOwnerIsInstance_map_memory2,
+     1},
     {"vkMergePipelineCaches", 0x00400000u, nullptr, nullptr, 0},
     {"vkQueueBindSparse", 0x00400000u, nullptr, nullptr, 0},
     {"vkQueueSubmit", 0x00400000u, nullptr, nullptr, 0},
@@ -1182,6 +1187,8 @@ const CommandEntry kCommands[] = {
     {"vkTrimCommandPool", 0x00401000u, nullptr, nullptr, 0},
     {"vkTrimCommandPoolKHR", 0u, kOwners_308, kOwnerIsInstance_308, 1},
     {"vkUnmapMemory", 0x00400000u, nullptr, nullptr, 0},
+    {"vkUnmapMemory2KHR", 0u, kOwners_map_memory2,
+     kOwnerIsInstance_map_memory2, 1},
     {"vkUpdateDescriptorSetWithTemplate", 0x00401000u, nullptr, nullptr, 0},
     {"vkUpdateDescriptorSetWithTemplateKHR", 0u, kOwners_311, kOwnerIsInstance_311, 1},
     {"vkUpdateDescriptorSets", 0x00400000u, nullptr, nullptr, 0},

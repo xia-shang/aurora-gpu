@@ -954,6 +954,7 @@ void test_default_api13() {
              "VK_EXT_depth_bias_control",
              "VK_EXT_memory_budget",
              "VK_EXT_memory_priority",
+             "VK_KHR_map_memory2",
              "VK_EXT_depth_clip_control",
              "VK_EXT_primitive_topology_list_restart",
              "VK_EXT_texel_buffer_alignment",
@@ -995,6 +996,12 @@ void test_default_api13() {
            "VK_EXT_memory_priority advertised at spec version 1");
     EXPECT(!has_ext(dexts, "VK_EXT_pageable_device_local_memory"),
            "VK_EXT_pageable_device_local_memory not advertised");
+    uint32_t map_memory2_ver = 0;
+    EXPECT(has_ext(dexts, "VK_KHR_map_memory2", &map_memory2_ver) &&
+               map_memory2_ver == 1,
+           "VK_KHR_map_memory2 advertised at spec version 1");
+    EXPECT(!has_ext(dexts, "VK_EXT_map_memory_placed"),
+           "VK_EXT_map_memory_placed not advertised");
     uint32_t tba_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_texel_buffer_alignment", &tba_ver) &&
                tba_ver == 1,
@@ -3191,9 +3198,16 @@ void test_profile11() {
                    &mem_priority_11_ver) &&
                mem_priority_11_ver == 1,
            "1.1 profile advertises VK_EXT_memory_priority at spec version 1");
+    uint32_t map_memory2_11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_KHR_map_memory2", &map_memory2_11_ver) &&
+               map_memory2_11_ver == 1,
+           "1.1 profile advertises VK_KHR_map_memory2 at spec version 1");
+    EXPECT(!has_ext(dexts, "VK_EXT_map_memory_placed"),
+           "1.1 profile does not advertise VK_EXT_map_memory_placed");
     EXPECT(!has_ext(dexts, "VK_EXT_pageable_device_local_memory"),
            "1.1 profile does not advertise pageable device-local memory");
-    EXPECT(has_ext(dexts, "VK_EXT_index_type_uint8") &&
+    EXPECT(has_ext(dexts, "VK_KHR_map_memory2") &&
+               has_ext(dexts, "VK_EXT_index_type_uint8") &&
                has_ext(dexts, "VK_EXT_host_query_reset") &&
                has_ext(dexts, "VK_EXT_inline_uniform_block") &&
                has_ext(dexts, "VK_EXT_descriptor_indexing") &&

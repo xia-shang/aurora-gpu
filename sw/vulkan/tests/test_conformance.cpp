@@ -230,6 +230,7 @@ struct Ctx {
                               "VK_EXT_depth_bias_control",
                               "VK_EXT_memory_budget",
                               "VK_EXT_memory_priority",
+                              "VK_KHR_map_memory2",
                               "VK_EXT_image_sliced_view_of_3d",
                               "VK_EXT_image_2d_view_of_3d",
                               "VK_EXT_load_store_op_none",
@@ -356,6 +357,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_shader_atomic_float2",
         "VK_EXT_memory_budget",
         "VK_EXT_memory_priority",
+        "VK_KHR_map_memory2",
         "VK_EXT_image_sliced_view_of_3d",
         "VK_EXT_image_view_min_lod",
         "VK_EXT_image_2d_view_of_3d",
@@ -1993,6 +1995,172 @@ bool test_rgba10x6_formats(Ctx& ctx) {
     }
     std::printf("conformance: VK_EXT_rgba10x6_formats feature/format/gating "
                 "verified\n");
+    return true;
+}
+
+bool test_map_memory2_contract(Ctx& ctx) {
+    // VK_KHR_map_memory2 shared RefBackend/RTL contract: metadata, legacy and
+    // *2 map/unmap interoperability, subrange/VK_WHOLE_SIZE pointers, and
+    // loud rejection without state corruption.
+    uint32_t n = 0;
+    vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> exts(n);
+    vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n, exts.data());
+    bool found = false, spec1 = false;
+    for (const VkExtensionProperties& e : exts)
+        if (std::strcmp(e.extensionName, "VK_KHR_map_memory2") == 0) {
+            found = true;
+            spec1 = e.specVersion == 1;
+        }
+    EXPECT(found && spec1,
+           "VK_KHR_map_memory2 advertised at spec version 1");
+
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(ctx.phys, &props);
+    const VkDeviceSize kSize = 4096;
+    VkMemoryAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = kSize;
+    ai.memoryTypeIndex = 0;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VK_CHECK(vkAllocateMemory(ctx.device, &ai, nullptr, &mem));
+    if (!mem) return false;
+
+    VkMemoryMapInfoKHR mi{};
+    mi.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR;
+    mi.memory = mem;
+    mi.offset = 0;
+    mi.size = VK_WHOLE_SIZE;
+    void* base = nullptr;
+    VK_CHECK(vkMapMemory2KHR(ctx.device, &mi, &base));
+    EXPECT(base != nullptr, "map2 whole-size returns host pointer");
+    EXPECT(base &&
+               (reinterpret_cast<uintptr_t>(base) -
+                static_cast<uintptr_t>(mi.offset)) %
+                       props.limits.minMemoryMapAlignment ==
+                   0,
+           "map2 pointer minus offset meets minMemoryMapAlignment");
+    if (!base) {
+        vkFreeMemory(ctx.device, mem, nullptr);
+        return false;
+    }
+    std::memset(base, 0x5a, static_cast<size_t>(kSize));
+
+    // Already-mapped is rejected through both APIs and leaves ppData alone.
+    void* sentinel = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1234));
+    void* out = sentinel;
+    EXPECT(vkMapMemory2KHR(ctx.device, &mi, &out) ==
+                   VK_ERROR_MEMORY_MAP_FAILED &&
+               out == sentinel,
+           "map2 rejects already-mapped memory without writing ppData");
+    out = sentinel;
+    EXPECT(vkMapMemory(ctx.device, mem, 0, VK_WHOLE_SIZE, 0, &out) ==
+                   VK_ERROR_MEMORY_MAP_FAILED &&
+               out == sentinel,
+           "legacy map rejects map2-mapped memory without writing ppData");
+
+    // Legacy unmap clears a map2 mapping.
+    vkUnmapMemory(ctx.device, mem);
+
+    // Map2 unmap clears a legacy mapping, then *2 handles a subrange.
+    void* legacy = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, mem, 0, VK_WHOLE_SIZE, 0, &legacy));
+    VkMemoryUnmapInfoKHR ui{};
+    ui.sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR;
+    ui.memory = mem;
+    VK_CHECK(vkUnmapMemory2KHR(ctx.device, &ui));
+    out = sentinel;
+    EXPECT(vkUnmapMemory2KHR(ctx.device, &ui) ==
+                   VK_ERROR_MEMORY_MAP_FAILED &&
+               out == sentinel,
+           "unmap2 rejects not-currently-mapped memory");
+
+    void* sub = nullptr;
+    mi.offset = 256;
+    mi.size = 512;
+    VK_CHECK(vkMapMemory2KHR(ctx.device, &mi, &sub));
+    EXPECT(sub != nullptr, "map2 subrange returns host pointer");
+    if (sub) {
+        for (uint32_t i = 0; i < 512; ++i)
+            static_cast<uint8_t*>(sub)[i] = static_cast<uint8_t>(i * 3 + 7);
+        VK_CHECK(vkUnmapMemory2KHR(ctx.device, &ui));
+        mi.offset = 0;
+        mi.size = VK_WHOLE_SIZE;
+        void* verify = nullptr;
+        VK_CHECK(vkMapMemory2KHR(ctx.device, &mi, &verify));
+        if (verify) {
+            const uint8_t* vb = static_cast<const uint8_t*>(verify);
+            bool sub_ok = true;
+            for (uint32_t i = 0; i < 512; ++i)
+                if (vb[256 + i] != static_cast<uint8_t>(i * 3 + 7))
+                    sub_ok = false;
+            EXPECT(sub_ok, "map2 subrange write is visible after remap");
+            // The rest of the allocation keeps its original pattern.
+            bool rest_ok = vb[0] == 0x5a && vb[255] == 0x5a &&
+                           vb[768] == 0x5a && vb[4095] == 0x5a;
+            EXPECT(rest_ok,
+                   "map2 subrange does not disturb bytes outside range");
+            VK_CHECK(vkUnmapMemory2KHR(ctx.device, &ui));
+        }
+    }
+
+    // Unsupported flags/pNext and range violations fail loudly without
+    // changing mapping state or ppData.
+    {
+        mi = VkMemoryMapInfoKHR{};
+        mi.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR;
+        mi.memory = mem;
+        mi.size = VK_WHOLE_SIZE;
+        mi.flags = VK_MEMORY_MAP_PLACED_BIT_EXT;
+        out = sentinel;
+        EXPECT(vkMapMemory2KHR(ctx.device, &mi, &out) != VK_SUCCESS &&
+                   out == sentinel,
+               "map2 rejects placed flag without state change");
+        mi.flags = 0;
+        VkMemoryMapPlacedInfoEXT placed{};
+        placed.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT;
+        mi.pNext = &placed;
+        out = sentinel;
+        EXPECT(vkMapMemory2KHR(ctx.device, &mi, &out) != VK_SUCCESS &&
+                   out == sentinel,
+               "map2 rejects placed pNext without state change");
+        mi.pNext = nullptr;
+        mi.offset = kSize;
+        out = sentinel;
+        EXPECT(vkMapMemory2KHR(ctx.device, &mi, &out) != VK_SUCCESS &&
+                   out == sentinel,
+               "map2 rejects offset equal to allocation size");
+        mi.offset = 0;
+        mi.size = 0;
+        out = sentinel;
+        EXPECT(vkMapMemory2KHR(ctx.device, &mi, &out) != VK_SUCCESS &&
+                   out == sentinel,
+               "map2 rejects zero non-WHOLE size");
+        // A failed map must leave the memory unmapped and usable.
+        mi.size = VK_WHOLE_SIZE;
+        VK_CHECK(vkMapMemory2KHR(ctx.device, &mi, &out));
+        EXPECT(out != nullptr, "map2 succeeds after rejected map attempts");
+        if (out) {
+            EXPECT(static_cast<uint8_t*>(out)[0] == 0x5a &&
+                       static_cast<uint8_t*>(out)[4095] == 0x5a,
+                   "failed map2 attempts preserve memory contents");
+            vkUnmapMemory(ctx.device, mem);
+        }
+        ui = VkMemoryUnmapInfoKHR{};
+        ui.sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR;
+        ui.memory = mem;
+        ui.flags = VK_MEMORY_UNMAP_RESERVE_BIT_EXT;
+        EXPECT(vkUnmapMemory2KHR(ctx.device, &ui) != VK_SUCCESS,
+               "unmap2 rejects reserve flag without ext");
+        ui.flags = 0;
+        VkBaseInStructure dummy{};
+        dummy.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        ui.pNext = &dummy;
+        EXPECT(vkUnmapMemory2KHR(ctx.device, &ui) != VK_SUCCESS,
+               "unmap2 rejects non-null pNext");
+    }
+
+    vkFreeMemory(ctx.device, mem, nullptr);
     return true;
 }
 
@@ -9046,6 +9214,7 @@ int main() {
     }
     std::vector<uint32_t> dump;
     if (!test_memory_budget(ctx)) ++g_failures;
+    if (!test_map_memory2_contract(ctx)) ++g_failures;
     if (!query_matrix(ctx, &dump)) ++g_failures;
     if (!test_shader_module_identifier(ctx)) ++g_failures;
     if (!test_pipeline_properties(ctx)) ++g_failures;

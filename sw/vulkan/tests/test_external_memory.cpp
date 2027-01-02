@@ -611,6 +611,8 @@ bool test_queries_and_host(VkInstance inst, VkPhysicalDevice phys,
                "VK_KHR_external_memory_fd advertised");
         EXPECT(has_extension(exts, "VK_EXT_memory_priority"),
                "VK_EXT_memory_priority advertised");
+        EXPECT(has_extension(exts, "VK_KHR_map_memory2"),
+               "VK_KHR_map_memory2 advertised");
         EXPECT(!has_extension(exts, "VK_EXT_external_memory_dma_buf"),
                "DMA_BUF extension not advertised");
     }
@@ -1912,6 +1914,85 @@ bool test_queries_and_host(VkInstance inst, VkPhysicalDevice phys,
         if (alias_export) vkFreeMemory(devA.device, alias_export, nullptr);
     }
 
+    // VK_KHR_map_memory2 interoperability with OPAQUE_FD import/export and
+    // the heap budget: map2 writes are visible through a legacy-mapped
+    // import, and unmap2 clears legacy and *2 mappings interchangeably.
+    {
+        const VkDeviceSize kM2Size = 4096;
+        const BudgetSnapshot b0 = query_budget(phys);
+        VkDeviceMemory ex = VK_NULL_HANDLE;
+        EXPECT_RESULT(
+            allocate_exportable(devA.device, kM2Size,
+                                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+                                0, 0, &ex),
+            VK_SUCCESS, "map2 external source allocation");
+        int m2fd = -1;
+        if (ex) {
+            EXPECT_RESULT(
+                export_fd(devA.device, ex,
+                          VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+                          &m2fd),
+                VK_SUCCESS, "map2 external source fd");
+        }
+        VkDeviceMemory im = VK_NULL_HANDLE;
+        if (m2fd >= 0) {
+            EXPECT_RESULT(import_fd(
+                              devA.device, m2fd, kM2Size,
+                              VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+                              0, 0, &im),
+                          VK_SUCCESS, "map2 external import");
+            if (im == VK_NULL_HANDLE && fd_is_open(m2fd)) close(m2fd);
+        }
+        if (ex && im) {
+            EXPECT(query_budget(phys).usage == b0.usage + 2 * kM2Size,
+                   "map2 external aliases count in heap budget");
+            VkMemoryMapInfoKHR mi{};
+            mi.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR;
+            mi.memory = ex;
+            mi.offset = 64;
+            mi.size = 512;
+            void* pmap = nullptr;
+            EXPECT_RESULT(vkMapMemory2KHR(devA.device, &mi, &pmap),
+                          VK_SUCCESS, "map2 on exported memory subrange");
+            if (pmap) {
+                std::memset(pmap, 0, 512);
+                fill_pattern(pmap, 512, 0x63);
+                vkUnmapMemory(devA.device, ex);  // legacy unmap of map2 map
+            }
+            void* impmap = nullptr;
+            EXPECT_RESULT(vkMapMemory(devA.device, im, 0, kM2Size, 0, &impmap),
+                          VK_SUCCESS, "legacy map of imported alias");
+            if (impmap) {
+                EXPECT(check_pattern(static_cast<uint8_t*>(impmap) + 64,
+                                     512, 0x63),
+                       "map2 exported write visible in legacy imported map");
+                fill_pattern(static_cast<uint8_t*>(impmap) + 1024, 256, 0x2d);
+                VkMemoryUnmapInfoKHR ui{};
+                ui.sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR;
+                ui.memory = im;
+                EXPECT_RESULT(vkUnmapMemory2KHR(devA.device, &ui),
+                              VK_SUCCESS, "unmap2 clears legacy imported map");
+            }
+            VkMemoryMapInfoKHR im_mi{};
+            im_mi.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR;
+            im_mi.memory = im;
+            im_mi.offset = 1024;
+            im_mi.size = 256;
+            void* readback = nullptr;
+            EXPECT_RESULT(vkMapMemory2KHR(devA.device, &im_mi, &readback),
+                          VK_SUCCESS, "map2 readback of legacy write");
+            if (readback) {
+                EXPECT(check_pattern(readback, 256, 0x2d),
+                       "legacy imported write visible through map2");
+                vkUnmapMemory(devA.device, im);
+            }
+        }
+        if (im) vkFreeMemory(devA.device, im, nullptr);
+        if (ex) vkFreeMemory(devA.device, ex, nullptr);
+        EXPECT(query_budget(phys).usage == b0.usage,
+               "map2 external aliases free back to baseline");
+    }
+
     // Cleanup compute objects.
     if (pma) vkUnmapMemory(devA.device, ma);
     if (pmb) vkUnmapMemory(devA.device, mb);
@@ -1971,7 +2052,7 @@ int main() {
     if (phys) {
         const std::vector<const char*> exts = {
             "VK_KHR_external_memory", "VK_KHR_external_memory_fd",
-            "VK_EXT_memory_priority"};
+            "VK_EXT_memory_priority", "VK_KHR_map_memory2"};
         EXPECT(create_device(phys, exts, &devA), "device A created");
         EXPECT(create_device(phys, exts, &devB), "device B created");
     }

@@ -433,6 +433,69 @@ int main() {
             vkDestroyDevice(plain_dev, nullptr);
         }
     }
+    // Loader-level resolution and dispatch of VK_KHR_map_memory2 commands.
+    {
+        const char* mm2_ext[] = {"VK_KHR_map_memory2"};
+        VkDeviceCreateInfo mm2_dci = dci;
+        mm2_dci.enabledExtensionCount = 1;
+        mm2_dci.ppEnabledExtensionNames = mm2_ext;
+        VkDevice mm2_dev = VK_NULL_HANDLE;
+        r = vkCreateDevice(phys, &mm2_dci, nullptr, &mm2_dev);
+        EXPECT(r == VK_SUCCESS && mm2_dev != VK_NULL_HANDLE,
+               "loader creates device with VK_KHR_map_memory2");
+        if (mm2_dev) {
+            auto map2 = reinterpret_cast<PFN_vkMapMemory2KHR>(
+                vkGetDeviceProcAddr(mm2_dev, "vkMapMemory2KHR"));
+            auto unmap2 = reinterpret_cast<PFN_vkUnmapMemory2KHR>(
+                vkGetDeviceProcAddr(mm2_dev, "vkUnmapMemory2KHR"));
+            EXPECT(map2 != nullptr && unmap2 != nullptr,
+                   "loader resolves map_memory2 commands");
+            VkMemoryAllocateInfo mai{};
+            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            mai.allocationSize = 4096;
+            mai.memoryTypeIndex = 0;
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            EXPECT(vkAllocateMemory(mm2_dev, &mai, nullptr, &mem) ==
+                       VK_SUCCESS &&
+                       mem != VK_NULL_HANDLE,
+                   "loader allocates memory for map_memory2");
+            if (mem && map2 && unmap2) {
+                VkMemoryMapInfoKHR mi{};
+                mi.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR;
+                mi.memory = mem;
+                mi.offset = 0;
+                mi.size = VK_WHOLE_SIZE;
+                void* p = nullptr;
+                EXPECT(map2(mm2_dev, &mi, &p) == VK_SUCCESS &&
+                           p != nullptr,
+                       "loader dispatches vkMapMemory2KHR");
+                if (p) {
+                    std::memset(p, 0x6b, 4096);
+                    VkMemoryUnmapInfoKHR ui{};
+                    ui.sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR;
+                    ui.memory = mem;
+                    EXPECT(unmap2(mm2_dev, &ui) == VK_SUCCESS,
+                           "loader dispatches vkUnmapMemory2KHR");
+                    ui.memory = VK_NULL_HANDLE;
+                    EXPECT(unmap2(mm2_dev, &ui) != VK_SUCCESS,
+                           "loader propagates unmap2 validation failure");
+                }
+            }
+            if (mem) vkFreeMemory(mm2_dev, mem, nullptr);
+            vkDestroyDevice(mm2_dev, nullptr);
+        }
+        VkDevice mm2_plain = VK_NULL_HANDLE;
+        VkDeviceCreateInfo plain_dci = dci;
+        r = vkCreateDevice(phys, &plain_dci, nullptr, &mm2_plain);
+        if (r == VK_SUCCESS && mm2_plain) {
+            EXPECT(vkGetDeviceProcAddr(mm2_plain, "vkMapMemory2KHR") ==
+                           nullptr &&
+                       vkGetDeviceProcAddr(mm2_plain, "vkUnmapMemory2KHR") ==
+                           nullptr,
+                   "loader hides map_memory2 commands without extension");
+            vkDestroyDevice(mm2_plain, nullptr);
+        }
+    }
     vkDestroyInstance(inst, nullptr);
 
     if (g_failures) {

@@ -137,6 +137,12 @@ inline VkResult validate_image_compression_control_fields(
     return VK_SUCCESS;
 }
 
+// VK_KHR_map_memory2 availability.  The extension has no feature struct or
+// feature bits; its commands are enabled by enabling the extension.
+inline bool map_memory2_extension_enabled(const VkDevice_T* dev) {
+    return dev && dev->enabled_extensions.count("VK_KHR_map_memory2") != 0;
+}
+
 // 2-plane 4:4:4 formats are optional core Vulkan 1.3 formats; before 1.3 they
 // require the VK_EXT_ycbcr_2plane_444_formats extension and its
 // ycbcr2plane444Formats feature (VUID-VkImageCreateInfo-None-12279).
@@ -334,6 +340,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(VkDevice, VkDeviceMemory,
                                            VkDeviceSize, VkDeviceSize,
                                            VkMemoryMapFlags, void**);
 VKAPI_ATTR void VKAPI_CALL vkUnmapMemory(VkDevice, VkDeviceMemory);
+VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory2KHR(
+    VkDevice, const VkMemoryMapInfoKHR*, void**);
+VKAPI_ATTR VkResult VKAPI_CALL vkUnmapMemory2KHR(
+    VkDevice, const VkMemoryUnmapInfoKHR*);
 VKAPI_ATTR VkResult VKAPI_CALL vkFlushMappedMemoryRanges(
     VkDevice, uint32_t, const VkMappedMemoryRange*);
 VKAPI_ATTR VkResult VKAPI_CALL vkInvalidateMappedMemoryRanges(

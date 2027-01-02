@@ -121,6 +121,7 @@ const char* kExtensions[] = {
     "VK_KHR_storage_buffer_storage_class",
     "VK_KHR_shader_subgroup_extended_types",
     "VK_EXT_robustness2",
+    "VK_KHR_map_memory2",
 };
 
 struct Ctx {
@@ -260,8 +261,12 @@ bool make_buffer(Ctx& ctx, VkDeviceSize size, VkBufferUsageFlags usage,
     ai.memoryTypeIndex = 0;
     VK_CHECK(vkAllocateMemory(ctx.device, &ai, nullptr, &out->memory));
     VK_CHECK(vkBindBufferMemory(ctx.device, out->buffer, out->memory, 0));
-    VK_CHECK(vkMapMemory(ctx.device, out->memory, 0, VK_WHOLE_SIZE, 0,
-                         &out->mapped));
+    VkMemoryMapInfoKHR mi{};
+    mi.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR;
+    mi.memory = out->memory;
+    mi.offset = 0;
+    mi.size = VK_WHOLE_SIZE;
+    VK_CHECK(vkMapMemory2KHR(ctx.device, &mi, &out->mapped));
     out->size = size;
     std::memset(out->mapped, 0, static_cast<size_t>(size));
     return true;
@@ -1539,6 +1544,11 @@ bool check_feature_matrix(Ctx& ctx) {
            "shaderSubgroupExtendedTypes advertised");
     EXPECT(f2.features.shaderInt16 == VK_TRUE,
            "shaderInt16 still advertised");
+    uint32_t mm2_ver = 0;
+    for (const auto& e : exts)
+        if (std::strcmp(e.extensionName, "VK_KHR_map_memory2") == 0)
+            mm2_ver = e.specVersion;
+    EXPECT(mm2_ver == 1, "VK_KHR_map_memory2 advertised at spec version 1");
     return g_failures == 0;
 }
 

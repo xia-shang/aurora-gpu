@@ -1363,6 +1363,20 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->pageableDeviceLocalMemory = VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceMapMemoryPlacedFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT;
+                // VK_EXT_map_memory_placed is not advertised; VK_KHR_map_memory2
+                // itself has no feature struct/feature bits.  All placement and
+                // unmap-reserve feature bits are therefore false.
+                f->memoryMapPlaced = VK_FALSE;
+                f->memoryMapRangePlaced = VK_FALSE;
+                f->memoryUnmapReserve = VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES: {
                 auto* f = reinterpret_cast<VkPhysicalDeviceMultiviewFeatures*>(s);
                 std::memset(f, 0, sizeof *f);

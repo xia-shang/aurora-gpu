@@ -531,7 +531,19 @@ struct VkDeviceMemory_T {
     VkDevice_T* device = nullptr;
     uint64_t base = 0;
     VkDeviceSize size = 0;
+    // Host-visible memory can be mapped through either the legacy
+    // vkMapMemory/vkUnmapMemory pair or VK_KHR_map_memory2's
+    // vkMapMemory2KHR/vkUnmapMemory2KHR pair.  Both APIs share this mapping
+    // state, including the exact [offset, offset+size) range selected at map
+    // time; unmap always unmaps the whole tracked range.
     bool mapped = false;
+    VkDeviceSize mapped_offset = 0;
+    VkDeviceSize mapped_size = 0;
+    void* mapped_ptr = nullptr;
+    // Memory type property flags captured at allocation time.  Host mapping
+    // requires VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT; protected memory types
+    // intentionally never report it.
+    VkMemoryPropertyFlags memory_property_flags = 0;
     // External-memory state. Only OPAQUE_FD is implemented; every external
     // allocation is backed by one Linux memfd mapping (MAP_SHARED).
     bool imported = false;

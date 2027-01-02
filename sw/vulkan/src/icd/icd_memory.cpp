@@ -34,6 +34,155 @@ void release_device_memory(VkDeviceSize bytes, VkDevice_T* d) {
     g_device_memory_live_bytes.fetch_sub(sub, std::memory_order_relaxed);
 }
 
+void clear_memory_mapping(VkDeviceMemory_T* m) {
+    if (!m) return;
+    m->mapped = false;
+    m->mapped_offset = 0;
+    m->mapped_size = 0;
+    m->mapped_ptr = nullptr;
+}
+
+// VK_KHR_map_memory2 has no independent feature bits and this ICD does not
+// advertise VK_EXT_map_memory_placed.  Therefore VkMemoryMapInfoKHR::pNext
+// has no supported structure (in particular VkMemoryMapPlacedInfoEXT requires
+// the unadvertised placed-memory extension/features), and every non-NULL
+// pNext chain or non-zero map flag is rejected loudly.
+bool validate_map_info_pnext(const void* pNext, const char* api) {
+    if (!pNext) return true;
+    const auto* s = reinterpret_cast<const VkBaseInStructure*>(pNext);
+    if (s->sType == VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT) {
+        ICD_ERROR("%s: VkMemoryMapPlacedInfoEXT requires "
+                  "VK_EXT_map_memory_placed, which is not supported",
+                  api);
+    } else {
+        ICD_ERROR("%s: unsupported VkMemoryMapInfoKHR pNext structure "
+                  "sType %u",
+                  api, static_cast<unsigned>(s->sType));
+    }
+    return false;
+}
+
+VkResult map_memory_impl(VkDevice_T* d, VkDeviceMemory_T* m,
+                         VkDeviceSize offset, VkDeviceSize size,
+                         VkMemoryMapFlags flags, const void* pNext,
+                         void** ppData, const char* api) {
+    // VK_MEMORY_MAP_PLACED_BIT_EXT is the only defined map flag and depends
+    // on VK_EXT_map_memory_placed (not advertised).  All other bits are
+    // invalid; reject both loudly instead of silently ignoring them.
+    if (flags != 0) {
+        ICD_ERROR("%s: unsupported memory map flags 0x%x "
+                  "(VK_MEMORY_MAP_PLACED_BIT_EXT/VK_EXT_map_memory_placed "
+                  "is not supported)",
+                  api, static_cast<unsigned>(flags));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!validate_map_info_pnext(pNext, api))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (!ppData) {
+        ICD_ERROR("%s: ppData must not be null", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!m || !is_obj(&m->h, ObjType::DeviceMemory)) {
+        ICD_ERROR("%s: invalid VkDeviceMemory handle", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (m->device != d) {
+        ICD_ERROR("%s: device memory was not allocated by this device", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (m->protected_memory || !(m->memory_property_flags &
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+        ICD_ERROR("%s: device memory %s cannot be host mapped",
+                  api,
+                  m->protected_memory
+                      ? "allocated from a protected memory type"
+                      : "with a non-host-visible memory type");
+        // Preserve the legacy vkMapMemory protected-memory contract that a
+        // failed protected map clears the returned pointer.
+        *ppData = nullptr;
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    }
+    if (m->mapped) {
+        ICD_ERROR("%s: memory is already currently host mapped "
+                  "(VUID-VkMemoryMapInfoKHR-memory-07958)",
+                  api);
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    }
+    if (offset >= m->size) {
+        ICD_ERROR("%s: offset %llu is not less than allocation size %llu "
+                  "(VUID-VkMemoryMapInfoKHR-offset-07959)",
+                  api, static_cast<unsigned long long>(offset),
+                  static_cast<unsigned long long>(m->size));
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    }
+    VkDeviceSize map_size = size;
+    if (map_size == VK_WHOLE_SIZE) {
+        map_size = m->size - offset;
+    } else if (map_size == 0) {
+        ICD_ERROR("%s: size must be greater than 0 or VK_WHOLE_SIZE "
+                  "(VUID-VkMemoryMapInfoKHR-size-07960)",
+                  api);
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    } else if (map_size > m->size - offset) {
+        ICD_ERROR("%s: size %llu exceeds allocation size %llu minus offset "
+                  "%llu (VUID-VkMemoryMapInfoKHR-size-07961)",
+                  api, static_cast<unsigned long long>(map_size),
+                  static_cast<unsigned long long>(m->size),
+                  static_cast<unsigned long long>(offset));
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    }
+    std::string err;
+    void* p = d->memory.host_pointer(m->base + offset,
+                                     static_cast<size_t>(map_size), &err);
+    if (!p) {
+        ICD_ERROR("%s: %s", api, err.c_str());
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    }
+    m->mapped = true;
+    m->mapped_offset = offset;
+    m->mapped_size = map_size;
+    m->mapped_ptr = p;
+    *ppData = p;
+    return VK_SUCCESS;
+}
+
+VkResult unmap_memory_impl(VkDevice_T* d, VkDeviceMemory_T* m,
+                           VkMemoryUnmapFlagsKHR flags, const void* pNext,
+                           const char* api) {
+    // VK_MEMORY_UNMAP_RESERVE_BIT_EXT requires
+    // VK_MEMORY_MAP_PLACED_BIT_EXT/VK_EXT_map_memory_placed support, which
+    // this ICD does not advertise.  pNext must be NULL.
+    if (flags != 0) {
+        ICD_ERROR("%s: unsupported memory unmap flags 0x%x "
+                  "(VK_MEMORY_UNMAP_RESERVE_BIT_EXT requires "
+                  "VK_EXT_map_memory_placed, which is not supported)",
+                  api, static_cast<unsigned>(flags));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pNext) {
+        ICD_ERROR("%s: VkMemoryUnmapInfoKHR pNext must be NULL "
+                  "(VUID-VkMemoryUnmapInfoKHR-pNext-pNext)",
+                  api);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!m || !is_obj(&m->h, ObjType::DeviceMemory)) {
+        ICD_ERROR("%s: invalid VkDeviceMemory handle", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (m->device != d) {
+        ICD_ERROR("%s: device memory was not allocated by this device", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!m->mapped) {
+        ICD_ERROR("%s: memory is not currently host mapped "
+                  "(VUID-VkMemoryUnmapInfoKHR-memory-07964)",
+                  api);
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    }
+    clear_memory_mapping(m);
+    return VK_SUCCESS;
+}
+
 }  // namespace
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
@@ -404,6 +553,7 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
     m->dedicated_image = dedicated_image;
     m->protected_memory = protected_alloc;
     m->priority = memory_priority;
+    m->memory_property_flags = mt.propertyFlags;
     *pMemory = reinterpret_cast<VkDeviceMemory>(m);
     return VK_SUCCESS;
 }
@@ -417,7 +567,7 @@ vkFreeMemory(VkDevice device, VkDeviceMemory memory,
     if (!is_obj(&m->h, ObjType::DeviceMemory)) return;
     if (m->mapped) {
         ICD_WARN("vkFreeMemory: freeing memory while it is mapped");
-        m->mapped = false;
+        clear_memory_mapping(m);
     }
     std::string err;
     if (!m->device->memory.release(m->base, &err))
@@ -429,39 +579,168 @@ vkFreeMemory(VkDevice device, VkDeviceMemory memory,
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkMapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset,
             VkDeviceSize size, VkMemoryMapFlags flags, void** ppData) {
-    (void)flags;
-    if (!valid_device(device) || !memory || !ppData)
+    if (!valid_device(device)) {
+        ICD_ERROR("vkMapMemory: invalid device");
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
     VkDeviceMemory_T* m = reinterpret_cast<VkDeviceMemory_T*>(memory);
-    if (!is_obj(&m->h, ObjType::DeviceMemory))
-        return VK_ERROR_INITIALIZATION_FAILED;
-    if (m->protected_memory) {
-        // Protected device memory must never be visible to the host.
-        ICD_ERROR("vkMapMemory: device memory allocated from a protected "
-                  "memory type cannot be mapped by the host");
-        *ppData = nullptr;
-        return VK_ERROR_MEMORY_MAP_FAILED;
-    }
-    if (offset > m->size) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    if (size == VK_WHOLE_SIZE) size = m->size - offset;
-    if (size > m->size - offset) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    std::string err;
-    void* p = m->device->memory.host_pointer(m->base + offset,
-                                             static_cast<size_t>(size), &err);
-    if (!p) {
-        ICD_ERROR("vkMapMemory: %s", err.c_str());
-        return VK_ERROR_MEMORY_MAP_FAILED;
-    }
-    m->mapped = true;
-    *ppData = p;
-    return VK_SUCCESS;
+    return map_memory_impl(d, m, offset, size, flags, nullptr, ppData,
+                           "vkMapMemory");
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkUnmapMemory(VkDevice device,
                                                      VkDeviceMemory memory) {
-    if (!valid_device(device) || !memory) return;
+    if (!valid_device(device)) {
+        ICD_ERROR("vkUnmapMemory: invalid device");
+        return;
+    }
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
     VkDeviceMemory_T* m = reinterpret_cast<VkDeviceMemory_T*>(memory);
-    if (is_obj(&m->h, ObjType::DeviceMemory)) m->mapped = false;
+    (void)unmap_memory_impl(d, m, 0, nullptr, "vkUnmapMemory");
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory2KHR(
+    VkDevice device, const VkMemoryMapInfoKHR* pMemoryMapInfo,
+    void** ppData) {
+    if (!valid_device(device)) {
+        ICD_ERROR("vkMapMemory2KHR: invalid device");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (!map_memory2_extension_enabled(d)) {
+        ICD_ERROR("vkMapMemory2KHR: requires the VK_KHR_map_memory2 "
+                  "extension to be enabled");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!pMemoryMapInfo) {
+        ICD_ERROR("vkMapMemory2KHR: pMemoryMapInfo must not be null");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pMemoryMapInfo->sType !=
+        VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR) {
+        ICD_ERROR("vkMapMemory2KHR: pMemoryMapInfo->sType must be "
+                  "VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR "
+                  "(VUID-VkMemoryMapInfoKHR-sType-sType)");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkDeviceMemory_T* m =
+        reinterpret_cast<VkDeviceMemory_T*>(pMemoryMapInfo->memory);
+    return map_memory_impl(d, m, pMemoryMapInfo->offset,
+                           pMemoryMapInfo->size, pMemoryMapInfo->flags,
+                           pMemoryMapInfo->pNext, ppData,
+                           "vkMapMemory2KHR");
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkUnmapMemory2KHR(
+    VkDevice device, const VkMemoryUnmapInfoKHR* pMemoryUnmapInfo) {
+    if (!valid_device(device)) {
+        ICD_ERROR("vkUnmapMemory2KHR: invalid device");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (!map_memory2_extension_enabled(d)) {
+        ICD_ERROR("vkUnmapMemory2KHR: requires the VK_KHR_map_memory2 "
+                  "extension to be enabled");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!pMemoryUnmapInfo) {
+        ICD_ERROR("vkUnmapMemory2KHR: pMemoryUnmapInfo must not be null");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pMemoryUnmapInfo->sType !=
+        VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR) {
+        ICD_ERROR("vkUnmapMemory2KHR: pMemoryUnmapInfo->sType must be "
+                  "VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR "
+                  "(VUID-VkMemoryUnmapInfoKHR-sType-sType)");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkDeviceMemory_T* m =
+        reinterpret_cast<VkDeviceMemory_T*>(pMemoryUnmapInfo->memory);
+    return unmap_memory_impl(d, m, pMemoryUnmapInfo->flags,
+                             pMemoryUnmapInfo->pNext,
+                             "vkUnmapMemory2KHR");
+}
+
+// Validate a VkMappedMemoryRange against the tracked mapping range.
+// The implementation advertises host-coherent memory, so flush/invalidate are
+// no-ops once the spec's mapped-state and range rules are satisfied.
+bool validate_mapped_memory_range(const VkDeviceMemory_T* m,
+                                  const VkMappedMemoryRange& range,
+                                  const char* api) {
+    if (!m->mapped) {
+        ICD_ERROR("%s: memory is not currently host mapped "
+                  "(VUID-VkMappedMemoryRange-memory-00684)",
+                  api);
+        return false;
+    }
+    if (range.sType != VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE) {
+        ICD_ERROR("%s: VkMappedMemoryRange sType must be "
+                  "VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE "
+                  "(VUID-VkMappedMemoryRange-sType-sType)",
+                  api);
+        return false;
+    }
+    if (range.pNext) {
+        ICD_ERROR("%s: VkMappedMemoryRange pNext must be NULL "
+                  "(VUID-VkMappedMemoryRange-pNext-pNext)",
+                  api);
+        return false;
+    }
+    const VkDeviceSize mapped_end = m->mapped_offset + m->mapped_size;
+    if (range.size == VK_WHOLE_SIZE) {
+        if (range.offset < m->mapped_offset || range.offset >= mapped_end) {
+            ICD_ERROR("%s: offset %llu is outside the mapped range [%llu, "
+                      "%llu) (VUID-VkMappedMemoryRange-size-00686)",
+                      api, static_cast<unsigned long long>(range.offset),
+                      static_cast<unsigned long long>(m->mapped_offset),
+                      static_cast<unsigned long long>(mapped_end));
+            return false;
+        }
+        const VkDeviceSize atom =
+            g_physical.props.limits.nonCoherentAtomSize;
+        if ((mapped_end % atom) != 0 && mapped_end != m->size) {
+            ICD_ERROR("%s: end of current mapping %llu is not aligned to "
+                      "nonCoherentAtomSize %llu and is not the end of memory "
+                      "(VUID-VkMappedMemoryRange-size-01389)",
+                      api, static_cast<unsigned long long>(mapped_end),
+                      static_cast<unsigned long long>(atom));
+            return false;
+        }
+    } else {
+        if (range.offset < m->mapped_offset || range.offset > mapped_end ||
+            range.size > mapped_end - range.offset) {
+            ICD_ERROR("%s: range [%llu, +%llu) is not contained in the "
+                      "mapped range [%llu, %llu) "
+                      "(VUID-VkMappedMemoryRange-size-00685)",
+                      api, static_cast<unsigned long long>(range.offset),
+                      static_cast<unsigned long long>(range.size),
+                      static_cast<unsigned long long>(m->mapped_offset),
+                      static_cast<unsigned long long>(mapped_end));
+            return false;
+        }
+        const VkDeviceSize atom =
+            g_physical.props.limits.nonCoherentAtomSize;
+        if ((range.size % atom) != 0 &&
+            range.offset + range.size != m->size) {
+            ICD_ERROR("%s: size %llu is not aligned to nonCoherentAtomSize "
+                      "%llu and does not end at memory size %llu "
+                      "(VUID-VkMappedMemoryRange-size-01390)",
+                      api, static_cast<unsigned long long>(range.size),
+                      static_cast<unsigned long long>(atom),
+                      static_cast<unsigned long long>(m->size));
+            return false;
+        }
+    }
+    const VkDeviceSize atom = g_physical.props.limits.nonCoherentAtomSize;
+    if ((range.offset % atom) != 0) {
+        ICD_ERROR("%s: offset %llu is not aligned to nonCoherentAtomSize %llu "
+                  "(VUID-VkMappedMemoryRange-offset-00687)",
+                  api, static_cast<unsigned long long>(range.offset),
+                  static_cast<unsigned long long>(atom));
+        return false;
+    }
+    return true;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkFlushMappedMemoryRanges(
@@ -473,13 +752,20 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkFlushMappedMemoryRanges(
     for (uint32_t i = 0; i < memoryRangeCount; ++i) {
         VkDeviceMemory_T* m =
             reinterpret_cast<VkDeviceMemory_T*>(pMemoryRanges[i].memory);
-        if (!is_obj(&m->h, ObjType::DeviceMemory) || m->device != device)
+        if (!m || !is_obj(&m->h, ObjType::DeviceMemory) ||
+            m->device != device) {
+            ICD_ERROR("vkFlushMappedMemoryRanges: invalid device memory "
+                      "handle or wrong device");
             return VK_ERROR_INITIALIZATION_FAILED;
+        }
         if (m->protected_memory) {
             ICD_ERROR("vkFlushMappedMemoryRanges: protected device memory "
                       "cannot be host-mapped or flushed");
             return VK_ERROR_MEMORY_MAP_FAILED;
         }
+        if (!validate_mapped_memory_range(m, pMemoryRanges[i],
+                                          "vkFlushMappedMemoryRanges"))
+            return VK_ERROR_MEMORY_MAP_FAILED;
     }
     return VK_SUCCESS;  // host-coherent memory
 }
@@ -493,13 +779,20 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkInvalidateMappedMemoryRanges(
     for (uint32_t i = 0; i < memoryRangeCount; ++i) {
         VkDeviceMemory_T* m =
             reinterpret_cast<VkDeviceMemory_T*>(pMemoryRanges[i].memory);
-        if (!is_obj(&m->h, ObjType::DeviceMemory) || m->device != device)
+        if (!m || !is_obj(&m->h, ObjType::DeviceMemory) ||
+            m->device != device) {
+            ICD_ERROR("vkInvalidateMappedMemoryRanges: invalid device memory "
+                      "handle or wrong device");
             return VK_ERROR_INITIALIZATION_FAILED;
+        }
         if (m->protected_memory) {
             ICD_ERROR("vkInvalidateMappedMemoryRanges: protected device memory "
                       "cannot be host-mapped or invalidated");
             return VK_ERROR_MEMORY_MAP_FAILED;
         }
+        if (!validate_mapped_memory_range(m, pMemoryRanges[i],
+                                          "vkInvalidateMappedMemoryRanges"))
+            return VK_ERROR_MEMORY_MAP_FAILED;
     }
     return VK_SUCCESS;
 }

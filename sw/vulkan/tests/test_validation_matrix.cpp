@@ -6706,6 +6706,385 @@ bool test_memory_priority(Ctx& ctx) {
     return g_failures == failures_before;
 }
 
+bool test_map_memory2(Ctx& ctx) {
+    // VK_KHR_map_memory2 bounded validation matrix: metadata (spec 1, no
+    // feature struct/dependencies), command resolution and extension gating,
+    // struct/pointer/flag/pNext/ownership validation, range and VK_WHOLE_SIZE
+    // rules, already-mapped/not-mapped/destroyed-state rejection, and
+    // no-write-on-failure/no-state-corruption behavior.
+    const int failures_before = g_failures;
+    {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> exts(n);
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                             exts.data());
+        uint32_t count = 0;
+        uint32_t version = 0;
+        bool placed = false;
+        for (const auto& e : exts) {
+            if (std::strcmp(e.extensionName, "VK_KHR_map_memory2") == 0) {
+                ++count;
+                version = e.specVersion;
+            }
+            if (std::strcmp(e.extensionName, "VK_EXT_map_memory_placed") == 0)
+                placed = true;
+        }
+        EXPECT(count == 1 && version == 1,
+               "VK_KHR_map_memory2 advertised once at spec version 1");
+        EXPECT(!placed, "VK_EXT_map_memory_placed not advertised");
+        EXPECT(vkGetDeviceProcAddr(ctx.device, "vkMapMemory2KHR") == nullptr &&
+                   vkGetDeviceProcAddr(ctx.device, "vkUnmapMemory2KHR") ==
+                       nullptr,
+               "map_memory2 commands hidden without extension");
+        VkMemoryMapInfoKHR hidden{};
+        hidden.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR;
+        hidden.size = VK_WHOLE_SIZE;
+        void* hp = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1));
+        EXPECT_RESULT(vkMapMemory2KHR(ctx.device, &hidden, &hp),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "direct map2 gated on enabled extension");
+        EXPECT(hp == reinterpret_cast<void*>(static_cast<uintptr_t>(0x1)),
+               "gated map2 leaves ppData unchanged");
+        VkMemoryUnmapInfoKHR hu{};
+        hu.sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR;
+        EXPECT_RESULT(vkUnmapMemory2KHR(ctx.device, &hu),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "direct unmap2 gated on enabled extension");
+    }
+
+    auto make_dev = [&](const char* const* exts, uint32_t ext_count,
+                        VkDevice* out) -> VkResult {
+        *out = VK_NULL_HANDLE;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = ext_count;
+        dci.ppEnabledExtensionNames = exts;
+        return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+    };
+    const char* map_ext[] = {"VK_KHR_map_memory2"};
+    VkDevice mapdev = VK_NULL_HANDLE;
+    VkDevice mapdev2 = VK_NULL_HANDLE;
+    EXPECT_RESULT(make_dev(map_ext, 1, &mapdev), VK_SUCCESS,
+                  "map_memory2 device created");
+    EXPECT_RESULT(make_dev(map_ext, 1, &mapdev2), VK_SUCCESS,
+                  "second map_memory2 device created");
+    if (!mapdev || !mapdev2) {
+        if (mapdev) vkDestroyDevice(mapdev, nullptr);
+        if (mapdev2) vkDestroyDevice(mapdev2, nullptr);
+        return g_failures == failures_before;
+    }
+    EXPECT(vkGetDeviceProcAddr(mapdev, "vkMapMemory2KHR") != nullptr &&
+               vkGetDeviceProcAddr(mapdev, "vkUnmapMemory2KHR") != nullptr,
+           "map_memory2 commands resolve with extension enabled");
+
+    const VkDeviceSize kSize = 4096;
+    auto alloc = [&](VkDevice dev, VkDeviceSize size,
+                     VkDeviceMemory* out) -> VkResult {
+        VkMemoryAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = size;
+        ai.memoryTypeIndex = 0;
+        return vkAllocateMemory(dev, &ai, nullptr, out);
+    };
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkDeviceMemory mem2 = VK_NULL_HANDLE;
+    EXPECT_RESULT(alloc(mapdev, kSize, &mem), VK_SUCCESS,
+                  "map_memory2 host-visible allocation");
+    EXPECT_RESULT(alloc(mapdev2, kSize, &mem2), VK_SUCCESS,
+                  "second device allocation");
+    if (!mem || !mem2) {
+        if (mem) vkFreeMemory(mapdev, mem, nullptr);
+        if (mem2) vkFreeMemory(mapdev2, mem2, nullptr);
+        vkDestroyDevice(mapdev2, nullptr);
+        vkDestroyDevice(mapdev, nullptr);
+        return g_failures == failures_before;
+    }
+
+    void* sentinel = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1234));
+    VkBaseInStructure dummy{};
+    dummy.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    VkMemoryMapInfoKHR mi{};
+    mi.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR;
+    mi.memory = mem;
+    mi.offset = 0;
+    mi.size = VK_WHOLE_SIZE;
+    VkMemoryUnmapInfoKHR ui{};
+    ui.sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR;
+    ui.memory = mem;
+
+    // Positive map2/unmap2 and bidirectional legacy interoperability.
+    void* base = nullptr;
+    EXPECT_RESULT(vkMapMemory2KHR(mapdev, &mi, &base), VK_SUCCESS,
+                  "map2 whole-size positive");
+    EXPECT(base != nullptr, "map2 returns host pointer");
+    if (base) {
+        std::memset(base, 0x3c, static_cast<size_t>(kSize));
+    }
+    void* p = sentinel;
+    EXPECT_RESULT(vkMapMemory2KHR(mapdev, &mi, &p),
+                  VK_ERROR_MEMORY_MAP_FAILED,
+                  "map2 rejects already-mapped memory");
+    EXPECT(p == sentinel, "failed already-mapped map2 leaves ppData intact");
+    p = sentinel;
+    EXPECT_RESULT(vkMapMemory(mapdev, mem, 0, VK_WHOLE_SIZE, 0, &p),
+                  VK_ERROR_MEMORY_MAP_FAILED,
+                  "legacy map rejects map2-mapped memory");
+    EXPECT(p == sentinel, "failed legacy map leaves ppData intact");
+    vkUnmapMemory(mapdev, mem);  // legacy unmap clears map2 mapping
+    EXPECT_RESULT(vkUnmapMemory2KHR(mapdev, &ui),
+                  VK_ERROR_MEMORY_MAP_FAILED,
+                  "unmap2 rejects not-mapped memory");
+    void* lp = nullptr;
+    EXPECT_RESULT(vkMapMemory(mapdev, mem, 0, VK_WHOLE_SIZE, 0, &lp),
+                  VK_SUCCESS, "legacy map after map2/legacy unmap");
+    EXPECT(lp && static_cast<uint8_t*>(lp)[0] == 0x3c,
+           "legacy map sees bytes written through map2 pointer");
+    EXPECT_RESULT(vkUnmapMemory2KHR(mapdev, &ui), VK_SUCCESS,
+                  "unmap2 clears legacy mapping");
+
+    // Subrange and VK_WHOLE_SIZE sizes/offsets.
+    mi.offset = 256;
+    mi.size = 512;
+    void* sub = nullptr;
+    EXPECT_RESULT(vkMapMemory2KHR(mapdev, &mi, &sub), VK_SUCCESS,
+                  "map2 subrange positive");
+    EXPECT(sub != nullptr, "map2 subrange returns host pointer");
+    if (sub) {
+        for (uint32_t i = 0; i < 512; ++i)
+            static_cast<uint8_t*>(sub)[i] = static_cast<uint8_t>(i ^ 0xa5);
+        // Flush/invalidate validate the tracked mapped range of the subrange.
+        VkMappedMemoryRange fr{};
+        fr.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        fr.memory = mem;
+        fr.offset = 256;
+        fr.size = 512;
+        EXPECT_RESULT(vkFlushMappedMemoryRanges(mapdev, 1, &fr), VK_SUCCESS,
+                      "flush inside map2 subrange accepted");
+        EXPECT_RESULT(vkInvalidateMappedMemoryRanges(mapdev, 1, &fr),
+                      VK_SUCCESS,
+                      "invalidate inside map2 subrange accepted");
+        fr.offset = 0;
+        fr.size = 64;
+        EXPECT(vkFlushMappedMemoryRanges(mapdev, 1, &fr) != VK_SUCCESS,
+               "flush outside mapped subrange rejected");
+        fr.offset = 256;
+        fr.size = 768;
+        EXPECT(vkInvalidateMappedMemoryRanges(mapdev, 1, &fr) != VK_SUCCESS,
+               "invalidate range beyond mapped subrange rejected");
+        fr.offset = 320;
+        fr.size = VK_WHOLE_SIZE;
+        EXPECT_RESULT(vkFlushMappedMemoryRanges(mapdev, 1, &fr), VK_SUCCESS,
+                      "flush WHOLE within mapped subrange accepted");
+        fr.offset = 272;
+        fr.size = 64;
+        EXPECT(vkFlushMappedMemoryRanges(mapdev, 1, &fr) != VK_SUCCESS,
+               "flush misaligned offset rejected");
+        // Failed unmap attempts must not disturb an active mapping.
+        VkMemoryUnmapInfoKHR bad_ui = ui;
+        bad_ui.flags = VK_MEMORY_UNMAP_RESERVE_BIT_EXT;
+        EXPECT(vkUnmapMemory2KHR(mapdev, &bad_ui) != VK_SUCCESS,
+               "unmap2 reserve flag rejected");
+        bad_ui = ui;
+        bad_ui.pNext = &dummy;
+        EXPECT(vkUnmapMemory2KHR(mapdev, &bad_ui) != VK_SUCCESS,
+               "unmap2 non-null pNext rejected");
+        p = sentinel;
+        EXPECT(vkMapMemory(mapdev, mem, 0, VK_WHOLE_SIZE, 0, &p) !=
+                       VK_SUCCESS &&
+                   p == sentinel,
+               "mapping still active after failed unmap2 attempts");
+        EXPECT_RESULT(vkUnmapMemory2KHR(mapdev, &ui), VK_SUCCESS,
+                      "unmap2 clears subrange mapping");
+        fr.offset = 256;
+        fr.size = 512;
+        EXPECT(vkFlushMappedMemoryRanges(mapdev, 1, &fr) != VK_SUCCESS,
+               "flush after unmap2 rejected as not mapped");
+    }
+    // Edge valid range: last byte and offset>0 with VK_WHOLE_SIZE.
+    mi.offset = kSize - 1;
+    mi.size = 1;
+    p = sentinel;
+    EXPECT_RESULT(vkMapMemory2KHR(mapdev, &mi, &p), VK_SUCCESS,
+                  "map2 last-byte subrange positive");
+    if (p != sentinel) vkUnmapMemory(mapdev, mem);
+    mi.offset = 64;
+    mi.size = VK_WHOLE_SIZE;
+    p = sentinel;
+    EXPECT_RESULT(vkMapMemory2KHR(mapdev, &mi, &p), VK_SUCCESS,
+                  "map2 non-zero offset VK_WHOLE_SIZE positive");
+    if (p != sentinel) {
+        EXPECT_RESULT(vkUnmapMemory2KHR(mapdev, &ui), VK_SUCCESS,
+                      "unmap2 non-zero offset whole mapping");
+    }
+
+    // Negative structure/pointer/flag/pNext matrix, all with no ppData write
+    // and no state corruption.
+    {
+        mi.offset = 0;
+        mi.size = VK_WHOLE_SIZE;
+        p = sentinel;
+        EXPECT(vkMapMemory2KHR(VK_NULL_HANDLE, &mi, &p) != VK_SUCCESS &&
+                   p == sentinel,
+               "null device rejected");
+        EXPECT(vkMapMemory2KHR(mapdev, nullptr, &p) != VK_SUCCESS &&
+                   p == sentinel,
+               "null map info rejected");
+        EXPECT(vkMapMemory2KHR(mapdev, &mi, nullptr) != VK_SUCCESS,
+               "null ppData rejected");
+        VkMemoryMapInfoKHR bad = mi;
+        bad.sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR;
+        p = sentinel;
+        EXPECT(vkMapMemory2KHR(mapdev, &bad, &p) != VK_SUCCESS &&
+                   p == sentinel,
+               "bad map info sType rejected");
+        bad = mi;
+        bad.memory = VK_NULL_HANDLE;
+        p = sentinel;
+        EXPECT(vkMapMemory2KHR(mapdev, &bad, &p) != VK_SUCCESS &&
+                   p == sentinel,
+               "null memory rejected");
+        bad = mi;
+        bad.flags = VK_MEMORY_MAP_PLACED_BIT_EXT;
+        p = sentinel;
+        EXPECT(vkMapMemory2KHR(mapdev, &bad, &p) != VK_SUCCESS &&
+                   p == sentinel,
+               "placed map flag rejected without EXT/map_placed");
+        bad.flags = 0x2u;
+        p = sentinel;
+        EXPECT(vkMapMemory2KHR(mapdev, &bad, &p) != VK_SUCCESS &&
+                   p == sentinel,
+               "unknown map flag rejected");
+        bad = mi;
+        VkMemoryMapPlacedInfoEXT placed{};
+        placed.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT;
+        bad.pNext = &placed;
+        p = sentinel;
+        EXPECT(vkMapMemory2KHR(mapdev, &bad, &p) != VK_SUCCESS &&
+                   p == sentinel,
+               "placed pNext struct rejected without EXT/map_placed");
+        bad.pNext = &dummy;
+        p = sentinel;
+        EXPECT(vkMapMemory2KHR(mapdev, &bad, &p) != VK_SUCCESS &&
+                   p == sentinel,
+               "unknown map pNext struct rejected");
+        // Offset/size rules.
+        bad = mi;
+        bad.offset = kSize;
+        bad.size = VK_WHOLE_SIZE;
+        p = sentinel;
+        EXPECT(vkMapMemory2KHR(mapdev, &bad, &p) != VK_SUCCESS &&
+                   p == sentinel,
+               "offset equal to memory size rejected");
+        bad.offset = kSize + 1;
+        bad.size = 1;
+        p = sentinel;
+        EXPECT(vkMapMemory2KHR(mapdev, &bad, &p) != VK_SUCCESS &&
+                   p == sentinel,
+               "offset beyond memory size rejected");
+        bad = mi;
+        bad.offset = 0;
+        bad.size = 0;
+        p = sentinel;
+        EXPECT(vkMapMemory2KHR(mapdev, &bad, &p) != VK_SUCCESS &&
+                   p == sentinel,
+               "zero non-WHOLE_SIZE rejected");
+        bad = mi;
+        bad.offset = 1;
+        bad.size = kSize;
+        p = sentinel;
+        EXPECT(vkMapMemory2KHR(mapdev, &bad, &p) != VK_SUCCESS &&
+                   p == sentinel,
+               "size beyond memory minus offset rejected");
+        bad = mi;
+        bad.offset = kSize - 1;
+        bad.size = 2;
+        p = sentinel;
+        EXPECT(vkMapMemory2KHR(mapdev, &bad, &p) != VK_SUCCESS &&
+                   p == sentinel,
+               "size overflowing memory end rejected");
+        // Ownership: another device's memory is rejected by both APIs.
+        bad = mi;
+        bad.memory = mem2;
+        p = sentinel;
+        EXPECT(vkMapMemory2KHR(mapdev, &bad, &p) != VK_SUCCESS &&
+                   p == sentinel,
+               "unowned memory rejected by map2");
+        p = sentinel;
+        EXPECT(vkMapMemory(mapdev, mem2, 0, VK_WHOLE_SIZE, 0, &p) !=
+                       VK_SUCCESS &&
+                   p == sentinel,
+               "unowned memory rejected by legacy map");
+        // Unmap2 negative structure/flag/ownership/state rules.
+        EXPECT(vkUnmapMemory2KHR(VK_NULL_HANDLE, &ui) != VK_SUCCESS,
+               "unmap2 null device rejected");
+        EXPECT(vkUnmapMemory2KHR(mapdev, nullptr) != VK_SUCCESS,
+               "unmap2 null info rejected");
+        VkMemoryUnmapInfoKHR badu = ui;
+        badu.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR;
+        EXPECT(vkUnmapMemory2KHR(mapdev, &badu) != VK_SUCCESS,
+               "unmap2 bad sType rejected");
+        badu = ui;
+        badu.memory = VK_NULL_HANDLE;
+        EXPECT(vkUnmapMemory2KHR(mapdev, &badu) != VK_SUCCESS,
+               "unmap2 null memory rejected");
+        badu = ui;
+        badu.memory = mem2;
+        EXPECT(vkUnmapMemory2KHR(mapdev, &badu) != VK_SUCCESS,
+               "unmap2 unowned memory rejected");
+        // Failed map attempts leave memory contents and mapping state intact.
+        p = sentinel;
+        EXPECT_RESULT(vkMapMemory2KHR(mapdev, &mi, &p), VK_SUCCESS,
+                      "map2 succeeds after negative matrix");
+        if (p != sentinel) {
+            bool unchanged = true;
+            const uint8_t* b = static_cast<const uint8_t*>(p);
+            for (uint32_t i = 0; i < 256; ++i)
+                if (b[i] != 0x3c) unchanged = false;
+            for (uint32_t i = 0; i < 512; ++i)
+                if (b[256 + i] != static_cast<uint8_t>(i ^ 0xa5))
+                    unchanged = false;
+            for (uint32_t i = 768; i < kSize; ++i)
+                if (b[i] != 0x3c) unchanged = false;
+            EXPECT(unchanged,
+                   "failed map/unmap attempts preserve memory contents");
+            vkUnmapMemory(mapdev, mem);
+        }
+    }
+
+    // Destroyed memory handles must be rejected without writing ppData.
+    {
+        VkDeviceMemory dead = VK_NULL_HANDLE;
+        EXPECT_RESULT(alloc(mapdev, kSize, &dead), VK_SUCCESS,
+                      "allocation for destroyed-handle test");
+        if (dead) vkFreeMemory(mapdev, dead, nullptr);
+        void* dp = sentinel;
+        VkMemoryMapInfoKHR dmi = mi;
+        dmi.memory = dead;
+        EXPECT(vkMapMemory2KHR(mapdev, &dmi, &dp) != VK_SUCCESS &&
+                   dp == sentinel,
+               "destroyed memory rejected by map2 without write");
+        VkMemoryUnmapInfoKHR dui = ui;
+        dui.memory = dead;
+        EXPECT(vkUnmapMemory2KHR(mapdev, &dui) != VK_SUCCESS,
+               "destroyed memory rejected by unmap2");
+    }
+
+    vkFreeMemory(mapdev2, mem2, nullptr);
+    vkFreeMemory(mapdev, mem, nullptr);
+    vkDestroyDevice(mapdev2, nullptr);
+    vkDestroyDevice(mapdev, nullptr);
+    return g_failures == failures_before;
+}
+
 bool test_maintenance6(Ctx& ctx) {
     // VK_KHR_maintenance6 bounded validation/execution matrix: truthful
     // metadata, *2 descriptor and push-constant parity with legacy commands,
@@ -8231,6 +8610,7 @@ int main() {
     ok = test_bgra8_alias_rendering_and_transfers(ctx) && ok;
     ok = test_clear_raw_and_d16_aspects(ctx) && ok;
     ok = test_memory_priority(ctx) && ok;
+    ok = test_map_memory2(ctx) && ok;
     ok = test_maintenance6(ctx) && ok;
     ok = test_image_compression_control(ctx) && ok;
     ctx.destroy();
