@@ -489,6 +489,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool host_query_reset_requested = false;
     bool maintenance4_requested = false;
     bool maintenance6_requested = false;
+    bool memory_priority_requested = false;
     bool private_data_requested = false;
     bool pipeline_cache_control_requested = false;
     uint64_t private_data_reserved = 0;
@@ -545,6 +546,24 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     VK_MAKE_API_VERSION(0, 1, 4, 0), "maintenance6"))
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             maintenance6_requested = true;
+        }
+        return VK_SUCCESS;
+    };
+    auto capture_memory_priority =
+        [&](const VkPhysicalDeviceMemoryPriorityFeaturesEXT* f) -> VkResult {
+        if (f->memoryPriority != VK_FALSE &&
+            f->memoryPriority != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: memoryPriority must be a boolean "
+                      "value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->memoryPriority == VK_TRUE) {
+            if (enabled_ext_names.count("VK_EXT_memory_priority") == 0) {
+                ICD_ERROR("vkCreateDevice: memoryPriority requires the "
+                          "VK_EXT_memory_priority extension to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            memory_priority_requested = true;
         }
         return VK_SUCCESS;
     };
@@ -1317,6 +1336,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT) {
+                        VkResult rr = capture_memory_priority(
+                            reinterpret_cast<const VkPhysicalDeviceMemoryPriorityFeaturesEXT*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES) {
                         VkResult rr = capture_image_robustness(
                             reinterpret_cast<const VkPhysicalDeviceImageRobustnessFeatures*>(
@@ -1905,6 +1930,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceASTCDecodeFeaturesEXT*>(s);
                 VkResult rr = capture_astc_decode_mode(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceMemoryPriorityFeaturesEXT*>(s);
+                VkResult rr = capture_memory_priority(f);
                 if (rr != VK_SUCCESS) return rr;
                 break;
             }
@@ -2944,6 +2976,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->host_query_reset = host_query_reset_requested;
     dev->maintenance4 = maintenance4_requested;
     dev->maintenance6 = maintenance6_requested;
+    dev->memory_priority = memory_priority_requested;
     dev->private_data = private_data_requested;
     dev->pipeline_creation_cache_control = pipeline_cache_control_requested;
     dev->shader_module_identifier = shader_module_identifier_requested;

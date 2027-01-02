@@ -84,6 +84,11 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
     VkBuffer_T* dedicated_buffer = nullptr;
     VkImage_T* dedicated_image = nullptr;
     bool has_allocate_flags = false;
+    bool has_memory_priority = false;
+    // VK_EXT_memory_priority default when VkMemoryPriorityAllocateInfoEXT is
+    // absent.  The hint is stored on the allocation; this single-heap UMA
+    // device has no host-local heap or OS paging mechanism to evict against.
+    float memory_priority = 0.5f;
     int chain_count = 0;
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(
@@ -250,6 +255,41 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
                 has_allocate_flags = true;
                 break;
             }
+            case VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT: {
+                if (has_memory_priority) {
+                    ICD_ERROR("vkAllocateMemory: duplicate "
+                              "VkMemoryPriorityAllocateInfoEXT");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (!memory_priority_extension_enabled(d)) {
+                    ICD_ERROR("vkAllocateMemory: "
+                              "VkMemoryPriorityAllocateInfoEXT requires the "
+                              "VK_EXT_memory_priority extension to be "
+                              "enabled");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (!d->memory_priority) {
+                    ICD_ERROR("vkAllocateMemory: "
+                              "VkMemoryPriorityAllocateInfoEXT requires the "
+                              "memoryPriority feature to be enabled");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                const auto* p =
+                    reinterpret_cast<const VkMemoryPriorityAllocateInfoEXT*>(s);
+                if (!std::isfinite(p->priority) || p->priority < 0.0f ||
+                    p->priority > 1.0f) {
+                    ICD_ERROR("vkAllocateMemory: "
+                              "VkMemoryPriorityAllocateInfoEXT priority=%f "
+                              "must be between 0 and 1 inclusive "
+                              "(VUID-VkMemoryPriorityAllocateInfoEXT-"
+                              "priority-02602)",
+                              static_cast<double>(p->priority));
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                has_memory_priority = true;
+                memory_priority = p->priority;
+                break;
+            }
             default:
                 ICD_ERROR("vkAllocateMemory: unsupported pNext structure "
                           "sType %u",
@@ -363,6 +403,7 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
     m->dedicated_buffer = dedicated_buffer;
     m->dedicated_image = dedicated_image;
     m->protected_memory = protected_alloc;
+    m->priority = memory_priority;
     *pMemory = reinterpret_cast<VkDeviceMemory>(m);
     return VK_SUCCESS;
 }

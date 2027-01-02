@@ -44,6 +44,12 @@ inline bool maintenance6_feature_enabled(const VkDevice_T* dev) {
     return maintenance6_extension_enabled(dev) && dev->maintenance6;
 }
 
+// VK_EXT_memory_priority availability.  VkMemoryPriorityAllocateInfoEXT
+// requires both the enabled extension and its memoryPriority feature.
+inline bool memory_priority_extension_enabled(const VkDevice_T* dev) {
+    return dev && dev->enabled_extensions.count("VK_EXT_memory_priority") != 0;
+}
+
 // 2-plane 4:4:4 formats are optional core Vulkan 1.3 formats; before 1.3 they
 // require the VK_EXT_ycbcr_2plane_444_formats extension and its
 // ycbcr2plane444Formats feature (VUID-VkImageCreateInfo-None-12279).

@@ -21,6 +21,8 @@
 #include "spirv13_modules.hpp"
 
 extern "C" int aurora_icd_live_objects(void);
+extern "C" VkResult aurora_icd_test_get_memory_priority(
+    VkDevice device, VkDeviceMemory memory, float* pPriority);
 
 namespace {
 int g_failures = 0;
@@ -184,6 +186,11 @@ struct Ctx {
         maintenance6.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR;
         maintenance6.maintenance6 = VK_TRUE;
+        VkPhysicalDeviceMemoryPriorityFeaturesEXT memory_priority{};
+        memory_priority.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
+        memory_priority.memoryPriority = VK_TRUE;
+        maintenance6.pNext = &memory_priority;
         di.pNext = &m4;
         m4.pNext = &pd;
         pd.pNext = &pccc;
@@ -215,6 +222,7 @@ struct Ctx {
                               "VK_EXT_rgba10x6_formats",
                               "VK_EXT_depth_bias_control",
                               "VK_EXT_memory_budget",
+                              "VK_EXT_memory_priority",
                               "VK_EXT_image_sliced_view_of_3d",
                               "VK_EXT_image_2d_view_of_3d",
                               "VK_EXT_load_store_op_none",
@@ -230,7 +238,7 @@ struct Ctx {
                               "VK_EXT_astc_decode_mode",
                               "VK_KHR_maintenance6",
                               "VK_KHR_push_descriptor"};
-        dci.enabledExtensionCount = 20;
+        dci.enabledExtensionCount = 21;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -339,6 +347,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_shader_atomic_float",
         "VK_EXT_shader_atomic_float2",
         "VK_EXT_memory_budget",
+        "VK_EXT_memory_priority",
         "VK_EXT_image_sliced_view_of_3d",
         "VK_EXT_image_view_min_lod",
         "VK_EXT_image_2d_view_of_3d",
@@ -354,6 +363,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     }
     const char* absent[] = {
         "VK_EXT_transform_feedback",
+        "VK_EXT_pageable_device_local_memory",
         "VK_KHR_shader_subgroup_clustered",
         "VK_KHR_cooperative_matrix",
     };
@@ -430,6 +440,13 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     VkPhysicalDeviceASTCDecodeFeaturesEXT astc_decode_feat{};
     astc_decode_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ASTC_DECODE_FEATURES_EXT;
+    VkPhysicalDeviceMemoryPriorityFeaturesEXT memory_priority_feat{};
+    memory_priority_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
+    VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageable_feat{};
+    pageable_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT;
+    pageable_feat.pageableDeviceLocalMemory = VK_TRUE;
     f16i8.pNext = &s16;
     s16.pNext = &s8;
     s8.pNext = &subsg;
@@ -453,6 +470,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     minlod_feat.pNext = &pp_feat;
     pp_feat.pNext = &pipeline_exec_feat;
     pipeline_exec_feat.pNext = &astc_decode_feat;
+    astc_decode_feat.pNext = &memory_priority_feat;
+    memory_priority_feat.pNext = &pageable_feat;
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext = &f16i8;
@@ -505,6 +524,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         wg_feat.workgroupMemoryExplicitLayout16BitAccess,
         minlod_feat.minLod,
         astc_decode_feat.decodeModeSharedExponent,
+        memory_priority_feat.memoryPriority,
+        pageable_feat.pageableDeviceLocalMemory,
     };
     for (uint32_t v : feat_checks) dump_word(dump, v ? 1u : 0u);
     EXPECT(f2.features.shaderInt16 == VK_TRUE,
@@ -572,6 +593,10 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
            "VK_EXT_image_view_min_lod feature true");
     EXPECT(astc_decode_feat.decodeModeSharedExponent == VK_FALSE,
            "VK_EXT_astc_decode_mode optional shared-exponent feature false");
+    EXPECT(memory_priority_feat.memoryPriority == VK_TRUE,
+           "VK_EXT_memory_priority feature true");
+    EXPECT(pageable_feat.pageableDeviceLocalMemory == VK_FALSE,
+           "VK_EXT_pageable_device_local_memory feature false");
 
     VkPhysicalDeviceSubgroupProperties sg{};
     sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
@@ -2169,7 +2194,73 @@ bool test_memory_budget(Ctx& ctx) {
                "failed import allocation leaves heap usage unchanged");
     }
 
+    // VK_EXT_memory_priority: validated hint stored on the memory object,
+    // default 0.5 when absent, invalid priorities rejected without changing
+    // heap budget/usage, and allocation accounting unchanged by the hint.
+    {
+        const auto before = query(ctx.phys);
+        auto alloc_priority = [&](float priority, VkDeviceMemory* out) {
+            VkMemoryPriorityAllocateInfoEXT pri{};
+            pri.sType =
+                VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT;
+            pri.priority = priority;
+            VkMemoryAllocateInfo ai{};
+            ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            ai.pNext = &pri;
+            ai.allocationSize = 4096;
+            ai.memoryTypeIndex = 0;
+            return vkAllocateMemory(ctx.device, &ai, nullptr, out);
+        };
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        EXPECT(alloc_priority(0.25f, &mem) == VK_SUCCESS &&
+                   mem != VK_NULL_HANDLE,
+               "priority allocation succeeds with feature enabled");
+        if (mem) {
+            float stored = -1.0f;
+            EXPECT(aurora_icd_test_get_memory_priority(ctx.device, mem,
+                                                       &stored) ==
+                           VK_SUCCESS &&
+                       stored == 0.25f,
+                   "allocation stores priority hint");
+            auto b = query(ctx.phys);
+            EXPECT(b.heapUsage[0] == before.heapUsage[0] + 4096 &&
+                       b.heapBudget[0] == before.heapBudget[0],
+                   "priority hint leaves heap budget/usage accounting "
+                   "unchanged");
+            vkFreeMemory(ctx.device, mem, nullptr);
+            b = query(ctx.phys);
+            EXPECT(b.heapUsage[0] == before.heapUsage[0],
+                   "freeing priority allocation restores heap usage");
+        }
+        VkDeviceMemory plain = VK_NULL_HANDLE;
+        EXPECT(alloc(4096, &plain) == VK_SUCCESS && plain != VK_NULL_HANDLE,
+               "allocation without priority structure succeeds");
+        if (plain) {
+            float stored = -1.0f;
+            EXPECT(aurora_icd_test_get_memory_priority(ctx.device, plain,
+                                                       &stored) ==
+                           VK_SUCCESS &&
+                       stored == 0.5f,
+                   "absent priority structure stores default priority 0.5");
+            vkFreeMemory(ctx.device, plain, nullptr);
+        }
+        for (float bad : {-0.5f, 1.5f,
+                          std::numeric_limits<float>::quiet_NaN(),
+                          std::numeric_limits<float>::infinity()}) {
+            VkDeviceMemory rejected = VK_NULL_HANDLE;
+            EXPECT(alloc_priority(bad, &rejected) != VK_SUCCESS &&
+                       rejected == VK_NULL_HANDLE,
+                   "out-of-range/non-finite priority rejected");
+        }
+        auto after = query(ctx.phys);
+        EXPECT(after.heapUsage[0] == before.heapUsage[0] &&
+                   after.heapBudget[0] == before.heapBudget[0],
+               "rejected priority allocations leave heap state unchanged");
+    }
+
     std::printf("conformance: VK_EXT_memory_budget heap budget/usage "
+                "verified\n");
+    std::printf("conformance: VK_EXT_memory_priority allocation contract "
                 "verified\n");
     return true;
 }

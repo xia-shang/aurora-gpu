@@ -32,6 +32,8 @@
 #endif
 
 extern "C" int aurora_icd_live_objects(void);
+extern "C" VkResult aurora_icd_test_get_memory_priority(
+    VkDevice device, VkDeviceMemory memory, float* pPriority);
 
 namespace {
 
@@ -134,12 +136,21 @@ bool create_device(VkPhysicalDevice phys,
     qci.queueFamilyIndex = 0;
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
+    VkPhysicalDeviceMemoryPriorityFeaturesEXT memory_priority{};
+    memory_priority.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
+    memory_priority.memoryPriority = VK_TRUE;
+    bool enable_memory_priority = false;
+    for (const char* ext : extensions)
+        if (std::strcmp(ext, "VK_EXT_memory_priority") == 0)
+            enable_memory_priority = true;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
     dci.ppEnabledExtensionNames = extensions.empty() ? nullptr : extensions.data();
+    if (enable_memory_priority) dci.pNext = &memory_priority;
     VkResult r = vkCreateDevice(phys, &dci, nullptr, &out->device);
     if (result) *result = r;
     if (r != VK_SUCCESS) return false;
@@ -598,6 +609,8 @@ bool test_queries_and_host(VkInstance inst, VkPhysicalDevice phys,
                "VK_KHR_external_memory advertised");
         EXPECT(has_extension(exts, "VK_KHR_external_memory_fd"),
                "VK_KHR_external_memory_fd advertised");
+        EXPECT(has_extension(exts, "VK_EXT_memory_priority"),
+               "VK_EXT_memory_priority advertised");
         EXPECT(!has_extension(exts, "VK_EXT_external_memory_dma_buf"),
                "DMA_BUF extension not advertised");
     }
@@ -1155,6 +1168,118 @@ bool test_queries_and_host(VkInstance inst, VkPhysicalDevice phys,
                       VK_ERROR_INITIALIZATION_FAILED,
                       "dedicated allocation both image+buffer rejected");
         vkDestroyImage(devA.device, dummy_img, nullptr);
+    }
+
+    // VK_EXT_memory_priority composes with export, dedicated and import
+    // chains; the hint is stored and invalid priorities fail before any
+    // budget reservation or fd ownership transfer.
+    {
+        const VkDeviceSize kPSize = 4096;
+        const BudgetSnapshot base = query_budget(phys);
+        VkBuffer pbuf = VK_NULL_HANDLE;
+        VK_CHECK(create_external_buffer(
+            devA.device, kPSize,
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            &pbuf));
+        VkMemoryPriorityAllocateInfoEXT pri{};
+        pri.sType = VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT;
+        pri.priority = 0.8f;
+        VkExportMemoryAllocateInfo exp{};
+        exp.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+        exp.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        VkMemoryDedicatedAllocateInfo ded{};
+        ded.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        ded.buffer = pbuf;
+        pri.pNext = &exp;
+        exp.pNext = &ded;
+        VkMemoryAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.pNext = &pri;
+        ai.allocationSize = kPSize;
+        ai.memoryTypeIndex = 0;
+        VkDeviceMemory pmem = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkAllocateMemory(devA.device, &ai, nullptr, &pmem),
+                      VK_SUCCESS,
+                      "dedicated exportable allocation with priority "
+                      "accepted");
+        if (pmem) {
+            float stored = -1.0f;
+            EXPECT_RESULT(
+                aurora_icd_test_get_memory_priority(devA.device, pmem,
+                                                    &stored),
+                VK_SUCCESS, "priority readback hook succeeds");
+            EXPECT(stored == 0.8f,
+                   "combined external/dedicated allocation stores priority");
+            EXPECT(query_budget(phys).usage == base.usage + kPSize,
+                   "priority external allocation counts in heap usage");
+            VK_CHECK(vkBindBufferMemory(devA.device, pbuf, pmem, 0));
+            void* mapped = nullptr;
+            VK_CHECK(vkMapMemory(devA.device, pmem, 0, VK_WHOLE_SIZE, 0,
+                                 &mapped));
+            EXPECT(fill_pattern(mapped, kPSize, 0x5a) &&
+                       check_pattern(mapped, kPSize, 0x5a),
+                   "priority exportable allocation maps payload");
+            if (mapped) vkUnmapMemory(devA.device, pmem);
+            int pfd = -1;
+            EXPECT_RESULT(
+                export_fd(devA.device, pmem,
+                          VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+                          &pfd),
+                VK_SUCCESS,
+                "combined priority export returns opaque fd");
+            if (pfd >= 0) {
+                VkDeviceMemory impmem = VK_NULL_HANDLE;
+                VkMemoryPriorityAllocateInfoEXT ipri{};
+                ipri.sType =
+                    VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT;
+                ipri.priority = 0.2f;
+                VkImportMemoryFdInfoKHR imp{};
+                imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+                imp.handleType =
+                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+                imp.fd = dup(pfd);
+                ipri.pNext = &imp;
+                VkMemoryAllocateInfo iai{};
+                iai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                iai.pNext = &ipri;
+                iai.allocationSize = kPSize;
+                iai.memoryTypeIndex = 0;
+                EXPECT_RESULT(
+                    vkAllocateMemory(devB.device, &iai, nullptr, &impmem),
+                    VK_SUCCESS,
+                    "import chain with priority accepted on second device");
+                if (impmem) {
+                    float istored = -1.0f;
+                    EXPECT_RESULT(
+                        aurora_icd_test_get_memory_priority(
+                            devB.device, impmem, &istored),
+                        VK_SUCCESS,
+                        "imported priority readback hook succeeds");
+                    EXPECT(istored == 0.2f,
+                           "imported allocation stores its own priority");
+                    vkFreeMemory(devB.device, impmem, nullptr);
+                } else if (imp.fd >= 0) {
+                    close(imp.fd);
+                }
+                close(pfd);
+            }
+            vkFreeMemory(devA.device, pmem, nullptr);
+        }
+        EXPECT(query_budget(phys).usage == base.usage,
+               "combined priority external allocation frees to baseline");
+
+        // Invalid priority with an export chain must fail before creating
+        // memory, leaking heap usage, or touching fd ownership.
+        pri.priority = 1.5f;
+        VkDeviceMemory badmem = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkAllocateMemory(devA.device, &ai, nullptr, &badmem),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "invalid priority with export chain rejected");
+        EXPECT(badmem == VK_NULL_HANDLE &&
+                   query_budget(phys).usage == base.usage,
+               "invalid combined priority allocation leaks no state");
+        vkDestroyBuffer(devA.device, pbuf, nullptr);
     }
 
     // Standard file created outside Vulkan, imported with OPAQUE_FD.
@@ -1845,7 +1970,8 @@ int main() {
     DeviceCtx devA{}, devB{};
     if (phys) {
         const std::vector<const char*> exts = {
-            "VK_KHR_external_memory", "VK_KHR_external_memory_fd"};
+            "VK_KHR_external_memory", "VK_KHR_external_memory_fd",
+            "VK_EXT_memory_priority"};
         EXPECT(create_device(phys, exts, &devA), "device A created");
         EXPECT(create_device(phys, exts, &devB), "device B created");
     }

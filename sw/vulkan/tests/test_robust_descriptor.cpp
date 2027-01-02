@@ -123,9 +123,14 @@ struct Ctx {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT;
         ir.robustImageAccess =
             enable_image_robustness ? VK_TRUE : VK_FALSE;
+        VkPhysicalDeviceMemoryPriorityFeaturesEXT mp{};
+        mp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
+        mp.memoryPriority = VK_TRUE;
         f2.pNext = &di;
         di.pNext = &rob2;
-        if (enable_image_robustness) rob2.pNext = &ir;
+        rob2.pNext = &mp;
+        if (enable_image_robustness) mp.pNext = &ir;
 
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
@@ -133,10 +138,11 @@ struct Ctx {
         qci.queueFamilyIndex = 0;
         qci.queueCount = 1;
         qci.pQueuePriorities = &prio;
-        const char* exts[3] = {"VK_EXT_descriptor_indexing",
+        const char* exts[4] = {"VK_EXT_descriptor_indexing",
                                "VK_EXT_robustness2",
+                               "VK_EXT_memory_priority",
                                "VK_EXT_image_robustness"};
-        uint32_t ext_count = 2;
+        uint32_t ext_count = 3;
         if (enable_image_robustness)
             exts[ext_count++] = "VK_EXT_image_robustness";
         VkDeviceCreateInfo dci{};
@@ -185,8 +191,12 @@ bool make_buffer(Ctx& ctx, VkDeviceSize size, VkBufferUsageFlags usage,
     VK_CHECK(vkCreateBuffer(ctx.device, &bi, nullptr, &out->buffer));
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(ctx.device, out->buffer, &req);
+    VkMemoryPriorityAllocateInfoEXT pri{};
+    pri.sType = VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT;
+    pri.priority = 0.75f;
     VkMemoryAllocateInfo ai{};
     ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.pNext = &pri;
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = 0;
     VK_CHECK(vkAllocateMemory(ctx.device, &ai, nullptr, &out->memory));
@@ -229,8 +239,12 @@ VkResult create_image(Ctx& ctx, uint32_t w, uint32_t h, VkFormat format,
     if (r != VK_SUCCESS) return r;
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(ctx.device, out->image, &req);
+    VkMemoryPriorityAllocateInfoEXT pri{};
+    pri.sType = VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT;
+    pri.priority = 0.25f;
     VkMemoryAllocateInfo ai{};
     ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.pNext = &pri;
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = 0;
     r = vkAllocateMemory(ctx.device, &ai, nullptr, &out->memory);

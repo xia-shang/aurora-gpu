@@ -1337,6 +1337,32 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->decodeModeSharedExponent = VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceMemoryPriorityFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
+                // Extension-only feature: available whenever the extension
+                // is advertised for the active API profile.
+                f->memoryPriority =
+                    find_device_extension("VK_EXT_memory_priority") != nullptr
+                        ? VK_TRUE
+                        : VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT;
+                // VK_EXT_pageable_device_local_memory is not advertised: the
+                // single 256 MiB UMA heap is host-backed with no OS paging or
+                // device-local/host-local migration.
+                f->pageableDeviceLocalMemory = VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES: {
                 auto* f = reinterpret_cast<VkPhysicalDeviceMultiviewFeatures*>(s);
                 std::memset(f, 0, sizeof *f);

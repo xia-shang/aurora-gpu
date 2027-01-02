@@ -253,6 +253,13 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     VkPhysicalDeviceMaintenance6FeaturesKHR m6_feat{};
     m6_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR;
+    VkPhysicalDeviceMemoryPriorityFeaturesEXT memory_priority_feat{};
+    memory_priority_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
+    VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageable_feat{};
+    pageable_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT;
+    pageable_feat.pageableDeviceLocalMemory = VK_TRUE;
 
     VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maxreconv{};
     maxreconv.sType =
@@ -260,7 +267,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     VkPhysicalDeviceImageViewMinLodFeaturesEXT minlod{};
     minlod.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
-    astc_decode_feat.pNext = &maxreconv;
+    astc_decode_feat.pNext = &memory_priority_feat;
+    memory_priority_feat.pNext = &pageable_feat;
+    pageable_feat.pNext = &maxreconv;
     smi.pNext = &expect_assume;
     expect_assume.pNext = &wg_explicit;
     wg_explicit.pNext = &astc_decode_feat;
@@ -396,6 +405,11 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
            "line rasterization features report only rectangularLines true");
     EXPECT(astc_decode_feat.decodeModeSharedExponent == VK_FALSE,
            "astc_decode_mode optional shared-exponent feature reports false");
+    EXPECT(memory_priority_feat.memoryPriority == VK_TRUE,
+           "VK_EXT_memory_priority feature reports true in this profile");
+    EXPECT(pageable_feat.pageableDeviceLocalMemory == VK_FALSE,
+           "VK_EXT_pageable_device_local_memory feature reports false "
+           "(extension not advertised)");
 
     if (check_12_13) {
         EXPECT(v12.timelineSemaphore == tl.timelineSemaphore &&
@@ -931,6 +945,7 @@ void test_default_api13() {
              "VK_KHR_shader_maximal_reconvergence",
              "VK_EXT_depth_bias_control",
              "VK_EXT_memory_budget",
+             "VK_EXT_memory_priority",
              "VK_EXT_depth_clip_control",
              "VK_EXT_primitive_topology_list_restart",
              "VK_EXT_texel_buffer_alignment",
@@ -965,6 +980,12 @@ void test_default_api13() {
     EXPECT(has_ext(dexts, "VK_EXT_memory_budget", &mem_budget_ver) &&
                mem_budget_ver == 1,
            "VK_EXT_memory_budget advertised at spec version 1");
+    uint32_t mem_priority_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_memory_priority", &mem_priority_ver) &&
+               mem_priority_ver == 1,
+           "VK_EXT_memory_priority advertised at spec version 1");
+    EXPECT(!has_ext(dexts, "VK_EXT_pageable_device_local_memory"),
+           "VK_EXT_pageable_device_local_memory not advertised");
     uint32_t tba_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_texel_buffer_alignment", &tba_ver) &&
                tba_ver == 1,
@@ -2593,6 +2614,22 @@ void test_default_api13() {
                           "Vulkan 1.1");
             dmiss = VK_NULL_HANDLE;
             EXPECT_RESULT(create_device(
+                              p10, {"VK_EXT_memory_priority"}, nullptr,
+                              &dmiss),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 memory-priority extension requires properties2 "
+                          "or Vulkan 1.1");
+            VkPhysicalDeviceMemoryPriorityFeaturesEXT mp_noext{};
+            mp_noext.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
+            mp_noext.memoryPriority = VK_TRUE;
+            dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(p10, {}, &mp_noext, &dmiss),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 memoryPriority feature rejected without "
+                          "extension");
+            dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
                               p10, {"VK_EXT_texel_buffer_alignment"}, nullptr,
                               &dmiss),
                           VK_ERROR_FEATURE_NOT_PRESENT,
@@ -2654,6 +2691,37 @@ void test_default_api13() {
             VK_CHECK(create_device(p10, {"VK_EXT_memory_budget"}, nullptr,
                                    &d));
             if (d) vkDestroyDevice(d, nullptr);
+            VkPhysicalDeviceMemoryPriorityFeaturesEXT mp10{};
+            mp10.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
+            mp10.memoryPriority = VK_FALSE;
+            VkPhysicalDeviceFeatures2 mpf2{};
+            mpf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            mpf2.pNext = &mp10;
+            vkGetPhysicalDeviceFeatures2KHR(p10, &mpf2);
+            EXPECT(mp10.memoryPriority == VK_TRUE,
+                   "1.0 properties2 reports memoryPriority feature true");
+            VkDevice dmp_only = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_EXT_memory_priority"}, nullptr, &dmp_only));
+            if (dmp_only) vkDestroyDevice(dmp_only, nullptr);
+            VkDevice dmp = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_EXT_memory_priority"}, &mp10, &dmp));
+            if (dmp) vkDestroyDevice(dmp, nullptr);
+            VkDevice dmp_noext = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(p10, {}, &mp10, &dmp_noext),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "memoryPriority feature requires the extension");
+            if (dmp_noext) vkDestroyDevice(dmp_noext, nullptr);
+            mp10.memoryPriority = static_cast<VkBool32>(2);
+            VkDevice dmp_bad = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10, {"VK_EXT_memory_priority"}, &mp10,
+                              &dmp_bad),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "non-boolean memoryPriority rejected");
+            if (dmp_bad) vkDestroyDevice(dmp_bad, nullptr);
             VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT tba{};
             tba.sType =
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT;
@@ -3049,6 +3117,13 @@ void test_profile11() {
     EXPECT(has_ext(dexts, "VK_EXT_memory_budget", &mem_budget_11_ver) &&
                mem_budget_11_ver == 1,
            "1.1 profile advertises VK_EXT_memory_budget at spec version 1");
+    uint32_t mem_priority_11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_memory_priority",
+                   &mem_priority_11_ver) &&
+               mem_priority_11_ver == 1,
+           "1.1 profile advertises VK_EXT_memory_priority at spec version 1");
+    EXPECT(!has_ext(dexts, "VK_EXT_pageable_device_local_memory"),
+           "1.1 profile does not advertise pageable device-local memory");
     EXPECT(has_ext(dexts, "VK_EXT_index_type_uint8") &&
                has_ext(dexts, "VK_EXT_host_query_reset") &&
                has_ext(dexts, "VK_EXT_inline_uniform_block") &&

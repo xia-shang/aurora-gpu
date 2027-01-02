@@ -9,11 +9,14 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <unistd.h>
 #include <vector>
 
 extern "C" int aurora_icd_live_objects(void);
+extern "C" VkResult aurora_icd_test_get_memory_priority(
+    VkDevice device, VkDeviceMemory memory, float* pPriority);
 
 namespace {
 
@@ -6353,6 +6356,350 @@ bool test_pipeline_executable_properties(Ctx& ctx) {
     return g_failures == failures_before;
 }
 
+bool test_memory_priority(Ctx& ctx) {
+    // VK_EXT_memory_priority bounded validation matrix: extension metadata,
+    // truthful feature query, pageable extension/command absence, direct and
+    // nested feature gating, boolean validation, extension-only devices, and
+    // VkMemoryPriorityAllocateInfoEXT positive/negative pNext chains.  The
+    // priority hint is a scheduling hint only; allocation size/budget
+    // accounting is unchanged.
+    const int failures_before = g_failures;
+    {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> exts(n);
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                             exts.data());
+        uint32_t mp_count = 0;
+        uint32_t mp_version = 0;
+        bool pageable = false;
+        for (const auto& e : exts) {
+            if (std::strcmp(e.extensionName, "VK_EXT_memory_priority") == 0) {
+                ++mp_count;
+                mp_version = e.specVersion;
+            }
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_pageable_device_local_memory") == 0)
+                pageable = true;
+        }
+        EXPECT(mp_count == 1 && mp_version == 1,
+               "VK_EXT_memory_priority advertised once at spec version 1");
+        EXPECT(!pageable,
+               "VK_EXT_pageable_device_local_memory not advertised (no "
+               "OS-pageable device-local memory)");
+        VkPhysicalDeviceMemoryPriorityFeaturesEXT q{};
+        q.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
+        q.memoryPriority = VK_FALSE;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &q;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+        EXPECT(q.memoryPriority == VK_TRUE,
+               "memoryPriority feature queried true");
+        VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pq{};
+        pq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT;
+        pq.pageableDeviceLocalMemory = VK_TRUE;
+        VkPhysicalDeviceFeatures2 pf2{};
+        pf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        pf2.pNext = &pq;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &pf2);
+        EXPECT(pq.pageableDeviceLocalMemory == VK_FALSE,
+               "pageableDeviceLocalMemory feature queried false");
+    }
+
+    auto usage = [&]() -> VkDeviceSize {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT b{};
+        b.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &b;
+        vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
+        return b.heapUsage[0];
+    };
+    auto make_dev = [&](const char* const* exts, uint32_t ext_count,
+                        const void* pnext, VkDevice* out) -> VkResult {
+        *out = VK_NULL_HANDLE;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = ext_count;
+        dci.ppEnabledExtensionNames = ext_count ? exts : nullptr;
+        dci.pNext = const_cast<void*>(pnext);
+        return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+    };
+
+    const char* mp_ext[] = {"VK_EXT_memory_priority"};
+    VkPhysicalDeviceMemoryPriorityFeaturesEXT mp{};
+    mp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
+    mp.memoryPriority = VK_TRUE;
+    for (bool nested : {false, true}) {
+        VkPhysicalDeviceFeatures2 wrap{};
+        wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        wrap.pNext = &mp;
+        const void* pnext =
+            nested ? static_cast<const void*>(&wrap)
+                   : static_cast<const void*>(&mp);
+        VkDevice bad = VK_NULL_HANDLE;
+        EXPECT(make_dev(nullptr, 0, pnext, &bad) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   bad == VK_NULL_HANDLE,
+               nested ? "nested memoryPriority feature requires the extension"
+                      : "direct memoryPriority feature requires the extension");
+        if (bad) vkDestroyDevice(bad, nullptr);
+        VkDevice ok = VK_NULL_HANDLE;
+        EXPECT(make_dev(mp_ext, 1, pnext, &ok) == VK_SUCCESS &&
+                   ok != VK_NULL_HANDLE,
+               nested ? "nested memoryPriority extension+feature device "
+                        "created"
+                      : "direct memoryPriority extension+feature device "
+                        "created");
+        if (ok) vkDestroyDevice(ok, nullptr);
+    }
+    mp.memoryPriority = static_cast<VkBool32>(2);
+    for (bool nested : {false, true}) {
+        VkPhysicalDeviceFeatures2 wrap{};
+        wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        wrap.pNext = &mp;
+        const void* pnext =
+            nested ? static_cast<const void*>(&wrap)
+                   : static_cast<const void*>(&mp);
+        VkDevice bad = VK_NULL_HANDLE;
+        EXPECT(make_dev(mp_ext, 1, pnext, &bad) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   bad == VK_NULL_HANDLE,
+               nested ? "nested non-boolean memoryPriority rejected"
+                      : "direct non-boolean memoryPriority rejected");
+        if (bad) vkDestroyDevice(bad, nullptr);
+    }
+    mp.memoryPriority = VK_FALSE;
+    VkDevice nofeat = VK_NULL_HANDLE;
+    EXPECT(make_dev(mp_ext, 1, &mp, &nofeat) == VK_SUCCESS &&
+               nofeat != VK_NULL_HANDLE,
+           "memory priority extension-only (feature false) device created");
+    VkDevice mpdev = VK_NULL_HANDLE;
+    mp.memoryPriority = VK_TRUE;
+    EXPECT(make_dev(mp_ext, 1, &mp, &mpdev) == VK_SUCCESS &&
+               mpdev != VK_NULL_HANDLE,
+           "memory priority extension+feature device created");
+    const char* pageable_ext[] = {"VK_EXT_pageable_device_local_memory"};
+    VkDevice pagedev = VK_NULL_HANDLE;
+    EXPECT(make_dev(pageable_ext, 1, nullptr, &pagedev) ==
+                   VK_ERROR_EXTENSION_NOT_PRESENT &&
+               pagedev == VK_NULL_HANDLE,
+           "unadvertised VK_EXT_pageable_device_local_memory refused");
+    if (pagedev) vkDestroyDevice(pagedev, nullptr);
+    if (mpdev) {
+        EXPECT(vkGetDeviceProcAddr(mpdev,
+                                   "vkSetDeviceMemoryPriorityEXT") == nullptr,
+               "vkSetDeviceMemoryPriorityEXT not resolved without pageable "
+               "extension");
+    }
+
+    const VkDeviceSize kSize = 4096;
+    auto make_ai = [&](const void* pnext) {
+        VkMemoryAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.pNext = pnext;
+        ai.allocationSize = kSize;
+        ai.memoryTypeIndex = 0;
+        return ai;
+    };
+    if (ctx.device) {
+        const VkDeviceSize before = usage();
+        VkMemoryPriorityAllocateInfoEXT pri{};
+        pri.sType = VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT;
+        pri.priority = 0.75f;
+        VkMemoryAllocateInfo ai = make_ai(&pri);
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkAllocateMemory(ctx.device, &ai, nullptr, &mem),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "priority allocate info requires extension");
+        EXPECT(mem == VK_NULL_HANDLE && usage() == before,
+               "ungated priority allocation leaves no memory or heap usage");
+    }
+    if (nofeat) {
+        const VkDeviceSize before = usage();
+        VkMemoryPriorityAllocateInfoEXT pri{};
+        pri.sType = VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT;
+        pri.priority = 0.5f;
+        VkMemoryAllocateInfo ai = make_ai(&pri);
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkAllocateMemory(nofeat, &ai, nullptr, &mem),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "priority allocate info requires memoryPriority feature");
+        EXPECT(mem == VK_NULL_HANDLE && usage() == before,
+               "feature-gated priority allocation leaks no state");
+        ai.pNext = nullptr;
+        EXPECT_RESULT(vkAllocateMemory(nofeat, &ai, nullptr, &mem),
+                      VK_SUCCESS,
+                      "extension-only device allocates without priority "
+                      "struct");
+        if (mem) vkFreeMemory(nofeat, mem, nullptr);
+        EXPECT(usage() == before,
+               "extension-only device free restores heap usage");
+    }
+    if (mpdev) {
+        const VkDeviceSize before = usage();
+        auto alloc_and_check = [&](float value, const char* what,
+                                   VkResult want) {
+            VkMemoryPriorityAllocateInfoEXT pri{};
+            pri.sType = VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT;
+            pri.priority = value;
+            VkMemoryAllocateInfo ai = make_ai(&pri);
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkAllocateMemory(mpdev, &ai, nullptr, &mem), want,
+                          what);
+            if (want == VK_SUCCESS) {
+                float stored = -1.0f;
+                VK_CHECK(aurora_icd_test_get_memory_priority(mpdev, mem,
+                                                             &stored));
+                EXPECT(stored == value,
+                       "stored memory priority matches allocation hint");
+                EXPECT(usage() == before + kSize,
+                       "priority allocation uses unchanged heap accounting");
+                vkFreeMemory(mpdev, mem, nullptr);
+                EXPECT(usage() == before,
+                       "freeing priority allocation restores heap usage");
+            } else {
+                EXPECT(mem == VK_NULL_HANDLE && usage() == before,
+                       "failed priority allocation leaves no memory or heap "
+                       "usage");
+            }
+        };
+        alloc_and_check(0.0f, "priority 0 accepted", VK_SUCCESS);
+        alloc_and_check(0.25f, "priority 0.25 accepted", VK_SUCCESS);
+        alloc_and_check(0.5f, "priority 0.5 accepted", VK_SUCCESS);
+        alloc_and_check(1.0f, "priority 1 accepted", VK_SUCCESS);
+        alloc_and_check(-0.001f, "negative priority rejected",
+                        VK_ERROR_INITIALIZATION_FAILED);
+        alloc_and_check(1.001f, "priority above 1 rejected",
+                        VK_ERROR_INITIALIZATION_FAILED);
+        alloc_and_check(std::numeric_limits<float>::quiet_NaN(),
+                        "NaN priority rejected", VK_ERROR_INITIALIZATION_FAILED);
+        alloc_and_check(std::numeric_limits<float>::infinity(),
+                        "infinite priority rejected",
+                        VK_ERROR_INITIALIZATION_FAILED);
+        alloc_and_check(-std::numeric_limits<float>::infinity(),
+                        "negative infinite priority rejected",
+                        VK_ERROR_INITIALIZATION_FAILED);
+
+        // Default priority 0.5 when the pNext structure is absent.
+        {
+            VkMemoryAllocateInfo ai = make_ai(nullptr);
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkAllocateMemory(mpdev, &ai, nullptr, &mem),
+                          VK_SUCCESS, "plain allocation without priority");
+            float stored = -1.0f;
+            VK_CHECK(aurora_icd_test_get_memory_priority(mpdev, mem,
+                                                         &stored));
+            EXPECT(stored == 0.5f,
+                   "default memory priority is 0.5 when structure absent");
+            vkFreeMemory(mpdev, mem, nullptr);
+        }
+
+        // Malformed sType / duplicate / unknown / cyclic pNext chains.
+        {
+            VkMemoryPriorityAllocateInfoEXT bads{};
+            bads.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            bads.priority = 0.5f;
+            VkMemoryAllocateInfo ai = make_ai(&bads);
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkAllocateMemory(mpdev, &ai, nullptr, &mem),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "priority pNext bad sType rejected");
+            EXPECT(mem == VK_NULL_HANDLE && usage() == before,
+                   "bad priority sType leaves no state");
+
+            VkMemoryPriorityAllocateInfoEXT p1{};
+            p1.sType =
+                VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT;
+            p1.priority = 0.5f;
+            VkMemoryPriorityAllocateInfoEXT p2 = p1;
+            p1.pNext = &p2;
+            ai = make_ai(&p1);
+            EXPECT_RESULT(vkAllocateMemory(mpdev, &ai, nullptr, &mem),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "duplicate priority pNext structure rejected");
+            EXPECT(mem == VK_NULL_HANDLE && usage() == before,
+                   "duplicate priority leaves no state");
+
+            p1.pNext = nullptr;
+            VkBaseInStructure unknown{};
+            unknown.sType = static_cast<VkStructureType>(0x7fff0f01);
+            p1.pNext = &unknown;
+            ai = make_ai(&p1);
+            EXPECT_RESULT(vkAllocateMemory(mpdev, &ai, nullptr, &mem),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "unknown pNext alongside priority rejected");
+            EXPECT(mem == VK_NULL_HANDLE && usage() == before,
+                   "unknown priority chain leaves no state");
+
+            p1.pNext = &p1;
+            ai = make_ai(&p1);
+            EXPECT_RESULT(vkAllocateMemory(mpdev, &ai, nullptr, &mem),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "cyclic priority pNext chain rejected");
+            EXPECT(mem == VK_NULL_HANDLE && usage() == before,
+                   "cyclic priority chain leaves no state");
+        }
+
+        // Priority hint composes with a dedicated allocation pNext structure.
+        {
+            VkBufferCreateInfo bci{};
+            bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            bci.size = kSize;
+            bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+            bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            VkBuffer buf = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateBuffer(mpdev, &bci, nullptr, &buf));
+            VkMemoryRequirements req{};
+            vkGetBufferMemoryRequirements(mpdev, buf, &req);
+            VkMemoryDedicatedAllocateInfo ded{};
+            ded.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+            ded.buffer = buf;
+            VkMemoryPriorityAllocateInfoEXT pri{};
+            pri.sType = VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT;
+            pri.priority = 0.9f;
+            pri.pNext = &ded;
+            VkMemoryAllocateInfo ai{};
+            ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            ai.pNext = &pri;
+            ai.allocationSize = req.size;
+            ai.memoryTypeIndex = 0;
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkAllocateMemory(mpdev, &ai, nullptr, &mem),
+                          VK_SUCCESS,
+                          "dedicated allocation with priority accepted");
+            if (mem) {
+                float stored = -1.0f;
+                VK_CHECK(aurora_icd_test_get_memory_priority(mpdev, mem,
+                                                             &stored));
+                EXPECT(stored == 0.9f,
+                       "dedicated allocation stores priority hint");
+                EXPECT_RESULT(vkBindBufferMemory(mpdev, buf, mem, 0),
+                              VK_SUCCESS,
+                              "priority+dedicated memory binds to buffer");
+                vkFreeMemory(mpdev, mem, nullptr);
+            }
+            vkDestroyBuffer(mpdev, buf, nullptr);
+        }
+        EXPECT(usage() == before,
+               "memory priority matrix returns heap usage to baseline");
+    }
+    if (nofeat) vkDestroyDevice(nofeat, nullptr);
+    if (mpdev) vkDestroyDevice(mpdev, nullptr);
+    return g_failures == failures_before;
+}
+
 bool test_maintenance6(Ctx& ctx) {
     // VK_KHR_maintenance6 bounded validation/execution matrix: truthful
     // metadata, *2 descriptor and push-constant parity with legacy commands,
@@ -7307,6 +7654,7 @@ int main() {
     ok = test_compute_specialization(ctx) && ok;
     ok = test_bgra8_alias_rendering_and_transfers(ctx) && ok;
     ok = test_clear_raw_and_d16_aspects(ctx) && ok;
+    ok = test_memory_priority(ctx) && ok;
     ok = test_maintenance6(ctx) && ok;
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD has no live objects");

@@ -287,6 +287,7 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_descriptor_indexing",
     "VK_EXT_depth_bias_control",
     "VK_EXT_memory_budget",
+    "VK_EXT_memory_priority",
     "VK_EXT_depth_clip_control",
     "VK_EXT_depth_clip_enable",
     "VK_EXT_robustness2",
@@ -395,6 +396,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr,
                          "FAIL: maintenance6 extension visible at Vulkan 1.0 "
                          "profile\n");
+            ++failures;
+        }
+        if (!has_extension(exts, "VK_EXT_memory_priority")) {
+            std::fprintf(stderr,
+                         "FAIL: memory priority extension missing at Vulkan "
+                         "1.0 with properties2\n");
             ++failures;
         }
         VkPhysicalDeviceMaintenance6FeaturesKHR m6f{};
@@ -1942,6 +1949,10 @@ int main(int argc, char** argv) {
     pie_create.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
     pie_create.pipelineExecutableInfo = VK_TRUE;
+    VkPhysicalDeviceMemoryPriorityFeaturesEXT memory_priority_create{};
+    memory_priority_create.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
+    memory_priority_create.memoryPriority = VK_TRUE;
     base.features.vertexPipelineStoresAndAtomics = VK_TRUE;
     base.pNext = &f16i8;
     f16i8.pNext = &s16;
@@ -1975,6 +1986,7 @@ int main(int argc, char** argv) {
     minlod_create.pNext = &line_create;
     line_create.pNext = &pp_create;
     pp_create.pNext = &pie_create;
+    pie_create.pNext = &memory_priority_create;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
@@ -4868,6 +4880,119 @@ int main(int argc, char** argv) {
                    ext_only != VK_NULL_HANDLE,
                "VK_EXT_astc_decode_mode extension-only device created");
         if (ext_only) vkDestroyDevice(ext_only, nullptr);
+    }
+
+    // VK_EXT_memory_priority metadata, feature query, direct/nested gating,
+    // boolean validation, extension-only devices, and the honest absence of
+    // VK_EXT_pageable_device_local_memory/vkSetDeviceMemoryPriorityEXT on a
+    // single host-backed UMA heap with no OS pageable device-local memory.
+    {
+        uint32_t count = 0;
+        uint32_t version = 0;
+        uint32_t n = 0;
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &n,
+                                                      nullptr));
+        std::vector<VkExtensionProperties> exts(n);
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &n,
+                                                      exts.data()));
+        for (const auto& e : exts) {
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_memory_priority") == 0) {
+                ++count;
+                version = e.specVersion;
+            }
+        }
+        EXPECT(count == 1 && version == 1,
+               "VK_EXT_memory_priority advertised once at spec version 1");
+        EXPECT(!has_extension(exts,
+                              "VK_EXT_pageable_device_local_memory"),
+               "VK_EXT_pageable_device_local_memory not advertised");
+        VkPhysicalDeviceMemoryPriorityFeaturesEXT mpq{};
+        mpq.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
+        mpq.memoryPriority = VK_FALSE;
+        VkPhysicalDeviceFeatures2 mpf2{};
+        mpf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        mpf2.pNext = &mpq;
+        vkGetPhysicalDeviceFeatures2(phys, &mpf2);
+        EXPECT(mpq.memoryPriority == VK_TRUE,
+               "memoryPriority feature queried true");
+        VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pg{};
+        pg.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT;
+        pg.pageableDeviceLocalMemory = VK_TRUE;
+        VkPhysicalDeviceFeatures2 pgf2{};
+        pgf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        pgf2.pNext = &pg;
+        vkGetPhysicalDeviceFeatures2(phys, &pgf2);
+        EXPECT(pg.pageableDeviceLocalMemory == VK_FALSE,
+               "pageableDeviceLocalMemory feature queried false");
+        const char* mp_ext[] = {"VK_EXT_memory_priority"};
+        VkPhysicalDeviceMemoryPriorityFeaturesEXT mp{};
+        mp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
+        for (bool nested : {false, true}) {
+            mp.memoryPriority = VK_TRUE;
+            VkPhysicalDeviceFeatures2 wrap{};
+            wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            wrap.pNext = &mp;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&wrap)
+                                 : static_cast<void*>(&mp);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested memoryPriority feature requires the "
+                            "extension"
+                          : "direct memoryPriority feature requires the "
+                            "extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = mp_ext;
+            VkDevice ok = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &ok) == VK_SUCCESS &&
+                       ok != VK_NULL_HANDLE,
+                   nested ? "nested memoryPriority extension+feature device "
+                            "created"
+                          : "direct memoryPriority extension+feature device "
+                            "created");
+            if (ok) vkDestroyDevice(ok, nullptr);
+            mp.memoryPriority = static_cast<VkBool32>(2);
+            bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean memoryPriority rejected"
+                          : "direct non-boolean memoryPriority rejected");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        VkDeviceCreateInfo probe = dci;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = mp_ext;
+        probe.pNext = nullptr;
+        VkDevice ext_only = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &ext_only) ==
+                       VK_SUCCESS &&
+                   ext_only != VK_NULL_HANDLE,
+               "VK_EXT_memory_priority extension-only device created");
+        if (ext_only) {
+            EXPECT(vkGetDeviceProcAddr(
+                       ext_only, "vkSetDeviceMemoryPriorityEXT") == nullptr,
+                   "pageable command not resolved on memory-priority device");
+            vkDestroyDevice(ext_only, nullptr);
+        }
+        const char* pg_ext[] = {"VK_EXT_pageable_device_local_memory"};
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = pg_ext;
+        VkDevice pagedev = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &pagedev) ==
+                       VK_ERROR_EXTENSION_NOT_PRESENT &&
+                   pagedev == VK_NULL_HANDLE,
+               "VK_EXT_pageable_device_local_memory enable refused");
+        if (pagedev) vkDestroyDevice(pagedev, nullptr);
     }
 
     // Unsupported extension is refused loudly.

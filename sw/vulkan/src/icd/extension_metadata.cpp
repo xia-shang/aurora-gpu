@@ -50,6 +50,12 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_conditional_rendering", 2},
     {"VK_EXT_depth_bias_control", 1},
     {"VK_EXT_memory_budget", 1},
+    {"VK_EXT_memory_priority", 1},
+    // VK_EXT_pageable_device_local_memory is intentionally NOT advertised:
+    // this UMA implementation exposes one 256 MiB host-backed device-local
+    // heap with no OS pageable device-local memory or host-local heap to
+    // migrate to, so pageableDeviceLocalMemory / vkSetDeviceMemoryPriorityEXT
+    // cannot be claimed truthfully.
     {"VK_EXT_depth_clip_control", 1},
     {"VK_EXT_depth_clip_enable", 1},
     {"VK_EXT_robustness2", 1},
@@ -348,6 +354,9 @@ const DepAtom kDepAtoms[] = {
     {"VK_VERSION_1_1", 0x00401000u, false},
     // VK_KHR_maintenance6: VK_VERSION_1_1
     {"VK_VERSION_1_1", 0x00401000u, false},
+    // VK_EXT_memory_priority: (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_KHR_get_physical_device_properties2", 0u, true},
+    {"VK_VERSION_1_1", 0x00401000u, false},
 };
 const DepTerm kDepTerms[] = {
     {0, 1},  // VK_KHR_get_physical_device_properties2
@@ -497,6 +506,8 @@ const DepTerm kDepTerms[] = {
     {164, 2},  // VK_EXT_global_priority AND VK_VERSION_1_1
     {82, 1},  // VK_EXT_subgroup_size_control: VK_VERSION_1_1
     {166, 1},  // VK_KHR_maintenance6: VK_VERSION_1_1
+    {167, 1},  // VK_EXT_memory_priority: VK_KHR_get_physical_device_properties2
+    {168, 1},  // VK_EXT_memory_priority: VK_VERSION_1_1
 };
 const DepExtension kDepExtensions[] = {
     {"VK_EXT_color_write_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
@@ -589,6 +600,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_EXT_global_priority_query", 143, 2},  // VK_EXT_global_priority AND ((VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1))
     {"VK_EXT_astc_decode_mode", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_maintenance6", 146, 1},  // VK_VERSION_1_1
+    {"VK_EXT_memory_priority", 147, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
 };
 
 struct CommandEntry {

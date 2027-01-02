@@ -544,6 +544,12 @@ struct VkDeviceMemory_T {
     VkBuffer_T* dedicated_buffer = nullptr;
     VkImage_T* dedicated_image = nullptr;
     bool protected_memory = false;
+    // VK_EXT_memory_priority hint for this allocation (0.5 when the
+    // pNext structure is absent, matching the specification default).  The
+    // entire device address space is one host-backed 256 MiB UMA heap, so
+    // there is no separate device-local/host-local migration or eviction
+    // policy; the validated hint is still retained on the memory object.
+    float priority = 0.5f;
 };
 
 struct VkBuffer_T {
@@ -2330,6 +2336,13 @@ struct VkDevice_T {
     // VK_KHR_maintenance6 feature enabled at device creation.  Gates index
     // buffer VK_NULL_HANDLE binding and VkBindMemoryStatusKHR reporting.
     bool maintenance6 = false;
+    // VK_EXT_memory_priority feature enabled at device creation.  Gates
+    // VkMemoryPriorityAllocateInfoEXT on VkMemoryAllocateInfo pNext chains.
+    // VK_EXT_pageable_device_local_memory is intentionally not advertised:
+    // this UMA implementation has no OS-pageable device-local memory and no
+    // separate host-local heap, so vkSetDeviceMemoryPriorityEXT and the
+    // pageableDeviceLocalMemory feature would not be truthful.
+    bool memory_priority = false;
     bool private_data = false;
     bool pipeline_creation_cache_control = false;
     // VK_EXT_shader_module_identifier feature enabled at device creation.

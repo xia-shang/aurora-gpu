@@ -53,6 +53,24 @@ extern "C" VKAPI_ATTR int aurora_icd_live_objects(void) {
     return g_live_objects.load();
 }
 
+// Non-Vulkan test-only inspection hook for the VkMemoryPriorityAllocateInfoEXT
+// hint stored on a VkDeviceMemory allocation (not observable through the
+// Vulkan API because it is an implementation hint).  The readback reflects
+// the stored priority (0.5 when the allocate pNext structure was absent) and
+// never changes allocator behavior.
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+aurora_icd_test_get_memory_priority(VkDevice device, VkDeviceMemory memory,
+                                    float* pPriority) {
+    if (!valid_device(device) || !memory || !pPriority)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    VkDeviceMemory_T* m = reinterpret_cast<VkDeviceMemory_T*>(memory);
+    if (!is_obj(&m->h, ObjType::DeviceMemory) || m->device != d)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    *pPriority = m->priority;
+    return VK_SUCCESS;
+}
+
 // Non-Vulkan test-only inspection hook.  Protected device memory is never
 // visible through any Vulkan API (vkMapMemory/vkFlushMappedMemoryRanges/
 // vkInvalidateMappedMemoryRanges all reject protected allocations).  Because
