@@ -2270,6 +2270,22 @@ The *2 commands share the existing bounded mapping state with legacy
 containment, and clean up on `vkFreeMemory`. No RTL/ISA/TMU/MMIO/ABI change
 is added.
 
+**Separate stencil usage.** `VK_EXT_separate_stencil_usage` (spec version 1; no
+feature struct, commands or dependency metadata; promoted to Vulkan 1.2) is
+advertised (`docs/06` §149) on all profiles.
+`VkImageStencilUsageCreateInfo`/EXT is accepted on `VkImageCreateInfo` and
+`VkPhysicalDeviceImageFormatInfo2` pNext chains (core Vulkan 1.2+ without the
+extension; below 1.2 only with the extension enabled), rejecting
+duplicate/unknown/cyclic chains, invalid flag bits/02539, non-depth-stencil
+formats, and 02795-02798 usage/`stencilUsage` disagreement while checking
+format usage support. Images store separate stencil usage; views, descriptors,
+input attachments (VUID 01976), copies, clears, barriers and imageless
+framebuffers apply aspect-aware usage checks, with supported bits limited to
+`DEPTH_STENCIL_ATTACHMENT`, `TRANSFER_SRC/DST`, `INPUT_ATTACHMENT` and
+`TRANSIENT_ATTACHMENT` on combined D24_UNORM_S8_UINT/D32_SFLOAT_S8_UINT
+formats. Non-separate image validation/behavior is preserved unchanged; no
+RTL/ISA/TMU/MMIO/ABI change is added.
+
 **8-bit stage interface gating.** Vulkan `VUID-RuntimeSpirv-None-10980`
 unconditionally forbids 8-bit integer (and floating-point) elements in SPIR-V
 `Input`/`Output` storage classes; declaring the `Int8` capability or enabling
@@ -2370,7 +2386,7 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_global_priority`/`VK_EXT_global_priority`/`VK_EXT_global_priority_query`, `VK_EXT_pipeline_properties`, `VK_EXT_subgroup_size_control`, `VK_KHR_pipeline_executable_properties`, `VK_EXT_astc_decode_mode`, `VK_KHR_maintenance6`, `VK_EXT_memory_priority`, `VK_EXT_image_compression_control`, `VK_KHR_map_memory2`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_global_priority`/`VK_EXT_global_priority`/`VK_EXT_global_priority_query`, `VK_EXT_pipeline_properties`, `VK_EXT_subgroup_size_control`, `VK_KHR_pipeline_executable_properties`, `VK_EXT_astc_decode_mode`, `VK_KHR_maintenance6`, `VK_EXT_memory_priority`, `VK_EXT_image_compression_control`, `VK_KHR_map_memory2`, `VK_EXT_separate_stencil_usage`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
 `VK_EXT_mesh_shader`, `VK_KHR_variable_pointers` and
