@@ -2234,6 +2234,26 @@ device/host migration mechanism, so `vkSetDeviceMemoryPriorityEXT` is not
 registered and pageable semantics are not faked. No RTL/ISA/TMU/MMIO/ABI
 change is added.
 
+**Image compression control.** `VK_EXT_image_compression_control` (spec version 1;
+dependency metadata `(VK_KHR_get_physical_device_properties2) OR
+(VK_VERSION_1_1)`) is advertised (`docs/06` §147) with standalone
+`imageCompressionControl = TRUE` query and direct/nested device gating.
+`VkImageCompressionControlEXT` on `VkImageCreateInfo` validates
+sType/duplicate/unknown/cyclic pNext, the exact flags enum (VUID 06747),
+`FIXED_RATE_EXPLICIT` pointer/plane counts (06748/06743/06744) and fixed-rate
+bits; on the uncompressed UMA backing, `DEFAULT`/`DISABLED` and all-`NONE`
+explicit rates create ordinary uncompressed images, while fixed-rate default
+or non-`NONE` explicit requests fail loudly with
+`VK_ERROR_COMPRESSION_EXHAUSTED_EXT` rather than claiming compression.
+`vkGetPhysicalDeviceImageFormatProperties2` validates compression-control
+input and reports `DEFAULT/NONE` properties. `vkGetImageSubresourceLayout2EXT`
+(hidden KHR/core aliases remain gated by their own extensions) validates
+structure/pNext/feature/ownership/aspect/mip/layer rules and returns the same
+layout fields as legacy `vkGetImageSubresourceLayout` while truthfully
+reporting `VK_IMAGE_COMPRESSION_DISABLED_EXT` and `FIXED_RATE_NONE_EXT` in
+`VkImageCompressionPropertiesEXT`; failures write nothing. No RTL/ISA/TMU/
+MMIO/ABI change is added.
+
 **8-bit stage interface gating.** Vulkan `VUID-RuntimeSpirv-None-10980`
 unconditionally forbids 8-bit integer (and floating-point) elements in SPIR-V
 `Input`/`Output` storage classes; declaring the `Int8` capability or enabling
@@ -2334,7 +2354,7 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_global_priority`/`VK_EXT_global_priority`/`VK_EXT_global_priority_query`, `VK_EXT_pipeline_properties`, `VK_EXT_subgroup_size_control`, `VK_KHR_pipeline_executable_properties`, `VK_EXT_astc_decode_mode`, `VK_KHR_maintenance6`, `VK_EXT_memory_priority`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_global_priority`/`VK_EXT_global_priority`/`VK_EXT_global_priority_query`, `VK_EXT_pipeline_properties`, `VK_EXT_subgroup_size_control`, `VK_KHR_pipeline_executable_properties`, `VK_EXT_astc_decode_mode`, `VK_KHR_maintenance6`, `VK_EXT_memory_priority`, `VK_EXT_image_compression_control`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
 `VK_EXT_mesh_shader`, `VK_KHR_variable_pointers` and
