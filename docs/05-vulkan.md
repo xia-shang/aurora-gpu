@@ -1479,9 +1479,12 @@ stages, `subgroupBroadcastDynamicId = TRUE`,
 types; flat feature struct and Vulkan 1.2 aggregate
 `shaderSubgroupExtendedTypes = TRUE`) and `VK_KHR_shader_subgroup_rotate`
 spec version 2 (`VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR`
-`shaderSubgroupRotate = TRUE`, `shaderSubgroupRotateClustered = TRUE`); it
-still does not advertise `VK_EXT_subgroup_size_control` or
-`OpGroupNonUniformClustered`/partitioned operations.  The compiler lowers
+`shaderSubgroupRotate = TRUE`, `shaderSubgroupRotateClustered = TRUE`) and
+`VK_EXT_subgroup_size_control` spec 2 (`subgroupSizeControl = TRUE`,
+`computeFullSubgroups = TRUE`, `minSubgroupSize = maxSubgroupSize = 32`,
+`requiredSubgroupSizeStages = COMPUTE_BIT`, `maxComputeWorkgroupSubgroups = 4`);
+it still does not advertise `OpGroupNonUniformClustered`/partitioned
+operations.  The compiler lowers
 bounded signed/unsigned 8-bit and 16-bit subgroup
 reduction/shuffle/broadcast/quad result types by truncating or
 sign/zero-extending the 32-bit lane result per the SPIR-V result type
@@ -2139,6 +2142,27 @@ create infos. It is deliberately process/object-sequence scoped rather than
 cross-process stable, and no serialized pipeline cache or offline identifier
 matching is claimed. No RTL/ISA/TMU/MMIO/ABI change is added.
 
+**Subgroup size control.** `VK_EXT_subgroup_size_control` (spec version 2;
+dependency metadata `VK_VERSION_1_1`, hidden below Vulkan 1.1; promoted into
+Vulkan 1.3 core aggregate features/properties) is advertised (`docs/06`
+§142) with `subgroupSizeControl = TRUE` and `computeFullSubgroups = TRUE`.
+Standalone and Vulkan 1.3 aggregate queries report truthful
+`minSubgroupSize = maxSubgroupSize = 32`,
+`maxComputeWorkgroupSubgroups = 4` (`maxComputeWorkGroupInvocations 128 / 32`)
+and `requiredSubgroupSizeStages = COMPUTE_BIT`; direct/nested device creation
+validates extension/core-1.3 gating and booleans. Pipeline stage pNext
+`VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` validates sType,
+duplicate/unknown/cyclic chains, feature/compute-stage gating, power-of-two
+within the fixed 32 range, and conflict with
+`ALLOW_VARYING_SUBGROUP_SIZE_BIT`; pipeline stage flags are gated on the
+enabled features, `REQUIRE_FULL_SUBGROUPS` is compute-only and validates the
+spec local-X multiple and combined workgroup bound. Pipeline metadata stores
+the accepted subgroup flags/size; AISA output and execution remain identical
+(wave32 compute with full lanes when X is a multiple of 32). Subgroup size
+remains fixed at 32 (only required size 32 accepted); clustered/partitioned
+operations and non-compute subgroup use reject loudly, and no RTL/ISA/TMU/
+MMIO/ABI change is added.
+
 **8-bit stage interface gating.** Vulkan `VUID-RuntimeSpirv-None-10980`
 unconditionally forbids 8-bit integer (and floating-point) elements in SPIR-V
 `Input`/`Output` storage classes; declaring the `Int8` capability or enabling
@@ -2239,11 +2263,10 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_global_priority`/`VK_EXT_global_priority`/`VK_EXT_global_priority_query`, `VK_EXT_pipeline_properties`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_global_priority`/`VK_EXT_global_priority`/`VK_EXT_global_priority_query`, `VK_EXT_pipeline_properties`, `VK_EXT_subgroup_size_control`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
-`VK_EXT_mesh_shader`,
-`VK_EXT_subgroup_size_control`, `VK_KHR_variable_pointers` and
+`VK_EXT_mesh_shader`, `VK_KHR_variable_pointers` and
 `VK_EXT_transform_feedback`).  Evidence: `state_breadth_host`
 (`AURORA_VK_STATE_BREADTH=1 ./build/vulkan/test_graphics`) covers format/
 formatProperties2 echoes, unsupported-format zero features, rejected
