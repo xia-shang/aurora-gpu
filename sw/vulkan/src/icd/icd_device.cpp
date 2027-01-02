@@ -488,6 +488,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool separate_ds_layouts_requested = false;
     bool host_query_reset_requested = false;
     bool maintenance4_requested = false;
+    bool maintenance6_requested = false;
     bool private_data_requested = false;
     bool pipeline_cache_control_requested = false;
     uint64_t private_data_reserved = 0;
@@ -529,6 +530,22 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         if (f->subgroupSizeControl) subgroup_size_control_requested = true;
         if (f->computeFullSubgroups)
             compute_full_subgroups_requested = true;
+        return VK_SUCCESS;
+    };
+    auto capture_maintenance6 =
+        [&](const VkPhysicalDeviceMaintenance6FeaturesKHR* f) -> VkResult {
+        if (f->maintenance6 != VK_FALSE &&
+            f->maintenance6 != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: maintenance6 must be a boolean value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->maintenance6 == VK_TRUE) {
+            if (!feature_gating_ok(
+                    true, "VK_KHR_maintenance6",
+                    VK_MAKE_API_VERSION(0, 1, 4, 0), "maintenance6"))
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            maintenance6_requested = true;
+        }
         return VK_SUCCESS;
     };
     auto capture_vulkan13_features =
@@ -1322,6 +1339,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES) {
                         VkResult rr = capture_subgroup_size_control(
                             reinterpret_cast<const VkPhysicalDeviceSubgroupSizeControlFeatures*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR) {
+                        VkResult rr = capture_maintenance6(
+                            reinterpret_cast<const VkPhysicalDeviceMaintenance6FeaturesKHR*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
@@ -2347,6 +2370,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 if (f->maintenance4) maintenance4_requested = true;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceMaintenance6FeaturesKHR*>(s);
+                VkResult rr = capture_maintenance6(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT*>(s);
                 VkResult rr = capture_texel_buffer_alignment(f);
@@ -2913,6 +2943,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->separate_depth_stencil_layouts = separate_ds_layouts_requested;
     dev->host_query_reset = host_query_reset_requested;
     dev->maintenance4 = maintenance4_requested;
+    dev->maintenance6 = maintenance6_requested;
     dev->private_data = private_data_requested;
     dev->pipeline_creation_cache_control = pipeline_cache_control_requested;
     dev->shader_module_identifier = shader_module_identifier_requested;

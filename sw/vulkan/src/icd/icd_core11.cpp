@@ -219,6 +219,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory2(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     std::set<VkBuffer_T*> seen;
+    std::vector<const VkBindMemoryStatusKHR*> statuses(bindInfoCount, nullptr);
     for (uint32_t i = 0; i < bindInfoCount; ++i) {
         const VkBindBufferMemoryInfo& bi = pBindInfos[i];
         if (bi.sType != VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO) {
@@ -226,6 +227,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory2(
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         bool group_seen = false;
+        bool status_seen = false;
         int chain_count = 0;
         for (const VkBaseInStructure* b =
                  reinterpret_cast<const VkBaseInStructure*>(bi.pNext);
@@ -234,6 +236,30 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory2(
                 ICD_ERROR("vkBindBufferMemory2: malformed or cyclic pNext "
                           "chain in bind info %u", i);
                 return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (b->sType == VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS_KHR) {
+                if (!maintenance6_feature_enabled(d)) {
+                    ICD_ERROR("vkBindBufferMemory2: VkBindMemoryStatusKHR "
+                              "requires the VK_KHR_maintenance6 extension and "
+                              "maintenance6 feature to be enabled");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (status_seen) {
+                    ICD_ERROR("vkBindBufferMemory2: duplicate "
+                              "VkBindMemoryStatusKHR in bind info %u", i);
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                status_seen = true;
+                const auto* st =
+                    reinterpret_cast<const VkBindMemoryStatusKHR*>(b);
+                if (!st->pResult) {
+                    ICD_ERROR("vkBindBufferMemory2: VkBindMemoryStatusKHR "
+                              "pResult must be a valid pointer in bind info "
+                              "%u", i);
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                statuses[i] = st;
+                continue;
             }
             if (b->sType !=
                 VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_DEVICE_GROUP_INFO) {
@@ -287,14 +313,22 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory2(
             return VK_ERROR_INITIALIZATION_FAILED;
         }
     }
+    // With maintenance6 enabled every binding is attempted even when an
+    // earlier one fails; individual results are reported through the optional
+    // VkBindMemoryStatusKHR::pResult and any failing result may be returned.
+    VkResult first_error = VK_SUCCESS;
     for (uint32_t i = 0; i < bindInfoCount; ++i) {
         const VkResult r =
             vkBindBufferMemory(device, pBindInfos[i].buffer,
                                pBindInfos[i].memory,
                                pBindInfos[i].memoryOffset);
-        if (r != VK_SUCCESS) return r;
+        if (statuses[i]) *statuses[i]->pResult = r;
+        if (r != VK_SUCCESS) {
+            if (!d->maintenance6) return r;
+            if (first_error == VK_SUCCESS) first_error = r;
+        }
     }
-    return VK_SUCCESS;
+    return first_error;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory2(
@@ -313,6 +347,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory2(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     std::set<VkImage_T*> seen;
+    std::vector<const VkBindMemoryStatusKHR*> statuses(bindInfoCount, nullptr);
     for (uint32_t i = 0; i < bindInfoCount; ++i) {
         const VkBindImageMemoryInfo& bi = pBindInfos[i];
         if (bi.sType != VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO) {
@@ -320,6 +355,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory2(
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         bool group_seen = false;
+        bool status_seen = false;
         int chain_count = 0;
         for (const VkBaseInStructure* b =
                  reinterpret_cast<const VkBaseInStructure*>(bi.pNext);
@@ -340,6 +376,30 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory2(
                           i, reinterpret_cast<void*>(si->swapchain),
                           si->imageIndex);
                 return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (b->sType == VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS_KHR) {
+                if (!maintenance6_feature_enabled(d)) {
+                    ICD_ERROR("vkBindImageMemory2: VkBindMemoryStatusKHR "
+                              "requires the VK_KHR_maintenance6 extension and "
+                              "maintenance6 feature to be enabled");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (status_seen) {
+                    ICD_ERROR("vkBindImageMemory2: duplicate "
+                              "VkBindMemoryStatusKHR in bind info %u", i);
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                status_seen = true;
+                const auto* st =
+                    reinterpret_cast<const VkBindMemoryStatusKHR*>(b);
+                if (!st->pResult) {
+                    ICD_ERROR("vkBindImageMemory2: VkBindMemoryStatusKHR "
+                              "pResult must be a valid pointer in bind info "
+                              "%u", i);
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                statuses[i] = st;
+                continue;
             }
             if (b->sType !=
                 VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_DEVICE_GROUP_INFO) {
@@ -399,13 +459,18 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory2(
             return VK_ERROR_INITIALIZATION_FAILED;
         }
     }
+    VkResult first_error = VK_SUCCESS;
     for (uint32_t i = 0; i < bindInfoCount; ++i) {
         const VkResult r =
             vkBindImageMemory(device, pBindInfos[i].image, pBindInfos[i].memory,
                               pBindInfos[i].memoryOffset);
-        if (r != VK_SUCCESS) return r;
+        if (statuses[i]) *statuses[i]->pResult = r;
+        if (r != VK_SUCCESS) {
+            if (!d->maintenance6) return r;
+            if (first_error == VK_SUCCESS) first_error = r;
+        }
     }
-    return VK_SUCCESS;
+    return first_error;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetRenderAreaGranularity(

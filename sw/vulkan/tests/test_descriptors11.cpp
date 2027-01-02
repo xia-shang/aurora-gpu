@@ -98,8 +98,8 @@ struct PipelineCtx {
 
     bool create_device(bool descriptor_indexing, bool inline_uniform,
                        bool push_descriptor, bool mutable_descriptor = false,
-                       bool robustness2 = false) {
-        const char* exts[6];
+                       bool robustness2 = false, bool maintenance6 = false) {
+        const char* exts[7];
         uint32_t ext_count = 0;
         if (descriptor_indexing)
             exts[ext_count++] = "VK_EXT_descriptor_indexing";
@@ -108,6 +108,7 @@ struct PipelineCtx {
         if (mutable_descriptor)
             exts[ext_count++] = "VK_EXT_mutable_descriptor_type";
         if (robustness2) exts[ext_count++] = "VK_EXT_robustness2";
+        if (maintenance6) exts[ext_count++] = "VK_KHR_maintenance6";
         VkPhysicalDeviceDescriptorIndexingFeatures di{};
         di.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
@@ -123,6 +124,10 @@ struct PipelineCtx {
         rob2.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
         rob2.nullDescriptor = robustness2 ? VK_TRUE : VK_FALSE;
+        VkPhysicalDeviceMaintenance6FeaturesKHR m6f{};
+        m6f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR;
+        m6f.maintenance6 = maintenance6 ? VK_TRUE : VK_FALSE;
         if (descriptor_indexing) {
             di.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
             di.shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
@@ -141,12 +146,13 @@ struct PipelineCtx {
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         void* chain = nullptr;
         if (descriptor_indexing || inline_uniform || mutable_descriptor ||
-            robustness2) {
+            robustness2 || maintenance6) {
             std::vector<void*> nodes;
             if (descriptor_indexing) nodes.push_back(&di);
             if (inline_uniform) nodes.push_back(&iub);
             if (mutable_descriptor) nodes.push_back(&mutable_feature);
             if (robustness2) nodes.push_back(&rob2);
+            if (maintenance6) nodes.push_back(&m6f);
             for (size_t k = nodes.size(); k-- > 0;) {
                 VkBaseInStructure* node =
                     reinterpret_cast<VkBaseInStructure*>(nodes[k]);
@@ -1673,7 +1679,7 @@ bool test_immutable_samplers_host() {
 bool test_immutable_and_push_execution() {
     PipelineCtx ctx;
     BOOL_CHECK(ctx.init_instance());
-    BOOL_CHECK(ctx.create_device(true, true, true));
+    BOOL_CHECK(ctx.create_device(true, true, true, false, false, true));
     VkSampler sampler = VK_NULL_HANDLE;
     BOOL_CHECK(make_sampler(ctx, &sampler));
     Image img{};
@@ -1774,6 +1780,22 @@ bool test_immutable_and_push_execution() {
         VK_CHECK(vkEndCommandBuffer(ctx.cb));
         BOOL_CHECK(submit(ctx));
         verify_output(&out, "immutable combined sampler template execution");
+        // Execution parity through the maintenance6 pNext-extensible command.
+        VK_CHECK(vkResetCommandBuffer(ctx.cb, 0));
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        VkBindDescriptorSetsInfoKHR bds{};
+        bds.sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO_KHR;
+        bds.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        bds.layout = pl;
+        bds.firstSet = 0;
+        bds.descriptorSetCount = 1;
+        bds.pDescriptorSets = &set;
+        vkCmdBindDescriptorSets2KHR(ctx.cb, &bds);
+        vkCmdDispatch(ctx.cb, 1, 1, 1);
+        VK_CHECK(vkEndCommandBuffer(ctx.cb));
+        BOOL_CHECK(submit(ctx));
+        verify_output(&out, "maintenance6 bind descriptor sets2 parity");
         vkDestroyDescriptorUpdateTemplate(ctx.device, tmpl, nullptr);
         destroy_buffer(ctx, &out);
         vkDestroyPipeline(ctx.device, pipe, nullptr);

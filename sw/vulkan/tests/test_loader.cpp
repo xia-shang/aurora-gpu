@@ -267,6 +267,113 @@ int main() {
             vkDestroyDevice(gp_dev, nullptr);
         }
     }
+    // Loader-level VK_KHR_maintenance6 extension metadata and command
+    // resolution through the ICD dispatch table, including the optional
+    // push-descriptor dependency gating.
+    {
+        uint32_t en = 0;
+        r = vkEnumerateDeviceExtensionProperties(phys, nullptr, &en, nullptr);
+        EXPECT(r == VK_SUCCESS && en > 0,
+               "loader enumerates device extensions for maintenance6");
+        VkExtensionProperties eprops[256]{};
+        if (en > 256) en = 256;
+        r = vkEnumerateDeviceExtensionProperties(phys, nullptr, &en, eprops);
+        bool found = false;
+        bool spec1 = false;
+        if (r == VK_SUCCESS) {
+            for (uint32_t i = 0; i < en; ++i) {
+                if (std::strcmp(eprops[i].extensionName,
+                                "VK_KHR_maintenance6") == 0) {
+                    found = true;
+                    spec1 = eprops[i].specVersion == 1;
+                }
+            }
+        }
+        EXPECT(found && spec1,
+               "loader exposes VK_KHR_maintenance6 at spec version 1");
+        VkPhysicalDeviceMaintenance6FeaturesKHR m6{};
+        m6.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR;
+        m6.maintenance6 = VK_TRUE;
+        const char* m6_ext[] = {"VK_KHR_maintenance6"};
+        VkDeviceCreateInfo m6_dci = dci;
+        m6_dci.pNext = &m6;
+        m6_dci.enabledExtensionCount = 1;
+        m6_dci.ppEnabledExtensionNames = m6_ext;
+        VkDevice m6_dev = VK_NULL_HANDLE;
+        r = vkCreateDevice(phys, &m6_dci, nullptr, &m6_dev);
+        EXPECT(r == VK_SUCCESS && m6_dev != VK_NULL_HANDLE,
+               "loader creates device with VK_KHR_maintenance6 feature");
+        if (m6_dev) {
+            EXPECT(vkGetDeviceProcAddr(m6_dev,
+                                       "vkCmdBindDescriptorSets2KHR") !=
+                           nullptr &&
+                       vkGetDeviceProcAddr(m6_dev,
+                                           "vkCmdPushConstants2KHR") !=
+                           nullptr,
+                   "loader resolves maintenance6 core *2 commands");
+            EXPECT(vkGetDeviceProcAddr(m6_dev,
+                                       "vkCmdPushDescriptorSet2KHR") ==
+                           nullptr &&
+                       vkGetDeviceProcAddr(
+                           m6_dev,
+                           "vkCmdPushDescriptorSetWithTemplate2KHR") ==
+                           nullptr,
+                   "loader does not resolve optional push-descriptor *2 "
+                   "commands without VK_KHR_push_descriptor");
+            EXPECT(vkGetDeviceProcAddr(
+                       m6_dev, "vkCmdSetDescriptorBufferOffsets2EXT") ==
+                           nullptr &&
+                       vkGetDeviceProcAddr(
+                           m6_dev,
+                           "vkCmdBindDescriptorBufferEmbeddedSamplers2EXT") ==
+                           nullptr,
+                   "loader does not resolve unadvertised descriptor-buffer *2 "
+                   "commands");
+            vkDestroyDevice(m6_dev, nullptr);
+        }
+        const char* both_ext[] = {"VK_KHR_maintenance6",
+                                  "VK_KHR_push_descriptor"};
+        VkDeviceCreateInfo both_dci = dci;
+        both_dci.enabledExtensionCount = 2;
+        both_dci.ppEnabledExtensionNames = both_ext;
+        VkDevice both_dev = VK_NULL_HANDLE;
+        r = vkCreateDevice(phys, &both_dci, nullptr, &both_dev);
+        EXPECT(r == VK_SUCCESS && both_dev != VK_NULL_HANDLE,
+               "loader creates device with maintenance6 + push descriptor");
+        if (both_dev) {
+            EXPECT(vkGetDeviceProcAddr(both_dev,
+                                       "vkCmdBindDescriptorSets2KHR") !=
+                           nullptr &&
+                       vkGetDeviceProcAddr(both_dev,
+                                           "vkCmdPushConstants2KHR") !=
+                           nullptr &&
+                       vkGetDeviceProcAddr(
+                           both_dev, "vkCmdPushDescriptorSet2KHR") !=
+                           nullptr &&
+                       vkGetDeviceProcAddr(
+                           both_dev,
+                           "vkCmdPushDescriptorSetWithTemplate2KHR") !=
+                           nullptr,
+                   "loader resolves maintenance6 commands with both "
+                   "extensions enabled");
+            vkDestroyDevice(both_dev, nullptr);
+        }
+        VkDevice plain_dev = VK_NULL_HANDLE;
+        VkDeviceCreateInfo plain_dci = dci;
+        r = vkCreateDevice(phys, &plain_dci, nullptr, &plain_dev);
+        if (r == VK_SUCCESS && plain_dev) {
+            EXPECT(vkGetDeviceProcAddr(plain_dev,
+                                       "vkCmdBindDescriptorSets2KHR") ==
+                           nullptr &&
+                       vkGetDeviceProcAddr(plain_dev,
+                                           "vkCmdPushConstants2KHR") ==
+                           nullptr,
+                   "loader does not resolve maintenance6 commands without the "
+                   "extension");
+            vkDestroyDevice(plain_dev, nullptr);
+        }
+    }
     vkDestroyInstance(inst, nullptr);
 
     if (g_failures) {

@@ -391,6 +391,62 @@ int main(int argc, char** argv) {
                          "Vulkan 1.0 profile\n");
             ++failures;
         }
+        if (has_extension(exts, "VK_KHR_maintenance6")) {
+            std::fprintf(stderr,
+                         "FAIL: maintenance6 extension visible at Vulkan 1.0 "
+                         "profile\n");
+            ++failures;
+        }
+        VkPhysicalDeviceMaintenance6FeaturesKHR m6f{};
+        m6f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 m6f2{};
+        m6f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        m6f2.pNext = &m6f;
+        vkGetPhysicalDeviceFeatures2(phys, &m6f2);
+        if (m6f.maintenance6 != VK_FALSE) {
+            std::fprintf(stderr,
+                         "FAIL: maintenance6 feature true at Vulkan 1.0 "
+                         "profile\n");
+            ++failures;
+        }
+        VkPhysicalDeviceMaintenance6PropertiesKHR m6p{};
+        m6p.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES_KHR;
+        VkPhysicalDeviceProperties2 m6p2{};
+        m6p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        m6p2.pNext = &m6p;
+        vkGetPhysicalDeviceProperties2(phys, &m6p2);
+        if (m6p.blockTexelViewCompatibleMultipleLayers != VK_FALSE ||
+            m6p.maxCombinedImageSamplerDescriptorCount != 1 ||
+            m6p.fragmentShadingRateClampCombinerInputs != VK_FALSE) {
+            std::fprintf(stderr,
+                         "FAIL: maintenance6 properties inconsistent at "
+                         "Vulkan 1.0 profile\n");
+            ++failures;
+        }
+        const char* m6_ext[] = {"VK_KHR_maintenance6"};
+        float m6prio10 = 1.0f;
+        VkDeviceQueueCreateInfo m6qci10{};
+        m6qci10.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        m6qci10.queueFamilyIndex = 0;
+        m6qci10.queueCount = 1;
+        m6qci10.pQueuePriorities = &m6prio10;
+        VkDeviceCreateInfo m6dci{};
+        m6dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        m6dci.queueCreateInfoCount = 1;
+        m6dci.pQueueCreateInfos = &m6qci10;
+        m6dci.enabledExtensionCount = 1;
+        m6dci.ppEnabledExtensionNames = m6_ext;
+        VkDevice m6d10 = VK_NULL_HANDLE;
+        if (vkCreateDevice(phys, &m6dci, nullptr, &m6d10) !=
+            VK_ERROR_EXTENSION_NOT_PRESENT) {
+            std::fprintf(stderr,
+                         "FAIL: maintenance6 extension accepted at Vulkan 1.0 "
+                         "profile\n");
+            ++failures;
+        }
+        if (m6d10) vkDestroyDevice(m6d10, nullptr);
         VkDevice d10 = VK_NULL_HANDLE;
         float prio10 = 1.0f;
         VkDeviceQueueCreateInfo qci10{};
@@ -1641,6 +1697,70 @@ int main(int argc, char** argv) {
         }
     }
 
+    // VK_KHR_maintenance6 metadata, feature/property truthfulness.
+    {
+        uint32_t m6_count = 0;
+        uint32_t m6_version = 0;
+        uint32_t n = 0;
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &n,
+                                                      nullptr));
+        std::vector<VkExtensionProperties> exts(n);
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &n,
+                                                      exts.data()));
+        for (const auto& e : exts)
+            if (std::strcmp(e.extensionName,
+                            "VK_KHR_maintenance6") == 0) {
+                ++m6_count;
+                m6_version = e.specVersion;
+            }
+        EXPECT(m6_count == 1 && m6_version == 1,
+               "VK_KHR_maintenance6 advertised once at spec version 1");
+        VkPhysicalDeviceMaintenance6FeaturesKHR m6{};
+        m6.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &m6;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(m6.maintenance6 == VK_TRUE,
+               "maintenance6 feature queried true on Vulkan 1.3");
+        VkPhysicalDeviceMaintenance6PropertiesKHR props{};
+        props.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES_KHR;
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &props;
+        vkGetPhysicalDeviceProperties2(phys, &p2);
+        EXPECT(props.sType ==
+                   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES_KHR &&
+               props.blockTexelViewCompatibleMultipleLayers == VK_FALSE &&
+               props.maxCombinedImageSamplerDescriptorCount == 1 &&
+               props.fragmentShadingRateClampCombinerInputs == VK_FALSE,
+               "maintenance6 properties truthfully report no multi-layer "
+               "block-texel views, one combined-image-sampler descriptor, "
+               "and no fragment shading rate combiner");
+        // The truthful maxCombinedImageSamplerDescriptorCount matches the
+        // per-format YCbCr combined-image-sampler descriptor count.
+        VkPhysicalDeviceImageFormatInfo2 ifi{};
+        ifi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+        ifi.format = VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM;
+        ifi.type = VK_IMAGE_TYPE_2D;
+        ifi.tiling = VK_IMAGE_TILING_LINEAR;
+        ifi.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+        VkSamplerYcbcrConversionImageFormatProperties yifp{};
+        yifp.sType =
+            VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES;
+        VkImageFormatProperties2 ifp{};
+        ifp.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+        ifp.pNext = &yifp;
+        EXPECT(vkGetPhysicalDeviceImageFormatProperties2(phys, &ifi, &ifp) ==
+                   VK_SUCCESS &&
+                   yifp.combinedImageSamplerDescriptorCount ==
+                       props.maxCombinedImageSamplerDescriptorCount,
+               "maintenance6 maxCombinedImageSamplerDescriptorCount matches "
+               "reported YCbCr descriptor usage");
+    }
+
     // ---- create a device with the advertised extensions ------------------
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{};
@@ -1869,6 +1989,151 @@ int main(int argc, char** argv) {
 
     VkQueue queue = VK_NULL_HANDLE;
     vkGetDeviceQueue(dev, 0, 0, &queue);
+
+    // VK_KHR_maintenance6 feature/extension gating, direct/nested feature
+    // structs, boolean validation, extension-only devices and command
+    // resolution (including optional push-descriptor interaction commands).
+    {
+        const char* m6_ext[] = {"VK_KHR_maintenance6"};
+        const char* push_ext[] = {"VK_KHR_push_descriptor"};
+        const char* both_ext[] = {"VK_KHR_maintenance6",
+                                  "VK_KHR_push_descriptor"};
+        auto make_dev = [&](const char* const* exts, uint32_t ext_count,
+                            const void* pnext, VkDevice* out) -> VkResult {
+            *out = VK_NULL_HANDLE;
+            float prio = 1.0f;
+            VkDeviceQueueCreateInfo mqci{};
+            mqci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            mqci.queueFamilyIndex = 0;
+            mqci.queueCount = 1;
+            mqci.pQueuePriorities = &prio;
+            VkDeviceCreateInfo d{};
+            d.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            d.queueCreateInfoCount = 1;
+            d.pQueueCreateInfos = &mqci;
+            d.enabledExtensionCount = ext_count;
+            d.ppEnabledExtensionNames = ext_count ? exts : nullptr;
+            d.pNext = const_cast<void*>(pnext);
+            return vkCreateDevice(phys, &d, nullptr, out);
+        };
+        VkPhysicalDeviceMaintenance6FeaturesKHR m6{};
+        m6.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR;
+        m6.maintenance6 = VK_TRUE;
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 wrap{};
+            wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            wrap.pNext = &m6;
+            const void* pnext =
+                nested ? static_cast<const void*>(&wrap)
+                       : static_cast<const void*>(&m6);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(make_dev(nullptr, 0, pnext, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested maintenance6 feature requires the "
+                            "extension"
+                          : "direct maintenance6 feature requires the "
+                            "extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            VkDevice ok = VK_NULL_HANDLE;
+            EXPECT(make_dev(m6_ext, 1, pnext, &ok) == VK_SUCCESS &&
+                       ok != VK_NULL_HANDLE,
+                   nested ? "nested maintenance6 extension+feature device "
+                            "created"
+                          : "direct maintenance6 extension+feature device "
+                            "created");
+            if (ok) vkDestroyDevice(ok, nullptr);
+        }
+        m6.maintenance6 = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 wrap{};
+            wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            wrap.pNext = &m6;
+            const void* pnext =
+                nested ? static_cast<const void*>(&wrap)
+                       : static_cast<const void*>(&m6);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(make_dev(m6_ext, 1, pnext, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean maintenance6 rejected"
+                          : "direct non-boolean maintenance6 rejected");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        m6.maintenance6 = VK_TRUE;
+        VkDevice ext_only = VK_NULL_HANDLE;
+        EXPECT(make_dev(m6_ext, 1, nullptr, &ext_only) == VK_SUCCESS &&
+                   ext_only != VK_NULL_HANDLE,
+               "VK_KHR_maintenance6 extension-only device created");
+        if (ext_only) {
+            EXPECT(vkGetDeviceProcAddr(ext_only,
+                                       "vkCmdBindDescriptorSets2KHR") !=
+                           nullptr &&
+                       vkGetDeviceProcAddr(ext_only,
+                                           "vkCmdPushConstants2KHR") !=
+                           nullptr,
+                   "maintenance6 core *2 commands resolve with extension "
+                   "enabled");
+            EXPECT(vkGetDeviceProcAddr(
+                       ext_only, "vkCmdPushDescriptorSet2KHR") == nullptr &&
+                       vkGetDeviceProcAddr(
+                           ext_only,
+                           "vkCmdPushDescriptorSetWithTemplate2KHR") ==
+                           nullptr,
+                   "optional push-descriptor *2 commands do not resolve "
+                   "without VK_KHR_push_descriptor");
+            EXPECT(vkGetDeviceProcAddr(
+                       ext_only, "vkCmdSetDescriptorBufferOffsets2EXT") ==
+                           nullptr &&
+                       vkGetDeviceProcAddr(
+                           ext_only,
+                           "vkCmdBindDescriptorBufferEmbeddedSamplers2EXT") ==
+                           nullptr,
+                   "unadvertised descriptor-buffer *2 commands do not resolve");
+            vkDestroyDevice(ext_only, nullptr);
+        }
+        VkDevice push_only = VK_NULL_HANDLE;
+        EXPECT(make_dev(push_ext, 1, nullptr, &push_only) == VK_SUCCESS &&
+                   push_only != VK_NULL_HANDLE,
+               "push-descriptor-only device created for gating check");
+        if (push_only) {
+            EXPECT(vkGetDeviceProcAddr(
+                       push_only, "vkCmdPushDescriptorSet2KHR") == nullptr &&
+                       vkGetDeviceProcAddr(
+                           push_only, "vkCmdBindDescriptorSets2KHR") ==
+                           nullptr,
+                   "maintenance6 commands do not resolve without "
+                   "VK_KHR_maintenance6");
+            vkDestroyDevice(push_only, nullptr);
+        }
+        VkDevice both = VK_NULL_HANDLE;
+        EXPECT(make_dev(both_ext, 2, nullptr, &both) == VK_SUCCESS &&
+                   both != VK_NULL_HANDLE,
+               "maintenance6 + push-descriptor extension-only device created");
+        if (both) {
+            EXPECT(vkGetDeviceProcAddr(both,
+                                       "vkCmdBindDescriptorSets2KHR") !=
+                           nullptr &&
+                       vkGetDeviceProcAddr(both,
+                                           "vkCmdPushConstants2KHR") !=
+                           nullptr &&
+                       vkGetDeviceProcAddr(
+                           both, "vkCmdPushDescriptorSet2KHR") != nullptr &&
+                       vkGetDeviceProcAddr(
+                           both,
+                           "vkCmdPushDescriptorSetWithTemplate2KHR") !=
+                           nullptr,
+                   "maintenance6 optional push-descriptor *2 commands "
+                   "resolve when both extensions are enabled");
+            EXPECT(vkGetDeviceProcAddr(
+                       both, "vkCmdSetDescriptorBufferOffsets2EXT") ==
+                       nullptr,
+                   "descriptor-buffer *2 command unavailable without "
+                   "VK_EXT_descriptor_buffer");
+            vkDestroyDevice(both, nullptr);
+        }
+    }
 
     // VK_EXT_depth_clip_control extension/feature gating and dependency
     // metadata: feature true without the extension is refused, a non-boolean

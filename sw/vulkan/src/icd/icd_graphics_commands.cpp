@@ -2061,19 +2061,6 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindIndexBuffer(
             .num("offset", static_cast<int64_t>(offset))
             .num("indexType", static_cast<int>(indexType)));
     if (!check_recording(commandBuffer, "vkCmdBindIndexBuffer")) return;
-    if (!buffer) {
-        ICD_ERROR("vkCmdBindIndexBuffer: missing index buffer");
-        return;
-    }
-    VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(buffer);
-    if (!is_obj(&b->h, ObjType::Buffer) || !b->bound) {
-        ICD_ERROR("vkCmdBindIndexBuffer: buffer is not bound");
-        return;
-    }
-    if (b->device != commandBuffer->device) {
-        ICD_ERROR("vkCmdBindIndexBuffer: buffer belongs to a different device");
-        return;
-    }
     uint32_t element = 0;
     if (!index_element_bytes(indexType, &element)) {
         ICD_ERROR("vkCmdBindIndexBuffer: index type %d is not supported "
@@ -2086,6 +2073,35 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindIndexBuffer(
         ICD_ERROR("vkCmdBindIndexBuffer: VK_INDEX_TYPE_UINT8_EXT requires the "
                   "indexTypeUint8 feature and VK_EXT_index_type_uint8/"
                   "VK_KHR_index_type_uint8 extension to be enabled");
+        return;
+    }
+    if (!buffer) {
+        // VK_KHR_maintenance6: VK_NULL_HANDLE is accepted only with the
+        // maintenance6 feature and offset == 0 (VUID-09493/09494).
+        if (!maintenance6_feature_enabled(commandBuffer->device)) {
+            ICD_ERROR("vkCmdBindIndexBuffer: VK_NULL_HANDLE requires the "
+                      "VK_KHR_maintenance6 extension and maintenance6 "
+                      "feature to be enabled");
+            return;
+        }
+        if (offset != 0) {
+            ICD_ERROR("vkCmdBindIndexBuffer: offset must be zero when buffer "
+                      "is VK_NULL_HANDLE");
+            return;
+        }
+        commandBuffer->index_buffer = nullptr;
+        commandBuffer->null_index_buffer = true;
+        commandBuffer->index_offset = 0;
+        commandBuffer->index_type = indexType;
+        return;
+    }
+    VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(buffer);
+    if (!is_obj(&b->h, ObjType::Buffer) || !b->bound) {
+        ICD_ERROR("vkCmdBindIndexBuffer: buffer is not bound");
+        return;
+    }
+    if (b->device != commandBuffer->device) {
+        ICD_ERROR("vkCmdBindIndexBuffer: buffer belongs to a different device");
         return;
     }
     if ((offset % element) != 0) {
@@ -2102,6 +2118,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindIndexBuffer(
         return;
     }
     commandBuffer->index_buffer = b;
+    commandBuffer->null_index_buffer = false;
     commandBuffer->index_offset = offset;
     commandBuffer->index_type = indexType;
 }
@@ -2242,8 +2259,17 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
     }
     if (indexCount == 0 || instanceCount == 0) return;
     VkBuffer_T* ib = commandBuffer->index_buffer;
+    const bool null_index =
+        ib == nullptr && commandBuffer->null_index_buffer;
     uint32_t element = 0;
-    if (!ib || !is_obj(&ib->h, ObjType::Buffer) || !ib->bound) {
+    if (null_index) {
+        if (!maintenance6_feature_enabled(commandBuffer->device)) {
+            ICD_ERROR("vkCmdDrawIndexed: VK_NULL_HANDLE index buffer requires "
+                      "the VK_KHR_maintenance6 extension and maintenance6 "
+                      "feature");
+            return;
+        }
+    } else if (!ib || !is_obj(&ib->h, ObjType::Buffer) || !ib->bound) {
         ICD_ERROR("vkCmdDrawIndexed: no index buffer is bound with "
                   "vkCmdBindIndexBuffer");
         return;
@@ -2280,7 +2306,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
     std::memcpy(c.push, commandBuffer->push, sizeof c.push);
     c.vertex_buffers = commandBuffer->vertex_buffers;
     c.indexed = true;
-    c.index_buffer = ib;
+    c.index_buffer = null_index ? nullptr : ib;
+    c.null_index_buffer = null_index;
     c.index_offset = commandBuffer->index_offset;
     c.index_type = commandBuffer->index_type;
     c.index_count = indexCount;
@@ -2343,8 +2370,16 @@ void record_indirect_draw(VkCommandBuffer_T* cb, VkBuffer buffer,
     }
     if (indexed) {
         VkBuffer_T* ib = cb->index_buffer;
+        const bool null_index = ib == nullptr && cb->null_index_buffer;
         uint32_t element = 0;
-        if (!ib || !is_obj(&ib->h, ObjType::Buffer) || !ib->bound) {
+        if (null_index) {
+            if (!maintenance6_feature_enabled(cb->device)) {
+                ICD_ERROR("%s: VK_NULL_HANDLE index buffer requires the "
+                          "VK_KHR_maintenance6 extension and maintenance6 "
+                          "feature", what);
+                return;
+            }
+        } else if (!ib || !is_obj(&ib->h, ObjType::Buffer) || !ib->bound) {
             ICD_ERROR("%s: no index buffer is bound with vkCmdBindIndexBuffer",
                       what);
             return;
@@ -2368,7 +2403,8 @@ void record_indirect_draw(VkCommandBuffer_T* cb, VkBuffer buffer,
             return;
         }
         c.indexed = true;
-        c.index_buffer = ib;
+        c.index_buffer = null_index ? nullptr : ib;
+        c.null_index_buffer = null_index;
         c.index_offset = cb->index_offset;
         c.index_type = cb->index_type;
     }

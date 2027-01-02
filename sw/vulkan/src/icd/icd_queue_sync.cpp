@@ -64,13 +64,21 @@ vkGetDeviceProcAddr(VkDevice device, const char* pName) {
               : nullptr;
     if (fn && valid && pName &&
         (std::strcmp(pName, "vkCmdPushDescriptorSetKHR") == 0 ||
-         std::strcmp(pName, "vkCmdPushDescriptorSetWithTemplateKHR") == 0)) {
+         std::strcmp(pName, "vkCmdPushDescriptorSet2KHR") == 0 ||
+         std::strcmp(pName, "vkCmdPushDescriptorSetWithTemplateKHR") == 0 ||
+         std::strcmp(pName, "vkCmdPushDescriptorSetWithTemplate2KHR") == 0)) {
         const VkDevice_T* d = reinterpret_cast<const VkDevice_T*>(device);
         if (!d->enabled_extensions.count("VK_KHR_push_descriptor"))
             fn = nullptr;
-        if (fn && std::strcmp(pName,
-                              "vkCmdPushDescriptorSetWithTemplateKHR") == 0 &&
+        if (fn &&
+            (std::strcmp(pName,
+                         "vkCmdPushDescriptorSetWithTemplateKHR") == 0 ||
+             std::strcmp(pName,
+                         "vkCmdPushDescriptorSetWithTemplate2KHR") == 0) &&
             !d->descriptor_update_template_available)
+            fn = nullptr;
+        if (fn && std::strstr(pName, "2KHR") != nullptr &&
+            !d->enabled_extensions.count("VK_KHR_maintenance6"))
             fn = nullptr;
     }
     if (std::getenv("AURORA_ICD_TRACE") &&

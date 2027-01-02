@@ -102,6 +102,11 @@ constexpr uint32_t kMaxInlineUniformTotalSize =
 // are snapshotted into the command buffer at record time and use the same
 // constant-bank descriptor table as ordinary descriptor sets.
 constexpr uint32_t kMaxPushDescriptors = 32;
+// VK_KHR_maintenance6 maxCombinedImageSamplerDescriptorCount.  Every supported
+// YCbCr combined-image-sampler format uses one descriptor in this ICD (mirrored
+// by VkSamplerYcbcrConversionImageFormatProperties::
+// combinedImageSamplerDescriptorCount == 1), including multi-plane formats.
+constexpr uint32_t kMaxCombinedImageSamplerDescriptorCount = 1;
 // VK_EXT_texel_buffer_alignment / Vulkan 1.3 promoted properties.  The
 // supported texel-buffer formats have 1..16 byte texels.  Reporting a 16-byte
 // base alignment with single-texel alignment means the effective offset
@@ -1646,6 +1651,7 @@ struct Cmd {
     // G6.1b indexed draw state captured at record time.
     bool indexed = false;
     VkBuffer_T* index_buffer = nullptr;
+    bool null_index_buffer = false;
     VkDeviceSize index_offset = 0;
     VkIndexType index_type = VK_INDEX_TYPE_UINT16;
     uint32_t index_count = 0;
@@ -1771,6 +1777,7 @@ struct VkCommandBuffer_T {
     uint8_t push[kMaxPushConstantBytes] = {0};
     std::map<uint32_t, std::pair<VkBuffer_T*, VkDeviceSize>> vertex_buffers;
     VkBuffer_T* index_buffer = nullptr;
+    bool null_index_buffer = false;
     VkDeviceSize index_offset = 0;
     VkIndexType index_type = VK_INDEX_TYPE_UINT16;
     bool active_render_area_valid = false;
@@ -2320,6 +2327,9 @@ struct VkDevice_T {
     bool synchronization2 = false;
     bool host_query_reset = false;
     bool maintenance4 = false;
+    // VK_KHR_maintenance6 feature enabled at device creation.  Gates index
+    // buffer VK_NULL_HANDLE binding and VkBindMemoryStatusKHR reporting.
+    bool maintenance6 = false;
     bool private_data = false;
     bool pipeline_creation_cache_control = false;
     // VK_EXT_shader_module_identifier feature enabled at device creation.

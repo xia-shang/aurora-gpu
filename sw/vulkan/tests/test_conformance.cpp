@@ -180,6 +180,10 @@ struct Ctx {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
         subgroup_size_control.subgroupSizeControl = VK_TRUE;
         subgroup_size_control.computeFullSubgroups = VK_TRUE;
+        VkPhysicalDeviceMaintenance6FeaturesKHR maintenance6{};
+        maintenance6.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR;
+        maintenance6.maintenance6 = VK_TRUE;
         di.pNext = &m4;
         m4.pNext = &pd;
         pd.pNext = &pccc;
@@ -199,6 +203,7 @@ struct Ctx {
         line_feat_create.pNext = &pp_create;
         pp_create.pNext = &subgroup_size_control;
         subgroup_size_control.pNext = &pipeline_exec_create;
+        pipeline_exec_create.pNext = &maintenance6;
         f2.pNext = &di;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -222,8 +227,10 @@ struct Ctx {
                               "VK_KHR_line_rasterization",
                               "VK_EXT_pipeline_properties",
                               "VK_KHR_pipeline_executable_properties",
-                              "VK_EXT_astc_decode_mode"};
-        dci.enabledExtensionCount = 18;
+                              "VK_EXT_astc_decode_mode",
+                              "VK_KHR_maintenance6",
+                              "VK_KHR_push_descriptor"};
+        dci.enabledExtensionCount = 20;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -338,6 +345,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_mutable_descriptor_type",
         "VK_EXT_pipeline_creation_feedback",
         "VK_EXT_astc_decode_mode",
+        "VK_KHR_maintenance6",
     };
     for (const char* name : required) {
         const bool found = has_extension(exts, name);
@@ -5994,6 +6002,367 @@ bool test_pipeline_properties(Ctx& ctx) {
     return true;
 }
 
+bool test_maintenance6(Ctx& ctx, std::vector<uint32_t>* dump) {
+    const int failures_before = g_failures;
+    // VK_KHR_maintenance6 shared RefBackend/RTL contract: spec 1 metadata,
+    // truthful feature/properties, *2 descriptor/constant entry points with
+    // execution identical to the legacy commands, optional push-descriptor *2
+    // path, and per-resource VkBindMemoryStatusKHR result reporting.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    uint32_t m6_count = 0;
+    uint32_t m6_version = 0;
+    for (const VkExtensionProperties& e : exts) {
+        if (std::strcmp(e.extensionName, "VK_KHR_maintenance6") == 0) {
+            ++m6_count;
+            m6_version = e.specVersion;
+        }
+    }
+    EXPECT(m6_count == 1 && m6_version == 1,
+           "VK_KHR_maintenance6 advertised once at spec version 1");
+    dump_word(dump, m6_count);
+    dump_word(dump, m6_version);
+
+    VkPhysicalDeviceMaintenance6FeaturesKHR feat{};
+    feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &feat;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+    EXPECT(feat.maintenance6 == VK_TRUE,
+           "maintenance6 feature queried true");
+    dump_word(dump, feat.maintenance6);
+    VkPhysicalDeviceMaintenance6PropertiesKHR props{};
+    props.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES_KHR;
+    VkPhysicalDeviceProperties2 p2{};
+    p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    p2.pNext = &props;
+    vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
+    EXPECT(props.blockTexelViewCompatibleMultipleLayers == VK_FALSE &&
+               props.maxCombinedImageSamplerDescriptorCount == 1 &&
+               props.fragmentShadingRateClampCombinerInputs == VK_FALSE,
+           "maintenance6 properties truthful (block-texel multi-layer false, "
+           "combined-image-sampler count 1, fragment-shading-rate clamp "
+           "false)");
+    dump_word(dump, props.blockTexelViewCompatibleMultipleLayers);
+    dump_word(dump, props.maxCombinedImageSamplerDescriptorCount);
+    dump_word(dump, props.fragmentShadingRateClampCombinerInputs);
+
+    // VkBindMemoryStatusKHR per-bind result reporting, including continuing
+    // after a failed binding and returning the failed result.
+    {
+        auto make_unbound_buffer = [&](VkBuffer* out) {
+            VkBufferCreateInfo bci{};
+            bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            bci.size = 64;
+            bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+            bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            if (vkCreateBuffer(ctx.device, &bci, nullptr, out) != VK_SUCCESS)
+                ++g_failures;
+        };
+        VkBuffer b0 = VK_NULL_HANDLE;
+        make_unbound_buffer(&b0);
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(ctx.device, b0, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateMemory(ctx.device, &mai, nullptr, &mem));
+        VkResult r0 = VK_ERROR_UNKNOWN;
+        VkBindMemoryStatusKHR st0{};
+        st0.sType = VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS_KHR;
+        st0.pResult = &r0;
+        VkBindBufferMemoryInfo bi0{};
+        bi0.sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
+        bi0.pNext = &st0;
+        bi0.buffer = b0;
+        bi0.memory = mem;
+        bi0.memoryOffset = 0;
+        EXPECT(vkBindBufferMemory2(ctx.device, 1, &bi0) == VK_SUCCESS &&
+                   r0 == VK_SUCCESS,
+               "VkBindMemoryStatusKHR reports success for a valid bind");
+        dump_word(dump, static_cast<uint32_t>(r0));
+
+        VkBuffer b1 = VK_NULL_HANDLE;
+        VkBuffer b2 = VK_NULL_HANDLE;
+        make_unbound_buffer(&b1);
+        make_unbound_buffer(&b2);
+        VkResult r1 = VK_ERROR_UNKNOWN;
+        VkResult r2 = VK_ERROR_UNKNOWN;
+        VkBindMemoryStatusKHR st1{};
+        st1.sType = VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS_KHR;
+        st1.pResult = &r1;
+        VkBindMemoryStatusKHR st2{};
+        st2.sType = VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS_KHR;
+        st2.pResult = &r2;
+        VkBindBufferMemoryInfo mis[2]{};
+        mis[0].sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
+        mis[0].pNext = &st1;
+        mis[0].buffer = b1;
+        mis[0].memory = mem;
+        mis[0].memoryOffset = 0;
+        mis[1].sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
+        mis[1].pNext = &st2;
+        mis[1].buffer = b2;
+        mis[1].memory = mem;
+        mis[1].memoryOffset = req.size;
+        const VkResult rr = vkBindBufferMemory2(ctx.device, 2, mis);
+        EXPECT(rr == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+                   r1 == VK_SUCCESS &&
+                   r2 == VK_ERROR_OUT_OF_DEVICE_MEMORY,
+               "VkBindMemoryStatusKHR attempts every bind and reports each "
+               "result");
+        dump_word(dump, static_cast<uint32_t>(rr));
+        dump_word(dump, static_cast<uint32_t>(r1));
+        dump_word(dump, static_cast<uint32_t>(r2));
+        vkDestroyBuffer(ctx.device, b1, nullptr);
+        vkDestroyBuffer(ctx.device, b2, nullptr);
+        vkDestroyBuffer(ctx.device, b0, nullptr);
+        vkFreeMemory(ctx.device, mem, nullptr);
+    }
+
+    // Descriptor-set / push-constant / push-descriptor *2 execution parity
+    // with the legacy commands, on both RefBackend and the RTL SimBackend.
+    const std::vector<uint8_t> spv =
+        read_file(std::string(AURORA_SPV_DIR) + "/conformance_update.spv");
+    EXPECT(!spv.empty(), "conformance_update.spv present for maintenance6");
+    if (!spv.empty()) {
+        VkDescriptorSetLayoutBinding bindings[2]{};
+        for (int i = 0; i < 2; ++i) {
+            bindings[i].binding = i;
+            bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            bindings[i].descriptorCount = 1;
+            bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo sli{};
+        sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        sli.bindingCount = 2;
+        sli.pBindings = bindings;
+        VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr,
+                                             &set_layout));
+        VkPushConstantRange pcr{};
+        pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        pcr.offset = 0;
+        pcr.size = 4;
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        pli.setLayoutCount = 1;
+        pli.pSetLayouts = &set_layout;
+        pli.pushConstantRangeCount = 1;
+        pli.pPushConstantRanges = &pcr;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4};
+        VkDescriptorPoolCreateInfo dpi{};
+        dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpi.maxSets = 1;
+        dpi.poolSizeCount = 1;
+        dpi.pPoolSizes = &dps;
+        VkDescriptorPool dpool = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateDescriptorPool(ctx.device, &dpi, nullptr, &dpool));
+        VkDescriptorSetAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = dpool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &set_layout;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &set));
+        VkShaderModuleCreateInfo smi{};
+        smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        smi.codeSize = spv.size();
+        smi.pCode = reinterpret_cast<const uint32_t*>(spv.data());
+        VkShaderModule module = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateShaderModule(ctx.device, &smi, nullptr, &module));
+        VkComputePipelineCreateInfo cpi{};
+        cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpi.stage.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpi.stage.module = module;
+        cpi.stage.pName = "main";
+        cpi.layout = layout;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                          &cpi, nullptr, &pipeline));
+
+        Buffer in{}, out{};
+        if (make_buffer(ctx, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &in) &&
+            make_buffer(ctx, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &out)) {
+            auto write_set = [&](uint32_t value) {
+                *static_cast<uint32_t*>(in.mapped) = value;
+                VkDescriptorBufferInfo bi[2] = {
+                    {in.buffer, 0, VK_WHOLE_SIZE},
+                    {out.buffer, 0, VK_WHOLE_SIZE}};
+                VkWriteDescriptorSet w[2]{};
+                for (int i = 0; i < 2; ++i) {
+                    w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    w[i].dstSet = set;
+                    w[i].dstBinding = i;
+                    w[i].descriptorCount = 1;
+                    w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    w[i].pBufferInfo = &bi[i];
+                }
+                vkUpdateDescriptorSets(ctx.device, 2, w, 0, nullptr);
+            };
+            auto run_dispatch = [&](bool use_v2) -> uint32_t {
+                vkResetCommandBuffer(ctx.cb, 0);
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+                vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                  pipeline);
+                const uint32_t pc_value = 0;
+                if (use_v2) {
+                    VkBindDescriptorSetsInfoKHR bds{};
+                    bds.sType =
+                        VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO_KHR;
+                    bds.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+                    bds.layout = layout;
+                    bds.firstSet = 0;
+                    bds.descriptorSetCount = 1;
+                    bds.pDescriptorSets = &set;
+                    vkCmdBindDescriptorSets2KHR(ctx.cb, &bds);
+                    VkPushConstantsInfoKHR pci{};
+                    pci.sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR;
+                    pci.layout = layout;
+                    pci.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+                    pci.offset = 0;
+                    pci.size = 4;
+                    pci.pValues = &pc_value;
+                    vkCmdPushConstants2KHR(ctx.cb, &pci);
+                } else {
+                    vkCmdBindDescriptorSets(
+                        ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1,
+                        &set, 0, nullptr);
+                    vkCmdPushConstants(ctx.cb, layout,
+                                       VK_SHADER_STAGE_COMPUTE_BIT, 0, 4,
+                                       &pc_value);
+                }
+                vkCmdDispatch(ctx.cb, 1, 1, 1);
+                VK_CHECK(vkEndCommandBuffer(ctx.cb));
+                VkSubmitInfo si{};
+                si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &ctx.cb;
+                VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+                VK_CHECK(vkQueueWaitIdle(ctx.queue));
+                uint32_t result = 0;
+                std::memcpy(&result, out.mapped, 4);
+                return result;
+            };
+            write_set(100);
+            const uint32_t r_v2 = run_dispatch(true);
+            EXPECT(r_v2 == 101u,
+                   "vkCmdBindDescriptorSets2KHR/vkCmdPushConstants2KHR "
+                   "dispatch result matches legacy semantics");
+            write_set(200);
+            const uint32_t r_legacy = run_dispatch(false);
+            EXPECT(r_legacy == 201u,
+                   "legacy bind/push-constant dispatch result");
+            dump_word(dump, r_v2);
+            dump_word(dump, r_legacy);
+            destroy_buffer(ctx, &in);
+            destroy_buffer(ctx, &out);
+        }
+
+        // Optional VK_KHR_push_descriptor *2 path.
+        {
+            VkDescriptorSetLayoutCreateInfo psli{};
+            psli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+            psli.flags =
+                VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+            psli.bindingCount = 2;
+            psli.pBindings = bindings;
+            VkDescriptorSetLayout push_layout = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &psli, nullptr,
+                                                 &push_layout));
+            VkPipelineLayoutCreateInfo ppli{};
+            ppli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+            ppli.setLayoutCount = 1;
+            ppli.pSetLayouts = &push_layout;
+            VkPipelineLayout push_pl = VK_NULL_HANDLE;
+            VK_CHECK(vkCreatePipelineLayout(ctx.device, &ppli, nullptr,
+                                            &push_pl));
+            cpi.layout = push_pl;
+            VkPipeline push_pipe = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                              &cpi, nullptr, &push_pipe));
+            Buffer pin{}, pout{};
+            if (make_buffer(ctx, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                            &pin) &&
+                make_buffer(ctx, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                            &pout)) {
+                *static_cast<uint32_t*>(pin.mapped) = 300;
+                VkDescriptorBufferInfo pbi[2] = {
+                    {pin.buffer, 0, VK_WHOLE_SIZE},
+                    {pout.buffer, 0, VK_WHOLE_SIZE}};
+                VkWriteDescriptorSet pw[2]{};
+                for (int i = 0; i < 2; ++i) {
+                    pw[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    pw[i].dstBinding = i;
+                    pw[i].descriptorCount = 1;
+                    pw[i].descriptorType =
+                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    pw[i].pBufferInfo = &pbi[i];
+                }
+                vkResetCommandBuffer(ctx.cb, 0);
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+                vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                  push_pipe);
+                VkPushDescriptorSetInfoKHR pds{};
+                pds.sType = VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_INFO_KHR;
+                pds.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+                pds.layout = push_pl;
+                pds.set = 0;
+                pds.descriptorWriteCount = 2;
+                pds.pDescriptorWrites = pw;
+                vkCmdPushDescriptorSet2KHR(ctx.cb, &pds);
+                vkCmdDispatch(ctx.cb, 1, 1, 1);
+                VK_CHECK(vkEndCommandBuffer(ctx.cb));
+                VkSubmitInfo si{};
+                si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &ctx.cb;
+                VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+                VK_CHECK(vkQueueWaitIdle(ctx.queue));
+                uint32_t result = 0;
+                std::memcpy(&result, pout.mapped, 4);
+                EXPECT(result == 301u,
+                       "vkCmdPushDescriptorSet2KHR dispatch parity");
+                dump_word(dump, result);
+                destroy_buffer(ctx, &pin);
+                destroy_buffer(ctx, &pout);
+            }
+            if (push_pipe)
+                vkDestroyPipeline(ctx.device, push_pipe, nullptr);
+            if (push_pl)
+                vkDestroyPipelineLayout(ctx.device, push_pl, nullptr);
+            if (push_layout)
+                vkDestroyDescriptorSetLayout(ctx.device, push_layout,
+                                             nullptr);
+        }
+        if (pipeline) vkDestroyPipeline(ctx.device, pipeline, nullptr);
+        if (module) vkDestroyShaderModule(ctx.device, module, nullptr);
+        if (dpool) vkDestroyDescriptorPool(ctx.device, dpool, nullptr);
+        if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+        if (set_layout)
+            vkDestroyDescriptorSetLayout(ctx.device, set_layout, nullptr);
+    }
+    std::printf("conformance: VK_KHR_maintenance6 contract verified\n");
+    return g_failures == failures_before;
+}
+
 bool test_subgroup_size_control(Ctx& ctx) {
     const int failures_before = g_failures;
     // VK_EXT_subgroup_size_control / Vulkan 1.3 subgroup size control
@@ -8427,6 +8796,7 @@ int main() {
     if (!test_pipeline_properties(ctx)) ++g_failures;
     if (!test_subgroup_size_control(ctx)) ++g_failures;
     if (!test_pipeline_executable_properties(ctx)) ++g_failures;
+    if (!test_maintenance6(ctx, &dump)) ++g_failures;
     if (!test_subpass_merge_feedback(ctx, &dump)) ++g_failures;
     if (!test_astc_decode_mode(ctx, &dump)) ++g_failures;
     if (!test_line_rasterization(ctx, &dump)) ++g_failures;

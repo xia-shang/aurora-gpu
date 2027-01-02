@@ -33,6 +33,17 @@
 
 #include "icd_types.hpp"
 
+// VK_KHR_maintenance6 availability.  Commands added by the extension are
+// available once the device extension is enabled (there is no core 1.4 in
+// this ICD); feature-gated behavior (VkBindMemoryStatusKHR, null index buffer)
+// additionally requires the maintenance6 feature.
+inline bool maintenance6_extension_enabled(const VkDevice_T* dev) {
+    return dev && dev->enabled_extensions.count("VK_KHR_maintenance6") != 0;
+}
+inline bool maintenance6_feature_enabled(const VkDevice_T* dev) {
+    return maintenance6_extension_enabled(dev) && dev->maintenance6;
+}
+
 // 2-plane 4:4:4 formats are optional core Vulkan 1.3 formats; before 1.3 they
 // require the VK_EXT_ycbcr_2plane_444_formats extension and its
 // ycbcr2plane444Formats feature (VUID-VkImageCreateInfo-None-12279).
@@ -410,15 +421,31 @@ VKAPI_ATTR void VKAPI_CALL vkCmdSetScissorWithCount(VkCommandBuffer, uint32_t,
 VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(
     VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t,
     const VkDescriptorSet*, uint32_t, const uint32_t*);
+VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets2KHR(
+    VkCommandBuffer, const VkBindDescriptorSetsInfoKHR*);
 VKAPI_ATTR void VKAPI_CALL vkCmdPushDescriptorSetKHR(
     VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t,
     const VkWriteDescriptorSet*);
+VKAPI_ATTR void VKAPI_CALL vkCmdPushDescriptorSet2KHR(
+    VkCommandBuffer, const VkPushDescriptorSetInfoKHR*);
 VKAPI_ATTR void VKAPI_CALL vkCmdPushDescriptorSetWithTemplateKHR(
     VkCommandBuffer, VkDescriptorUpdateTemplate, VkPipelineLayout, uint32_t,
     const void*);
+VKAPI_ATTR void VKAPI_CALL vkCmdPushDescriptorSetWithTemplate2KHR(
+    VkCommandBuffer, const VkPushDescriptorSetWithTemplateInfoKHR*);
+// Optional VK_EXT_descriptor_buffer maintenance6 interaction commands are
+// exported only to reject loudly: VK_EXT_descriptor_buffer is not advertised
+// or implemented, and these symbols are intentionally absent from the
+// dispatch/extension metadata tables (proc address always NULL).
+VKAPI_ATTR void VKAPI_CALL vkCmdSetDescriptorBufferOffsets2EXT(
+    VkCommandBuffer, const VkSetDescriptorBufferOffsetsInfoEXT*);
+VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorBufferEmbeddedSamplers2EXT(
+    VkCommandBuffer, const VkBindDescriptorBufferEmbeddedSamplersInfoEXT*);
 VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants(
     VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, uint32_t, uint32_t,
     const void*);
+VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants2KHR(
+    VkCommandBuffer, const VkPushConstantsInfoKHR*);
 VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(VkCommandBuffer, uint32_t, uint32_t,
                                          uint32_t);
 VKAPI_ATTR void VKAPI_CALL vkCmdDispatchIndirect(VkCommandBuffer, VkBuffer,

@@ -116,12 +116,26 @@ struct Ctx {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES;
         inline_f.inlineUniformBlock = VK_TRUE;
         inline_f.descriptorBindingInlineUniformBlockUpdateAfterBind = VK_TRUE;
+        VkPhysicalDeviceMaintenance6FeaturesKHR m6f{};
+        m6f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR;
+        m6f.maintenance6 = enable_push ? VK_TRUE : VK_FALSE;
         std::vector<const char*> exts;
-        if (enable_push) exts.push_back("VK_KHR_push_descriptor");
+        if (enable_push) {
+            exts.push_back("VK_KHR_push_descriptor");
+            exts.push_back("VK_KHR_maintenance6");
+        }
         if (enable_inline) exts.push_back("VK_EXT_inline_uniform_block");
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-        if (enable_inline) dci.pNext = &inline_f;
+        if (enable_push && enable_inline) {
+            inline_f.pNext = &m6f;
+            dci.pNext = &inline_f;
+        } else if (enable_inline) {
+            dci.pNext = &inline_f;
+        } else if (enable_push) {
+            dci.pNext = &m6f;
+        }
         dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
         dci.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
         dci.queueCreateInfoCount = 1;
@@ -372,6 +386,21 @@ void push_writes(Ctx& ctx, VkPipelineBindPoint bp, VkPipelineLayout layout,
                  uint32_t set, uint32_t count,
                  const VkWriteDescriptorSet* writes) {
     vkCmdPushDescriptorSetKHR(ctx.cb, bp, layout, set, count, writes);
+}
+
+void push_writes2(Ctx& ctx, VkPipelineBindPoint bp, VkPipelineLayout layout,
+                  uint32_t set, uint32_t count,
+                  const VkWriteDescriptorSet* writes) {
+    VkPushDescriptorSetInfoKHR info{};
+    info.sType = VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_INFO_KHR;
+    info.stageFlags = bp == VK_PIPELINE_BIND_POINT_GRAPHICS
+                          ? VK_SHADER_STAGE_ALL_GRAPHICS
+                          : VK_SHADER_STAGE_COMPUTE_BIT;
+    info.layout = layout;
+    info.set = set;
+    info.descriptorWriteCount = count;
+    info.pDescriptorWrites = writes;
+    vkCmdPushDescriptorSet2KHR(ctx.cb, &info);
 }
 
 VkWriteDescriptorSet make_buffer_write(uint32_t binding_idx,
@@ -904,8 +933,8 @@ void test_compute_push(Ctx& ctx) {
             make_buffer_write(2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &obiA),
             make_image_write(3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                              &cii)};
-        push_writes(ctx, VK_PIPELINE_BIND_POINT_COMPUTE, s.layout, 1,
-                    static_cast<uint32_t>(w1.size()), w1.data());
+        push_writes2(ctx, VK_PIPELINE_BIND_POINT_COMPUTE, s.layout, 1,
+                     static_cast<uint32_t>(w1.size()), w1.data());
         VkBufferView views[2] = {s.view_f, s.view_u};
         std::vector<VkWriteDescriptorSet> w2 = {
             make_image_write(4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sii),
@@ -1593,7 +1622,7 @@ void test_separate_sampler_push(Ctx& ctx) {
         make_image_write(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii),
         make_image_write(1, VK_DESCRIPTOR_TYPE_SAMPLER, &si),
         make_buffer_write(2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi)};
-    push_writes(ctx, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 3, writes);
+    push_writes2(ctx, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 3, writes);
     vkCmdDispatch(ctx.cb, 1, 1, 1);
     EXPECT(vkEndCommandBuffer(ctx.cb) == VK_SUCCESS,
            "separate sampler push command ends");

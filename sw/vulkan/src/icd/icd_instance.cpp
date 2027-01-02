@@ -1585,6 +1585,19 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->maintenance4 = m4_hidden ? VK_FALSE : VK_TRUE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceMaintenance6FeaturesKHR*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR;
+                // Requires Vulkan 1.1 (the extension is hidden below 1.1).
+                f->maintenance6 =
+                    find_device_extension("VK_KHR_maintenance6") != nullptr
+                        ? VK_TRUE
+                        : VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT: {
                 auto* f = reinterpret_cast<VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT*>(s);
                 std::memset(f, 0, sizeof *f);
@@ -2133,6 +2146,23 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 std::memset(p, 0, sizeof *p);
                 p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES;
                 p->maxBufferSize = kMaxBufferSize;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES_KHR: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceMaintenance6PropertiesKHR*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES_KHR;
+                // Uncompressed block-texel views remain single-layer
+                // (VUID-VkImageViewCreateInfo-image-09487 enforced by
+                // block_texel_view_subresource_ok), fragment shading rate is
+                // not implemented, and YCbCr combined-image-sampler formats
+                // each consume one descriptor.
+                p->blockTexelViewCompatibleMultipleLayers = VK_FALSE;
+                p->maxCombinedImageSamplerDescriptorCount =
+                    kMaxCombinedImageSamplerDescriptorCount;
+                p->fragmentShadingRateClampCombinerInputs = VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES: {

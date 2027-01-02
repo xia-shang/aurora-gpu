@@ -40,6 +40,16 @@ int g_failures = 0;
         }                                                                   \
     } while (0)
 
+#define VK_CHECK(expr)                                                      \
+    do {                                                                    \
+        VkResult _r = (expr);                                               \
+        if (_r != VK_SUCCESS) {                                             \
+            std::fprintf(stderr, "VK_CHECK failed: %s -> %d (%s:%d)\n",     \
+                         #expr, static_cast<int>(_r), __FILE__, __LINE__);  \
+            ++g_failures;                                                   \
+        }                                                                   \
+    } while (0)
+
 std::vector<uint8_t> read_file(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)),
@@ -6343,6 +6353,942 @@ bool test_pipeline_executable_properties(Ctx& ctx) {
     return g_failures == failures_before;
 }
 
+bool test_maintenance6(Ctx& ctx) {
+    // VK_KHR_maintenance6 bounded validation/execution matrix: truthful
+    // metadata, *2 descriptor and push-constant parity with legacy commands,
+    // optional push-descriptor commands, VkBindMemoryStatusKHR semantics and
+    // loud rejection of malformed pNext/sType/stage/pointer/extension-gated
+    // forms.
+    const int failures_before = g_failures;
+    {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> exts(n);
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                             exts.data());
+        uint32_t count = 0;
+        bool spec1 = false;
+        for (const auto& e : exts) {
+            if (std::strcmp(e.extensionName, "VK_KHR_maintenance6") == 0) {
+                ++count;
+                spec1 = e.specVersion == 1;
+            }
+        }
+        EXPECT(count == 1 && spec1,
+               "VK_KHR_maintenance6 advertised once at spec version 1");
+        VkPhysicalDeviceMaintenance6FeaturesKHR f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &f;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+        EXPECT(f.maintenance6 == VK_TRUE,
+               "maintenance6 feature queried true on 1.3");
+        VkPhysicalDeviceMaintenance6PropertiesKHR p{};
+        p.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES_KHR;
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &p;
+        vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
+        EXPECT(p.blockTexelViewCompatibleMultipleLayers == VK_FALSE &&
+                   p.maxCombinedImageSamplerDescriptorCount == 1 &&
+                   p.fragmentShadingRateClampCombinerInputs == VK_FALSE,
+               "maintenance6 properties truthful");
+    }
+
+    struct TempDev {
+        VkDevice device = VK_NULL_HANDLE;
+        VkQueue queue = VK_NULL_HANDLE;
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+    };
+    auto make_dev = [&](const std::vector<const char*>& exts,
+                        bool m6_feature, bool rob2_null,
+                        TempDev* out) -> VkResult {
+        *out = TempDev{};
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkPhysicalDeviceMaintenance6FeaturesKHR m6{};
+        m6.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR;
+        m6.maintenance6 = m6_feature ? VK_TRUE : VK_FALSE;
+        VkPhysicalDeviceRobustness2FeaturesEXT rob{};
+        rob.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
+        rob.nullDescriptor = rob2_null ? VK_TRUE : VK_FALSE;
+        if (rob2_null) m6.pNext = &rob;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &m6;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.pNext = &f2;
+        dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+        dci.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
+        VkResult r = vkCreateDevice(ctx.phys, &dci, nullptr, &out->device);
+        if (r != VK_SUCCESS) return r;
+        vkGetDeviceQueue(out->device, 0, 0, &out->queue);
+        VkCommandPoolCreateInfo cpi{};
+        cpi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        cpi.queueFamilyIndex = 0;
+        if (vkCreateCommandPool(out->device, &cpi, nullptr, &out->pool) !=
+            VK_SUCCESS)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = out->pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(out->device, &ai, &out->cb) !=
+            VK_SUCCESS)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        return VK_SUCCESS;
+    };
+    auto destroy_dev = [&](TempDev* d) {
+        if (!d) return;
+        if (d->device) {
+            if (d->pool) vkDestroyCommandPool(d->device, d->pool, nullptr);
+            vkDestroyDevice(d->device, nullptr);
+        }
+        *d = TempDev{};
+    };
+    auto load_spv = [&](VkDevice dev, const std::string& name) {
+        auto blob = read_file(std::string(AURORA_SPV_DIR) + "/" + name);
+        VkShaderModule m = VK_NULL_HANDLE;
+        if (blob.empty()) {
+            ++g_failures;
+            return m;
+        }
+        VkShaderModuleCreateInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        si.codeSize = blob.size();
+        si.pCode = reinterpret_cast<const uint32_t*>(blob.data());
+        if (vkCreateShaderModule(dev, &si, nullptr, &m) != VK_SUCCESS) {
+            ++g_failures;
+            return static_cast<VkShaderModule>(VK_NULL_HANDLE);
+        }
+        return m;
+    };
+    struct OwnedBuf {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        void* mapped = nullptr;
+    };
+    auto make_buf = [&](VkDevice dev, VkDeviceSize size,
+                        VkBufferUsageFlags usage, OwnedBuf* out) -> bool {
+        *out = OwnedBuf{};
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = size;
+        bci.usage = usage;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(dev, &bci, nullptr, &out->buffer) != VK_SUCCESS)
+            return false;
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(dev, out->buffer, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        if (vkAllocateMemory(dev, &mai, nullptr, &out->memory) != VK_SUCCESS)
+            return false;
+        if (vkBindBufferMemory(dev, out->buffer, out->memory, 0) != VK_SUCCESS)
+            return false;
+        if (vkMapMemory(dev, out->memory, 0, VK_WHOLE_SIZE, 0,
+                        &out->mapped) != VK_SUCCESS)
+            return false;
+        std::memset(out->mapped, 0, static_cast<size_t>(size));
+        return true;
+    };
+    auto destroy_buf = [&](VkDevice dev, OwnedBuf* b) {
+        if (!b) return;
+        if (b->mapped) vkUnmapMemory(dev, b->memory);
+        if (b->buffer) vkDestroyBuffer(dev, b->buffer, nullptr);
+        if (b->memory) vkFreeMemory(dev, b->memory, nullptr);
+        *b = OwnedBuf{};
+    };
+
+    const char* m6_ext[] = {"VK_KHR_maintenance6"};
+    const char* push_ext[] = {"VK_KHR_push_descriptor"};
+    TempDev m6dev{}, ext_only{}, push_only{};
+    EXPECT_RESULT(make_dev({"VK_KHR_maintenance6", "VK_KHR_push_descriptor"},
+                           true, false, &m6dev),
+                  VK_SUCCESS,
+                  "maintenance6 feature device created");
+    EXPECT_RESULT(make_dev({m6_ext[0]}, false, false, &ext_only), VK_SUCCESS,
+                  "maintenance6 extension-only device created");
+    EXPECT_RESULT(make_dev({push_ext[0]}, false, false, &push_only),
+                  VK_SUCCESS,
+                  "push-descriptor-only device created");
+    if (!m6dev.device || !ext_only.device || !push_only.device) {
+        destroy_dev(&m6dev);
+        destroy_dev(&ext_only);
+        destroy_dev(&push_only);
+        return false;
+    }
+
+    // ---- VkBindMemoryStatusKHR matrix -----------------------------------
+    {
+        auto make_unbound = [&](VkDevice dev, VkBuffer* b,
+                                VkDeviceMemory* mem,
+                                VkMemoryRequirements* req) {
+            VkBufferCreateInfo bci{};
+            bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            bci.size = 64;
+            bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+            bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            if (vkCreateBuffer(dev, &bci, nullptr, b) != VK_SUCCESS) {
+                ++g_failures;
+                return;
+            }
+            vkGetBufferMemoryRequirements(dev, *b, req);
+            VkMemoryAllocateInfo mai{};
+            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            mai.allocationSize = req->size;
+            mai.memoryTypeIndex = 0;
+            if (vkAllocateMemory(dev, &mai, nullptr, mem) != VK_SUCCESS)
+                ++g_failures;
+        };
+        VkBuffer b = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VkMemoryRequirements req{};
+        make_unbound(m6dev.device, &b, &mem, &req);
+        VkResult result = VK_ERROR_UNKNOWN;
+        VkBindMemoryStatusKHR st{};
+        st.sType = VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS_KHR;
+        st.pResult = &result;
+        VkBindBufferMemoryInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
+        bi.pNext = &st;
+        bi.buffer = b;
+        bi.memory = mem;
+        bi.memoryOffset = 0;
+        EXPECT_RESULT(vkBindBufferMemory2(m6dev.device, 1, &bi), VK_SUCCESS,
+                      "bind buffer memory2 with status succeeds");
+        EXPECT(result == VK_SUCCESS,
+               "VkBindMemoryStatusKHR pResult reports VK_SUCCESS");
+
+        // Missing extension/feature rejects the status structure loudly.
+        VkBuffer eb = VK_NULL_HANDLE;
+        VkDeviceMemory emem = VK_NULL_HANDLE;
+        VkMemoryRequirements ereq{};
+        make_unbound(ext_only.device, &eb, &emem, &ereq);
+        VkResult er = VK_SUCCESS;
+        VkBindMemoryStatusKHR est{};
+        est.sType = VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS_KHR;
+        est.pResult = &er;
+        VkBindBufferMemoryInfo ebi{};
+        ebi.sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
+        ebi.pNext = &est;
+        ebi.buffer = eb;
+        ebi.memory = emem;
+        ebi.memoryOffset = 0;
+        EXPECT_RESULT(vkBindBufferMemory2(ext_only.device, 1, &ebi),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "VkBindMemoryStatusKHR requires extension and "
+                      "maintenance6 feature");
+        EXPECT(er == VK_SUCCESS,
+               "rejected status bind leaves pResult untouched");
+
+        // Null pResult rejected.
+        VkBindMemoryStatusKHR null_st{};
+        null_st.sType = VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS_KHR;
+        null_st.pResult = nullptr;
+        bi.pNext = &null_st;
+        EXPECT_RESULT(vkBindBufferMemory2(m6dev.device, 1, &bi),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "VkBindMemoryStatusKHR null pResult rejected");
+
+        // Duplicate status structures rejected.
+        VkResult r1 = VK_SUCCESS, r2 = VK_SUCCESS;
+        VkBindMemoryStatusKHR st1{};
+        st1.sType = VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS_KHR;
+        st1.pResult = &r1;
+        VkBindMemoryStatusKHR st2{};
+        st2.sType = VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS_KHR;
+        st2.pResult = &r2;
+        st1.pNext = &st2;
+        bi.pNext = &st1;
+        EXPECT_RESULT(vkBindBufferMemory2(m6dev.device, 1, &bi),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "duplicate VkBindMemoryStatusKHR rejected");
+
+        // Bad status sType rejected loudly.
+        VkBindMemoryStatusKHR bad_st{};
+        bad_st.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bad_st.pResult = &r1;
+        bi.pNext = &bad_st;
+        EXPECT_RESULT(vkBindBufferMemory2(m6dev.device, 1, &bi),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "bad VkBindMemoryStatusKHR sType rejected");
+
+        // Cyclic pNext chain rejected loudly.
+        VkBindMemoryStatusKHR cyc{};
+        cyc.sType = VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS_KHR;
+        cyc.pResult = &r1;
+        cyc.pNext = &cyc;
+        bi.pNext = &cyc;
+        EXPECT_RESULT(vkBindBufferMemory2(m6dev.device, 1, &bi),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "cyclic bind-memory pNext chain rejected");
+
+        // Partial failures are attempted per-bind and reported per-resource.
+        VkBuffer b1 = VK_NULL_HANDLE;
+        VkBuffer b2 = VK_NULL_HANDLE;
+        VkDeviceMemory mem1 = VK_NULL_HANDLE;
+        VkMemoryRequirements req1{};
+        make_unbound(m6dev.device, &b1, &mem1, &req1);
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = 64;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VK_CHECK(vkCreateBuffer(m6dev.device, &bci, nullptr, &b2));
+        VkResult rr1 = VK_SUCCESS, rr2 = VK_SUCCESS;
+        VkBindMemoryStatusKHR ms1{};
+        ms1.sType = VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS_KHR;
+        ms1.pResult = &rr1;
+        VkBindMemoryStatusKHR ms2{};
+        ms2.sType = VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS_KHR;
+        ms2.pResult = &rr2;
+        VkBindBufferMemoryInfo mbi[2]{};
+        mbi[0].sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
+        mbi[0].pNext = &ms1;
+        mbi[0].buffer = b1;
+        mbi[0].memory = mem1;
+        mbi[0].memoryOffset = 0;
+        mbi[1].sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
+        mbi[1].pNext = &ms2;
+        mbi[1].buffer = b2;
+        mbi[1].memory = mem1;
+        mbi[1].memoryOffset = req1.size;
+        EXPECT_RESULT(vkBindBufferMemory2(m6dev.device, 2, mbi),
+                      VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                      "bind memory2 continues per-bind and returns a failing "
+                      "result");
+        EXPECT(rr1 == VK_SUCCESS &&
+                   rr2 == VK_ERROR_OUT_OF_DEVICE_MEMORY,
+               "per-bind status results report success and failure");
+        vkDestroyBuffer(m6dev.device, b1, nullptr);
+        vkDestroyBuffer(m6dev.device, b2, nullptr);
+        vkDestroyBuffer(m6dev.device, b, nullptr);
+        vkDestroyBuffer(ext_only.device, eb, nullptr);
+        vkFreeMemory(m6dev.device, mem, nullptr);
+        vkFreeMemory(m6dev.device, mem1, nullptr);
+        vkFreeMemory(ext_only.device, emem, nullptr);
+
+        // VkBindImageMemoryInfo with status.
+        VkImageCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ici.extent = {4, 4, 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_LINEAR;
+        ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage img = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateImage(m6dev.device, &ici, nullptr, &img));
+        VkMemoryRequirements ireq{};
+        vkGetImageMemoryRequirements(m6dev.device, img, &ireq);
+        VkMemoryAllocateInfo imai{};
+        imai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        imai.allocationSize = ireq.size;
+        imai.memoryTypeIndex = 0;
+        VkDeviceMemory imem = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateMemory(m6dev.device, &imai, nullptr, &imem));
+        VkResult ir = VK_ERROR_UNKNOWN;
+        VkBindMemoryStatusKHR ist{};
+        ist.sType = VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS_KHR;
+        ist.pResult = &ir;
+        VkBindImageMemoryInfo ibi{};
+        ibi.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO;
+        ibi.pNext = &ist;
+        ibi.image = img;
+        ibi.memory = imem;
+        ibi.memoryOffset = 0;
+        EXPECT_RESULT(vkBindImageMemory2(m6dev.device, 1, &ibi), VK_SUCCESS,
+                      "bind image memory2 with status succeeds");
+        EXPECT(ir == VK_SUCCESS,
+               "VkBindMemoryStatusKHR image pResult reports VK_SUCCESS");
+        vkDestroyImage(m6dev.device, img, nullptr);
+        vkFreeMemory(m6dev.device, imem, nullptr);
+    }
+
+    // ---- descriptor/constant *2 commands and optional push descriptors ---
+    VkShaderModule cs = load_spv(m6dev.device, "vecadd.spv");
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    OwnedBuf A{}, B{}, C{};
+    float* a_ptr = nullptr;
+    float* b_ptr = nullptr;
+    float* c_ptr = nullptr;
+    if (cs && make_buf(m6dev.device, 1024,
+                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &A) &&
+        make_buf(m6dev.device, 1024, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                 &B) &&
+        make_buf(m6dev.device, 1024, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                 &C)) {
+        a_ptr = static_cast<float*>(A.mapped);
+        b_ptr = static_cast<float*>(B.mapped);
+        c_ptr = static_cast<float*>(C.mapped);
+        VkDescriptorSetLayoutBinding bind{0,
+                                          VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                          1,
+                                          VK_SHADER_STAGE_COMPUTE_BIT,
+                                          nullptr};
+        VkDescriptorSetLayoutBinding binds[3] = {bind, bind, bind};
+        binds[1].binding = 1;
+        binds[2].binding = 2;
+        VkDescriptorSetLayoutCreateInfo sli{};
+        sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        sli.bindingCount = 3;
+        sli.pBindings = binds;
+        VK_CHECK(vkCreateDescriptorSetLayout(m6dev.device, &sli, nullptr,
+                                             &dsl));
+        VkPushConstantRange pcr{};
+        pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        pcr.offset = 0;
+        pcr.size = 8;
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        pli.setLayoutCount = 1;
+        pli.pSetLayouts = &dsl;
+        pli.pushConstantRangeCount = 1;
+        pli.pPushConstantRanges = &pcr;
+        VK_CHECK(vkCreatePipelineLayout(m6dev.device, &pli, nullptr,
+                                        &layout));
+        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8};
+        VkDescriptorPoolCreateInfo dpi{};
+        dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpi.maxSets = 2;
+        dpi.poolSizeCount = 1;
+        dpi.pPoolSizes = &dps;
+        VK_CHECK(vkCreateDescriptorPool(m6dev.device, &dpi, nullptr, &pool));
+        VkDescriptorSetAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = pool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &dsl;
+        VK_CHECK(vkAllocateDescriptorSets(m6dev.device, &ai, &set));
+        VkDescriptorBufferInfo dbi[3] = {
+            {A.buffer, 0, VK_WHOLE_SIZE},
+            {B.buffer, 0, VK_WHOLE_SIZE},
+            {C.buffer, 0, VK_WHOLE_SIZE}};
+        VkWriteDescriptorSet writes[3]{};
+        for (int i = 0; i < 3; ++i) {
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = set;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = &dbi[i];
+        }
+        vkUpdateDescriptorSets(m6dev.device, 3, writes, 0, nullptr);
+        VkComputePipelineCreateInfo cpi{};
+        cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpi.stage.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpi.stage.module = cs;
+        cpi.stage.pName = "main";
+        cpi.layout = layout;
+        VK_CHECK(vkCreateComputePipelines(m6dev.device, VK_NULL_HANDLE, 1,
+                                          &cpi, nullptr, &pipeline));
+
+        struct PushData {
+            uint32_t n;
+            float scale;
+        };
+        auto reset_and_begin = [&]() {
+            vkResetCommandBuffer(m6dev.cb, 0);
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            if (vkBeginCommandBuffer(m6dev.cb, &bi) != VK_SUCCESS)
+                ++g_failures;
+        };
+        auto submit = [&]() -> VkResult {
+            if (vkEndCommandBuffer(m6dev.cb) != VK_SUCCESS)
+                return VK_ERROR_INITIALIZATION_FAILED;
+            VkSubmitInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &m6dev.cb;
+            VkResult r = vkQueueSubmit(m6dev.queue, 1, &si, VK_NULL_HANDLE);
+            if (r != VK_SUCCESS) return r;
+            return vkQueueWaitIdle(m6dev.queue);
+        };
+        auto run_with = [&](bool use_v2, uint32_t n_val, float scale_val,
+                            bool inject_bad_push, bool inject_bad_bind) {
+            a_ptr[0] = 2.0f;
+            b_ptr[0] = 3.0f;
+            c_ptr[0] = 0.0f;
+            PushData good{1u, 4.0f};
+            reset_and_begin();
+            vkCmdBindPipeline(m6dev.cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                              pipeline);
+            if (use_v2) {
+                VkBindDescriptorSetsInfoKHR info{};
+                info.sType =
+                    VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO_KHR;
+                info.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+                info.layout = layout;
+                info.firstSet = 0;
+                info.descriptorSetCount = 1;
+                info.pDescriptorSets = &set;
+                vkCmdBindDescriptorSets2KHR(m6dev.cb, &info);
+                if (inject_bad_bind) {
+                    VkBaseInStructure unknown{};
+                    unknown.sType = static_cast<VkStructureType>(0x7fff1234);
+                    VkBindDescriptorSetsInfoKHR bad_info = info;
+                    bad_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+                    vkCmdBindDescriptorSets2KHR(m6dev.cb, &bad_info);
+                    bad_info = info;
+                    bad_info.pNext = &unknown;
+                    vkCmdBindDescriptorSets2KHR(m6dev.cb, &bad_info);
+                    bad_info = info;
+                    bad_info.stageFlags = 0;
+                    vkCmdBindDescriptorSets2KHR(m6dev.cb, &bad_info);
+                    bad_info = info;
+                    bad_info.stageFlags = VK_SHADER_STAGE_GEOMETRY_BIT;
+                    vkCmdBindDescriptorSets2KHR(m6dev.cb, &bad_info);
+                    bad_info = info;
+                    bad_info.layout = VK_NULL_HANDLE;
+                    vkCmdBindDescriptorSets2KHR(m6dev.cb, &bad_info);
+                    bad_info = info;
+                    bad_info.descriptorSetCount = 0;
+                    vkCmdBindDescriptorSets2KHR(m6dev.cb, &bad_info);
+                    bad_info = info;
+                    bad_info.pDescriptorSets = nullptr;
+                    vkCmdBindDescriptorSets2KHR(m6dev.cb, &bad_info);
+                    bad_info = info;
+                    bad_info.dynamicOffsetCount = 1;
+                    bad_info.pDynamicOffsets = nullptr;
+                    vkCmdBindDescriptorSets2KHR(m6dev.cb, &bad_info);
+                    bad_info = info;
+                    bad_info.firstSet = 4;
+                    vkCmdBindDescriptorSets2KHR(m6dev.cb, &bad_info);
+                    VkDescriptorSet null_set = VK_NULL_HANDLE;
+                    bad_info = info;
+                    bad_info.pDescriptorSets = &null_set;
+                    vkCmdBindDescriptorSets2KHR(m6dev.cb, &bad_info);
+                }
+                VkPushConstantsInfoKHR pinfo{};
+                pinfo.sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR;
+                pinfo.layout = layout;
+                pinfo.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+                pinfo.offset = 0;
+                pinfo.size = 8;
+                pinfo.pValues = &good;
+                vkCmdPushConstants2KHR(m6dev.cb, &pinfo);
+                if (inject_bad_push) {
+                    VkBaseInStructure unknown{};
+                    unknown.sType = static_cast<VkStructureType>(0x7fff5678);
+                    VkPushConstantsInfoKHR bad = pinfo;
+                    bad.pValues = &bad;
+                    bad.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+                    vkCmdPushConstants2KHR(m6dev.cb, &bad);
+                    bad = pinfo;
+                    bad.pValues = &bad;
+                    bad.pNext = &unknown;
+                    vkCmdPushConstants2KHR(m6dev.cb, &bad);
+                    bad = pinfo;
+                    bad.pValues = &bad;
+                    bad.layout = VK_NULL_HANDLE;
+                    vkCmdPushConstants2KHR(m6dev.cb, &bad);
+                    bad = pinfo;
+                    bad.pValues = &bad;
+                    bad.stageFlags = 0;
+                    vkCmdPushConstants2KHR(m6dev.cb, &bad);
+                    bad = pinfo;
+                    bad.pValues = &bad;
+                    bad.stageFlags = VK_SHADER_STAGE_GEOMETRY_BIT;
+                    vkCmdPushConstants2KHR(m6dev.cb, &bad);
+                    bad = pinfo;
+                    bad.pValues = &bad;
+                    bad.offset = 2;
+                    vkCmdPushConstants2KHR(m6dev.cb, &bad);
+                    bad = pinfo;
+                    bad.pValues = &bad;
+                    bad.size = 6;
+                    vkCmdPushConstants2KHR(m6dev.cb, &bad);
+                    bad = pinfo;
+                    bad.pValues = &bad;
+                    bad.size = 0;
+                    vkCmdPushConstants2KHR(m6dev.cb, &bad);
+                    bad = pinfo;
+                    bad.pValues = &bad;
+                    bad.offset = 8;
+                    bad.size = 4;
+                    vkCmdPushConstants2KHR(m6dev.cb, &bad);
+                    bad = pinfo;
+                    bad.pValues = nullptr;
+                    vkCmdPushConstants2KHR(m6dev.cb, &bad);
+                    bad = pinfo;
+                    bad.pValues = &bad;
+                    bad.offset = 252;
+                    bad.size = 8;
+                    vkCmdPushConstants2KHR(m6dev.cb, &bad);
+                    bad = pinfo;
+                    bad.pValues = &bad;
+                    VkPipelineLayoutCreateInfo dup{};
+                    dup.sType =
+                        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+                    VkPipelineLayoutCreateInfo dup2{};
+                    dup2.sType =
+                        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+                    dup.pNext = &dup2;
+                    bad.pNext = &dup;
+                    vkCmdPushConstants2KHR(m6dev.cb, &bad);
+                }
+            } else {
+                vkCmdBindDescriptorSets(
+                    m6dev.cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1,
+                    &set, 0, nullptr);
+                vkCmdPushConstants(m6dev.cb, layout,
+                                   VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, &good);
+            }
+            vkCmdDispatch(m6dev.cb, 1, 1, 1);
+            EXPECT_RESULT(submit(), VK_SUCCESS,
+                          "maintenance6 command submission succeeds");
+            (void)n_val;
+            (void)scale_val;
+        };
+
+        // Positive execution through maintenance6 *2 commands.
+        run_with(true, 1, 4.0f, false, false);
+        EXPECT(c_ptr[0] == 11.0f,
+               "vkCmdBindDescriptorSets2KHR/vkCmdPushConstants2KHR positive "
+               "execution");
+        // Invalid *2 commands are no-ops: previous bound set/push constants
+        // remain active and the dispatch still produces 11.
+        run_with(true, 1, 4.0f, true, true);
+        EXPECT(c_ptr[0] == 11.0f,
+               "invalid bind/push-constant *2 calls leave state unchanged");
+        // Legacy parity.
+        run_with(false, 1, 4.0f, false, false);
+        EXPECT(c_ptr[0] == 11.0f, "legacy bind/push-constant parity");
+
+        // Dynamic-offset validation.
+        {
+            VkDescriptorSetLayoutBinding db{};
+            db.binding = 0;
+            db.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+            db.descriptorCount = 1;
+            db.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            VkDescriptorSetLayoutCreateInfo dsli{};
+            dsli.sType =
+                VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+            dsli.bindingCount = 1;
+            dsli.pBindings = &db;
+            VkDescriptorSetLayout dyn_layout = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateDescriptorSetLayout(m6dev.device, &dsli, nullptr,
+                                                 &dyn_layout));
+            VkPipelineLayoutCreateInfo dpli{};
+            dpli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+            dpli.setLayoutCount = 1;
+            dpli.pSetLayouts = &dyn_layout;
+            VkPipelineLayout dyn_pl = VK_NULL_HANDLE;
+            VK_CHECK(vkCreatePipelineLayout(m6dev.device, &dpli, nullptr,
+                                            &dyn_pl));
+            VkDescriptorPoolSize ddps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+                                      4};
+            VkDescriptorPoolCreateInfo ddpi{};
+            ddpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+            ddpi.maxSets = 2;
+            ddpi.poolSizeCount = 1;
+            ddpi.pPoolSizes = &ddps;
+            VkDescriptorPool dpool2 = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateDescriptorPool(m6dev.device, &ddpi, nullptr,
+                                            &dpool2));
+            VkDescriptorSetAllocateInfo dai{};
+            dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            dai.descriptorPool = dpool2;
+            dai.descriptorSetCount = 1;
+            dai.pSetLayouts = &dyn_layout;
+            VkDescriptorSet dset = VK_NULL_HANDLE;
+            VK_CHECK(vkAllocateDescriptorSets(m6dev.device, &dai, &dset));
+            reset_and_begin();
+            VkBindDescriptorSetsInfoKHR info{};
+            info.sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO_KHR;
+            info.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            info.layout = dyn_pl;
+            info.firstSet = 0;
+            info.descriptorSetCount = 1;
+            info.pDescriptorSets = &dset;
+            uint32_t aligned = 16;
+            uint32_t misaligned = 3;
+            info.dynamicOffsetCount = 1;
+            info.pDynamicOffsets = &aligned;
+            vkCmdBindDescriptorSets2KHR(m6dev.cb, &info);
+            info.pDynamicOffsets = &misaligned;
+            vkCmdBindDescriptorSets2KHR(m6dev.cb, &info);
+            info.pDynamicOffsets = nullptr;
+            info.dynamicOffsetCount = 1;
+            vkCmdBindDescriptorSets2KHR(m6dev.cb, &info);
+            info.pDynamicOffsets = &aligned;
+            info.dynamicOffsetCount = 0;
+            vkCmdBindDescriptorSets2KHR(m6dev.cb, &info);
+            VK_CHECK(vkEndCommandBuffer(m6dev.cb));
+            vkResetCommandBuffer(m6dev.cb, 0);
+            vkDestroyDescriptorPool(m6dev.device, dpool2, nullptr);
+            vkDestroyPipelineLayout(m6dev.device, dyn_pl, nullptr);
+            vkDestroyDescriptorSetLayout(m6dev.device, dyn_layout, nullptr);
+        }
+
+        // Optional push-descriptor *2 validation + positive execution and
+        // template path on the device with both extensions.
+        {
+            VkDescriptorSetLayoutCreateInfo psli{};
+            psli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+            psli.flags =
+                VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+            psli.bindingCount = 3;
+            psli.pBindings = binds;
+            VkDescriptorSetLayout push_layout = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateDescriptorSetLayout(m6dev.device, &psli, nullptr,
+                                                 &push_layout));
+            VkPipelineLayoutCreateInfo ppli{};
+            ppli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+            ppli.setLayoutCount = 1;
+            ppli.pSetLayouts = &push_layout;
+            ppli.pushConstantRangeCount = 1;
+            ppli.pPushConstantRanges = &pcr;
+            VkPipelineLayout push_pl = VK_NULL_HANDLE;
+            VK_CHECK(vkCreatePipelineLayout(m6dev.device, &ppli, nullptr,
+                                            &push_pl));
+            cpi.layout = push_pl;
+            VkPipeline push_pipe = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateComputePipelines(m6dev.device, VK_NULL_HANDLE, 1,
+                                              &cpi, nullptr, &push_pipe));
+            VkWriteDescriptorSet pws[3]{};
+            for (int i = 0; i < 3; ++i) {
+                pws[i] = writes[i];
+                pws[i].dstSet = VK_NULL_HANDLE;
+            }
+            reset_and_begin();
+            vkCmdBindPipeline(m6dev.cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                              push_pipe);
+            VkPushDescriptorSetInfoKHR pds{};
+            pds.sType = VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_INFO_KHR;
+            pds.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            pds.layout = push_pl;
+            pds.set = 0;
+            pds.descriptorWriteCount = 3;
+            pds.pDescriptorWrites = pws;
+            vkCmdPushDescriptorSet2KHR(m6dev.cb, &pds);
+            // Negative forms are no-ops; the valid push above remains.
+            VkPushDescriptorSetInfoKHR bad_pds = pds;
+            bad_pds.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            vkCmdPushDescriptorSet2KHR(m6dev.cb, &bad_pds);
+            VkBaseInStructure unknown{};
+            unknown.sType = static_cast<VkStructureType>(0x7fff9999);
+            bad_pds = pds;
+            bad_pds.pNext = &unknown;
+            vkCmdPushDescriptorSet2KHR(m6dev.cb, &bad_pds);
+            bad_pds = pds;
+            bad_pds.stageFlags = 0;
+            vkCmdPushDescriptorSet2KHR(m6dev.cb, &bad_pds);
+            bad_pds = pds;
+            bad_pds.stageFlags = VK_SHADER_STAGE_GEOMETRY_BIT;
+            vkCmdPushDescriptorSet2KHR(m6dev.cb, &bad_pds);
+            bad_pds = pds;
+            bad_pds.layout = VK_NULL_HANDLE;
+            vkCmdPushDescriptorSet2KHR(m6dev.cb, &bad_pds);
+            bad_pds = pds;
+            bad_pds.set = 9;
+            vkCmdPushDescriptorSet2KHR(m6dev.cb, &bad_pds);
+            bad_pds = pds;
+            bad_pds.descriptorWriteCount = 0;
+            vkCmdPushDescriptorSet2KHR(m6dev.cb, &bad_pds);
+            bad_pds = pds;
+            bad_pds.pDescriptorWrites = nullptr;
+            vkCmdPushDescriptorSet2KHR(m6dev.cb, &bad_pds);
+            VkPushConstantsInfoKHR pcinfo{};
+            pcinfo.sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR;
+            pcinfo.layout = push_pl;
+            pcinfo.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            pcinfo.offset = 0;
+            pcinfo.size = 8;
+            PushData pcv{1u, 5.0f};
+            a_ptr[0] = 2.0f;
+            b_ptr[0] = 3.0f;
+            c_ptr[0] = 0.0f;
+            pcinfo.pValues = &pcv;
+            vkCmdPushConstants2KHR(m6dev.cb, &pcinfo);
+            vkCmdDispatch(m6dev.cb, 1, 1, 1);
+            VK_CHECK(submit());
+            EXPECT(c_ptr[0] == 13.0f,
+                   "vkCmdPushDescriptorSet2KHR positive execution");
+
+            // Descriptor update template push path.
+            VkDescriptorUpdateTemplateEntry entries[3]{};
+            for (int i = 0; i < 3; ++i) {
+                entries[i].dstBinding = static_cast<uint32_t>(i);
+                entries[i].dstArrayElement = 0;
+                entries[i].descriptorCount = 1;
+                entries[i].descriptorType =
+                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                entries[i].offset = static_cast<size_t>(i) *
+                                    sizeof(VkDescriptorBufferInfo);
+                entries[i].stride = sizeof(VkDescriptorBufferInfo);
+            }
+            VkDescriptorUpdateTemplateCreateInfo dtci{};
+            dtci.sType =
+                VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO;
+            dtci.descriptorUpdateEntryCount = 3;
+            dtci.pDescriptorUpdateEntries = entries;
+            dtci.templateType =
+                VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR;
+            dtci.pipelineBindPoint = VK_PIPELINE_BIND_POINT_COMPUTE;
+            dtci.pipelineLayout = push_pl;
+            dtci.set = 0;
+            VkDescriptorUpdateTemplate tmpl = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateDescriptorUpdateTemplate(
+                m6dev.device, &dtci, nullptr, &tmpl));
+            VkDescriptorBufferInfo payload[3] = {
+                {A.buffer, 0, VK_WHOLE_SIZE},
+                {B.buffer, 0, VK_WHOLE_SIZE},
+                {C.buffer, 0, VK_WHOLE_SIZE}};
+            reset_and_begin();
+            vkCmdBindPipeline(m6dev.cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                              push_pipe);
+            VkPushDescriptorSetWithTemplateInfoKHR tinfo{};
+            tinfo.sType =
+                VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_WITH_TEMPLATE_INFO_KHR;
+            tinfo.descriptorUpdateTemplate = tmpl;
+            tinfo.layout = push_pl;
+            tinfo.set = 0;
+            tinfo.pData = payload;
+            vkCmdPushDescriptorSetWithTemplate2KHR(m6dev.cb, &tinfo);
+            VkPushDescriptorSetWithTemplateInfoKHR btin = tinfo;
+            btin.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            vkCmdPushDescriptorSetWithTemplate2KHR(m6dev.cb, &btin);
+            btin = tinfo;
+            btin.layout = VK_NULL_HANDLE;
+            vkCmdPushDescriptorSetWithTemplate2KHR(m6dev.cb, &btin);
+            btin = tinfo;
+            btin.set = 9;
+            vkCmdPushDescriptorSetWithTemplate2KHR(m6dev.cb, &btin);
+            btin = tinfo;
+            btin.pData = nullptr;
+            vkCmdPushDescriptorSetWithTemplate2KHR(m6dev.cb, &btin);
+            pcinfo.layout = push_pl;
+            pcinfo.pValues = &pcv;
+            vkCmdPushConstants2KHR(m6dev.cb, &pcinfo);
+            vkCmdDispatch(m6dev.cb, 1, 1, 1);
+            a_ptr[0] = 2.0f;
+            b_ptr[0] = 3.0f;
+            c_ptr[0] = 0.0f;
+            VK_CHECK(submit());
+            EXPECT(c_ptr[0] == 13.0f,
+                   "vkCmdPushDescriptorSetWithTemplate2KHR positive execution");
+            vkDestroyDescriptorUpdateTemplate(m6dev.device, tmpl, nullptr);
+            vkDestroyPipeline(m6dev.device, push_pipe, nullptr);
+            vkDestroyPipelineLayout(m6dev.device, push_pl, nullptr);
+            vkDestroyDescriptorSetLayout(m6dev.device, push_layout, nullptr);
+        }
+
+        // Optional commands reject loudly on devices missing maintenance6 or
+        // push_descriptor (and never resolve through device proc addr).
+        EXPECT(vkGetDeviceProcAddr(ext_only.device,
+                                   "vkCmdPushDescriptorSet2KHR") == nullptr &&
+                   vkGetDeviceProcAddr(ext_only.device,
+                                       "vkCmdPushDescriptorSetWithTemplate2KHR") ==
+                       nullptr &&
+                   vkGetDeviceProcAddr(push_only.device,
+                                       "vkCmdPushDescriptorSet2KHR") ==
+                       nullptr &&
+                   vkGetDeviceProcAddr(push_only.device,
+                                       "vkCmdBindDescriptorSets2KHR") ==
+                       nullptr,
+               "optional/core maintenance6 commands do not resolve without "
+               "their required extensions");
+        {
+            VkPushDescriptorSetInfoKHR pds{};
+            pds.sType = VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_INFO_KHR;
+            pds.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            pds.layout = layout;
+            pds.set = 0;
+            pds.descriptorWriteCount = 1;
+            VkWriteDescriptorSet dummy{};
+            dummy.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            dummy.dstBinding = 0;
+            dummy.descriptorCount = 1;
+            dummy.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            pds.pDescriptorWrites = &dummy;
+            vkResetCommandBuffer(ext_only.cb, 0);
+            VkCommandBufferBeginInfo ebi{};
+            ebi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            VK_CHECK(vkBeginCommandBuffer(ext_only.cb, &ebi));
+            vkCmdPushDescriptorSet2KHR(ext_only.cb, &pds);
+            VK_CHECK(vkEndCommandBuffer(ext_only.cb));
+            vkResetCommandBuffer(ext_only.cb, 0);
+        }
+        vkDestroyPipeline(m6dev.device, pipeline, nullptr);
+        vkDestroyShaderModule(m6dev.device, cs, nullptr);
+        vkDestroyDescriptorPool(m6dev.device, pool, nullptr);
+        vkDestroyPipelineLayout(m6dev.device, layout, nullptr);
+        vkDestroyDescriptorSetLayout(m6dev.device, dsl, nullptr);
+        destroy_buf(m6dev.device, &A);
+        destroy_buf(m6dev.device, &B);
+        destroy_buf(m6dev.device, &C);
+    } else {
+        if (cs) vkDestroyShaderModule(m6dev.device, cs, nullptr);
+        destroy_buf(m6dev.device, &A);
+        destroy_buf(m6dev.device, &B);
+        destroy_buf(m6dev.device, &C);
+        if (pipeline) vkDestroyPipeline(m6dev.device, pipeline, nullptr);
+        if (pool) vkDestroyDescriptorPool(m6dev.device, pool, nullptr);
+        if (layout)
+            vkDestroyPipelineLayout(m6dev.device, layout, nullptr);
+        if (dsl)
+            vkDestroyDescriptorSetLayout(m6dev.device, dsl, nullptr);
+    }
+
+    // Command gating on a device without the maintenance6 extension.
+    {
+        VkBindDescriptorSetsInfoKHR info{};
+        info.sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO_KHR;
+        info.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        info.layout = VK_NULL_HANDLE;
+        info.descriptorSetCount = 1;
+        vkResetCommandBuffer(push_only.cb, 0);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(push_only.cb, &bi));
+        vkCmdBindDescriptorSets2KHR(push_only.cb, &info);
+        VkPushConstantsInfoKHR pinfo{};
+        pinfo.sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR;
+        pinfo.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        pinfo.size = 4;
+        const uint32_t v = 0;
+        pinfo.pValues = &v;
+        vkCmdPushConstants2KHR(push_only.cb, &pinfo);
+        VK_CHECK(vkEndCommandBuffer(push_only.cb));
+        vkResetCommandBuffer(push_only.cb, 0);
+    }
+
+    destroy_dev(&m6dev);
+    destroy_dev(&ext_only);
+    destroy_dev(&push_only);
+    return g_failures == failures_before;
+}
+
 
 }  // namespace
 
@@ -6361,6 +7307,7 @@ int main() {
     ok = test_compute_specialization(ctx) && ok;
     ok = test_bgra8_alias_rendering_and_transfers(ctx) && ok;
     ok = test_clear_raw_and_d16_aspects(ctx) && ok;
+    ok = test_maintenance6(ctx) && ok;
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD has no live objects");
     if (g_failures || !ok) {

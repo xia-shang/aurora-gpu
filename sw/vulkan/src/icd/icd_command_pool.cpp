@@ -79,6 +79,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(
         cb->push_compute = PushDescriptorBank{};
         cb->vertex_buffers.clear();
         cb->index_buffer = nullptr;
+        cb->null_index_buffer = false;
         cb->index_offset = 0;
         cb->index_type = VK_INDEX_TYPE_UINT16;
         cb->active_render_pass = nullptr;
@@ -651,6 +652,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->push_compute = PushDescriptorBank{};
     cb->vertex_buffers.clear();
     cb->index_buffer = nullptr;
+    cb->null_index_buffer = false;
     cb->index_offset = 0;
     cb->index_type = VK_INDEX_TYPE_UINT16;
     cb->active_render_pass = nullptr;
@@ -854,6 +856,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->push_compute = PushDescriptorBank{};
     cb->vertex_buffers.clear();
     cb->index_buffer = nullptr;
+    cb->null_index_buffer = false;
     cb->index_offset = 0;
     cb->index_type = VK_INDEX_TYPE_UINT16;
     cb->active_render_pass = nullptr;

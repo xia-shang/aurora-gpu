@@ -3125,43 +3125,130 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(
     trace_span.arg(aurora::trace::Args().str("kernel", p->kernel.name.c_str()));
 }
 
-extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(
+// Shared maintenance6 pNext validation for the *2 descriptor/constant info
+// structures.  The only registry-allowed pNext structure is
+// VkPipelineLayoutCreateInfo, which requires dynamicPipelineLayout (not
+// implemented/not advertised); any non-NULL chain is therefore rejected
+// loudly after classifying duplicate/unknown/cyclic nodes.
+static bool validate_maintenance6_info_pnext(const void* pnext, const char* api,
+                                             const char* structure) {
+    if (!pnext) return true;
+    const VkBaseInStructure* b =
+        reinterpret_cast<const VkBaseInStructure*>(pnext);
+    bool layout_seen = false;
+    bool duplicate = false;
+    bool unknown = false;
+    unsigned last_unknown = 0;
+    int guard = 0;
+    for (; b; b = b->pNext) {
+        if (++guard > 16) {
+            ICD_ERROR("%s: cyclic or malformed %s pNext chain", api,
+                      structure);
+            return false;
+        }
+        if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO) {
+            if (layout_seen) duplicate = true;
+            layout_seen = true;
+        } else {
+            unknown = true;
+            last_unknown = static_cast<unsigned>(b->sType);
+        }
+    }
+    if (duplicate) {
+        ICD_ERROR("%s: duplicate VkPipelineLayoutCreateInfo in %s pNext chain",
+                  api, structure);
+        return false;
+    }
+    if (unknown) {
+        ICD_ERROR("%s: %s has unsupported pNext sType %u", api, structure,
+                  last_unknown);
+        return false;
+    }
+    ICD_ERROR("%s: %s pNext VkPipelineLayoutCreateInfo requires the "
+              "dynamicPipelineLayout feature, which is not supported; layout "
+              "must be a valid VkPipelineLayout handle",
+              api, structure);
+    return false;
+}
+
+// Validate the bounded stage subset accepted by maintenance6 *2 commands and
+// expand it to the pipeline bind point(s) the operation affects.
+static bool maintenance6_stage_bind_points(VkShaderStageFlags stage_flags,
+                                           const char* api, bool* graphics,
+                                           bool* compute) {
+    *graphics = false;
+    *compute = false;
+    if (stage_flags == 0) {
+        ICD_ERROR("%s: stageFlags must be non-zero", api);
+        return false;
+    }
+    if (stage_flags == VK_SHADER_STAGE_ALL) {
+        *graphics = true;
+        *compute = true;
+        return true;
+    }
+    // ALL_GRAPHICS (possibly ORed with COMPUTE) is a valid wildcard mask even
+    // though this bounded device implements only vertex/fragment/compute.
+    if ((stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS) ==
+        VK_SHADER_STAGE_ALL_GRAPHICS) {
+        const VkShaderStageFlags rest =
+            stage_flags & ~VK_SHADER_STAGE_ALL_GRAPHICS;
+        if ((rest & ~VK_SHADER_STAGE_COMPUTE_BIT) != 0) {
+            ICD_ERROR("%s: unsupported stageFlags 0x%x", api,
+                      static_cast<unsigned>(stage_flags));
+            return false;
+        }
+        *graphics = true;
+        *compute = (rest & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+        return true;
+    }
+    const VkShaderStageFlags supported =
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+        VK_SHADER_STAGE_COMPUTE_BIT;
+    if ((stage_flags & ~supported) != 0) {
+        ICD_ERROR("%s: unsupported stageFlags 0x%x", api,
+                  static_cast<unsigned>(stage_flags));
+        return false;
+    }
+    *graphics = (stage_flags & (VK_SHADER_STAGE_VERTEX_BIT |
+                                VK_SHADER_STAGE_FRAGMENT_BIT)) != 0;
+    *compute = (stage_flags & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+    if (!*graphics && !*compute) {
+        ICD_ERROR("%s: stageFlags 0x%x does not map to a supported pipeline "
+                  "bind point", api, static_cast<unsigned>(stage_flags));
+        return false;
+    }
+    return true;
+}
+
+// Shared bounded descriptor-set binding implementation used by the legacy and
+// maintenance6 *2 entry points so recorded state is identical.
+static bool bind_descriptor_sets_common(
     VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
     VkPipelineLayout layout, uint32_t firstSet, uint32_t descriptorSetCount,
     const VkDescriptorSet* pDescriptorSets, uint32_t dynamicOffsetCount,
-    const uint32_t* pDynamicOffsets) {
-    aurora::trace::Span trace_span(
-        "vkCmdBindDescriptorSets",
-        aurora::trace::Args()
-            .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
-            .num("firstSet", firstSet)
-            .num("descriptorSetCount", descriptorSetCount)
-            .num("dynamicOffsetCount", dynamicOffsetCount));
-    if (!check_recording(commandBuffer, "vkCmdBindDescriptorSets")) return;
-    if (pipelineBindPoint != VK_PIPELINE_BIND_POINT_COMPUTE &&
-        pipelineBindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS) {
-        ICD_ERROR("vkCmdBindDescriptorSets: bind point 0x%x is not supported",
-                  static_cast<unsigned>(pipelineBindPoint));
-        return;
+    const uint32_t* pDynamicOffsets, const char* api) {
+    if (!layout) {
+        ICD_ERROR("%s: invalid pipeline layout", api);
+        return false;
     }
     VkPipelineLayout_T* l = reinterpret_cast<VkPipelineLayout_T*>(layout);
     if (!is_obj(&l->h, ObjType::PipelineLayout)) {
-        ICD_ERROR("vkCmdBindDescriptorSets: invalid pipeline layout");
-        return;
+        ICD_ERROR("%s: invalid pipeline layout", api);
+        return false;
     }
     if (l->device != commandBuffer->device) {
-        ICD_ERROR("vkCmdBindDescriptorSets: the pipeline layout belongs to a "
-                  "different device");
-        return;
+        ICD_ERROR("%s: the pipeline layout belongs to a different device", api);
+        return false;
     }
     if (descriptorSetCount > 0 && !pDescriptorSets) {
-        ICD_ERROR("vkCmdBindDescriptorSets: null pDescriptorSets");
-        return;
+        ICD_ERROR("%s: null pDescriptorSets", api);
+        return false;
     }
     if (dynamicOffsetCount > 0 && !pDynamicOffsets) {
-        ICD_ERROR("vkCmdBindDescriptorSets: null pDynamicOffsets with %u "
-                  "dynamic offsets", dynamicOffsetCount);
-        return;
+        ICD_ERROR("%s: null pDynamicOffsets with %u dynamic offsets", api,
+                  dynamicOffsetCount);
+        return false;
     }
     const VkDevice_T* dev = commandBuffer->device;
     const VkPhysicalDeviceLimits& limits =
@@ -3172,33 +3259,33 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(
     for (uint32_t i = 0; i < descriptorSetCount; ++i) {
         VkDescriptorSet_T* set =
             reinterpret_cast<VkDescriptorSet_T*>(pDescriptorSets[i]);
-        if (!is_obj(&set->h, ObjType::DescriptorSet)) {
-            ICD_ERROR("vkCmdBindDescriptorSets: invalid descriptor set %u", i);
-            return;
+        if (!pDescriptorSets[i] ||
+            !is_obj(&set->h, ObjType::DescriptorSet)) {
+            ICD_ERROR("%s: invalid descriptor set %u", api, i);
+            return false;
         }
         if (set->device != commandBuffer->device) {
-            ICD_ERROR("vkCmdBindDescriptorSets: descriptor set %u belongs to a "
-                      "different device", i);
-            return;
+            ICD_ERROR("%s: descriptor set %u belongs to a different device",
+                      api, i);
+            return false;
         }
         const uint32_t set_index = firstSet + i;
         if (set_index >= l->set_layouts.size()) {
-            ICD_ERROR("vkCmdBindDescriptorSets: set %u is outside the "
-                      "pipeline layout's %zu set layouts", set_index,
-                      l->set_layouts.size());
-            return;
+            ICD_ERROR("%s: set %u is outside the pipeline layout's %zu set "
+                      "layouts", api, set_index, l->set_layouts.size());
+            return false;
         }
         VkDescriptorSetLayout_T* sl = l->set_layouts[set_index];
-        if (!is_obj(&sl->h, ObjType::DescriptorSetLayout)) {
-            ICD_ERROR("vkCmdBindDescriptorSets: pipeline layout set %u has an "
-                      "invalid descriptor set layout", set_index);
-            return;
+        if (!sl || !is_obj(&sl->h, ObjType::DescriptorSetLayout)) {
+            ICD_ERROR("%s: pipeline layout set %u has an invalid descriptor "
+                      "set layout", api, set_index);
+            return false;
         }
         if (!descriptor_set_layouts_equivalent(set->layout, sl)) {
-            ICD_ERROR("vkCmdBindDescriptorSets: descriptor set %u was "
-                      "allocated from a layout that is not compatible with "
-                      "pipeline layout set %u", i, set_index);
-            return;
+            ICD_ERROR("%s: descriptor set %u was allocated from a layout that "
+                      "is not compatible with pipeline layout set %u", api, i,
+                      set_index);
+            return false;
         }
         BoundDescriptorSet bs;
         bs.set = set_index;
@@ -3222,18 +3309,17 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(
             if (alignment == 0) alignment = 1;
             for (uint32_t e = 0; e < lb->count; ++e) {
                 if (expected_offsets >= dynamicOffsetCount) {
-                    ICD_ERROR("vkCmdBindDescriptorSets: layout requires more "
-                              "than %u dynamic offsets (set %u binding %u "
-                              "element %u)",
+                    ICD_ERROR("%s: layout requires more than %u dynamic "
+                              "offsets (set %u binding %u element %u)", api,
                               dynamicOffsetCount, set_index, lb->binding, e);
-                    return;
+                    return false;
                 }
                 const uint32_t off = pDynamicOffsets[expected_offsets];
                 if (off % alignment != 0) {
-                    ICD_ERROR("vkCmdBindDescriptorSets: dynamic offset %u for "
-                              "set %u binding %u element %u is not aligned to "
-                              "%u", off, set_index, lb->binding, e, alignment);
-                    return;
+                    ICD_ERROR("%s: dynamic offset %u for set %u binding %u "
+                              "element %u is not aligned to %u", api, off,
+                              set_index, lb->binding, e, alignment);
+                    return false;
                 }
                 bs.dynamic_offsets[
                     (static_cast<uint64_t>(lb->binding) << 32) | e] = off;
@@ -3243,10 +3329,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(
         new_sets.push_back(std::move(bs));
     }
     if (expected_offsets != dynamicOffsetCount) {
-        ICD_ERROR("vkCmdBindDescriptorSets: dynamicOffsetCount %u does not "
-                  "match the %u dynamic descriptor(s) in the bound sets",
-                  dynamicOffsetCount, expected_offsets);
-        return;
+        ICD_ERROR("%s: dynamicOffsetCount %u does not match the %u dynamic "
+                  "descriptor(s) in the bound sets", api, dynamicOffsetCount,
+                  expected_offsets);
+        return false;
     }
     // Pipeline layout compatibility: binding descriptor sets through an
     // incompatible layout poisons push descriptors for the affected pipeline
@@ -3258,9 +3344,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(
     if (bank->active &&
         !pipeline_layouts_compatible(bank->pipeline_layout, l))
         *bank = PushDescriptorBank{};
-    // vkCmdBindDescriptorSets updates only the [firstSet, firstSet +
-    // descriptorSetCount) range; previously bound sets outside that range
-    // remain bound with their recorded dynamic offsets.
+    // The command updates only the [firstSet, firstSet + descriptorSetCount)
+    // range; previously bound sets outside that range remain bound with their
+    // recorded dynamic offsets.
     const uint64_t bind_begin = firstSet;
     const uint64_t bind_end =
         static_cast<uint64_t>(firstSet) + descriptorSetCount;
@@ -3279,6 +3365,116 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(
                   return a.set < b.set;
               });
     commandBuffer->bound_sets = std::move(merged);
+    return true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(
+    VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
+    VkPipelineLayout layout, uint32_t firstSet, uint32_t descriptorSetCount,
+    const VkDescriptorSet* pDescriptorSets, uint32_t dynamicOffsetCount,
+    const uint32_t* pDynamicOffsets) {
+    aurora::trace::Span trace_span(
+        "vkCmdBindDescriptorSets",
+        aurora::trace::Args()
+            .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
+            .num("firstSet", firstSet)
+            .num("descriptorSetCount", descriptorSetCount)
+            .num("dynamicOffsetCount", dynamicOffsetCount));
+    if (!check_recording(commandBuffer, "vkCmdBindDescriptorSets")) return;
+    if (pipelineBindPoint != VK_PIPELINE_BIND_POINT_COMPUTE &&
+        pipelineBindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        ICD_ERROR("vkCmdBindDescriptorSets: bind point 0x%x is not supported",
+                  static_cast<unsigned>(pipelineBindPoint));
+        return;
+    }
+    bind_descriptor_sets_common(commandBuffer, pipelineBindPoint, layout,
+                                firstSet, descriptorSetCount, pDescriptorSets,
+                                dynamicOffsetCount, pDynamicOffsets,
+                                "vkCmdBindDescriptorSets");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets2KHR(
+    VkCommandBuffer commandBuffer,
+    const VkBindDescriptorSetsInfoKHR* pBindDescriptorSetsInfo) {
+    aurora::trace::Span trace_span(
+        "vkCmdBindDescriptorSets2KHR",
+        aurora::trace::Args()
+            .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
+            .num("firstSet", pBindDescriptorSetsInfo
+                                 ? pBindDescriptorSetsInfo->firstSet
+                                 : 0)
+            .num("descriptorSetCount",
+                 pBindDescriptorSetsInfo
+                     ? pBindDescriptorSetsInfo->descriptorSetCount
+                     : 0)
+            .num("dynamicOffsetCount",
+                 pBindDescriptorSetsInfo
+                     ? pBindDescriptorSetsInfo->dynamicOffsetCount
+                     : 0));
+    if (!check_recording(commandBuffer, "vkCmdBindDescriptorSets2KHR")) return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!maintenance6_extension_enabled(cb->device)) {
+        ICD_ERROR("vkCmdBindDescriptorSets2KHR: the VK_KHR_maintenance6 "
+                  "extension must be enabled at device creation");
+        return;
+    }
+    if (!pBindDescriptorSetsInfo) {
+        ICD_ERROR("vkCmdBindDescriptorSets2KHR: pBindDescriptorSetsInfo must "
+                  "not be null");
+        return;
+    }
+    const VkBindDescriptorSetsInfoKHR* info = pBindDescriptorSetsInfo;
+    if (info->sType !=
+        VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO_KHR) {
+        ICD_ERROR("vkCmdBindDescriptorSets2KHR: VkBindDescriptorSetsInfoKHR "
+                  "sType must be VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO_"
+                  "KHR");
+        return;
+    }
+    if (!validate_maintenance6_info_pnext(
+            info->pNext, "vkCmdBindDescriptorSets2KHR",
+            "VkBindDescriptorSetsInfoKHR"))
+        return;
+    bool graphics = false, compute = false;
+    if (!maintenance6_stage_bind_points(
+            info->stageFlags, "vkCmdBindDescriptorSets2KHR", &graphics,
+            &compute))
+        return;
+    if (info->descriptorSetCount == 0) {
+        ICD_ERROR("vkCmdBindDescriptorSets2KHR: descriptorSetCount must be "
+                  "greater than zero");
+        return;
+    }
+    if (!info->pDescriptorSets) {
+        ICD_ERROR("vkCmdBindDescriptorSets2KHR: pDescriptorSets must not be "
+                  "null");
+        return;
+    }
+    if (info->layout == VK_NULL_HANDLE) {
+        ICD_ERROR("vkCmdBindDescriptorSets2KHR: layout must be a valid "
+                  "VkPipelineLayout (dynamicPipelineLayout is not supported)");
+        return;
+    }
+    if (info->dynamicOffsetCount > 0 && !info->pDynamicOffsets) {
+        ICD_ERROR("vkCmdBindDescriptorSets2KHR: pDynamicOffsets must not be "
+                  "null with dynamicOffsetCount %u",
+                  info->dynamicOffsetCount);
+        return;
+    }
+    if (graphics &&
+        !bind_descriptor_sets_common(
+            cb, VK_PIPELINE_BIND_POINT_GRAPHICS, info->layout,
+            info->firstSet, info->descriptorSetCount, info->pDescriptorSets,
+            info->dynamicOffsetCount, info->pDynamicOffsets,
+            "vkCmdBindDescriptorSets2KHR"))
+        return;
+    if (compute &&
+        !bind_descriptor_sets_common(
+            cb, VK_PIPELINE_BIND_POINT_COMPUTE, info->layout, info->firstSet,
+            info->descriptorSetCount, info->pDescriptorSets,
+            info->dynamicOffsetCount, info->pDynamicOffsets,
+            "vkCmdBindDescriptorSets2KHR"))
+        return;
 }
 
 namespace aurora_icd {
@@ -3332,6 +3528,66 @@ bool apply_push_writes(VkCommandBuffer_T* cb, VkPipelineBindPoint bind_point,
 }
 }  // namespace aurora_icd
 
+static bool push_descriptor_set_common(
+    VkCommandBuffer_T* cb, VkPipelineBindPoint pipelineBindPoint,
+    VkPipelineLayout layout, uint32_t set, uint32_t descriptorWriteCount,
+    const VkWriteDescriptorSet* pDescriptorWrites, const char* api) {
+    VkDevice_T* dev = cb->device;
+    if (!layout) {
+        ICD_ERROR("%s: invalid pipeline layout", api);
+        return false;
+    }
+    VkPipelineLayout_T* l = reinterpret_cast<VkPipelineLayout_T*>(layout);
+    if (!is_obj(&l->h, ObjType::PipelineLayout)) {
+        ICD_ERROR("%s: invalid pipeline layout", api);
+        return false;
+    }
+    if (l->device != dev) {
+        ICD_ERROR("%s: the pipeline layout belongs to a different device",
+                  api);
+        return false;
+    }
+    if (descriptorWriteCount == 0) {
+        ICD_ERROR("%s: descriptorWriteCount must be greater than zero", api);
+        return false;
+    }
+    if (!pDescriptorWrites) {
+        ICD_ERROR("%s: null pDescriptorWrites with count %u", api,
+                  descriptorWriteCount);
+        return false;
+    }
+    if (set >= l->set_layouts.size()) {
+        ICD_ERROR("%s: set %u is outside the pipeline layout's %zu set "
+                  "layouts", api, set, l->set_layouts.size());
+        return false;
+    }
+    VkDescriptorSetLayout_T* sl = l->set_layouts[set];
+    if (!sl || !is_obj(&sl->h, ObjType::DescriptorSetLayout)) {
+        ICD_ERROR("%s: pipeline layout set %u has an invalid descriptor set "
+                  "layout", api, set);
+        return false;
+    }
+    if ((sl->flags &
+         VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) == 0) {
+        ICD_ERROR("%s: pipeline layout set %u was not created with "
+                  "VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR",
+                  api, set);
+        return false;
+    }
+    VkPipeline_T* active_pipeline =
+        pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS
+            ? cb->graphics_pipeline
+            : cb->compute_pipeline;
+    if (active_pipeline && active_pipeline->layout &&
+        !pipeline_layouts_compatible(active_pipeline->layout, l)) {
+        ICD_ERROR("%s: layout is not compatible with the pipeline layout of "
+                  "the currently bound pipeline", api);
+        return false;
+    }
+    return apply_push_writes(cb, pipelineBindPoint, l, set, sl,
+                             pDescriptorWrites, descriptorWriteCount, api);
+}
+
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPushDescriptorSetKHR(
     VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
     VkPipelineLayout layout, uint32_t set, uint32_t descriptorWriteCount,
@@ -3356,57 +3612,185 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPushDescriptorSetKHR(
                   "extension must be enabled at device creation");
         return;
     }
-    VkPipelineLayout_T* l = reinterpret_cast<VkPipelineLayout_T*>(layout);
-    if (!is_obj(&l->h, ObjType::PipelineLayout)) {
-        ICD_ERROR("vkCmdPushDescriptorSetKHR: invalid pipeline layout");
+    push_descriptor_set_common(cb, pipelineBindPoint, layout, set,
+                               descriptorWriteCount, pDescriptorWrites,
+                               "vkCmdPushDescriptorSetKHR");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPushDescriptorSet2KHR(
+    VkCommandBuffer commandBuffer,
+    const VkPushDescriptorSetInfoKHR* pPushDescriptorSetInfo) {
+    aurora::trace::Span trace_span(
+        "vkCmdPushDescriptorSet2KHR",
+        aurora::trace::Args()
+            .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
+            .num("set", pPushDescriptorSetInfo
+                            ? pPushDescriptorSetInfo->set
+                            : 0)
+            .num("descriptorWriteCount",
+                 pPushDescriptorSetInfo
+                     ? pPushDescriptorSetInfo->descriptorWriteCount
+                     : 0));
+    if (!check_recording(commandBuffer, "vkCmdPushDescriptorSet2KHR")) return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    VkDevice_T* dev = cb->device;
+    if (!maintenance6_extension_enabled(dev)) {
+        ICD_ERROR("vkCmdPushDescriptorSet2KHR: the VK_KHR_maintenance6 "
+                  "extension must be enabled at device creation");
         return;
     }
-    if (l->device != dev) {
-        ICD_ERROR("vkCmdPushDescriptorSetKHR: the pipeline layout belongs to "
-                  "a different device");
+    if (!dev || dev->enabled_extensions.count("VK_KHR_push_descriptor") == 0) {
+        ICD_ERROR("vkCmdPushDescriptorSet2KHR: VK_KHR_maintenance6 optional "
+                  "push-descriptor command requires the "
+                  "VK_KHR_push_descriptor extension to be enabled");
         return;
     }
-    if (descriptorWriteCount == 0) {
-        ICD_ERROR("vkCmdPushDescriptorSetKHR: descriptorWriteCount must be "
+    if (!pPushDescriptorSetInfo) {
+        ICD_ERROR("vkCmdPushDescriptorSet2KHR: pPushDescriptorSetInfo must not "
+                  "be null");
+        return;
+    }
+    const VkPushDescriptorSetInfoKHR* info = pPushDescriptorSetInfo;
+    if (info->sType != VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_INFO_KHR) {
+        ICD_ERROR("vkCmdPushDescriptorSet2KHR: VkPushDescriptorSetInfoKHR "
+                  "sType must be "
+                  "VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_INFO_KHR");
+        return;
+    }
+    if (!validate_maintenance6_info_pnext(
+            info->pNext, "vkCmdPushDescriptorSet2KHR",
+            "VkPushDescriptorSetInfoKHR"))
+        return;
+    bool graphics = false, compute = false;
+    if (!maintenance6_stage_bind_points(
+            info->stageFlags, "vkCmdPushDescriptorSet2KHR", &graphics,
+            &compute))
+        return;
+    if (info->layout == VK_NULL_HANDLE) {
+        ICD_ERROR("vkCmdPushDescriptorSet2KHR: layout must be a valid "
+                  "VkPipelineLayout (dynamicPipelineLayout is not supported)");
+        return;
+    }
+    if (info->descriptorWriteCount == 0) {
+        ICD_ERROR("vkCmdPushDescriptorSet2KHR: descriptorWriteCount must be "
                   "greater than zero");
         return;
     }
-    if (!pDescriptorWrites) {
-        ICD_ERROR("vkCmdPushDescriptorSetKHR: null pDescriptorWrites with "
-                  "count %u", descriptorWriteCount);
+    if (!info->pDescriptorWrites) {
+        ICD_ERROR("vkCmdPushDescriptorSet2KHR: pDescriptorWrites must not be "
+                  "null");
         return;
+    }
+    if (graphics &&
+        !push_descriptor_set_common(
+            cb, VK_PIPELINE_BIND_POINT_GRAPHICS, info->layout, info->set,
+            info->descriptorWriteCount, info->pDescriptorWrites,
+            "vkCmdPushDescriptorSet2KHR"))
+        return;
+    if (compute &&
+        !push_descriptor_set_common(
+            cb, VK_PIPELINE_BIND_POINT_COMPUTE, info->layout, info->set,
+            info->descriptorWriteCount, info->pDescriptorWrites,
+            "vkCmdPushDescriptorSet2KHR"))
+        return;
+}
+
+static bool push_descriptor_set_with_template_common(
+    VkCommandBuffer_T* cb, VkDescriptorUpdateTemplate descriptorUpdateTemplate,
+    VkPipelineLayout layout, uint32_t set, const void* pData, const char* api) {
+    VkDevice_T* dev = cb->device;
+    VkDescriptorUpdateTemplate_T* tmpl =
+        reinterpret_cast<VkDescriptorUpdateTemplate_T*>(
+            descriptorUpdateTemplate);
+    bool tmpl_live = false;
+    if (tmpl != nullptr) {
+        std::lock_guard<std::recursive_mutex> lock(dev->descriptor_mutex);
+        tmpl_live =
+            std::find(dev->descriptor_update_templates.begin(),
+                      dev->descriptor_update_templates.end(),
+                      tmpl) != dev->descriptor_update_templates.end();
+    }
+    if (!tmpl_live ||
+        !is_obj(&tmpl->h, ObjType::DescriptorUpdateTemplate) ||
+        tmpl->device != dev) {
+        ICD_ERROR("%s: invalid or destroyed template handle (or wrong device)",
+                  api);
+        return false;
+    }
+    if (tmpl->template_type !=
+        VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR) {
+        ICD_ERROR("%s: template was not created with PUSH_DESCRIPTORS_KHR "
+                  "type", api);
+        return false;
+    }
+    VkPipelineBindPoint bind_point = tmpl->pipeline_bind_point;
+    if (bind_point != VK_PIPELINE_BIND_POINT_GRAPHICS &&
+        bind_point != VK_PIPELINE_BIND_POINT_COMPUTE) {
+        ICD_ERROR("%s: template pipeline bind point is invalid", api);
+        return false;
+    }
+    if (!layout) {
+        ICD_ERROR("%s: invalid pipeline layout or layout from another device",
+                  api);
+        return false;
+    }
+    VkPipelineLayout_T* l = reinterpret_cast<VkPipelineLayout_T*>(layout);
+    if (!is_obj(&l->h, ObjType::PipelineLayout) || l->device != dev) {
+        ICD_ERROR("%s: invalid pipeline layout or layout from another device",
+                  api);
+        return false;
+    }
+    if (!pipeline_layout_matches_snapshots(l, tmpl->pipeline_layout_sets)) {
+        ICD_ERROR("%s: layout is not compatible with the layout used to "
+                  "create the template", api);
+        return false;
+    }
+    if (set != tmpl->set) {
+        ICD_ERROR("%s: set %u does not match template set %u", api, set,
+                  tmpl->set);
+        return false;
     }
     if (set >= l->set_layouts.size()) {
-        ICD_ERROR("vkCmdPushDescriptorSetKHR: set %u is outside the pipeline "
-                  "layout's %zu set layouts", set, l->set_layouts.size());
-        return;
+        ICD_ERROR("%s: set %u is outside the pipeline layout's %zu set "
+                  "layouts", api, set, l->set_layouts.size());
+        return false;
     }
     VkDescriptorSetLayout_T* sl = l->set_layouts[set];
-    if (!is_obj(&sl->h, ObjType::DescriptorSetLayout)) {
-        ICD_ERROR("vkCmdPushDescriptorSetKHR: pipeline layout set %u has an "
-                  "invalid descriptor set layout", set);
-        return;
-    }
-    if ((sl->flags &
+    if (!sl || !is_obj(&sl->h, ObjType::DescriptorSetLayout) ||
+        (sl->flags &
          VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) == 0) {
-        ICD_ERROR("vkCmdPushDescriptorSetKHR: pipeline layout set %u was not "
-                  "created with "
-                  "VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR",
-                  set);
-        return;
+        ICD_ERROR("%s: pipeline layout set %u is not a push descriptor set "
+                  "layout", api, set);
+        return false;
+    }
+    uint32_t push_set = 0;
+    VkDescriptorSetLayout_T* unique_push = nullptr;
+    if (!find_push_set_layout(l, &push_set, &unique_push) ||
+        push_set != set || unique_push != sl) {
+        ICD_ERROR("%s: set %u is not the unique push descriptor set layout in "
+                  "layout", api, set);
+        return false;
+    }
+    if (!pData) {
+        ICD_ERROR("%s: pData is null", api);
+        return false;
     }
     VkPipeline_T* active_pipeline =
-        pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS
-            ? cb->graphics_pipeline
-            : cb->compute_pipeline;
+        bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS ? cb->graphics_pipeline
+                                                      : cb->compute_pipeline;
     if (active_pipeline && active_pipeline->layout &&
         !pipeline_layouts_compatible(active_pipeline->layout, l)) {
-        ICD_ERROR("vkCmdPushDescriptorSetKHR: layout is not compatible with "
-                  "the pipeline layout of the currently bound pipeline");
-        return;
+        ICD_ERROR("%s: layout is not compatible with the pipeline layout of "
+                  "the currently bound pipeline", api);
+        return false;
     }
-    apply_push_writes(cb, pipelineBindPoint, l, set, sl, pDescriptorWrites,
-                      descriptorWriteCount, "vkCmdPushDescriptorSetKHR");
+    static const std::map<uint32_t, uint32_t> empty_variable_counts;
+    TemplateWriteBatch batch;
+    if (!build_template_writes(tmpl, empty_variable_counts, pData,
+                               VK_NULL_HANDLE, api, &batch))
+        return false;
+    return apply_push_writes(cb, bind_point, l, set, sl, batch.writes.data(),
+                             static_cast<uint32_t>(batch.writes.size()), api);
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPushDescriptorSetWithTemplateKHR(
@@ -3430,117 +3814,113 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPushDescriptorSetWithTemplateKHR(
                   "VK_KHR_descriptor_update_template extension");
         return;
     }
-    VkDescriptorUpdateTemplate_T* tmpl =
-        reinterpret_cast<VkDescriptorUpdateTemplate_T*>(
-            descriptorUpdateTemplate);
-    bool tmpl_live = false;
-    if (tmpl != nullptr) {
-        std::lock_guard<std::recursive_mutex> lock(dev->descriptor_mutex);
-        tmpl_live =
-            std::find(dev->descriptor_update_templates.begin(),
-                      dev->descriptor_update_templates.end(),
-                      tmpl) != dev->descriptor_update_templates.end();
-    }
-    if (!tmpl_live ||
-        !is_obj(&tmpl->h, ObjType::DescriptorUpdateTemplate) ||
-        tmpl->device != dev) {
-        ICD_ERROR("vkCmdPushDescriptorSetWithTemplateKHR: invalid or "
-                  "destroyed template handle (or wrong device)");
-        return;
-    }
-    if (tmpl->template_type !=
-        VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR) {
-        ICD_ERROR("vkCmdPushDescriptorSetWithTemplateKHR: template was not "
-                  "created with PUSH_DESCRIPTORS_KHR type");
-        return;
-    }
-    VkPipelineBindPoint bind_point = tmpl->pipeline_bind_point;
-    if (bind_point != VK_PIPELINE_BIND_POINT_GRAPHICS &&
-        bind_point != VK_PIPELINE_BIND_POINT_COMPUTE) {
-        ICD_ERROR("vkCmdPushDescriptorSetWithTemplateKHR: template pipeline "
-                  "bind point is invalid");
-        return;
-    }
-    VkPipelineLayout_T* l = reinterpret_cast<VkPipelineLayout_T*>(layout);
-    if (!is_obj(&l->h, ObjType::PipelineLayout) || l->device != dev) {
-        ICD_ERROR("vkCmdPushDescriptorSetWithTemplateKHR: invalid pipeline "
-                  "layout or layout from another device");
-        return;
-    }
-    if (!pipeline_layout_matches_snapshots(l, tmpl->pipeline_layout_sets)) {
-        ICD_ERROR("vkCmdPushDescriptorSetWithTemplateKHR: layout is not "
-                  "compatible with the layout used to create the template");
-        return;
-    }
-    if (set != tmpl->set) {
-        ICD_ERROR("vkCmdPushDescriptorSetWithTemplateKHR: set %u does not "
-                  "match template set %u", set, tmpl->set);
-        return;
-    }
-    if (set >= l->set_layouts.size()) {
-        ICD_ERROR("vkCmdPushDescriptorSetWithTemplateKHR: set %u is outside "
-                  "the pipeline layout's %zu set layouts", set,
-                  l->set_layouts.size());
-        return;
-    }
-    VkDescriptorSetLayout_T* sl = l->set_layouts[set];
-    if (!is_obj(&sl->h, ObjType::DescriptorSetLayout) ||
-        (sl->flags &
-         VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) == 0) {
-        ICD_ERROR("vkCmdPushDescriptorSetWithTemplateKHR: pipeline layout set "
-                  "%u is not a push descriptor set layout", set);
-        return;
-    }
-    uint32_t push_set = 0;
-    VkDescriptorSetLayout_T* unique_push = nullptr;
-    if (!find_push_set_layout(l, &push_set, &unique_push) ||
-        push_set != set || unique_push != sl) {
-        ICD_ERROR("vkCmdPushDescriptorSetWithTemplateKHR: set %u is not the "
-                  "unique push descriptor set layout in layout", set);
-        return;
-    }
-    if (!pData) {
-        ICD_ERROR("vkCmdPushDescriptorSetWithTemplateKHR: pData is null");
-        return;
-    }
-    VkPipeline_T* active_pipeline =
-        bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS ? cb->graphics_pipeline
-                                                      : cb->compute_pipeline;
-    if (active_pipeline && active_pipeline->layout &&
-        !pipeline_layouts_compatible(active_pipeline->layout, l)) {
-        ICD_ERROR("vkCmdPushDescriptorSetWithTemplateKHR: layout is not "
-                  "compatible with the pipeline layout of the currently bound "
-                  "pipeline");
-        return;
-    }
-    static const std::map<uint32_t, uint32_t> empty_variable_counts;
-    TemplateWriteBatch batch;
-    if (!build_template_writes(tmpl, empty_variable_counts, pData,
-                               VK_NULL_HANDLE,
-                               "vkCmdPushDescriptorSetWithTemplateKHR",
-                               &batch))
-        return;
-    apply_push_writes(cb, bind_point, l, set, sl, batch.writes.data(),
-                      static_cast<uint32_t>(batch.writes.size()),
-                      "vkCmdPushDescriptorSetWithTemplateKHR");
+    push_descriptor_set_with_template_common(
+        cb, descriptorUpdateTemplate, layout, set, pData,
+        "vkCmdPushDescriptorSetWithTemplateKHR");
 }
 
-extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants(
-    VkCommandBuffer commandBuffer, VkPipelineLayout layout,
-    VkShaderStageFlags stageFlags, uint32_t offset, uint32_t size,
-    const void* pValues) {
-    if (!check_recording(commandBuffer, "vkCmdPushConstants")) return;
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdPushDescriptorSetWithTemplate2KHR(
+    VkCommandBuffer commandBuffer,
+    const VkPushDescriptorSetWithTemplateInfoKHR*
+        pPushDescriptorSetWithTemplateInfo) {
+    if (!check_recording(commandBuffer,
+                         "vkCmdPushDescriptorSetWithTemplate2KHR"))
+        return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    VkDevice_T* dev = cb->device;
+    if (!maintenance6_extension_enabled(dev)) {
+        ICD_ERROR("vkCmdPushDescriptorSetWithTemplate2KHR: the "
+                  "VK_KHR_maintenance6 extension must be enabled at device "
+                  "creation");
+        return;
+    }
+    if (!dev || dev->enabled_extensions.count("VK_KHR_push_descriptor") == 0) {
+        ICD_ERROR("vkCmdPushDescriptorSetWithTemplate2KHR: "
+                  "VK_KHR_maintenance6 optional push-descriptor command "
+                  "requires the VK_KHR_push_descriptor extension to be "
+                  "enabled");
+        return;
+    }
+    if (!dev->descriptor_update_template_available) {
+        ICD_ERROR("vkCmdPushDescriptorSetWithTemplate2KHR: descriptor update "
+                  "templates require a Vulkan 1.1 instance or the "
+                  "VK_KHR_descriptor_update_template extension");
+        return;
+    }
+    if (!pPushDescriptorSetWithTemplateInfo) {
+        ICD_ERROR("vkCmdPushDescriptorSetWithTemplate2KHR: "
+                  "pPushDescriptorSetWithTemplateInfo must not be null");
+        return;
+    }
+    const VkPushDescriptorSetWithTemplateInfoKHR* info =
+        pPushDescriptorSetWithTemplateInfo;
+    if (info->sType !=
+        VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_WITH_TEMPLATE_INFO_KHR) {
+        ICD_ERROR("vkCmdPushDescriptorSetWithTemplate2KHR: "
+                  "VkPushDescriptorSetWithTemplateInfoKHR sType must be "
+                  "VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_WITH_TEMPLATE_INFO_"
+                  "KHR");
+        return;
+    }
+    if (!validate_maintenance6_info_pnext(
+            info->pNext, "vkCmdPushDescriptorSetWithTemplate2KHR",
+            "VkPushDescriptorSetWithTemplateInfoKHR"))
+        return;
+    if (info->layout == VK_NULL_HANDLE) {
+        ICD_ERROR("vkCmdPushDescriptorSetWithTemplate2KHR: layout must be a "
+                  "valid VkPipelineLayout (dynamicPipelineLayout is not "
+                  "supported)");
+        return;
+    }
+    push_descriptor_set_with_template_common(
+        cb, info->descriptorUpdateTemplate, info->layout, info->set,
+        info->pData, "vkCmdPushDescriptorSetWithTemplate2KHR");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDescriptorBufferOffsets2EXT(
+    VkCommandBuffer commandBuffer,
+    const VkSetDescriptorBufferOffsetsInfoEXT* pSetDescriptorBufferOffsetsInfo) {
+    (void)commandBuffer;
+    (void)pSetDescriptorBufferOffsetsInfo;
+    ICD_ERROR("vkCmdSetDescriptorBufferOffsets2EXT: requires "
+              "VK_EXT_descriptor_buffer, which is not supported/advertised by "
+              "this ICD");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdBindDescriptorBufferEmbeddedSamplers2EXT(
+    VkCommandBuffer commandBuffer,
+    const VkBindDescriptorBufferEmbeddedSamplersInfoEXT*
+        pBindDescriptorBufferEmbeddedSamplersInfo) {
+    (void)commandBuffer;
+    (void)pBindDescriptorBufferEmbeddedSamplersInfo;
+    ICD_ERROR("vkCmdBindDescriptorBufferEmbeddedSamplers2EXT: requires "
+              "VK_EXT_descriptor_buffer, which is not supported/advertised by "
+              "this ICD");
+}
+
+static bool push_constants_common(VkCommandBuffer commandBuffer,
+                                  VkPipelineLayout layout,
+                                  VkShaderStageFlags stageFlags,
+                                  uint32_t offset, uint32_t size,
+                                  const void* pValues, const char* api) {
+    if (!layout) {
+        ICD_ERROR("%s: invalid pipeline layout or one from a different device",
+                  api);
+        return false;
+    }
     VkPipelineLayout_T* pipeline_layout =
         reinterpret_cast<VkPipelineLayout_T*>(layout);
     if (!is_obj(&pipeline_layout->h, ObjType::PipelineLayout) ||
         pipeline_layout->device != commandBuffer->device) {
-        ICD_ERROR("vkCmdPushConstants: invalid pipeline layout or one from a "
-                  "different device");
-        return;
+        ICD_ERROR("%s: invalid pipeline layout or one from a different device",
+                  api);
+        return false;
     }
     if (stageFlags == 0) {
-        ICD_ERROR("vkCmdPushConstants: stageFlags must be non-zero");
-        return;
+        ICD_ERROR("%s: stageFlags must be non-zero", api);
+        return false;
     }
     const VkShaderStageFlags supported_stages =
         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
@@ -3548,25 +3928,27 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants(
     if (stageFlags != VK_SHADER_STAGE_ALL &&
         stageFlags != VK_SHADER_STAGE_ALL_GRAPHICS &&
         (stageFlags & ~supported_stages) != 0) {
-        ICD_ERROR("vkCmdPushConstants: unsupported stageFlags 0x%x",
+        ICD_ERROR("%s: unsupported stageFlags 0x%x", api,
                   static_cast<unsigned>(stageFlags));
-        return;
+        return false;
     }
     if ((offset % 4) != 0 || (size % 4) != 0 || size == 0) {
-        ICD_ERROR("vkCmdPushConstants: offset %u and size %u must be 4-byte "
-                  "aligned and non-zero", offset, size);
-        return;
+        ICD_ERROR("%s: offset %u and size %u must be 4-byte aligned and "
+                  "non-zero", api, offset, size);
+        return false;
     }
-    if (offset > kMaxPushConstantBytes || size > kMaxPushConstantBytes - offset) {
-        ICD_ERROR("vkCmdPushConstants: range [%u, %u) exceeds %u bytes", offset,
+    if (offset > kMaxPushConstantBytes ||
+        size > kMaxPushConstantBytes - offset) {
+        ICD_ERROR("%s: range [%u, %u) exceeds %u bytes", api, offset,
                   offset + size, kMaxPushConstantBytes);
-        return;
+        return false;
     }
     if (!pValues) {
-        ICD_ERROR("vkCmdPushConstants: null data");
-        return;
+        ICD_ERROR("%s: null data", api);
+        return false;
     }
-    const VkShaderStageFlags effective = effective_push_stage_mask(stageFlags);
+    const VkShaderStageFlags effective =
+        effective_push_stage_mask(stageFlags);
     const VkShaderStageFlags stage_bits[3] = {
         VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
         VK_SHADER_STAGE_COMPUTE_BIT};
@@ -3574,13 +3956,73 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants(
         if ((effective & bit) == 0) continue;
         if (!push_constant_stage_range_covered(pipeline_layout, bit, offset,
                                                offset + size)) {
-            ICD_ERROR("vkCmdPushConstants: layout has no push constant range "
-                      "for stage 0x%x covering [%u, %u)",
-                      static_cast<unsigned>(bit), offset, offset + size);
-            return;
+            ICD_ERROR("%s: layout has no push constant range for stage 0x%x "
+                      "covering [%u, %u)", api, static_cast<unsigned>(bit),
+                      offset, offset + size);
+            return false;
+        }
+    }
+    // VUID-VkPushConstantsInfo-offset-01796 / vkCmdPushConstants
+    // offset-01796: every stage of each push constant range overlapping the
+    // updated byte range must be included in stageFlags.
+    for (const VkPushConstantRange& r : pipeline_layout->push_ranges) {
+        const uint32_t r_end = r.offset + r.size;
+        if (offset >= r_end || r.offset >= offset + size) continue;
+        const VkShaderStageFlags r_eff =
+            effective_push_stage_mask(r.stageFlags);
+        if ((r_eff & ~effective) != 0) {
+            ICD_ERROR("%s: stageFlags 0x%x must include all stages 0x%x of "
+                      "the overlapping push constant range [%u, %u)", api,
+                      static_cast<unsigned>(stageFlags),
+                      static_cast<unsigned>(r_eff), r.offset, r_end);
+            return false;
         }
     }
     std::memcpy(commandBuffer->push + offset, pValues, size);
+    return true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants(
+    VkCommandBuffer commandBuffer, VkPipelineLayout layout,
+    VkShaderStageFlags stageFlags, uint32_t offset, uint32_t size,
+    const void* pValues) {
+    if (!check_recording(commandBuffer, "vkCmdPushConstants")) return;
+    push_constants_common(commandBuffer, layout, stageFlags, offset, size,
+                          pValues, "vkCmdPushConstants");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants2KHR(
+    VkCommandBuffer commandBuffer,
+    const VkPushConstantsInfoKHR* pPushConstantsInfo) {
+    if (!check_recording(commandBuffer, "vkCmdPushConstants2KHR")) return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!maintenance6_extension_enabled(cb->device)) {
+        ICD_ERROR("vkCmdPushConstants2KHR: the VK_KHR_maintenance6 extension "
+                  "must be enabled at device creation");
+        return;
+    }
+    if (!pPushConstantsInfo) {
+        ICD_ERROR("vkCmdPushConstants2KHR: pPushConstantsInfo must not be "
+                  "null");
+        return;
+    }
+    const VkPushConstantsInfoKHR* info = pPushConstantsInfo;
+    if (info->sType != VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR) {
+        ICD_ERROR("vkCmdPushConstants2KHR: VkPushConstantsInfoKHR sType must "
+                  "be VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR");
+        return;
+    }
+    if (!validate_maintenance6_info_pnext(
+            info->pNext, "vkCmdPushConstants2KHR", "VkPushConstantsInfoKHR"))
+        return;
+    if (info->layout == VK_NULL_HANDLE) {
+        ICD_ERROR("vkCmdPushConstants2KHR: layout must be a valid "
+                  "VkPipelineLayout (dynamicPipelineLayout is not supported)");
+        return;
+    }
+    push_constants_common(cb, info->layout, info->stageFlags, info->offset,
+                          info->size, info->pValues,
+                          "vkCmdPushConstants2KHR");
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(

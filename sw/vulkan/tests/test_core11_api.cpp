@@ -1306,6 +1306,29 @@ bool test_submit_and_bind_contract(Ctx& c) {
         bi3.memory = m3;
         EXPECT_RESULT(vkBindBufferMemory2KHR(c.device, 1, &bi3), VK_SUCCESS,
                       "KHR bind buffer memory 2 alias");
+        // VK_KHR_maintenance6 per-bind status on the shared bind path.
+        VkBuffer bstat = VK_NULL_HANDLE;
+        fresh_buffer(&bstat);
+        VkMemoryAllocateInfo sai = ai;
+        sai.allocationSize = req2.memoryRequirements.size;
+        VkDeviceMemory smem = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateMemory(c.device, &sai, nullptr, &smem));
+        VkResult sres = VK_ERROR_UNKNOWN;
+        VkBindMemoryStatusKHR bst{};
+        bst.sType = VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS_KHR;
+        bst.pResult = &sres;
+        VkBindBufferMemoryInfo sbi{};
+        sbi.sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
+        sbi.pNext = &bst;
+        sbi.buffer = bstat;
+        sbi.memory = smem;
+        sbi.memoryOffset = 0;
+        EXPECT_RESULT(vkBindBufferMemory2(c.device, 1, &sbi), VK_SUCCESS,
+                      "maintenance6 bind buffer memory status succeeds");
+        EXPECT(sres == VK_SUCCESS,
+               "maintenance6 bind buffer memory pResult reports success");
+        vkDestroyBuffer(c.device, bstat, nullptr);
+        vkFreeMemory(c.device, smem, nullptr);
         vkDestroyBuffer(c.device, b3, nullptr);
         vkFreeMemory(c.device, m3, nullptr);
         vkDestroyBuffer(c.device, b2, nullptr);
@@ -3055,6 +3078,7 @@ int main() {
         "VK_KHR_get_memory_requirements2",
         "VK_KHR_storage_buffer_storage_class",
         "VK_EXT_descriptor_indexing",
+        "VK_KHR_maintenance6",
     };
     VkPhysicalDeviceFeatures features{};
     features.largePoints = VK_TRUE;
@@ -3069,6 +3093,11 @@ int main() {
     di.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
     di.descriptorBindingVariableDescriptorCount = VK_TRUE;
+    VkPhysicalDeviceMaintenance6FeaturesKHR m6f{};
+    m6f.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR;
+    m6f.maintenance6 = VK_TRUE;
+    di.pNext = &m6f;
     VkDeviceGroupDeviceCreateInfo group_ci{};
     group_ci.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO;
     group_ci.physicalDeviceCount = 1;

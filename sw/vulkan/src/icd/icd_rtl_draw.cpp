@@ -474,13 +474,33 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     const uint64_t stats_addr = stats_query_active ? stats_slot->result_addr : 0;
     const uint32_t stats_mask =
         stats_query_active ? stats_slot->pool->statistics : 0;
-    ScratchAllocation vin, vout;
+    ScratchAllocation vin, vout, null_index_scratch;
     if (in_stride != 0) {
         const size_t vin_bytes =
             static_cast<size_t>(vpadded) * in_stride;
         if (!vin.alloc(&device->memory, vin_bytes, &err)) {
             *error = "RTL vertex input staging: " + err;
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+    }
+    if (cmd.indexed && cmd.null_index_buffer) {
+        uint32_t element = 0;
+        if (!index_element_bytes(cmd.index_type, &element)) {
+            *error = "vkCmdDrawIndexed: unsupported null index type " +
+                     std::to_string(static_cast<int>(cmd.index_type));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        const size_t index_bytes =
+            std::max<size_t>(static_cast<size_t>(cmd.index_count) * element, 1u);
+        if (!null_index_scratch.alloc(&device->memory, index_bytes, &err, 64)) {
+            *error = "RTL null index buffer staging: " + err;
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        std::vector<uint8_t> zeros(index_bytes, 0);
+        if (!device->memory.write(null_index_scratch.base, zeros.data(),
+                                  zeros.size(), &err)) {
+            *error = "RTL null index buffer staging: " + err;
+            return VK_ERROR_DEVICE_LOST;
         }
     }
     const size_t instance_vout_bytes =
@@ -852,7 +872,14 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     }
     rj.primitive_restart = p->graphics.primitive_restart;
     if (cmd.indexed) {
-        rj.index_base = cmd.index_buffer->device_address + cmd.index_offset;
+        if (cmd.null_index_buffer) {
+            // Every fetched index is zero; start at the staging base.
+            rj.index_base = null_index_scratch.base;
+            rj.index_first = 0;
+        } else {
+            rj.index_base =
+                cmd.index_buffer->device_address + cmd.index_offset;
+        }
     }
     rj.triangle_base = tri_buf.base;
     rj.triangle_count_addr = prim_count_buf.base;

@@ -1106,6 +1106,17 @@ VkResult read_draw_indices(VkDevice_T* device, const Cmd& cmd,
                  "buffers are supported";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    if (cmd.null_index_buffer) {
+        if (!maintenance6_feature_enabled(device)) {
+            *error = "vkCmdDrawIndexed: VK_NULL_HANDLE index buffer requires "
+                     "the VK_KHR_maintenance6 extension and maintenance6 "
+                     "feature";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        // Every index fetched from a null index buffer is zero.
+        indices->assign(cmd.index_count, 0u);
+        return VK_SUCCESS;
+    }
     VkBuffer_T* buf = cmd.index_buffer;
     if (!buf || !is_obj(&buf->h, ObjType::Buffer) || !buf->bound) {
         *error = "vkCmdDrawIndexed: no index buffer is bound";

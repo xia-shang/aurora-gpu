@@ -998,7 +998,8 @@ bool validate_cmd_protection(const VkCommandBuffer_T* cb, const Cmd& c,
                                "vertex buffer binding " +
                                    std::to_string(kv.first)))
                     return false;
-            if (!check_buf(c.index_buffer, false, "index buffer"))
+            if (!c.null_index_buffer &&
+                !check_buf(c.index_buffer, false, "index buffer"))
                 return false;
             if (c.indirect &&
                 !check_buf(c.indirect_buffer, false,

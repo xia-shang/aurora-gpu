@@ -92,6 +92,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_pipeline_creation_feedback", 1},
     {"VK_EXT_load_store_op_none", 1},
     {"VK_KHR_maintenance4", 2},
+    {"VK_KHR_maintenance6", 1},
     {"VK_EXT_inline_uniform_block", 1},
     {"VK_EXT_scalar_block_layout", 1},
     {"VK_KHR_uniform_buffer_standard_layout", 1},
@@ -345,6 +346,8 @@ const DepAtom kDepAtoms[] = {
     {"VK_KHR_get_physical_device_properties2", 0u, true},
     {"VK_EXT_global_priority", 0u, false},
     {"VK_VERSION_1_1", 0x00401000u, false},
+    // VK_KHR_maintenance6: VK_VERSION_1_1
+    {"VK_VERSION_1_1", 0x00401000u, false},
 };
 const DepTerm kDepTerms[] = {
     {0, 1},  // VK_KHR_get_physical_device_properties2
@@ -493,6 +496,7 @@ const DepTerm kDepTerms[] = {
     {162, 2},  // VK_EXT_global_priority AND VK_KHR_get_physical_device_properties2
     {164, 2},  // VK_EXT_global_priority AND VK_VERSION_1_1
     {82, 1},  // VK_EXT_subgroup_size_control: VK_VERSION_1_1
+    {166, 1},  // VK_KHR_maintenance6: VK_VERSION_1_1
 };
 const DepExtension kDepExtensions[] = {
     {"VK_EXT_color_write_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
@@ -584,6 +588,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_KHR_global_priority", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_global_priority_query", 143, 2},  // VK_EXT_global_priority AND ((VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1))
     {"VK_EXT_astc_decode_mode", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_KHR_maintenance6", 146, 1},  // VK_VERSION_1_1
 };
 
 struct CommandEntry {
@@ -820,6 +825,8 @@ const char* const kOwners_322[] = {"VK_EXT_pipeline_properties"};
 const bool kOwnerIsInstance_322[] = {false};
 const char* const kOwners_323[] = {"VK_KHR_pipeline_executable_properties"};
 const bool kOwnerIsInstance_323[] = {false};
+const char* const kOwners_324[] = {"VK_KHR_maintenance6"};
+const bool kOwnerIsInstance_324[] = {false};
 
 const CommandEntry kCommands[] = {
     {"vkAllocateCommandBuffers", 0x00400000u, nullptr, nullptr, 0},
@@ -839,6 +846,7 @@ const CommandEntry kCommands[] = {
     {"vkCmdBeginRenderPass2KHR", 0u, kOwners_316, kOwnerIsInstance_316, 1},
     {"vkCmdBeginRendering", 0x00403000u, nullptr, nullptr, 0},
     {"vkCmdBindDescriptorSets", 0x00400000u, nullptr, nullptr, 0},
+    {"vkCmdBindDescriptorSets2KHR", 0u, kOwners_324, kOwnerIsInstance_324, 1},
     {"vkCmdBindIndexBuffer", 0x00400000u, nullptr, nullptr, 0},
     {"vkCmdBindPipeline", 0x00400000u, nullptr, nullptr, 0},
     {"vkCmdBindVertexBuffers", 0x00400000u, nullptr, nullptr, 0},
@@ -892,8 +900,11 @@ const CommandEntry kCommands[] = {
     {"vkCmdPipelineBarrier2", 0x00403000u, nullptr, nullptr, 0},
     {"vkCmdPipelineBarrier2KHR", 0u, kOwners_65, kOwnerIsInstance_65, 1},
     {"vkCmdPushConstants", 0x00400000u, nullptr, nullptr, 0},
+    {"vkCmdPushConstants2KHR", 0u, kOwners_324, kOwnerIsInstance_324, 1},
     {"vkCmdPushDescriptorSetKHR", 0u, kOwners_67, kOwnerIsInstance_67, 1},
+    {"vkCmdPushDescriptorSet2KHR", 0u, kOwners_324, kOwnerIsInstance_324, 1},
     {"vkCmdPushDescriptorSetWithTemplateKHR", 0u, kOwners_68, kOwnerIsInstance_68, 2},
+    {"vkCmdPushDescriptorSetWithTemplate2KHR", 0u, kOwners_324, kOwnerIsInstance_324, 1},
     {"vkCmdResetEvent", 0x00400000u, nullptr, nullptr, 0},
     {"vkCmdResetEvent2", 0x00403000u, nullptr, nullptr, 0},
     {"vkCmdResetEvent2KHR", 0u, kOwners_71, kOwnerIsInstance_71, 1},
@@ -1153,6 +1164,26 @@ const CommandEntry kCommands[] = {
     {"vkWaitSemaphoresKHR", 0u, kOwners_315, kOwnerIsInstance_315, 1},
 };
 
+// Commands whose use additionally requires another device extension to be
+// enabled (registry <require depends="...">), on top of their owning extension.
+struct CommandRequirement {
+    const char* name;
+    const char* const* extensions;
+    uint32_t count;
+};
+const char* const kRequirePushDescriptor[] = {"VK_KHR_push_descriptor"};
+const CommandRequirement kCommandRequirements[] = {
+    {"vkCmdPushDescriptorSet2KHR", kRequirePushDescriptor, 1},
+    {"vkCmdPushDescriptorSetWithTemplate2KHR", kRequirePushDescriptor, 1},
+};
+
+const CommandRequirement* find_command_requirement(const char* name) {
+    if (!name) return nullptr;
+    for (const CommandRequirement& r : kCommandRequirements)
+        if (std::strcmp(r.name, name) == 0) return &r;
+    return nullptr;
+}
+
 const ExtensionEntry* find_in_table(const ExtensionEntry* table, size_t count,
                                     const char* name) {
     if (!name) return nullptr;
@@ -1225,7 +1256,8 @@ bool extension_hidden_for_api_profile(const char* name, uint32_t api_version) {
                      "VK_KHR_shader_subgroup_uniform_control_flow") == 0 ||
          std::strcmp(name,
                      "VK_KHR_shader_maximal_reconvergence") == 0 ||
-         std::strcmp(name, "VK_EXT_subgroup_size_control") == 0))
+         std::strcmp(name, "VK_EXT_subgroup_size_control") == 0 ||
+         std::strcmp(name, "VK_KHR_maintenance6") == 0))
         return true;  // requires the Vulkan 1.1 / SPIR-V 1.3 environment
     if (api_version == 0 || api_version >= VK_API_VERSION_1_2) return false;
     for (const char* hidden : kHiddenBelow12)
@@ -1315,6 +1347,12 @@ bool instance_command_available(
     if (!c) return false;
     if (c->core_version != 0)
         return api_version >= c->core_version;
+    const CommandRequirement* req = find_command_requirement(name);
+    if (req && !device_extension_advertised) return false;
+    if (req)
+        for (uint32_t i = 0; i < req->count; ++i)
+            if (!device_extension_advertised(req->extensions[i]))
+                return false;
     for (uint32_t i = 0; i < c->extension_owner_count; ++i) {
         if (c->extension_is_instance[i]) {
             if (enabled_instance_extensions.count(c->extension_owners[i]) != 0)
@@ -1334,6 +1372,11 @@ bool device_command_available(
     if (!c) return false;
     if (c->core_version != 0)
         return api_version >= c->core_version;
+    const CommandRequirement* req = find_command_requirement(name);
+    if (req)
+        for (uint32_t i = 0; i < req->count; ++i)
+            if (enabled_device_extensions.count(req->extensions[i]) == 0)
+                return false;
     for (uint32_t i = 0; i < c->extension_owner_count; ++i)
         if (enabled_device_extensions.count(c->extension_owners[i]) != 0)
             return true;
