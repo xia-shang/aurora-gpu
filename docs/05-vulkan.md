@@ -2101,6 +2101,26 @@ explicit `RECTANGULAR` retains the existing width-1 diamond-exit contract;
 widths >1 keep the exact butt-capped rectangle contract; no RTL/ISA/MMIO/ABI
 change is added.
 
+**Global queue priority.** `VK_KHR_global_priority` (spec version 1;
+dependency metadata `(VK_KHR_get_physical_device_properties2) OR
+(VK_VERSION_1_1)`), `VK_EXT_global_priority_query` (spec version 1;
+`VK_EXT_global_priority AND ((VK_KHR_get_physical_device_properties2) OR
+(VK_VERSION_1_1))`) and featureless `VK_EXT_global_priority` (spec version 2)
+are advertised (`docs/06` §140) with standalone `globalPriorityQuery = TRUE`
+query and direct/nested feature gating. `vkGetPhysicalDeviceQueueFamilyProperties2`
+and its KHR alias accept `VkQueueFamilyGlobalPriorityPropertiesKHR/EXT` and
+report a truthful continuous priority list containing only
+`VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR` (`priorityCount = 1`, unused slots
+zeroed). Queue creation parses `VkDeviceQueueGlobalPriorityCreateInfoKHR/EXT`
+on `VkDeviceQueueCreateInfo::pNext`, validating sType, duplicate/unknown/
+cyclic chains, enum, extension gating, consistent priority across queue
+entries sharing family 0, unreported priority while `globalPriorityQuery` is
+enabled (`VK_ERROR_INITIALIZATION_FAILED`), and above-default denial without
+the query feature (`VK_ERROR_NOT_PERMITTED_KHR`); `VkDeviceQueueInfo2::pNext`
+remains required NULL. The accepted priority is stored as a scheduling hint
+only: this single-UMA-queue implementation does not change scheduling or claim
+higher-priority QoS. No RTL/ISA/TMU/MMIO/ABI change is added.
+
 **8-bit stage interface gating.** Vulkan `VUID-RuntimeSpirv-None-10980`
 unconditionally forbids 8-bit integer (and floating-point) elements in SPIR-V
 `Input`/`Output` storage classes; declaring the `Int8` capability or enabling
@@ -2201,7 +2221,7 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_global_priority`/`VK_EXT_global_priority`/`VK_EXT_global_priority_query`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
 `VK_EXT_mesh_shader`,
