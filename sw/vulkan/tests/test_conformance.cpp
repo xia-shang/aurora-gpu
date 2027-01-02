@@ -255,7 +255,7 @@ struct Ctx {
                               "VK_KHR_maintenance6",
                               "VK_EXT_image_compression_control",
                               "VK_KHR_push_descriptor"};
-        dci.enabledExtensionCount = 24;
+        dci.enabledExtensionCount = 25;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
