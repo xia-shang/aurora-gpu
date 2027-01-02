@@ -2254,6 +2254,22 @@ reporting `VK_IMAGE_COMPRESSION_DISABLED_EXT` and `FIXED_RATE_NONE_EXT` in
 `VkImageCompressionPropertiesEXT`; failures write nothing. No RTL/ISA/TMU/
 MMIO/ABI change is added.
 
+**Map memory 2.** `VK_KHR_map_memory2` (spec version 1; no dependency metadata
+and no feature struct or bits; promoted to Vulkan 1.4 beyond this 1.3 ICD) is
+advertised (`docs/06` §148) on all supported profiles.
+`vkMapMemory2KHR`/`vkUnmapMemory2KHR` are registered in dispatch/function
+tables and extension metadata and resolve via device proc addresses/loader.
+`VkMemoryMapInfoKHR`/`VkMemoryUnmapInfoKHR` validation covers
+sType/duplicate/unknown/cyclic pNext, flags, memory ownership, host-visible
+and non-protected memory, offset/size/`VK_WHOLE_SIZE`/range, already-mapped
+and unmapped state, no-write/no-state-corruption on failure, and loud
+rejection of `VK_EXT_map_memory_placed` flags/structs and unmap-reserve
+flags (that extension is not advertised and its feature bits report FALSE).
+The *2 commands share the existing bounded mapping state with legacy
+`vkMapMemory`/`vkUnmapMemory`, track the mapped range for flush/invalidate
+containment, and clean up on `vkFreeMemory`. No RTL/ISA/TMU/MMIO/ABI change
+is added.
+
 **8-bit stage interface gating.** Vulkan `VUID-RuntimeSpirv-None-10980`
 unconditionally forbids 8-bit integer (and floating-point) elements in SPIR-V
 `Input`/`Output` storage classes; declaring the `Int8` capability or enabling
@@ -2354,7 +2370,7 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_global_priority`/`VK_EXT_global_priority`/`VK_EXT_global_priority_query`, `VK_EXT_pipeline_properties`, `VK_EXT_subgroup_size_control`, `VK_KHR_pipeline_executable_properties`, `VK_EXT_astc_decode_mode`, `VK_KHR_maintenance6`, `VK_EXT_memory_priority`, `VK_EXT_image_compression_control`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_global_priority`/`VK_EXT_global_priority`/`VK_EXT_global_priority_query`, `VK_EXT_pipeline_properties`, `VK_EXT_subgroup_size_control`, `VK_KHR_pipeline_executable_properties`, `VK_EXT_astc_decode_mode`, `VK_KHR_maintenance6`, `VK_EXT_memory_priority`, `VK_EXT_image_compression_control`, `VK_KHR_map_memory2`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
 `VK_EXT_mesh_shader`, `VK_KHR_variable_pointers` and
