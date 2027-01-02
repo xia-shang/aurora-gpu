@@ -558,10 +558,11 @@ struct Ctx {
         image2dview.pNext = &minlod;
         const bool use_v12 = sampler_filter_minmax || sampler_mirror_clamp ||
                              v12_struct_always;
-        const char* ext_names[5];
+        const char* ext_names[8];
         uint32_t ext_count = 0;
         ext_names[ext_count++] = "VK_EXT_rgba10x6_formats";
         ext_names[ext_count++] = "VK_EXT_image_view_min_lod";
+        ext_names[ext_count++] = "VK_EXT_astc_decode_mode";
         if (image_sliced_view)
             ext_names[ext_count++] = "VK_EXT_image_sliced_view_of_3d";
         if (image_2d_view_ext)
@@ -8755,6 +8756,95 @@ bool test_astc(Ctx& ctx, const char* out_path) {
     draw_case("ASTC 4x4 bilinear matches CPU decode", linear, tex, true,
               &want_lin, 1);
 
+    // VK_EXT_astc_decode_mode: explicit decode-mode image views on the LDR
+    // container sample through the shared RefBackend/RTL TMU path.  Both
+    // RGBA16F and R8G8B8A8 select the existing 8-bit-precision LDR decoder
+    // (the bounded default path); the explicit views must produce the same
+    // exact results as the CPU reference.
+    {
+        auto make_decode_view = [&](VkFormat decode_mode, VkFormat view_fmt,
+                                    VkImage image, VkImageView* out)
+            -> VkResult {
+            *out = VK_NULL_HANDLE;
+            VkImageViewASTCDecodeModeEXT dm{};
+            dm.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_ASTC_DECODE_MODE_EXT;
+            dm.decodeMode = decode_mode;
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.pNext = &dm;
+            vi.image = image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = view_fmt;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            return vkCreateImageView(ctx.device, &vi, nullptr, out);
+        };
+        VkImageView dv_unorm8 = VK_NULL_HANDLE;
+        VkResult r = make_decode_view(VK_FORMAT_R8G8B8A8_UNORM,
+                                      VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+                                      tex.image, &dv_unorm8);
+        EXPECT(r == VK_SUCCESS && dv_unorm8 != VK_NULL_HANDLE,
+               "ASTC decode-mode R8G8B8A8_UNORM view created");
+        if (dv_unorm8) {
+            Image dtex = tex;
+            dtex.view = dv_unorm8;
+            draw_case("ASTC decodeMode R8G8B8A8 matches CPU decode", nearest,
+                      dtex, false, &want_near, 0);
+            vkDestroyImageView(ctx.device, dv_unorm8, nullptr);
+        }
+        VkImageView dv_f16 = VK_NULL_HANDLE;
+        r = make_decode_view(VK_FORMAT_R16G16B16A16_SFLOAT,
+                             VK_FORMAT_ASTC_4x4_UNORM_BLOCK, tex.image,
+                             &dv_f16);
+        EXPECT(r == VK_SUCCESS && dv_f16 != VK_NULL_HANDLE,
+               "ASTC decode-mode RGBA16F view created");
+        if (dv_f16) {
+            Image dtex = tex;
+            dtex.view = dv_f16;
+            draw_case("ASTC decodeMode RGBA16F matches CPU decode", nearest,
+                      dtex, false, &want_near, 0);
+            vkDestroyImageView(ctx.device, dv_f16, nullptr);
+        }
+        // Loud negative view cases (VUIDs 02230/02231/02232/04084 plus
+        // malformed pNext chains).
+        VkImageViewASTCDecodeModeEXT dm{};
+        dm.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_ASTC_DECODE_MODE_EXT;
+        auto try_dm = [&](VkImage image, VkFormat view_fmt, VkFormat decode,
+                          const void* pnext = nullptr) -> VkResult {
+            dm.decodeMode = decode;
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.pNext = pnext ? pnext : &dm;
+            vi.image = image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = view_fmt;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkImageView v = VK_NULL_HANDLE;
+            VkResult vr = vkCreateImageView(ctx.device, &vi, nullptr, &v);
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            return vr;
+        };
+        EXPECT(try_dm(tex.image, VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+                      VK_FORMAT_R8G8B8A8_SRGB) ==
+                   VK_ERROR_FORMAT_NOT_SUPPORTED,
+               "invalid ASTC decodeMode enum rejected (VUID 02230)");
+        EXPECT(try_dm(tex.image, VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+                      VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "E5B9G9R9 decodeMode rejected with feature false (VUID 02231)");
+        EXPECT(try_dm(target.image, VK_FORMAT_R8G8B8A8_UNORM,
+                      VK_FORMAT_R16G16B16A16_SFLOAT) ==
+                   VK_ERROR_FORMAT_NOT_SUPPORTED,
+               "decode-mode struct on non-ASTC view format rejected "
+               "(VUID 04084)");
+        VkImageViewASTCDecodeModeEXT dm_dup = dm;
+        dm.pNext = &dm_dup;
+        EXPECT(try_dm(tex.image, VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+                      VK_FORMAT_R16G16B16A16_SFLOAT, nullptr) ==
+                   VK_ERROR_INITIALIZATION_FAILED,
+               "duplicate ASTC decode-mode struct rejected");
+        dm.pNext = nullptr;
+    }
+
     // Non-multiple source size (`8x6`) also uploads as ceil(8/4)xceil(6/4)
     // blocks; 6x6 and 8x8 footprints accept a single-block transfer.
     Image mip_tex{};
@@ -9477,6 +9567,67 @@ bool test_astc_hdr(Ctx& ctx, const char* out_path) {
                         kA * kA, kA * kA);
         ok = ok && g;
         all.insert(all.end(), got.begin(), got.end());
+    }
+
+    // VK_EXT_astc_decode_mode: explicit RGBA16F view on the HDR SFLOAT
+    // format executes the shared HDR half-precision path; R8G8B8A8_UNORM is
+    // rejected for HDR views (VUID 02232) and E5B9G9R9 requires the
+    // unsupported shared-exponent feature (VUID 02231).
+    if (ok && tex.image) {
+        auto make_dec_view = [&](VkFormat decode, VkImageView* out) {
+            *out = VK_NULL_HANDLE;
+            VkImageViewASTCDecodeModeEXT dm{};
+            dm.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_ASTC_DECODE_MODE_EXT;
+            dm.decodeMode = decode;
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.pNext = &dm;
+            vi.image = tex.image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            return vkCreateImageView(ctx.device, &vi, nullptr, out);
+        };
+        VkImageView dv = VK_NULL_HANDLE;
+        const VkResult dr =
+            make_dec_view(VK_FORMAT_R16G16B16A16_SFLOAT, &dv);
+        EXPECT(dr == VK_SUCCESS && dv != VK_NULL_HANDLE,
+               "ASTC HDR decodeMode RGBA16F view created");
+        if (dr == VK_SUCCESS && dv) {
+            Image dtex = tex;
+            dtex.view = dv;
+            std::vector<uint8_t> got;
+            VkResult submit = VK_SUCCESS;
+            bool g = draw_textured(ctx, &pipe, rp, fb, target, dtex, nearest,
+                                   vb, rb, rb_mem, &got, &submit, kA) &&
+                     submit == VK_SUCCESS;
+            const std::vector<uint8_t> want =
+                cpu_astc_reference_dims(texels, 8, 8, false, kA);
+            uint32_t mm = 0;
+            if (g)
+                g = compare_images(got, want, 0, "ASTC HDR decodeMode RGBA16F",
+                                   &mm) && mm == 0;
+            EXPECT(g, "ASTC HDR decodeMode RGBA16F matches CPU decode");
+            if (g)
+                std::printf("ok   ASTC HDR decodeMode RGBA16F matches CPU "
+                            "decode: %u/%u pixels exact\n",
+                            kA * kA, kA * kA);
+            ok = ok && g;
+            all.insert(all.end(), got.begin(), got.end());
+            vkDestroyImageView(ctx.device, dv, nullptr);
+        } else if (dv) {
+            vkDestroyImageView(ctx.device, dv, nullptr);
+        }
+        VkImageView badv = VK_NULL_HANDLE;
+        VkResult r = make_dec_view(VK_FORMAT_R8G8B8A8_UNORM, &badv);
+        EXPECT(r == VK_ERROR_FORMAT_NOT_SUPPORTED && badv == VK_NULL_HANDLE,
+               "ASTC HDR rejects decodeMode R8G8B8A8 (VUID 02232)");
+        if (badv) vkDestroyImageView(ctx.device, badv, nullptr);
+        badv = VK_NULL_HANDLE;
+        r = make_dec_view(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, &badv);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && badv == VK_NULL_HANDLE,
+               "ASTC HDR rejects E5B9G9R9 decodeMode (VUID 02231)");
+        if (badv) vkDestroyImageView(ctx.device, badv, nullptr);
     }
 
     // Negative views on the valid 2D single-layer HDR image.

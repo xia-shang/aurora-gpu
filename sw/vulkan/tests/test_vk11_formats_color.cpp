@@ -102,13 +102,15 @@ struct Ctx {
         f4444.formatA4R4G4B4 = VK_TRUE;
         f4444.formatA4B4G4R4 = VK_TRUE;
         const char* ext4444 = "VK_EXT_4444_formats";
+        const char* astc_decode_ext = "VK_EXT_astc_decode_mode";
+        const char* enabled_exts[] = {ext4444, astc_decode_ext};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.pNext = &f4444;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 1;
-        dci.ppEnabledExtensionNames = &ext4444;
+        dci.enabledExtensionCount = 2;
+        dci.ppEnabledExtensionNames = enabled_exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         if (!device) return false;
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -947,10 +949,13 @@ VkSampler make_sampler(Ctx& c, VkFilter filter, bool integer_border) {
 }
 
 std::vector<float> sample_float_all(Ctx& c, Img& im, VkFormat view_fmt,
-                                    VkFilter filter, bool need_linear_center) {
+                                    VkFilter filter, bool need_linear_center,
+                                    const VkImageViewASTCDecodeModeEXT* decode =
+                                        nullptr) {
     std::vector<float> out;
     VkImageViewCreateInfo vi{};
     vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vi.pNext = decode;
     vi.image = im.im;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vi.format = view_fmt;
@@ -3272,6 +3277,237 @@ void test_compressed_blit(Ctx& c) {
     run_blit(VK_FORMAT_ASTC_4x4_SRGB_BLOCK, VK_FORMAT_R8G8B8A8_SRGB,
              block, expected_srgb, VK_FILTER_NEAREST,
              "ASTC 4x4 sRGB -> RGBA8_SRGB nearest");
+
+    // VK_EXT_astc_decode_mode: explicit decode-mode views sample the exact
+    // shared ASTC LDR decode on both backends.  R8G8B8A8_UNORM matches the
+    // existing 8-bit LDR precision path and RGBA16F preserves the default
+    // path; sRGB format ignores decodeMode; negative format/view/feature
+    // cases reject loudly.
+    {
+        auto find_block = [](const char* name) {
+            std::vector<uint8_t> out(16, 0);
+            for (const AstcTestBlock& b : kAstcTestBlocks)
+                if (std::strcmp(b.name, name) == 0) {
+                    for (size_t i = 0; i < 16; ++i) {
+                        auto nib = [](char ch) -> uint8_t {
+                            return ch >= '0' && ch <= '9'
+                                       ? static_cast<uint8_t>(ch - '0')
+                                   : ch >= 'a' && ch <= 'f'
+                                       ? static_cast<uint8_t>(ch - 'a' + 10)
+                                       : 0;
+                        };
+                        out[i] = static_cast<uint8_t>(
+                            (nib(b.hex[i * 2]) << 4) |
+                            nib(b.hex[i * 2 + 1]));
+                    }
+                }
+            return out;
+        };
+        std::vector<uint8_t> blk = find_block("cem8_mixed_4x4");
+        std::vector<uint8_t> img_bytes;
+        for (int i = 0; i < 4; ++i)
+            img_bytes.insert(img_bytes.end(), blk.begin(), blk.end());
+        Img im = c.make_image(VK_FORMAT_ASTC_4x4_UNORM_BLOCK, 8, 8,
+                              VK_IMAGE_USAGE_SAMPLED_BIT |
+                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                              VK_IMAGE_LAYOUT_GENERAL);
+        if (im.im) {
+            c.upload(im, img_bytes);
+            std::vector<float> want(64 * 4, 0.0f);
+            for (uint32_t y = 0; y < 8; ++y)
+                for (uint32_t x = 0; x < 8; ++x) {
+                    aurora::tex::Rgba8 rgba{};
+                    if (!aurora::tex::decode_astc(
+                            16, blk.data(), x & 3u, y & 3u, &rgba)) {
+                        CHECK(false, "ASTC decode-mode reference block");
+                        continue;
+                    }
+                    const size_t off = (static_cast<size_t>(y) * 8 + x) * 4;
+                    want[off + 0] = static_cast<float>(rgba.r) / 255.0f;
+                    want[off + 1] = static_cast<float>(rgba.g) / 255.0f;
+                    want[off + 2] = static_cast<float>(rgba.b) / 255.0f;
+                    want[off + 3] = static_cast<float>(rgba.a) / 255.0f;
+                }
+            for (VkFormat dm_fmt :
+                 {VK_FORMAT_R8G8B8A8_UNORM,
+                  VK_FORMAT_R16G16B16A16_SFLOAT}) {
+                VkImageViewASTCDecodeModeEXT dm{};
+                dm.sType =
+                    VK_STRUCTURE_TYPE_IMAGE_VIEW_ASTC_DECODE_MODE_EXT;
+                dm.decodeMode = dm_fmt;
+                std::vector<float> got = sample_float_all(
+                    c, im, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FILTER_NEAREST,
+                    false, &dm);
+                bool exact = got.size() == want.size();
+                for (size_t i = 0; exact && i < want.size(); ++i)
+                    if (std::fabs(got[i] - want[i]) > 1e-6f) exact = false;
+                CHECK(exact,
+                      dm_fmt == VK_FORMAT_R8G8B8A8_UNORM
+                          ? "ASTC decodeMode R8G8B8A8 sampling exact"
+                          : "ASTC decodeMode RGBA16F sampling exact");
+            }
+            // Malformed decode-mode structures reject loudly.
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = im.im;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            auto try_dm_view = [&](const VkImageViewASTCDecodeModeEXT* dm)
+                -> VkResult {
+                vi.pNext = dm;
+                VkImageView v = VK_NULL_HANDLE;
+                VkResult r = vkCreateImageView(c.device, &vi, nullptr, &v);
+                if (v) vkDestroyImageView(c.device, v, nullptr);
+                return r;
+            };
+            VkImageViewASTCDecodeModeEXT dm{};
+            dm.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_ASTC_DECODE_MODE_EXT;
+            for (VkFormat bad_mode :
+                 {VK_FORMAT_UNDEFINED, VK_FORMAT_R8G8B8A8_SRGB}) {
+                dm.decodeMode = bad_mode;
+                CHECK(try_dm_view(&dm) == VK_ERROR_FORMAT_NOT_SUPPORTED,
+                      "ASTC invalid decodeMode enum rejected (VUID 02230)");
+            }
+            dm.decodeMode = VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
+            CHECK(try_dm_view(&dm) == VK_ERROR_FEATURE_NOT_PRESENT,
+                  "ASTC E5B9G9R9 decodeMode rejected without feature "
+                  "(VUID 02231)");
+            dm.decodeMode = VK_FORMAT_R16G16B16A16_SFLOAT;
+            VkImageViewASTCDecodeModeEXT dm2 = dm;
+            dm.pNext = &dm2;
+            CHECK(try_dm_view(&dm) == VK_ERROR_INITIALIZATION_FAILED,
+                  "duplicate ASTC decode-mode pNext rejected");
+            dm.pNext = nullptr;
+            dm.sType = static_cast<VkStructureType>(0);
+            CHECK(try_dm_view(&dm) != VK_SUCCESS,
+                  "invalid ASTC decode-mode sType rejected");
+        }
+        if (im.im) c.destroy_image(im);
+
+        // sRGB ASTC format: decodeMode has no effect (bit-identical samples).
+        Img sim = c.make_image(VK_FORMAT_ASTC_4x4_SRGB_BLOCK, 8, 8,
+                               VK_IMAGE_USAGE_SAMPLED_BIT |
+                                   VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                               VK_IMAGE_LAYOUT_GENERAL);
+        if (sim.im) {
+            c.upload(sim, img_bytes);
+            const std::vector<float> base = sample_float_all(
+                c, sim, VK_FORMAT_ASTC_4x4_SRGB_BLOCK, VK_FILTER_NEAREST,
+                false);
+            for (VkFormat dm_fmt :
+                 {VK_FORMAT_R8G8B8A8_UNORM,
+                  VK_FORMAT_R16G16B16A16_SFLOAT}) {
+                VkImageViewASTCDecodeModeEXT dm{};
+                dm.sType =
+                    VK_STRUCTURE_TYPE_IMAGE_VIEW_ASTC_DECODE_MODE_EXT;
+                dm.decodeMode = dm_fmt;
+                const std::vector<float> got = sample_float_all(
+                    c, sim, VK_FORMAT_ASTC_4x4_SRGB_BLOCK, VK_FILTER_NEAREST,
+                    false, &dm);
+                CHECK(got.size() == base.size() &&
+                          std::memcmp(got.data(), base.data(),
+                                      got.size() * sizeof(float)) == 0,
+                      "ASTC sRGB decodeMode has no effect");
+            }
+        }
+        if (sim.im) c.destroy_image(sim);
+
+        // Negative format/gating cases: non-ASTC view format, HDR view with
+        // R8G8B8A8, extension-disabled device and unsupported feature true.
+        Img rgba = c.make_image(VK_FORMAT_R8G8B8A8_UNORM, 4, 4,
+                                VK_IMAGE_USAGE_SAMPLED_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                VK_IMAGE_LAYOUT_GENERAL);
+        Img hdr = c.make_image(VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK, 4, 4,
+                               VK_IMAGE_USAGE_SAMPLED_BIT |
+                                   VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                               VK_IMAGE_LAYOUT_GENERAL);
+        VkImageViewASTCDecodeModeEXT dm{};
+        dm.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_ASTC_DECODE_MODE_EXT;
+        dm.decodeMode = VK_FORMAT_R16G16B16A16_SFLOAT;
+        if (rgba.im) {
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.pNext = &dm;
+            vi.image = rgba.im;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkImageView v = VK_NULL_HANDLE;
+            CHECK(vkCreateImageView(c.device, &vi, nullptr, &v) ==
+                      VK_ERROR_FORMAT_NOT_SUPPORTED &&
+                  v == VK_NULL_HANDLE,
+                  "ASTC decode-mode on non-ASTC view rejected (VUID 04084)");
+        }
+        if (hdr.im) {
+            dm.decodeMode = VK_FORMAT_R8G8B8A8_UNORM;
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.pNext = &dm;
+            vi.image = hdr.im;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkImageView v = VK_NULL_HANDLE;
+            CHECK(vkCreateImageView(c.device, &vi, nullptr, &v) ==
+                      VK_ERROR_FORMAT_NOT_SUPPORTED &&
+                  v == VK_NULL_HANDLE,
+                  "ASTC HDR R8G8B8A8 decodeMode rejected (VUID 02232)");
+        }
+        if (rgba.im) c.destroy_image(rgba);
+        if (hdr.im) c.destroy_image(hdr);
+
+        uint32_t ext_count = 0;
+        std::vector<VkExtensionProperties> exts;
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(c.phys, nullptr,
+                                                      &ext_count, nullptr));
+        exts.resize(ext_count);
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(
+            c.phys, nullptr, &ext_count, exts.data()));
+        uint32_t matches = 0;
+        bool spec1 = false;
+        for (const VkExtensionProperties& e : exts)
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_astc_decode_mode") == 0) {
+                ++matches;
+                spec1 = e.specVersion == 1;
+            }
+        CHECK(matches == 1 && spec1,
+              "VK_EXT_astc_decode_mode advertised once at spec version 1");
+        VkPhysicalDeviceASTCDecodeFeaturesEXT feat{};
+        feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ASTC_DECODE_FEATURES_EXT;
+        feat.decodeModeSharedExponent = VK_TRUE;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &feat;
+        vkGetPhysicalDeviceFeatures2(c.phys, &f2);
+        CHECK(feat.decodeModeSharedExponent == VK_FALSE,
+              "VK_EXT_astc_decode_mode shared-exponent feature false");
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        const char* astc_ext[] = {"VK_EXT_astc_decode_mode"};
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = astc_ext;
+        feat.decodeModeSharedExponent = VK_TRUE;
+        dci.pNext = &feat;
+        VkDevice dfeat = VK_NULL_HANDLE;
+        CHECK(vkCreateDevice(c.phys, &dci, nullptr, &dfeat) ==
+                  VK_ERROR_FEATURE_NOT_PRESENT &&
+              dfeat == VK_NULL_HANDLE,
+              "decodeModeSharedExponent true refused as unsupported");
+    }
 
     // BC1_RGBA constant red block (color0 == color1 == 0xF800, indices 0).
     std::vector<uint8_t> bc1 = {0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0};

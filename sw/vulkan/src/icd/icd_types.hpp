@@ -623,6 +623,12 @@ struct VkImageView_T {
     bool sliced = false;
     uint32_t slice_offset = 0;
     uint32_t slice_count = 0;
+    // VK_EXT_astc_decode_mode selected intermediate ASTC decode format from
+    // VkImageViewASTCDecodeModeEXT::decodeMode (VK_FORMAT_UNDEFINED when the
+    // structure is absent).  RGBA16F keeps the default decode path,
+    // R8G8B8A8_UNORM selects the LDR 8-bit precision path (already the bounded
+    // decoder's output) and shared-exponent E5B9G9R9 is rejected loudly.
+    VkFormat astc_decode_mode = VK_FORMAT_UNDEFINED;
 };
 
 enum RenderAttachmentRole : uint8_t {

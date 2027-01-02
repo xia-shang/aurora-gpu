@@ -19,7 +19,7 @@ import os
 import subprocess
 import sys
 
-CASES = 6
+CASES = 8
 SIZE = 16
 TIMEOUT = 3600
 MARKERS = (
@@ -27,6 +27,8 @@ MARKERS = (
     "ASTC negative copy matrix",
     "ASTC 4x4 nearest matches CPU decode",
     "ASTC 4x4 bilinear matches CPU decode",
+    "ASTC decodeMode R8G8B8A8 matches CPU decode",
+    "ASTC decodeMode RGBA16F matches CPU decode",
     "ASTC 4x4 mip level1 selection",
     "ASTC partial 6x5 footprint nearest",
     "ASTC partial 6x5 footprint linear",

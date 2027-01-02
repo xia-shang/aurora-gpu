@@ -978,6 +978,24 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         return VK_SUCCESS;
     };
+    auto capture_astc_decode_mode =
+        [&](const VkPhysicalDeviceASTCDecodeFeaturesEXT* f) -> VkResult {
+        if (f->decodeModeSharedExponent != VK_FALSE &&
+            f->decodeModeSharedExponent != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: VkPhysicalDeviceASTCDecodeFeaturesEXT::"
+                      "decodeModeSharedExponent must be a boolean value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->decodeModeSharedExponent == VK_TRUE) {
+            // The required decode-mode selection works without this optional
+            // feature; E5B9G9R9 shared-exponent decode is not implemented on
+            // RefBackend or the RTL TMU and is never advertised.
+            ICD_ERROR("vkCreateDevice: decodeModeSharedExponent is not "
+                      "implemented or advertised");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        return VK_SUCCESS;
+    };
     auto capture_depth_bias_control =
         [&](const VkPhysicalDeviceDepthBiasControlFeaturesEXT* f)
         -> VkResult {
@@ -1273,6 +1291,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR) {
                         VkResult rr = capture_global_priority_query(
                             reinterpret_cast<const VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ASTC_DECODE_FEATURES_EXT) {
+                        VkResult rr = capture_astc_decode_mode(
+                            reinterpret_cast<const VkPhysicalDeviceASTCDecodeFeaturesEXT*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
@@ -1852,6 +1876,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                         VK_API_VERSION_1_3,
                         "textureCompressionASTC_HDR"))
                     return VK_ERROR_FEATURE_NOT_PRESENT;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ASTC_DECODE_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceASTCDecodeFeaturesEXT*>(s);
+                VkResult rr = capture_astc_decode_mode(f);
+                if (rr != VK_SUCCESS) return rr;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES: {

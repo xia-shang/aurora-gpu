@@ -69,6 +69,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_multi_draw", 1},
     {"VK_EXT_host_query_reset", 1},
     {"VK_EXT_texture_compression_astc_hdr", 1},
+    {"VK_EXT_astc_decode_mode", 1},
     {"VK_EXT_texel_buffer_alignment", 1},
     {"VK_EXT_sampler_filter_minmax", 2},
     {"VK_KHR_sampler_mirror_clamp_to_edge", 3},
@@ -582,6 +583,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_EXT_line_rasterization", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_global_priority", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_global_priority_query", 143, 2},  // VK_EXT_global_priority AND ((VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1))
+    {"VK_EXT_astc_decode_mode", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
 };
 
 struct CommandEntry {

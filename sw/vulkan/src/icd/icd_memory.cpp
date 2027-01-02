@@ -1821,6 +1821,7 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     const VkSamplerYcbcrConversionInfo* ycbcr_info = nullptr;
     const VkImageViewMinLodCreateInfoEXT* view_min_lod = nullptr;
     const VkImageViewSlicedCreateInfoEXT* view_sliced = nullptr;
+    const VkImageViewASTCDecodeModeEXT* view_astc_decode = nullptr;
     int chain_count = 0;
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
@@ -1879,6 +1880,24 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
             }
             view_sliced = reinterpret_cast<
                 const VkImageViewSlicedCreateInfoEXT*>(s);
+            s = next;
+            continue;
+        }
+        if (s->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_ASTC_DECODE_MODE_EXT) {
+            if (view_astc_decode) {
+                ICD_ERROR("vkCreateImageView: duplicate "
+                          "VkImageViewASTCDecodeModeEXT in pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (view_dev->enabled_extensions.count(
+                    "VK_EXT_astc_decode_mode") == 0) {
+                ICD_ERROR("vkCreateImageView: "
+                          "VkImageViewASTCDecodeModeEXT requires the enabled "
+                          "VK_EXT_astc_decode_mode extension");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            view_astc_decode = reinterpret_cast<
+                const VkImageViewASTCDecodeModeEXT*>(s);
             s = next;
             continue;
         }
@@ -1961,6 +1980,48 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     const VkFormat view_format = pCreateInfo->format;
+    if (view_astc_decode) {
+        const VkFormat dm = view_astc_decode->decodeMode;
+        if (dm != VK_FORMAT_R16G16B16A16_SFLOAT &&
+            dm != VK_FORMAT_R8G8B8A8_UNORM &&
+            dm != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) {
+            ICD_ERROR("vkCreateImageView: "
+                      "VkImageViewASTCDecodeModeEXT decodeMode %d must be "
+                      "VK_FORMAT_R16G16B16A16_SFLOAT, "
+                      "VK_FORMAT_R8G8B8A8_UNORM or "
+                      "VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 "
+                      "(VUID-VkImageViewASTCDecodeModeEXT-decodeMode-02230)",
+                      static_cast<int>(dm));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        if (dm == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) {
+            ICD_ERROR("vkCreateImageView: "
+                      "VkImageViewASTCDecodeModeEXT decodeMode "
+                      "VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 requires the "
+                      "decodeModeSharedExponent feature, which is not "
+                      "implemented or advertised "
+                      "(VUID-VkImageViewASTCDecodeModeEXT-decodeMode-02231)");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (!is_astc_image_format(view_format) &&
+            !is_astc_hdr_image_format(view_format)) {
+            ICD_ERROR("vkCreateImageView: "
+                      "VkImageViewASTCDecodeModeEXT format %d must be an ASTC "
+                      "compressed format "
+                      "(VUID-VkImageViewASTCDecodeModeEXT-format-04084)",
+                      static_cast<int>(view_format));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        if (dm == VK_FORMAT_R8G8B8A8_UNORM &&
+            is_astc_hdr_image_format(view_format)) {
+            ICD_ERROR("vkCreateImageView: "
+                      "VkImageViewASTCDecodeModeEXT decodeMode "
+                      "VK_FORMAT_R8G8B8A8_UNORM cannot decode ASTC HDR "
+                      "SFLOAT blocks (VUID-VkImageViewASTCDecodeModeEXT-"
+                      "decodeMode-02232)");
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+    }
     const bool ycbcr_image =
         is_ycbcr_conversion_format(img->info.format);
     const bool ycbcr_planar = is_ycbcr_planar_format(img->info.format);
@@ -2472,6 +2533,8 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     v->ycbcr = view_ycbcr;
     v->ycbcr_plane_view = ycbcr_plane_view;
     v->ycbcr_plane = ycbcr_plane;
+    v->astc_decode_mode =
+        view_astc_decode ? view_astc_decode->decodeMode : VK_FORMAT_UNDEFINED;
     *pView = reinterpret_cast<VkImageView>(v);
     return VK_SUCCESS;
 }

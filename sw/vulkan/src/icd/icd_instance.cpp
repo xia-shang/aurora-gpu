@@ -1324,6 +1324,19 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->textureCompressionASTC_HDR = VK_TRUE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ASTC_DECODE_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceASTCDecodeFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ASTC_DECODE_FEATURES_EXT;
+                // Shared-exponent (E5B9G9R9_UFLOAT_PACK32) ASTC decode is not
+                // implemented on either RefBackend or the RTL TMU.  The
+                // mandatory decode mode selection (RGBA16F/R8G8B8A8) does not
+                // require this optional feature.
+                f->decodeModeSharedExponent = VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES: {
                 auto* f = reinterpret_cast<VkPhysicalDeviceMultiviewFeatures*>(s);
                 std::memset(f, 0, sizeof *f);

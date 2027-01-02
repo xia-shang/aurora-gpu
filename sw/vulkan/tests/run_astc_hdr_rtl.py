@@ -19,12 +19,13 @@ import os
 import subprocess
 import sys
 
-CASES = 1
+CASES = 2
 SIZE = 16
 TIMEOUT = 3600
 MARKERS = (
     "ASTC HDR transfer readback",
     "ASTC HDR nearest matches CPU decode",
+    "ASTC HDR decodeMode RGBA16F matches CPU decode",
     "ASTC HDR mipLevels 2 rejected loudly",
     "ASTC HDR arrayLayers 2 rejected loudly",
     "ASTC HDR cube-compatible flag rejected loudly",

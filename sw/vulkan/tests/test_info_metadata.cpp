@@ -247,6 +247,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
         pipeline_exec_feat{};
     pipeline_exec_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
+    VkPhysicalDeviceASTCDecodeFeaturesEXT astc_decode_feat{};
+    astc_decode_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ASTC_DECODE_FEATURES_EXT;
 
     VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maxreconv{};
     maxreconv.sType =
@@ -254,14 +257,16 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     VkPhysicalDeviceImageViewMinLodFeaturesEXT minlod{};
     minlod.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
+    astc_decode_feat.pNext = &maxreconv;
     smi.pNext = &expect_assume;
     expect_assume.pNext = &wg_explicit;
-    wg_explicit.pNext = &maxreconv;
+    wg_explicit.pNext = &astc_decode_feat;
     maxreconv.pNext = &minlod;
     minlod.pNext = &line_feat;
     line_feat.pNext = &pp_feat;
     pp_feat.pNext = &ssc_feat;
     ssc_feat.pNext = &pipeline_exec_feat;
+    pipeline_exec_feat.pNext = &astc_decode_feat;
     v11.pNext = &s16;
     s16.pNext = &mv;
     mv.pNext = &vp;
@@ -383,6 +388,8 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
                line_feat.stippledBresenhamLines == VK_FALSE &&
                line_feat.stippledSmoothLines == VK_FALSE,
            "line rasterization features report only rectangularLines true");
+    EXPECT(astc_decode_feat.decodeModeSharedExponent == VK_FALSE,
+           "astc_decode_mode optional shared-exponent feature reports false");
 
     if (check_12_13) {
         EXPECT(v12.timelineSemaphore == tl.timelineSemaphore &&
@@ -905,6 +912,7 @@ void test_default_api13() {
              "VK_EXT_image_2d_view_of_3d",
              "VK_EXT_mutable_descriptor_type",
              "VK_EXT_rgba10x6_formats",
+             "VK_EXT_astc_decode_mode",
              "VK_EXT_load_store_op_none"})
         EXPECT(has_ext(dexts, name), name);
     uint32_t rotate_ver = 0;
@@ -1031,6 +1039,10 @@ void test_default_api13() {
                    &load_store_none_ver) &&
                load_store_none_ver == 1,
            "VK_EXT_load_store_op_none advertised at spec version 1");
+    uint32_t astc_decode_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_astc_decode_mode", &astc_decode_ver) &&
+               astc_decode_ver == 1,
+           "VK_EXT_astc_decode_mode advertised at spec version 1");
     {
         VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg{};
         wg.sType =
@@ -1256,6 +1268,36 @@ void test_default_api13() {
                    gprope.priorities[0] ==
                        VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_EXT,
                "EXT global priority property alias agrees with KHR");
+    }
+    {
+        VkPhysicalDeviceASTCDecodeFeaturesEXT ad{};
+        ad.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ASTC_DECODE_FEATURES_EXT;
+        ad.decodeModeSharedExponent = VK_TRUE;
+        VkPhysicalDeviceFeatures2 adf2{};
+        adf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        adf2.pNext = &ad;
+        vkGetPhysicalDeviceFeatures2(phys, &adf2);
+        EXPECT(ad.decodeModeSharedExponent == VK_FALSE,
+               "VK_EXT_astc_decode_mode shared-exponent feature false on 1.3");
+        VkDevice ad_ext_only = VK_NULL_HANDLE;
+        VK_CHECK(create_device(phys, {"VK_EXT_astc_decode_mode"}, nullptr,
+                               &ad_ext_only));
+        if (ad_ext_only) vkDestroyDevice(ad_ext_only, nullptr);
+        ad.decodeModeSharedExponent = VK_TRUE;
+        VkDevice ad_bad = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {"VK_EXT_astc_decode_mode"}, &ad,
+                                    &ad_bad),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "unsupported decodeModeSharedExponent refused on 1.3");
+        if (ad_bad) vkDestroyDevice(ad_bad, nullptr);
+        ad.decodeModeSharedExponent = static_cast<VkBool32>(2);
+        ad_bad = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {"VK_EXT_astc_decode_mode"}, &ad,
+                                    &ad_bad),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "non-boolean decodeModeSharedExponent refused on 1.3");
+        if (ad_bad) vkDestroyDevice(ad_bad, nullptr);
     }
     {
         VkImageFormatProperties ifp{};
@@ -2158,6 +2200,9 @@ void test_default_api13() {
     // VK_KHR_global_priority dependency: properties2 or Vulkan 1.1.
     // VK_EXT_global_priority has no dependencies; VK_EXT_global_priority_query
     // requires VK_EXT_global_priority AND (properties2 OR Vulkan 1.1).
+    // VK_EXT_astc_decode_mode dependency: properties2 or Vulkan 1.1, with
+    // truthful shared-exponent feature false and extension-only devices
+    // accepted.
     {
         VkInstance i10 = VK_NULL_HANDLE;
         VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
@@ -2184,6 +2229,13 @@ void test_default_api13() {
                           VK_ERROR_FEATURE_NOT_PRESENT,
                           "1.0 global-priority-query extension requires "
                           "properties2 or Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            EXPECT_RESULT(
+                create_device(p10, {"VK_EXT_astc_decode_mode"}, nullptr,
+                              &dmiss),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "1.0 astc-decode-mode extension requires properties2 or "
+                "Vulkan 1.1");
             if (dmiss) vkDestroyDevice(dmiss, nullptr);
             vkDestroyInstance(i10, nullptr);
         }
@@ -2234,6 +2286,32 @@ void test_default_api13() {
                        "KHR queue-family alias fills EXT global priority "
                        "properties");
             }
+            VkDevice dextonly = VK_NULL_HANDLE;
+            VK_CHECK(create_device(p10, {"VK_EXT_astc_decode_mode"}, nullptr,
+                                   &dextonly));
+            if (dextonly) vkDestroyDevice(dextonly, nullptr);
+            VkPhysicalDeviceASTCDecodeFeaturesEXT ad{};
+            ad.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ASTC_DECODE_FEATURES_EXT;
+            ad.decodeModeSharedExponent = VK_FALSE;
+            VkDevice dfull = VK_NULL_HANDLE;
+            VK_CHECK(create_device(p10, {"VK_EXT_astc_decode_mode"}, &ad,
+                                   &dfull));
+            if (dfull) vkDestroyDevice(dfull, nullptr);
+            ad.decodeModeSharedExponent = VK_TRUE;
+            VkDevice dtrue = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(p10, {"VK_EXT_astc_decode_mode"}, &ad, &dtrue),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "decodeModeSharedExponent true rejected as unsupported");
+            if (dtrue) vkDestroyDevice(dtrue, nullptr);
+            ad.decodeModeSharedExponent = static_cast<VkBool32>(2);
+            VkDevice dbad = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(p10, {"VK_EXT_astc_decode_mode"}, &ad, &dbad),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "non-boolean decodeModeSharedExponent rejected");
+            if (dbad) vkDestroyDevice(dbad, nullptr);
             vkDestroyInstance(i10p, nullptr);
         }
     }
@@ -2871,6 +2949,7 @@ void test_profile11() {
                has_ext(dexts, "VK_EXT_image_view_min_lod") &&
                has_ext(dexts, "VK_EXT_image_2d_view_of_3d") &&
                has_ext(dexts, "VK_EXT_mutable_descriptor_type") &&
+               has_ext(dexts, "VK_EXT_astc_decode_mode") &&
                has_ext(dexts, "VK_EXT_load_store_op_none"),
            "1.1 profile advertises pre-1.2 EXT extensions and promoted KHR "
            "extensions plus subgroup rotate");
@@ -2918,6 +2997,33 @@ void test_profile11() {
         VK_CHECK(create_device(
             phys, {"VK_EXT_load_store_op_none"}, nullptr, &lsn));
         if (lsn) vkDestroyDevice(lsn, nullptr);
+    }
+    uint32_t astc_decode11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_astc_decode_mode", &astc_decode11_ver) &&
+               astc_decode11_ver == 1,
+           "1.1 profile advertises VK_EXT_astc_decode_mode at spec version 1");
+    {
+        VkPhysicalDeviceASTCDecodeFeaturesEXT ad{};
+        ad.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ASTC_DECODE_FEATURES_EXT;
+        ad.decodeModeSharedExponent = VK_TRUE;
+        VkPhysicalDeviceFeatures2 adf2{};
+        adf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        adf2.pNext = &ad;
+        vkGetPhysicalDeviceFeatures2(phys, &adf2);
+        EXPECT(ad.decodeModeSharedExponent == VK_FALSE,
+               "1.1 profile reports decodeModeSharedExponent false");
+        VkDevice dextonly = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_EXT_astc_decode_mode"}, nullptr, &dextonly));
+        if (dextonly) vkDestroyDevice(dextonly, nullptr);
+        ad.decodeModeSharedExponent = VK_TRUE;
+        VkDevice dtrue = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(
+                          phys, {"VK_EXT_astc_decode_mode"}, &ad, &dtrue),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "1.1 decodeModeSharedExponent true rejected");
+        if (dtrue) vkDestroyDevice(dtrue, nullptr);
     }
     uint32_t shader_identifier11_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_shader_module_identifier",

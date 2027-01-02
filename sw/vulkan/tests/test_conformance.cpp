@@ -221,8 +221,9 @@ struct Ctx {
                               "VK_KHR_workgroup_memory_explicit_layout",
                               "VK_KHR_line_rasterization",
                               "VK_EXT_pipeline_properties",
-                              "VK_KHR_pipeline_executable_properties"};
-        dci.enabledExtensionCount = 17;
+                              "VK_KHR_pipeline_executable_properties",
+                              "VK_EXT_astc_decode_mode"};
+        dci.enabledExtensionCount = 18;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -336,6 +337,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_image_2d_view_of_3d",
         "VK_EXT_mutable_descriptor_type",
         "VK_EXT_pipeline_creation_feedback",
+        "VK_EXT_astc_decode_mode",
     };
     for (const char* name : required) {
         const bool found = has_extension(exts, name);
@@ -417,6 +419,9 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg_feat{};
     wg_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
+    VkPhysicalDeviceASTCDecodeFeaturesEXT astc_decode_feat{};
+    astc_decode_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ASTC_DECODE_FEATURES_EXT;
     f16i8.pNext = &s16;
     s16.pNext = &s8;
     s8.pNext = &subsg;
@@ -439,6 +444,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     wg_feat.pNext = &minlod_feat;
     minlod_feat.pNext = &pp_feat;
     pp_feat.pNext = &pipeline_exec_feat;
+    pipeline_exec_feat.pNext = &astc_decode_feat;
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext = &f16i8;
@@ -490,6 +496,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         wg_feat.workgroupMemoryExplicitLayout8BitAccess,
         wg_feat.workgroupMemoryExplicitLayout16BitAccess,
         minlod_feat.minLod,
+        astc_decode_feat.decodeModeSharedExponent,
     };
     for (uint32_t v : feat_checks) dump_word(dump, v ? 1u : 0u);
     EXPECT(f2.features.shaderInt16 == VK_TRUE,
@@ -555,6 +562,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
            "VK_KHR_workgroup_memory_explicit_layout feature truth");
     EXPECT(minlod_feat.minLod == VK_TRUE,
            "VK_EXT_image_view_min_lod feature true");
+    EXPECT(astc_decode_feat.decodeModeSharedExponent == VK_FALSE,
+           "VK_EXT_astc_decode_mode optional shared-exponent feature false");
 
     VkPhysicalDeviceSubgroupProperties sg{};
     sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
@@ -3708,6 +3717,323 @@ bool test_image_view_min_lod(Ctx& ctx) {
     destroy_img(ctx.device, &uint_img, &uint_mem);
     destroy_img(ctx.device, &unorm_img, &unorm_mem);
     std::printf("conformance: VK_EXT_image_view_min_lod feature/view/sampling "
+                "verified\n");
+    return true;
+}
+
+bool test_astc_decode_mode(Ctx& ctx, std::vector<uint32_t>* dump) {
+    // VK_EXT_astc_decode_mode shared RefBackend/RTL contract: spec version 1
+    // extension metadata, truthful optional feature false, pNext validation,
+    // LDR/HDR view decode-mode combinations and extension/feature gating.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    uint32_t matches = 0;
+    bool spec1 = false;
+    for (const VkExtensionProperties& e : exts) {
+        if (std::strcmp(e.extensionName, "VK_EXT_astc_decode_mode") == 0) {
+            ++matches;
+            spec1 = e.specVersion == 1;
+        }
+    }
+    EXPECT(matches == 1 && spec1,
+           "VK_EXT_astc_decode_mode advertised once at spec version 1");
+    VkPhysicalDeviceASTCDecodeFeaturesEXT feat{};
+    feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ASTC_DECODE_FEATURES_EXT;
+    feat.decodeModeSharedExponent = VK_TRUE;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &feat;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+    EXPECT(feat.decodeModeSharedExponent == VK_FALSE,
+           "VK_EXT_astc_decode_mode decodeModeSharedExponent false");
+    if (dump) {
+        dump->push_back(matches == 1 && spec1 ? 1u : 0u);
+        dump->push_back(feat.decodeModeSharedExponent == VK_FALSE ? 1u : 0u);
+    }
+
+    auto create_img = [&](VkDevice dev, VkFormat fmt, VkImage* out,
+                          VkDeviceMemory* mem) -> bool {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = fmt;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(dev, &ii, nullptr, out) != VK_SUCCESS) return false;
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(dev, *out, &req);
+        VkMemoryAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = 0;
+        if (vkAllocateMemory(dev, &ai, nullptr, mem) != VK_SUCCESS)
+            return false;
+        return vkBindImageMemory(dev, *out, *mem, 0) == VK_SUCCESS;
+    };
+    auto destroy_img = [](VkDevice dev, VkImage* img, VkDeviceMemory* mem) {
+        if (*img) vkDestroyImage(dev, *img, nullptr);
+        if (*mem) vkFreeMemory(dev, *mem, nullptr);
+        *img = VK_NULL_HANDLE;
+        *mem = VK_NULL_HANDLE;
+    };
+    auto make_view = [](VkDevice dev, VkImage image, VkFormat fmt,
+                        const void* pnext, VkImageView* out) -> VkResult {
+        *out = VK_NULL_HANDLE;
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.pNext = pnext;
+        vi.image = image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = fmt;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        return vkCreateImageView(dev, &vi, nullptr, out);
+    };
+
+    VkImage ldr_img = VK_NULL_HANDLE, srgb_img = VK_NULL_HANDLE;
+    VkImage hdr_img = VK_NULL_HANDLE, rgba_img = VK_NULL_HANDLE;
+    VkDeviceMemory ldr_mem = VK_NULL_HANDLE, srgb_mem = VK_NULL_HANDLE;
+    VkDeviceMemory hdr_mem = VK_NULL_HANDLE, rgba_mem = VK_NULL_HANDLE;
+    const bool imgs_ok =
+        create_img(ctx.device, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, &ldr_img,
+                   &ldr_mem) &&
+        create_img(ctx.device, VK_FORMAT_ASTC_4x4_SRGB_BLOCK, &srgb_img,
+                   &srgb_mem) &&
+        create_img(ctx.device, VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK, &hdr_img,
+                   &hdr_mem) &&
+        create_img(ctx.device, VK_FORMAT_R8G8B8A8_UNORM, &rgba_img,
+                   &rgba_mem);
+    EXPECT(imgs_ok, "astc decode-mode validation images created");
+    if (imgs_ok) {
+        VkImageViewASTCDecodeModeEXT dm{};
+        dm.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_ASTC_DECODE_MODE_EXT;
+        struct DmCase {
+            VkImage image;
+            VkFormat fmt;
+            VkFormat decode_mode;
+            const char* label;
+        } cases[] = {
+            {ldr_img, VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+             VK_FORMAT_R16G16B16A16_SFLOAT,
+             "LDR UNORM view decodeMode RGBA16F accepted"},
+            {ldr_img, VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+             VK_FORMAT_R8G8B8A8_UNORM,
+             "LDR UNORM view decodeMode R8G8B8A8 accepted"},
+            {srgb_img, VK_FORMAT_ASTC_4x4_SRGB_BLOCK,
+             VK_FORMAT_R16G16B16A16_SFLOAT,
+             "LDR sRGB view decodeMode RGBA16F accepted"},
+            {srgb_img, VK_FORMAT_ASTC_4x4_SRGB_BLOCK,
+             VK_FORMAT_R8G8B8A8_UNORM,
+             "LDR sRGB view decodeMode R8G8B8A8 accepted"},
+            {hdr_img, VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK,
+             VK_FORMAT_R16G16B16A16_SFLOAT,
+             "HDR SFLOAT view decodeMode RGBA16F accepted"},
+        };
+        for (const DmCase& c : cases) {
+            dm.decodeMode = c.decode_mode;
+            VkImageView v = VK_NULL_HANDLE;
+            const VkResult r =
+                make_view(ctx.device, c.image, c.fmt, &dm, &v);
+            EXPECT(r == VK_SUCCESS && v != VK_NULL_HANDLE, c.label);
+            if (dump) dump->push_back(r == VK_SUCCESS ? 1u : 0u);
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+        }
+        {
+            VkImageView v = VK_NULL_HANDLE;
+            const VkResult r = make_view(
+                ctx.device, ldr_img, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, nullptr,
+                &v);
+            EXPECT(r == VK_SUCCESS && v != VK_NULL_HANDLE,
+                   "LDR view without decode-mode struct keeps default");
+            if (dump) dump->push_back(r == VK_SUCCESS ? 1u : 0u);
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+        }
+        dm.decodeMode = VK_FORMAT_R8G8B8A8_UNORM;
+        {
+            VkImageView v = VK_NULL_HANDLE;
+            const VkResult r = make_view(
+                ctx.device, hdr_img, VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK, &dm,
+                &v);
+            EXPECT(r == VK_ERROR_FORMAT_NOT_SUPPORTED && v == VK_NULL_HANDLE,
+                   "HDR SFLOAT view rejects decodeMode R8G8B8A8 (VUID 02232)");
+            if (dump) dump->push_back(r == VK_ERROR_FORMAT_NOT_SUPPORTED);
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+        }
+        dm.decodeMode = VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
+        {
+            VkImageView v = VK_NULL_HANDLE;
+            const VkResult r = make_view(
+                ctx.device, ldr_img, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, &dm,
+                &v);
+            EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && v == VK_NULL_HANDLE,
+                   "E5B9G9R9 decodeMode requires unsupported "
+                   "decodeModeSharedExponent (VUID 02231)");
+            if (dump) dump->push_back(r == VK_ERROR_FEATURE_NOT_PRESENT);
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+        }
+        for (VkFormat bad_dm :
+             {VK_FORMAT_UNDEFINED, VK_FORMAT_R8G8B8A8_SRGB,
+              static_cast<VkFormat>(0x7fff0010)}) {
+            dm.decodeMode = bad_dm;
+            VkImageView v = VK_NULL_HANDLE;
+            const VkResult r = make_view(
+                ctx.device, ldr_img, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, &dm,
+                &v);
+            EXPECT(r == VK_ERROR_FORMAT_NOT_SUPPORTED && v == VK_NULL_HANDLE,
+                   "invalid decodeMode enum rejected (VUID 02230)");
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+        }
+        dm.decodeMode = VK_FORMAT_R16G16B16A16_SFLOAT;
+        {
+            VkImageView v = VK_NULL_HANDLE;
+            const VkResult r = make_view(
+                ctx.device, rgba_img, VK_FORMAT_R8G8B8A8_UNORM, &dm, &v);
+            EXPECT(r == VK_ERROR_FORMAT_NOT_SUPPORTED && v == VK_NULL_HANDLE,
+                   "decode-mode struct on non-ASTC view format rejected "
+                   "(VUID 04084)");
+            if (dump) dump->push_back(r == VK_ERROR_FORMAT_NOT_SUPPORTED);
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+        }
+        {
+            VkImageViewASTCDecodeModeEXT dm2 = dm;
+            dm.pNext = &dm2;
+            VkImageView v = VK_NULL_HANDLE;
+            const VkResult r = make_view(
+                ctx.device, ldr_img, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, &dm,
+                &v);
+            EXPECT(r == VK_ERROR_INITIALIZATION_FAILED &&
+                       v == VK_NULL_HANDLE,
+                   "duplicate VkImageViewASTCDecodeModeEXT rejected");
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            dm.pNext = nullptr;
+        }
+        {
+            dm.sType = static_cast<VkStructureType>(0);
+            VkImageView v = VK_NULL_HANDLE;
+            const VkResult r = make_view(
+                ctx.device, ldr_img, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, &dm,
+                &v);
+            EXPECT(r != VK_SUCCESS && v == VK_NULL_HANDLE,
+                   "wrong decode-mode sType rejected as unknown pNext");
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            dm.sType =
+                VK_STRUCTURE_TYPE_IMAGE_VIEW_ASTC_DECODE_MODE_EXT;
+        }
+    }
+
+    // Extension/feature gating on independent devices (shared code path on
+    // both backends): plain device rejects the pNext struct, extension-only
+    // device accepts it, and requesting the unsupported shared-exponent
+    // feature true is refused directly and through VkPhysicalDeviceFeatures2.
+    {
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        VkDevice plain = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateDevice(ctx.phys, &dci, nullptr, &plain));
+        if (plain) {
+            VkImage img = VK_NULL_HANDLE;
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            const bool made = create_img(
+                plain, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, &img, &mem);
+            EXPECT(made, "plain-device ASTC image created for gating test");
+            if (made) {
+                VkImageViewASTCDecodeModeEXT dm{};
+                dm.sType =
+                    VK_STRUCTURE_TYPE_IMAGE_VIEW_ASTC_DECODE_MODE_EXT;
+                dm.decodeMode = VK_FORMAT_R16G16B16A16_SFLOAT;
+                VkImageView v = VK_NULL_HANDLE;
+                const VkResult r = make_view(
+                    plain, img, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, &dm, &v);
+                EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT &&
+                           v == VK_NULL_HANDLE,
+                       "decode-mode view struct requires the enabled "
+                       "extension");
+                if (dump) dump->push_back(r == VK_ERROR_FEATURE_NOT_PRESENT);
+                if (v) vkDestroyImageView(plain, v, nullptr);
+            }
+            destroy_img(plain, &img, &mem);
+            vkDestroyDevice(plain, nullptr);
+        }
+        const char* ext[] = {"VK_EXT_astc_decode_mode"};
+        VkDeviceCreateInfo ext_dci = dci;
+        ext_dci.enabledExtensionCount = 1;
+        ext_dci.ppEnabledExtensionNames = ext;
+        VkDevice ext_only = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateDevice(ctx.phys, &ext_dci, nullptr, &ext_only));
+        if (ext_only) {
+            VkImage img = VK_NULL_HANDLE;
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            const bool made = create_img(
+                ext_only, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, &img, &mem);
+            EXPECT(made, "extension-only ASTC image created");
+            if (made) {
+                VkImageViewASTCDecodeModeEXT dm{};
+                dm.sType =
+                    VK_STRUCTURE_TYPE_IMAGE_VIEW_ASTC_DECODE_MODE_EXT;
+                dm.decodeMode = VK_FORMAT_R8G8B8A8_UNORM;
+                VkImageView v = VK_NULL_HANDLE;
+                const VkResult r = make_view(
+                    ext_only, img, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, &dm, &v);
+                EXPECT(r == VK_SUCCESS && v != VK_NULL_HANDLE,
+                       "extension-only device accepts decode-mode view");
+                if (dump) dump->push_back(r == VK_SUCCESS ? 1u : 0u);
+                if (v) vkDestroyImageView(ext_only, v, nullptr);
+            }
+            destroy_img(ext_only, &img, &mem);
+            vkDestroyDevice(ext_only, nullptr);
+        }
+        VkPhysicalDeviceASTCDecodeFeaturesEXT bad_feat{};
+        bad_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ASTC_DECODE_FEATURES_EXT;
+        bad_feat.decodeModeSharedExponent = VK_TRUE;
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 nf2{};
+            nf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            nf2.pNext = &bad_feat;
+            VkDeviceCreateInfo probe = ext_dci;
+            probe.pNext = nested ? static_cast<void*>(&nf2)
+                                 : static_cast<void*>(&bad_feat);
+            VkDevice bad = VK_NULL_HANDLE;
+            const VkResult r = vkCreateDevice(ctx.phys, &probe, nullptr,
+                                              &bad);
+            EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested decodeModeSharedExponent true rejected"
+                          : "direct decodeModeSharedExponent true rejected");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        VkDeviceCreateInfo no_ext = dci;
+        no_ext.pNext = &bad_feat;
+        VkDevice bad = VK_NULL_HANDLE;
+        const VkResult r = vkCreateDevice(ctx.phys, &no_ext, nullptr, &bad);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && bad == VK_NULL_HANDLE,
+               "decodeModeSharedExponent true rejected without extension");
+        if (bad) vkDestroyDevice(bad, nullptr);
+    }
+    destroy_img(ctx.device, &ldr_img, &ldr_mem);
+    destroy_img(ctx.device, &srgb_img, &srgb_mem);
+    destroy_img(ctx.device, &hdr_img, &hdr_mem);
+    destroy_img(ctx.device, &rgba_img, &rgba_mem);
+    std::printf("conformance: VK_EXT_astc_decode_mode feature/view contract "
                 "verified\n");
     return true;
 }
@@ -8102,6 +8428,7 @@ int main() {
     if (!test_subgroup_size_control(ctx)) ++g_failures;
     if (!test_pipeline_executable_properties(ctx)) ++g_failures;
     if (!test_subpass_merge_feedback(ctx, &dump)) ++g_failures;
+    if (!test_astc_decode_mode(ctx, &dump)) ++g_failures;
     if (!test_line_rasterization(ctx, &dump)) ++g_failures;
     if (!test_global_priority(ctx, &dump)) ++g_failures;
     bool ok = test_limits_and_features(ctx) && test_format_matrix(ctx) &&

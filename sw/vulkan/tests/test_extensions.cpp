@@ -316,6 +316,7 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_image_view_min_lod",
     "VK_EXT_image_2d_view_of_3d",
     "VK_EXT_load_store_op_none",
+    "VK_EXT_astc_decode_mode",
 };
 
 }  // namespace
@@ -567,6 +568,8 @@ int main(int argc, char** argv) {
         uint32_t pipeline_feedback_count = 0;
         bool load_store_none_v1 = false;
         uint32_t load_store_none_count = 0;
+        bool astc_decode_mode_v1 = false;
+        uint32_t astc_decode_mode_count = 0;
         for (const auto& e : exts) {
             if (std::strcmp(e.extensionName,
                             "VK_EXT_depth_bias_control") == 0)
@@ -651,6 +654,11 @@ int main(int argc, char** argv) {
                 workgroup_explicit_layout_v1 = e.specVersion == 1;
                 ++workgroup_explicit_layout_count;
             }
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_astc_decode_mode") == 0) {
+                astc_decode_mode_v1 = e.specVersion == 1;
+                ++astc_decode_mode_count;
+            }
         }
         EXPECT(dbc_v1,
                "VK_EXT_depth_bias_control advertised at spec version 1");
@@ -700,6 +708,8 @@ int main(int argc, char** argv) {
                    workgroup_explicit_layout_count == 1,
                "VK_KHR_workgroup_memory_explicit_layout advertised once at "
                "spec version 1");
+        EXPECT(astc_decode_mode_v1 && astc_decode_mode_count == 1,
+               "VK_EXT_astc_decode_mode advertised once at spec version 1");
         EXPECT(n == exts.size(),
                "device extension count matches enumerated entries");
         EXPECT(!has_extension(exts, "VK_EXT_transform_feedback"),
@@ -4513,6 +4523,86 @@ int main(int argc, char** argv) {
                 vkDestroyDevice(dev_gp, nullptr);
             }
         }
+    }
+
+    // VK_EXT_astc_decode_mode metadata, truthful optional shared-exponent
+    // feature reporting (false: E5B9G9R9 internal decode is not implemented on
+    // either backend), direct/nested feature gating, boolean validation and
+    // extension-only device creation.
+    {
+        VkPhysicalDeviceASTCDecodeFeaturesEXT af{};
+        af.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ASTC_DECODE_FEATURES_EXT;
+        af.decodeModeSharedExponent = VK_TRUE;  // query must overwrite
+        VkPhysicalDeviceFeatures2 af2{};
+        af2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        af2.pNext = &af;
+        vkGetPhysicalDeviceFeatures2(phys, &af2);
+        EXPECT(af.decodeModeSharedExponent == VK_FALSE,
+               "VK_EXT_astc_decode_mode decodeModeSharedExponent reports "
+               "false on both backends");
+        const char* astc_ext[] = {"VK_EXT_astc_decode_mode"};
+        af.decodeModeSharedExponent = VK_TRUE;
+        for (bool nested : {false, true}) {
+            af.decodeModeSharedExponent = VK_TRUE;
+            VkPhysicalDeviceFeatures2 nf2{};
+            nf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            nf2.pNext = &af;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&nf2)
+                                 : static_cast<void*>(&af);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested unsupported decodeModeSharedExponent "
+                            "rejected"
+                          : "direct unsupported decodeModeSharedExponent "
+                            "rejected");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = astc_ext;
+            bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested decodeModeSharedExponent true rejected "
+                            "even with the extension"
+                          : "direct decodeModeSharedExponent true rejected "
+                            "even with the extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            af.decodeModeSharedExponent = static_cast<VkBool32>(2);
+            bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean decodeModeSharedExponent "
+                            "rejected"
+                          : "direct non-boolean decodeModeSharedExponent "
+                            "rejected");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            af.decodeModeSharedExponent = VK_FALSE;
+            VkDevice ok = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &ok) == VK_SUCCESS &&
+                       ok != VK_NULL_HANDLE,
+                   nested ? "nested decodeModeSharedExponent false device "
+                            "created"
+                          : "direct decodeModeSharedExponent false device "
+                            "created");
+            if (ok) vkDestroyDevice(ok, nullptr);
+        }
+        af.decodeModeSharedExponent = VK_FALSE;
+        VkDeviceCreateInfo probe = dci;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = astc_ext;
+        probe.pNext = nullptr;
+        VkDevice ext_only = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &ext_only) == VK_SUCCESS &&
+                   ext_only != VK_NULL_HANDLE,
+               "VK_EXT_astc_decode_mode extension-only device created");
+        if (ext_only) vkDestroyDevice(ext_only, nullptr);
     }
 
     // Unsupported extension is refused loudly.
