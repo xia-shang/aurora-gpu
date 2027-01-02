@@ -485,7 +485,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     const uint64_t stats_addr = stats_query_active ? stats_slot->result_addr : 0;
     const uint32_t stats_mask =
         stats_query_active ? stats_slot->pool->statistics : 0;
-    ScratchAllocation vin, vout, null_index_scratch;
+    ScratchAllocation vin, vout, null_index_scratch, staged_index_scratch;
+    bool staged_index_range = false;
     if (in_stride != 0) {
         const size_t vin_bytes =
             static_cast<size_t>(vpadded) * in_stride;
@@ -512,6 +513,56 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                                   zeros.size(), &err)) {
             *error = "RTL null index buffer staging: " + err;
             return VK_ERROR_DEVICE_LOST;
+        }
+    } else if (cmd.indexed && device->robust_buffer_access2) {
+        // VK_KHR_maintenance5 / VUID-vkCmdDrawIndexed-robustBufferAccess2-08798:
+        // with robustBufferAccess2 enabled, out-of-range indices in the bound
+        // index buffer range read as zero.  The RTL primitive assembler
+        // refetches indices from memory, so stage the host-resolved index
+        // window (valid values plus zero fill) when the draw exceeds the bound
+        // range.
+        uint32_t element = 0;
+        if (!index_element_bytes(cmd.index_type, &element)) {
+            *error = "vkCmdDrawIndexed: unsupported index type " +
+                     std::to_string(static_cast<int>(cmd.index_type));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        const uint64_t begin =
+            static_cast<uint64_t>(cmd.first_index) * element;
+        const uint64_t bytes =
+            static_cast<uint64_t>(cmd.index_count) * element;
+        const bool in_range =
+            begin <= cmd.index_size && bytes <= cmd.index_size - begin;
+        if (!in_range) {
+            const size_t index_bytes = std::max<size_t>(
+                static_cast<size_t>(cmd.index_count) * element, 1u);
+            if (!staged_index_scratch.alloc(&device->memory, index_bytes,
+                                            &err, 64)) {
+                *error = "RTL robust index buffer staging: " + err;
+                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            }
+            std::vector<uint8_t> packed(index_bytes, 0);
+            for (size_t i = 0; i < cmd.index_count; ++i) {
+                const uint32_t v =
+                    i < din.indices.size() ? din.indices[i] : 0u;
+                if (element == 1) {
+                    packed[i] = static_cast<uint8_t>(v);
+                } else if (element == 2) {
+                    packed[i * 2] = static_cast<uint8_t>(v & 0xFFu);
+                    packed[i * 2 + 1] =
+                        static_cast<uint8_t>((v >> 8) & 0xFFu);
+                } else {
+                    for (uint32_t b = 0; b < 4; ++b)
+                        packed[i * 4 + b] =
+                            static_cast<uint8_t>((v >> (b * 8)) & 0xFFu);
+                }
+            }
+            if (!device->memory.write(staged_index_scratch.base, packed.data(),
+                                      packed.size(), &err)) {
+                *error = "RTL robust index buffer staging: " + err;
+                return VK_ERROR_DEVICE_LOST;
+            }
+            staged_index_range = true;
         }
     }
     const size_t instance_vout_bytes =
@@ -886,6 +937,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         if (cmd.null_index_buffer) {
             // Every fetched index is zero; start at the staging base.
             rj.index_base = null_index_scratch.base;
+            rj.index_first = 0;
+        } else if (staged_index_range) {
+            // Host-resolved robustBufferAccess2 window, already zero-filled.
+            rj.index_base = staged_index_scratch.base;
             rj.index_first = 0;
         } else {
             rj.index_base =

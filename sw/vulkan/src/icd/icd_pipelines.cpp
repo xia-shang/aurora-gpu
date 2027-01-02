@@ -878,6 +878,145 @@ bool stage_pnext_has_module_identifier(
     return false;
 }
 
+// Resolve VK_KHR_maintenance5 VkPipelineCreateFlags2CreateInfoKHR from a
+// pipeline create pNext chain.  The structure replaces the 32-bit flags field
+// rather than appending to it.  Duplicate/unknown extension availability is
+// rejected loudly; when absent the core 32-bit flags remain authoritative.
+bool resolve_pipeline_create_flags2(
+    const VkDevice_T* d, const void* pnext, const char* api,
+    VkPipelineCreateFlags2KHR* out_flags, bool* present, VkResult* error) {
+    *out_flags = 0;
+    *present = false;
+    *error = VK_SUCCESS;
+    const VkPipelineCreateFlags2CreateInfoKHR* f2 = nullptr;
+    int chain_count = 0;
+    for (const VkBaseInStructure* b =
+             reinterpret_cast<const VkBaseInStructure*>(pnext);
+         b; b = b->pNext) {
+        if (++chain_count > 64) {
+            ICD_ERROR("%s: malformed or cyclic pipeline create pNext chain",
+                      api);
+            *error = VK_ERROR_INITIALIZATION_FAILED;
+            return false;
+        }
+        if (b->sType !=
+            VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR)
+            continue;
+        if (!maintenance5_extension_enabled(d)) {
+            ICD_ERROR("%s: VkPipelineCreateFlags2CreateInfoKHR requires the "
+                      "VK_KHR_maintenance5 extension to be enabled", api);
+            *error = VK_ERROR_FEATURE_NOT_PRESENT;
+            return false;
+        }
+        if (f2) {
+            ICD_ERROR("%s: duplicate "
+                      "VkPipelineCreateFlags2CreateInfoKHR in pNext", api);
+            *error = VK_ERROR_INITIALIZATION_FAILED;
+            return false;
+        }
+        f2 = reinterpret_cast<
+            const VkPipelineCreateFlags2CreateInfoKHR*>(b);
+    }
+    if (f2) {
+        if (f2->flags == 0) {
+            ICD_ERROR("%s: VkPipelineCreateFlags2CreateInfoKHR flags must "
+                      "not be zero "
+                      "(VUID-VkPipelineCreateFlags2CreateInfoKHR-flags-"
+                      "requiredbitmask)",
+                      api);
+            *error = VK_ERROR_INITIALIZATION_FAILED;
+            return false;
+        }
+        *out_flags = f2->flags;
+        *present = true;
+    }
+    return true;
+}
+
+bool validate_pipeline_create_flags2(
+    VkDevice_T* d, VkPipelineCreateFlags2KHR flags, const char* api,
+    VkResult* error, VkPipelineCreateFlags2KHR extra_allowed) {
+    if ((flags & ~static_cast<VkPipelineCreateFlags2KHR>(0xFFFFFFFFull)) !=
+        0) {
+        ICD_ERROR("%s: pipeline create flags2 0x%llx contain unsupported "
+                  "high bits",
+                  api, static_cast<unsigned long long>(flags));
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
+    return validate_pipeline_create_flags(
+        d, static_cast<VkPipelineCreateFlags>(flags), api, error,
+        static_cast<VkPipelineCreateFlags>(extra_allowed));
+}
+
+const VkShaderModuleCreateInfo* find_stage_shader_module_create_info(
+    const VkPipelineShaderStageCreateInfo* stage) {
+    if (!stage) return nullptr;
+    for (const VkBaseInStructure* b =
+             reinterpret_cast<const VkBaseInStructure*>(stage->pNext);
+         b; b = b->pNext) {
+        if (b->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO)
+            return reinterpret_cast<const VkShaderModuleCreateInfo*>(b);
+    }
+    return nullptr;
+}
+
+// Validate a VkShaderModuleCreateInfo chained on a pipeline shader stage
+// (VK_KHR_maintenance5 + maintenance5 feature).  Mirrors the bounded
+// vkCreateShaderModule field/SPIR-V environment checks.
+VkResult validate_stage_shader_module_create_info(
+    const VkDevice_T* d, const VkShaderModuleCreateInfo* ci,
+    const char* api) {
+    if (!d || !maintenance5_feature_enabled(d)) {
+        ICD_ERROR("%s: VkShaderModuleCreateInfo in shader stage pNext "
+                  "requires the VK_KHR_maintenance5 extension and "
+                  "maintenance5 feature to be enabled", api);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (ci->sType != VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO ||
+        ci->flags != 0 || ci->pNext != nullptr) {
+        ICD_ERROR("%s: chained VkShaderModuleCreateInfo has bad sType or "
+                  "unsupported flags/pNext", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (ci->codeSize == 0 || ci->codeSize % 4 != 0) {
+        ICD_ERROR("%s: chained VkShaderModuleCreateInfo codeSize must be a "
+                  "non-zero multiple of 4", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!ci->pCode) {
+        ICD_ERROR("%s: chained VkShaderModuleCreateInfo pCode is null", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    std::string header_error;
+    if (!aurora::validate_spirv_header(
+            reinterpret_cast<const uint8_t*>(ci->pCode), ci->codeSize,
+            &header_error)) {
+        ICD_ERROR("%s: invalid chained SPIR-V module: %s", api,
+                  header_error.c_str());
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    uint32_t max_spirv = 0x00010000u;
+    if (d->instance_api_version >= VK_API_VERSION_1_3)
+        max_spirv = 0x00010600u;
+    else if (d->instance_api_version >= VK_API_VERSION_1_2)
+        max_spirv = 0x00010500u;
+    else if (d->instance_api_version >= VK_API_VERSION_1_1)
+        max_spirv = d->enabled_extensions.count("VK_KHR_spirv_1_4")
+                        ? 0x00010400u
+                        : 0x00010300u;
+    const uint32_t spirv_version = ci->pCode[1];
+    if (spirv_version > max_spirv) {
+        ICD_ERROR("%s: chained SPIR-V %u.%u requires a newer Vulkan API "
+                  "version or extension (active maximum is %u.%u)", api,
+                  (spirv_version >> 16) & 0xFFu,
+                  (spirv_version >> 8) & 0xFFu, (max_spirv >> 16) & 0xFFu,
+                  (max_spirv >> 8) & 0xFFu);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    return VK_SUCCESS;
+}
+
 // Validate a VkPipelineShaderStageCreateInfo pNext chain for
 // VK_EXT_shader_module_identifier and
 // VK_EXT_subgroup_size_control/Vulkan 1.3 required subgroup sizes.  The
@@ -893,10 +1032,12 @@ VkResult validate_stage_module_identifier_pnext(
     VkPipelineCreateFlags pipeline_flags, bool is_graphics,
     bool check_stage_fields, const char* api,
     bool* identifier_struct_present, bool* identifier_specified,
-    uint32_t* required_subgroup_size) {
+    uint32_t* required_subgroup_size,
+    const VkShaderModuleCreateInfo** out_smci = nullptr) {
     *identifier_struct_present = false;
     *identifier_specified = false;
     if (required_subgroup_size) *required_subgroup_size = 0;
+    if (out_smci) *out_smci = nullptr;
     if (check_stage_fields) {
         if (stage.sType !=
             VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO) {
@@ -918,7 +1059,7 @@ VkResult validate_stage_module_identifier_pnext(
     }
     const VkPipelineShaderStageModuleIdentifierCreateInfoEXT* id = nullptr;
     const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo* req = nullptr;
-    bool has_shader_module_create_info = false;
+    const VkShaderModuleCreateInfo* smci = nullptr;
     uint32_t chain_length = 0;
     for (const VkBaseInStructure* b =
              reinterpret_cast<const VkBaseInStructure*>(stage.pNext);
@@ -949,7 +1090,12 @@ VkResult validate_stage_module_identifier_pnext(
             req = reinterpret_cast<
                 const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo*>(b);
         } else if (b->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
-            has_shader_module_create_info = true;
+            if (smci) {
+                ICD_ERROR("%s: duplicate VkShaderModuleCreateInfo in shader "
+                          "stage pNext", api);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            smci = reinterpret_cast<const VkShaderModuleCreateInfo*>(b);
         } else {
             ICD_ERROR("%s: unsupported shader stage pNext structure sType %u",
                       api, static_cast<unsigned>(b->sType));
@@ -994,12 +1140,13 @@ VkResult validate_stage_module_identifier_pnext(
         }
         if (required_subgroup_size) *required_subgroup_size = size;
     }
+    if (smci) {
+        const VkResult smci_result =
+            validate_stage_shader_module_create_info(d, smci, api);
+        if (smci_result != VK_SUCCESS) return smci_result;
+    }
     if (!id) {
-        if (has_shader_module_create_info) {
-            ICD_ERROR("%s: VkShaderModuleCreateInfo in shader stage pNext is "
-                      "not supported", api);
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
+        if (out_smci && smci) *out_smci = smci;
         return VK_SUCCESS;
     }
     *identifier_struct_present = true;
@@ -1020,11 +1167,7 @@ VkResult validate_stage_module_identifier_pnext(
         // VUID-VkPipelineShaderStageModuleIdentifierCreateInfoEXT-pNext-06850
         // only requires the feature when identifierSize is non-zero.  A
         // zero-size struct leaves the stage on the normal shader-module path.
-        if (has_shader_module_create_info) {
-            ICD_ERROR("%s: VkShaderModuleCreateInfo in shader stage pNext is "
-                      "not supported", api);
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
+        if (out_smci && smci) *out_smci = smci;
         return VK_SUCCESS;
     }
     if (!d->shader_module_identifier) {
@@ -1037,7 +1180,7 @@ VkResult validate_stage_module_identifier_pnext(
                   id->identifierSize);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (has_shader_module_create_info) {
+    if (smci) {
         ICD_ERROR("%s: a shader module identifier must not be combined with "
                   "VkShaderModuleCreateInfo in the stage pNext chain", api);
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -1173,14 +1316,32 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
+        VkPipelineCreateFlags2KHR flags2 = 0;
+        bool flags2_present = false;
+        VkResult flag_resolution_error = VK_SUCCESS;
+        if (!resolve_pipeline_create_flags2(
+                d, ci.pNext, "vkCreateComputePipelines", &flags2,
+                &flags2_present, &flag_resolution_error)) {
+            overall = flag_resolution_error;
+            continue;
+        }
         VkResult flag_error = VK_SUCCESS;
-        if (!validate_pipeline_create_flags(
-                d, ci.flags, "vkCreateComputePipelines", &flag_error,
-                VK_PIPELINE_CREATE_DISPATCH_BASE_BIT)) {
+        const bool flags_ok =
+            flags2_present
+                ? validate_pipeline_create_flags2(
+                      d, flags2, "vkCreateComputePipelines", &flag_error,
+                      VK_PIPELINE_CREATE_2_DISPATCH_BASE_BIT_KHR)
+                : validate_pipeline_create_flags(
+                      d, ci.flags, "vkCreateComputePipelines", &flag_error,
+                      VK_PIPELINE_CREATE_DISPATCH_BASE_BIT);
+        if (!flags_ok) {
             overall = flag_error;
             continue;
         }
-        if ((ci.flags & VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0 &&
+        const VkPipelineCreateFlags eff_flags =
+            flags2_present ? static_cast<VkPipelineCreateFlags>(flags2)
+                           : ci.flags;
+        if ((eff_flags & VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0 &&
             !device_has_device_group(d)) {
             ICD_ERROR("vkCreateComputePipelines: "
                       "VK_PIPELINE_CREATE_DISPATCH_BASE_BIT requires "
@@ -1189,33 +1350,34 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             continue;
         }
         if (!validate_derivative_base(
-                d, PipelineKind::Compute, ci.flags, ci.basePipelineHandle,
+                d, PipelineKind::Compute, eff_flags, ci.basePipelineHandle,
                 ci.basePipelineIndex, pPipelines, i, "vkCreateComputePipelines",
                 &flag_error)) {
             overall = flag_error;
             continue;
         }
         uint32_t required_subgroup_size = 0;
-        if (stage_pnext_has_module_identifier(stage)) {
+        const VkShaderModuleCreateInfo* stage_smci = nullptr;
+        if (stage.pNext) {
             bool identifier_present = false;
             bool identifier_specified = false;
             VkResult id_result = validate_stage_module_identifier_pnext(
-                d, stage, ci.flags, false, true,
+                d, stage, eff_flags, false, true,
                 "vkCreateComputePipelines", &identifier_present,
-                &identifier_specified, &required_subgroup_size);
+                &identifier_specified, &required_subgroup_size, &stage_smci);
             if (id_result != VK_SUCCESS) {
                 overall = id_result;
                 continue;
             }
         }
-        if ((ci.flags &
+        if ((eff_flags &
              VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) != 0) {
             // The bounded pipeline cache stores no serialized pipeline blobs,
             // so every pipeline create requires compilation and must report
             // VK_PIPELINE_COMPILE_REQUIRED without creating an object.
             if (overall == VK_SUCCESS)
                 overall = VK_PIPELINE_COMPILE_REQUIRED;
-            if ((ci.flags &
+            if ((eff_flags &
                  VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT) != 0)
                 break;
             continue;
@@ -1263,6 +1425,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
                 robustness_seen = true;
                 robustness_info = reinterpret_cast<
                     const VkPipelineRobustnessCreateInfoEXT*>(b);
+            } else if (b->sType ==
+                       VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR) {
+                // Resolved and duplicate-checked by
+                // resolve_pipeline_create_flags2 above.
             } else {
                 ICD_ERROR("vkCreateComputePipelines: unsupported pipeline "
                           "create pNext structure sType %u",
@@ -1298,9 +1464,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             bool identifier_present = false;
             bool identifier_specified = false;
             VkResult id_result = validate_stage_module_identifier_pnext(
-                d, stage, ci.flags, false, false,
+                d, stage, eff_flags, false, false,
                 "vkCreateComputePipelines", &identifier_present,
-                &identifier_specified, &required_subgroup_size);
+                &identifier_specified, &required_subgroup_size, &stage_smci);
             if (id_result != VK_SUCCESS) {
                 overall = id_result;
                 continue;
@@ -1323,7 +1489,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             reinterpret_cast<VkShaderModule_T*>(stage.module);
         VkPipelineLayout_T* layout =
             reinterpret_cast<VkPipelineLayout_T*>(ci.layout);
-        if (!is_obj(&module->h, ObjType::ShaderModule) ||
+        const bool module_valid =
+            stage.module != VK_NULL_HANDLE && module &&
+            is_obj(&module->h, ObjType::ShaderModule);
+        const bool chained_module_ok =
+            stage.module == VK_NULL_HANDLE && stage_smci != nullptr;
+        if ((!module_valid && !chained_module_ok) ||
             !is_obj(&layout->h, ObjType::PipelineLayout)) {
             ICD_ERROR("vkCreateComputePipelines: invalid shader module or "
                       "pipeline layout");
@@ -1370,11 +1541,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         // active.
         opts.narrow_addresses = d->backend->requires_narrow_addresses();
         opts.dispatch_base =
-            (ci.flags & VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0;
+            (eff_flags & VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0;
+        const uint32_t* shader_code =
+            module_valid ? module->code.data() : stage_smci->pCode;
+        const size_t shader_code_bytes =
+            module_valid ? module->code.size() * 4u : stage_smci->codeSize;
         const auto compile_start = std::chrono::steady_clock::now();
         aurora::CompileResult cr = compile_shader(
-            reinterpret_cast<const uint8_t*>(module->code.data()),
-            module->code.size() * 4, opts);
+            reinterpret_cast<const uint8_t*>(shader_code),
+            shader_code_bytes, opts);
         const auto compile_end = std::chrono::steady_clock::now();
         compute_stage_duration_ns =
             steady_elapsed_ns(compile_start, compile_end);
@@ -1521,15 +1696,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             (stage.flags &
              VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT) != 0;
         p->dispatch_base =
-            (ci.flags & VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0;
+            (eff_flags & VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0;
         p->no_protected_access =
-            (ci.flags & VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT) != 0;
+            (eff_flags & VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT) != 0;
         p->protected_access_only =
-            (ci.flags & VK_PIPELINE_CREATE_PROTECTED_ACCESS_ONLY_BIT_EXT) != 0;
+            (eff_flags & VK_PIPELINE_CREATE_PROTECTED_ACCESS_ONLY_BIT_EXT) != 0;
         p->capture_statistics =
-            (ci.flags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR) != 0;
+            (eff_flags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR) != 0;
         p->capture_internal_representations =
-            (ci.flags &
+            (eff_flags &
              VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR) != 0;
         const uint64_t pipeline_duration_ns = steady_elapsed_ns(
             pipeline_start, std::chrono::steady_clock::now());
@@ -1575,14 +1750,31 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
+        VkPipelineCreateFlags2KHR flags2 = 0;
+        bool flags2_present = false;
+        VkResult flag_resolution_error = VK_SUCCESS;
+        if (!resolve_pipeline_create_flags2(
+                d, ci.pNext, "vkCreateGraphicsPipelines", &flags2,
+                &flags2_present, &flag_resolution_error)) {
+            overall = flag_resolution_error;
+            continue;
+        }
         VkResult flag_error = VK_SUCCESS;
-        if (!validate_pipeline_create_flags(
-                d, ci.flags, "vkCreateGraphicsPipelines", &flag_error)) {
+        const bool flags_ok =
+            flags2_present
+                ? validate_pipeline_create_flags2(
+                      d, flags2, "vkCreateGraphicsPipelines", &flag_error, 0)
+                : validate_pipeline_create_flags(
+                      d, ci.flags, "vkCreateGraphicsPipelines", &flag_error);
+        if (!flags_ok) {
             overall = flag_error;
             continue;
         }
+        const VkPipelineCreateFlags eff_flags =
+            flags2_present ? static_cast<VkPipelineCreateFlags>(flags2)
+                           : ci.flags;
         if (!validate_derivative_base(
-                d, PipelineKind::Graphics, ci.flags, ci.basePipelineHandle,
+                d, PipelineKind::Graphics, eff_flags, ci.basePipelineHandle,
                 ci.basePipelineIndex, pPipelines, i, "vkCreateGraphicsPipelines",
                 &flag_error)) {
             overall = flag_error;
@@ -1597,7 +1789,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 bool identifier_specified = false;
                 uint32_t required_subgroup_size = 0;
                 VkResult id_result = validate_stage_module_identifier_pnext(
-                    d, st, ci.flags, true, true,
+                    d, st, eff_flags, true, true,
                     "vkCreateGraphicsPipelines", &identifier_present,
                     &identifier_specified, &required_subgroup_size);
                 if (id_result != VK_SUCCESS) {
@@ -1608,11 +1800,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             }
             if (identifier_error) continue;
         }
-        if ((ci.flags &
+        if ((eff_flags &
              VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) != 0) {
             if (overall == VK_SUCCESS)
                 overall = VK_PIPELINE_COMPILE_REQUIRED;
-            if ((ci.flags &
+            if ((eff_flags &
                  VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT) != 0)
                 break;
             continue;
@@ -1730,6 +1922,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     robustness_seen = true;
                     robustness_info = reinterpret_cast<
                         const VkPipelineRobustnessCreateInfoEXT*>(b);
+                } else if (b->sType ==
+                           VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR) {
+                    // Resolved and duplicate-checked by
+                    // resolve_pipeline_create_flags2 above.
                 } else if (b->sType ==
                            VK_STRUCTURE_TYPE_PIPELINE_DISCARD_RECTANGLE_STATE_CREATE_INFO_EXT) {
                     const auto* dr = reinterpret_cast<
@@ -1969,6 +2165,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     robustness_info = reinterpret_cast<
                         const VkPipelineRobustnessCreateInfoEXT*>(b);
                 } else if (b->sType ==
+                           VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR) {
+                    // Resolved and duplicate-checked by
+                    // resolve_pipeline_create_flags2 above.
+                } else if (b->sType ==
                            VK_STRUCTURE_TYPE_PIPELINE_DISCARD_RECTANGLE_STATE_CREATE_INFO_EXT) {
                     const auto* dr = reinterpret_cast<
                         const VkPipelineDiscardRectangleStateCreateInfoEXT*>(
@@ -2091,6 +2291,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         const VkPipelineShaderStageCreateInfo* fs = nullptr;
         uint32_t vs_stage_index = 0;
         uint32_t fs_stage_index = 0;
+        std::vector<const VkShaderModuleCreateInfo*> stage_smci(
+            ci.stageCount, nullptr);
         bool bad_stage = false;
         bool graphics_allow_varying_subgroup_size = false;
         VkResult bad_stage_result = VK_ERROR_FEATURE_NOT_PRESENT;
@@ -2108,9 +2310,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 bool identifier_present = false;
                 bool identifier_specified = false;
                 VkResult id_result = validate_stage_module_identifier_pnext(
-                    d, st, ci.flags, true, false,
+                    d, st, eff_flags, true, false,
                     "vkCreateGraphicsPipelines", &identifier_present,
-                    &identifier_specified, &required_subgroup_size);
+                    &identifier_specified, &required_subgroup_size,
+                    &stage_smci[s]);
                 if (id_result != VK_SUCCESS) {
                     bad_stage = true;
                     bad_stage_result = id_result;
@@ -2171,9 +2374,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             continue;
         }
         auto module_ok = [&](const VkPipelineShaderStageCreateInfo* st) {
-            VkShaderModule_T* m =
-                reinterpret_cast<VkShaderModule_T*>(st->module);
-            if (!is_obj(&m->h, ObjType::ShaderModule)) return false;
+            if (st->module != VK_NULL_HANDLE) {
+                VkShaderModule_T* m =
+                    reinterpret_cast<VkShaderModule_T*>(st->module);
+                if (!m || !is_obj(&m->h, ObjType::ShaderModule)) return false;
+            } else if (!find_stage_shader_module_create_info(st)) {
+                return false;
+            }
             if (!st->pName || st->pName[0] == '\0') return false;
             return true;
         };
@@ -4410,15 +4617,34 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 *err_out = VK_ERROR_FEATURE_NOT_PRESENT;
                 return false;
             }
-            VkShaderModule_T* m =
-                reinterpret_cast<VkShaderModule_T*>(st->module);
+            const uint32_t* shader_code = nullptr;
+            size_t shader_code_bytes = 0;
+            if (st->module != VK_NULL_HANDLE) {
+                VkShaderModule_T* m =
+                    reinterpret_cast<VkShaderModule_T*>(st->module);
+                if (!m || !is_obj(&m->h, ObjType::ShaderModule)) {
+                    *err_out = VK_ERROR_INITIALIZATION_FAILED;
+                    return false;
+                }
+                shader_code = m->code.data();
+                shader_code_bytes = m->code.size() * 4;
+            } else {
+                const VkShaderModuleCreateInfo* smci =
+                    find_stage_shader_module_create_info(st);
+                if (!smci) {
+                    *err_out = VK_ERROR_INITIALIZATION_FAILED;
+                    return false;
+                }
+                shader_code = smci->pCode;
+                shader_code_bytes = smci->codeSize;
+            }
             stage_opts.entry_point_name = st->pName;
             stage_opts.execution_model =
                 st->stage == VK_SHADER_STAGE_VERTEX_BIT ? 0 : 4;
             const auto compile_start = std::chrono::steady_clock::now();
             *out = compile_shader(
-                reinterpret_cast<const uint8_t*>(m->code.data()),
-                m->code.size() * 4, stage_opts);
+                reinterpret_cast<const uint8_t*>(shader_code),
+                shader_code_bytes, stage_opts);
             const auto compile_end = std::chrono::steady_clock::now();
             *duration_ns = steady_elapsed_ns(compile_start, compile_end);
             if (!out->ok) {
@@ -4847,13 +5073,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->allow_varying_subgroup_size =
             graphics_allow_varying_subgroup_size;
         p->no_protected_access =
-            (ci.flags & VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT) != 0;
+            (eff_flags & VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT) != 0;
         p->protected_access_only =
-            (ci.flags & VK_PIPELINE_CREATE_PROTECTED_ACCESS_ONLY_BIT_EXT) != 0;
+            (eff_flags & VK_PIPELINE_CREATE_PROTECTED_ACCESS_ONLY_BIT_EXT) != 0;
         p->capture_statistics =
-            (ci.flags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR) != 0;
+            (eff_flags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR) != 0;
         p->capture_internal_representations =
-            (ci.flags &
+            (eff_flags &
              VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR) != 0;
         p->vertex_entry_point = vs->pName ? vs->pName : "";
         p->fragment_entry_point =

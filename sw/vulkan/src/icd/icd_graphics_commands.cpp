@@ -2119,8 +2119,129 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers(
                       firstBinding + i);
             return;
         }
+        if (pOffsets[i] >= b->size) {
+            ICD_ERROR("vkCmdBindVertexBuffers: binding %u offset %llu is "
+                      "outside the %llu-byte buffer", firstBinding + i,
+                      static_cast<unsigned long long>(pOffsets[i]),
+                      static_cast<unsigned long long>(b->size));
+            return;
+        }
         commandBuffer->vertex_buffers[firstBinding + i] = {b, pOffsets[i]};
+        commandBuffer->vertex_buffer_sizes.erase(firstBinding + i);
     }
+}
+
+static void bind_index_buffer_common(VkCommandBuffer commandBuffer,
+                                     VkBuffer buffer, VkDeviceSize offset,
+                                     VkDeviceSize size, bool explicit_size,
+                                     bool requires_maintenance5,
+                                     VkIndexType indexType, const char* api) {
+    if (!check_recording(commandBuffer, api)) return;
+    if (requires_maintenance5 &&
+        !maintenance5_extension_enabled(commandBuffer->device)) {
+        ICD_ERROR("%s: requires the VK_KHR_maintenance5 extension to be "
+                  "enabled", api);
+        return;
+    }
+    uint32_t element = 0;
+    if (!index_element_bytes(indexType, &element)) {
+        ICD_ERROR("%s: index type %d is not supported "
+                  "(UINT8/UINT16/UINT32 only)",
+                  api, static_cast<int>(indexType));
+        return;
+    }
+    if (indexType == VK_INDEX_TYPE_UINT8_EXT &&
+        !commandBuffer->device->index_type_uint8) {
+        ICD_ERROR("%s: VK_INDEX_TYPE_UINT8_EXT requires the "
+                  "indexTypeUint8 feature and VK_EXT_index_type_uint8/"
+                  "VK_KHR_index_type_uint8 extension to be enabled",
+                  api);
+        return;
+    }
+    if (!buffer) {
+        // VK_KHR_maintenance6: VK_NULL_HANDLE is accepted only with the
+        // maintenance6 feature and offset == 0 (VUID-09493/09494).
+        if (!maintenance6_feature_enabled(commandBuffer->device)) {
+            ICD_ERROR("%s: VK_NULL_HANDLE requires the "
+                      "VK_KHR_maintenance6 extension and maintenance6 "
+                      "feature to be enabled",
+                      api);
+            return;
+        }
+        if (offset != 0) {
+            ICD_ERROR("%s: offset must be zero when buffer "
+                      "is VK_NULL_HANDLE",
+                      api);
+            return;
+        }
+        commandBuffer->index_buffer = nullptr;
+        commandBuffer->null_index_buffer = true;
+        commandBuffer->index_offset = 0;
+        commandBuffer->index_size = 0;
+        commandBuffer->index_type = indexType;
+        return;
+    }
+    VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(buffer);
+    if (!is_obj(&b->h, ObjType::Buffer) || !b->bound) {
+        ICD_ERROR("%s: buffer is not bound", api);
+        return;
+    }
+    if (b->device != commandBuffer->device) {
+        ICD_ERROR("%s: buffer belongs to a different device", api);
+        return;
+    }
+    if ((b->usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) == 0) {
+        ICD_ERROR("%s: buffer was not created with "
+                  "VK_BUFFER_USAGE_INDEX_BUFFER_BIT "
+                  "(VUID-vkCmdBindIndexBuffer2KHR-buffer-08784)", api);
+        return;
+    }
+    if (offset >= b->size) {
+        ICD_ERROR("%s: offset %llu must be less than the %llu-byte buffer "
+                  "(VUID-%s-offset-08782)",
+                  api, static_cast<unsigned long long>(offset),
+                  static_cast<unsigned long long>(b->size), api);
+        return;
+    }
+    if ((offset % element) != 0 ||
+        ((b->device_address + offset) % element) != 0) {
+        ICD_ERROR("%s: offset %llu with backing memory base is not aligned to "
+                  "the %u-byte index size (VUID-%s-offset-08783)",
+                  api, static_cast<unsigned long long>(offset), element, api);
+        return;
+    }
+    VkDeviceSize bound_size = 0;
+    if (explicit_size) {
+        if (size == VK_WHOLE_SIZE) {
+            bound_size = b->size - offset;
+        } else {
+            if ((size % element) != 0) {
+                ICD_ERROR("%s: size %llu is not a multiple of the %u-byte "
+                          "index size (VUID-vkCmdBindIndexBuffer2KHR-size-"
+                          "08767)",
+                          api, static_cast<unsigned long long>(size),
+                          element);
+                return;
+            }
+            if (size > b->size - offset) {
+                ICD_ERROR("%s: offset %llu + size %llu exceeds the "
+                          "%llu-byte buffer (VUID-vkCmdBindIndexBuffer2KHR-"
+                          "size-08768)",
+                          api, static_cast<unsigned long long>(offset),
+                          static_cast<unsigned long long>(size),
+                          static_cast<unsigned long long>(b->size));
+                return;
+            }
+            bound_size = size;
+        }
+    } else {
+        bound_size = b->size - offset;
+    }
+    commandBuffer->index_buffer = b;
+    commandBuffer->null_index_buffer = false;
+    commandBuffer->index_offset = offset;
+    commandBuffer->index_size = bound_size;
+    commandBuffer->index_type = indexType;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindIndexBuffer(
@@ -2132,67 +2253,22 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindIndexBuffer(
             .u64("buffer", reinterpret_cast<uintptr_t>(buffer))
             .num("offset", static_cast<int64_t>(offset))
             .num("indexType", static_cast<int>(indexType)));
-    if (!check_recording(commandBuffer, "vkCmdBindIndexBuffer")) return;
-    uint32_t element = 0;
-    if (!index_element_bytes(indexType, &element)) {
-        ICD_ERROR("vkCmdBindIndexBuffer: index type %d is not supported "
-                  "(UINT8/UINT16/UINT32 only)",
-                  static_cast<int>(indexType));
-        return;
-    }
-    if (indexType == VK_INDEX_TYPE_UINT8_EXT &&
-        !commandBuffer->device->index_type_uint8) {
-        ICD_ERROR("vkCmdBindIndexBuffer: VK_INDEX_TYPE_UINT8_EXT requires the "
-                  "indexTypeUint8 feature and VK_EXT_index_type_uint8/"
-                  "VK_KHR_index_type_uint8 extension to be enabled");
-        return;
-    }
-    if (!buffer) {
-        // VK_KHR_maintenance6: VK_NULL_HANDLE is accepted only with the
-        // maintenance6 feature and offset == 0 (VUID-09493/09494).
-        if (!maintenance6_feature_enabled(commandBuffer->device)) {
-            ICD_ERROR("vkCmdBindIndexBuffer: VK_NULL_HANDLE requires the "
-                      "VK_KHR_maintenance6 extension and maintenance6 "
-                      "feature to be enabled");
-            return;
-        }
-        if (offset != 0) {
-            ICD_ERROR("vkCmdBindIndexBuffer: offset must be zero when buffer "
-                      "is VK_NULL_HANDLE");
-            return;
-        }
-        commandBuffer->index_buffer = nullptr;
-        commandBuffer->null_index_buffer = true;
-        commandBuffer->index_offset = 0;
-        commandBuffer->index_type = indexType;
-        return;
-    }
-    VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(buffer);
-    if (!is_obj(&b->h, ObjType::Buffer) || !b->bound) {
-        ICD_ERROR("vkCmdBindIndexBuffer: buffer is not bound");
-        return;
-    }
-    if (b->device != commandBuffer->device) {
-        ICD_ERROR("vkCmdBindIndexBuffer: buffer belongs to a different device");
-        return;
-    }
-    if ((offset % element) != 0) {
-        ICD_ERROR("vkCmdBindIndexBuffer: offset %llu is not aligned to the "
-                  "%u-byte index size",
-                  static_cast<unsigned long long>(offset), element);
-        return;
-    }
-    if (offset > b->size) {
-        ICD_ERROR("vkCmdBindIndexBuffer: offset %llu is outside the %llu-byte "
-                  "buffer",
-                  static_cast<unsigned long long>(offset),
-                  static_cast<unsigned long long>(b->size));
-        return;
-    }
-    commandBuffer->index_buffer = b;
-    commandBuffer->null_index_buffer = false;
-    commandBuffer->index_offset = offset;
-    commandBuffer->index_type = indexType;
+    bind_index_buffer_common(commandBuffer, buffer, offset, 0, false, false,
+                             indexType, "vkCmdBindIndexBuffer");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindIndexBuffer2KHR(
+    VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+    VkDeviceSize size, VkIndexType indexType) {
+    aurora::trace::Span trace_span(
+        "vkCmdBindIndexBuffer2KHR",
+        aurora::trace::Args()
+            .u64("buffer", reinterpret_cast<uintptr_t>(buffer))
+            .num("offset", static_cast<int64_t>(offset))
+            .num("size", static_cast<int64_t>(size))
+            .num("indexType", static_cast<int>(indexType)));
+    bind_index_buffer_common(commandBuffer, buffer, offset, size, true, true,
+                             indexType, "vkCmdBindIndexBuffer2KHR");
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
@@ -2265,6 +2341,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
         return;
     std::memcpy(c.push, commandBuffer->push, sizeof c.push);
     c.vertex_buffers = commandBuffer->vertex_buffers;
+    c.vertex_buffer_sizes = commandBuffer->vertex_buffer_sizes;
     c.vertex_count = vertexCount;
     c.first_vertex = firstVertex;
     c.instance_count = instanceCount;
@@ -2377,10 +2454,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
         return;
     std::memcpy(c.push, commandBuffer->push, sizeof c.push);
     c.vertex_buffers = commandBuffer->vertex_buffers;
+    c.vertex_buffer_sizes = commandBuffer->vertex_buffer_sizes;
     c.indexed = true;
     c.index_buffer = null_index ? nullptr : ib;
     c.null_index_buffer = null_index;
     c.index_offset = commandBuffer->index_offset;
+    c.index_size = commandBuffer->index_size;
     c.index_type = commandBuffer->index_type;
     c.index_count = indexCount;
     c.first_index = firstIndex;
@@ -2478,6 +2557,7 @@ void record_indirect_draw(VkCommandBuffer_T* cb, VkBuffer buffer,
         c.index_buffer = null_index ? nullptr : ib;
         c.null_index_buffer = null_index;
         c.index_offset = cb->index_offset;
+        c.index_size = cb->index_size;
         c.index_type = cb->index_type;
     }
     if (!validate_protected_record(cb, c, what)) return;
@@ -3202,9 +3282,15 @@ vkCmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
         ICD_ERROR("vkCmdBindVertexBuffers2: null buffer or offset array");
         return;
     }
-    if (pSizes) {
-        ICD_ERROR("vkCmdBindVertexBuffers2: pSizes is not supported "
-                  "(robust vertex fetch is outside the subset)");
+    if (bindingCount == 0 && (pSizes || pStrides)) {
+        ICD_ERROR("vkCmdBindVertexBuffers2: pSizes/pStrides require a "
+                  "positive bindingCount");
+        return;
+    }
+    if (pSizes && !maintenance5_feature_enabled(commandBuffer->device)) {
+        ICD_ERROR("vkCmdBindVertexBuffers2: pSizes with VK_WHOLE_SIZE/size "
+                  "bounds requires the VK_KHR_maintenance5 extension and "
+                  "maintenance5 feature");
         return;
     }
     if (bindingCount > 0 && firstBinding >= kMaxVertexInputBindings) {
@@ -3220,6 +3306,7 @@ vkCmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
         return;
     }
     if (bindingCount == 0) return;
+    std::vector<VkDeviceSize> resolved_sizes(bindingCount, 0);
     // Validate the whole binding array before mutating command-buffer state so
     // an invalid stride/buffer cannot leave a partially applied bind.
     for (uint32_t i = 0; i < bindingCount; ++i) {
@@ -3234,6 +3321,31 @@ vkCmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
                       "different device", firstBinding + i);
             return;
         }
+        if (pSizes) {
+            if (pOffsets[i] >= b->size) {
+                ICD_ERROR("vkCmdBindVertexBuffers2: binding %u offset %llu "
+                          "must be less than the %llu-byte buffer "
+                          "(VUID-vkCmdBindVertexBuffers2-pOffsets-03357)",
+                          firstBinding + i,
+                          static_cast<unsigned long long>(pOffsets[i]),
+                          static_cast<unsigned long long>(b->size));
+                return;
+            }
+            if (pSizes[i] == VK_WHOLE_SIZE) {
+                resolved_sizes[i] = b->size - pOffsets[i];
+            } else if (pSizes[i] > b->size - pOffsets[i]) {
+                ICD_ERROR("vkCmdBindVertexBuffers2: binding %u offset %llu + "
+                          "size %llu exceeds the %llu-byte buffer "
+                          "(VUID-vkCmdBindVertexBuffers2-pSizes-03358)",
+                          firstBinding + i,
+                          static_cast<unsigned long long>(pOffsets[i]),
+                          static_cast<unsigned long long>(pSizes[i]),
+                          static_cast<unsigned long long>(b->size));
+                return;
+            } else {
+                resolved_sizes[i] = pSizes[i];
+            }
+        }
         if (pStrides && (pStrides[i] == 0 || pStrides[i] > 2048)) {
             ICD_ERROR("vkCmdBindVertexBuffers2: binding %u stride %llu is "
                       "outside 1..2048", firstBinding + i,
@@ -3247,6 +3359,11 @@ vkCmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
             commandBuffer->dyn_vertex_strides[firstBinding + i] =
                 static_cast<uint32_t>(pStrides[i]);
         commandBuffer->vertex_buffers[firstBinding + i] = {b, pOffsets[i]};
+        if (pSizes)
+            commandBuffer->vertex_buffer_sizes[firstBinding + i] =
+                resolved_sizes[i];
+        else
+            commandBuffer->vertex_buffer_sizes.erase(firstBinding + i);
     }
     if (pStrides) commandBuffer->dyn_has_vertex_strides = true;
 }

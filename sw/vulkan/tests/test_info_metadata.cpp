@@ -1027,8 +1027,8 @@ void test_default_api13() {
              "VK_KHR_shader_float16_int8", "VK_KHR_16bit_storage",
              "VK_KHR_8bit_storage", "VK_KHR_timeline_semaphore",
              "VK_KHR_synchronization2", "VK_KHR_copy_commands2",
-             "VK_KHR_maintenance4", "VK_KHR_maintenance6",
-             "VK_KHR_maintenance7",
+             "VK_KHR_maintenance4", "VK_KHR_maintenance5",
+             "VK_KHR_maintenance6", "VK_KHR_maintenance7",
              "VK_KHR_separate_depth_stencil_layouts",
              "VK_EXT_inline_uniform_block", "VK_EXT_private_data",
              "VK_KHR_buffer_device_address",
@@ -1197,6 +1197,53 @@ void test_default_api13() {
     EXPECT(has_ext(dexts, "VK_KHR_maintenance7", &maintenance7_ver) &&
                maintenance7_ver == 1,
            "VK_KHR_maintenance7 advertised at spec version 1");
+    uint32_t maintenance5_ver = 0;
+    EXPECT(has_ext(dexts, "VK_KHR_maintenance5", &maintenance5_ver) &&
+               maintenance5_ver == 1 &&
+               VK_KHR_MAINTENANCE_5_SPEC_VERSION == 1 &&
+               std::strcmp(VK_KHR_MAINTENANCE_5_EXTENSION_NAME,
+                           "VK_KHR_maintenance5") == 0,
+           "VK_KHR_maintenance5 advertised at spec version 1");
+    {
+        VkPhysicalDeviceMaintenance5FeaturesKHR m5{};
+        m5.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 mf2{};
+        mf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        mf2.pNext = &m5;
+        vkGetPhysicalDeviceFeatures2(phys, &mf2);
+        EXPECT(m5.maintenance5 == VK_TRUE,
+               "maintenance5 feature reports true on the Vulkan 1.3 profile");
+        VkPhysicalDeviceMaintenance5PropertiesKHR mp{};
+        mp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR;
+        VkPhysicalDeviceProperties2 mp2{};
+        mp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        mp2.pNext = &mp;
+        vkGetPhysicalDeviceProperties2(phys, &mp2);
+        EXPECT(mp.sType ==
+                   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR &&
+               mp.earlyFragmentMultisampleCoverageAfterSampleCounting ==
+                   VK_FALSE &&
+               mp.earlyFragmentSampleMaskTestBeforeSampleCounting == VK_FALSE &&
+               mp.depthStencilSwizzleOneSupport == VK_FALSE &&
+               mp.polygonModePointSize == VK_TRUE &&
+               mp.nonStrictSinglePixelWideLinesUseParallelogram == VK_FALSE &&
+               mp.nonStrictWideLinesUseParallelogram == VK_TRUE,
+               "maintenance5 properties report truthful sample/line/point "
+               "capabilities");
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(phys, VK_FORMAT_A8_UNORM_KHR, &fp);
+        EXPECT(fp.linearTilingFeatures == 0 && fp.optimalTilingFeatures == 0 &&
+                   fp.bufferFeatures == 0,
+               "optional VK_FORMAT_A8_UNORM_KHR reports zero features");
+        vkGetPhysicalDeviceFormatProperties(
+            phys, VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR, &fp);
+        EXPECT(fp.linearTilingFeatures == 0 && fp.optimalTilingFeatures == 0 &&
+                   fp.bufferFeatures == 0,
+               "optional VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR reports zero "
+               "features");
+    }
     uint32_t subpass_feedback_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_subpass_merge_feedback",
                    &subpass_feedback_ver) &&
@@ -1521,6 +1568,41 @@ void test_default_api13() {
                       VK_ERROR_FEATURE_NOT_PRESENT,
                       "1.1 non-boolean maintenance7 rejected");
         if (dbad) vkDestroyDevice(dbad, nullptr);
+    }
+    {
+        // VK_KHR_maintenance5 is visible on the Vulkan 1.3 profile (dependency
+        // VK_VERSION_1_3); extension-only and extension+feature devices are
+        // accepted, while feature true without the extension is refused.
+        EXPECT(has_ext(dexts, "VK_KHR_maintenance5"),
+               "1.3 profile advertises VK_KHR_maintenance5");
+        VkPhysicalDeviceMaintenance5FeaturesKHR m5{};
+        m5.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 mf2{};
+        mf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        mf2.pNext = &m5;
+        vkGetPhysicalDeviceFeatures2(phys, &mf2);
+        EXPECT(m5.maintenance5 == VK_TRUE,
+               "1.3 profile reports maintenance5 feature true");
+        VkDevice d5 = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {"VK_KHR_maintenance5"}, nullptr,
+                                    &d5),
+                      VK_SUCCESS,
+                      "1.3 extension-only maintenance5 device created");
+        if (d5) vkDestroyDevice(d5, nullptr);
+        m5.maintenance5 = VK_TRUE;
+        d5 = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {}, &m5, &d5),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "maintenance5 feature without extension rejected");
+        if (d5) vkDestroyDevice(d5, nullptr);
+        m5.maintenance5 = VK_FALSE;
+        d5 = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {"VK_KHR_maintenance5"}, &m5, &d5),
+                      VK_SUCCESS,
+                      "maintenance5 extension with feature false device "
+                      "created");
+        if (d5) vkDestroyDevice(d5, nullptr);
     }
     {
         VkPhysicalDevicePipelinePropertiesFeaturesEXT pp{};
@@ -3983,6 +4065,7 @@ void test_profile11() {
              "VK_KHR_shader_integer_dot_product", "VK_KHR_synchronization2",
              "VK_KHR_copy_commands2",
              "VK_KHR_index_type_uint8", "VK_KHR_maintenance4",
+             "VK_KHR_maintenance5",
              "VK_KHR_shader_terminate_invocation",
              "VK_KHR_zero_initialize_workgroup_memory"})
         EXPECT(!has_ext(dexts, hidden), hidden);
@@ -5436,6 +5519,43 @@ void test_profile11() {
                    "1.1 extension + feature sampled rgba10x6 image positive");
             vkDestroyDevice(d, nullptr);
         }
+    }
+    {
+        // VK_KHR_maintenance5 depends on
+        // (VK_VERSION_1_1 AND VK_KHR_dynamic_rendering) OR VK_VERSION_1_3.
+        // This forced 1.1 profile advertises neither dynamic rendering
+        // extension nor core 1.3, so the extension is hidden and the feature
+        // reports false.
+        VkPhysicalDeviceMaintenance5FeaturesKHR m5{};
+        m5.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 mf2{};
+        mf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        mf2.pNext = &m5;
+        vkGetPhysicalDeviceFeatures2(phys, &mf2);
+        EXPECT(m5.maintenance5 == VK_FALSE,
+               "forced 1.1 profile reports maintenance5 feature false");
+        VkPhysicalDeviceMaintenance5PropertiesKHR mp{};
+        mp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR;
+        VkPhysicalDeviceProperties2 mp2{};
+        mp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        mp2.pNext = &mp;
+        vkGetPhysicalDeviceProperties2(phys, &mp2);
+        EXPECT(mp.earlyFragmentMultisampleCoverageAfterSampleCounting ==
+                   VK_FALSE &&
+               mp.earlyFragmentSampleMaskTestBeforeSampleCounting == VK_FALSE &&
+               mp.depthStencilSwizzleOneSupport == VK_FALSE &&
+               mp.polygonModePointSize == VK_TRUE &&
+               mp.nonStrictSinglePixelWideLinesUseParallelogram == VK_FALSE &&
+               mp.nonStrictWideLinesUseParallelogram == VK_TRUE,
+               "forced 1.1 profile maintenance5 properties match default");
+        VkDevice d5 = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {"VK_KHR_maintenance5"}, nullptr,
+                                    &d5),
+                      VK_ERROR_EXTENSION_NOT_PRESENT,
+                      "forced 1.1 profile rejects hidden VK_KHR_maintenance5");
+        if (d5) vkDestroyDevice(d5, nullptr);
     }
     // Hidden extension features are not advertised under the active 1.1
     // profile, so feature queries agree with extension availability.

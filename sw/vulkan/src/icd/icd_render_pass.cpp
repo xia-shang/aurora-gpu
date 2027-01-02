@@ -2701,16 +2701,78 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBufferView(
         ICD_ERROR("vkCreateBufferView: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (pCreateInfo->pNext != nullptr || pCreateInfo->flags != 0) {
-        ICD_ERROR("vkCreateBufferView: unsupported pNext/flags (flags 0x%x)",
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
+    if (pCreateInfo->flags != 0) {
+        ICD_ERROR("vkCreateBufferView: unsupported flags 0x%x",
                   static_cast<unsigned>(pCreateInfo->flags));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
+    const VkBufferUsageFlags2CreateInfoKHR* usage2 = nullptr;
+    int chain_count = 0;
+    for (const VkBaseInStructure* s =
+             reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
+         s; s = s->pNext) {
+        if (++chain_count > 64) {
+            ICD_ERROR("vkCreateBufferView: malformed or cyclic pNext chain");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (s->sType !=
+            VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR) {
+            ICD_ERROR("vkCreateBufferView: unsupported pNext structure sType "
+                      "%u", static_cast<unsigned>(s->sType));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (usage2) {
+            ICD_ERROR("vkCreateBufferView: duplicate "
+                      "VkBufferUsageFlags2CreateInfoKHR");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (!maintenance5_feature_enabled(dev)) {
+            ICD_ERROR("vkCreateBufferView: "
+                      "VkBufferUsageFlags2CreateInfoKHR requires the "
+                      "VK_KHR_maintenance5 extension and maintenance5 "
+                      "feature to be enabled");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        usage2 = reinterpret_cast<
+            const VkBufferUsageFlags2CreateInfoKHR*>(s);
+    }
     VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(pCreateInfo->buffer);
     if (!is_obj(&b->h, ObjType::Buffer) || b->device != dev) {
         ICD_ERROR("vkCreateBufferView: invalid buffer handle");
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkBufferUsageFlags2KHR view_usage = b->usage;
+    if (usage2) {
+        view_usage = usage2->usage;
+        if (view_usage == 0) {
+            ICD_ERROR("vkCreateBufferView: "
+                      "VkBufferUsageFlags2CreateInfoKHR usage must not be "
+                      "zero (VUID-VkBufferUsageFlags2CreateInfoKHR-usage-"
+                      "requiredbitmask)");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const VkBufferUsageFlags2KHR allowed =
+            VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT_KHR |
+            VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT_KHR;
+        if ((view_usage & ~allowed) != 0) {
+            ICD_ERROR("vkCreateBufferView: "
+                      "VkBufferUsageFlags2CreateInfoKHR usage 0x%llx contains "
+                      "bits other than UNIFORM/STORAGE_TEXEL_BUFFER "
+                      "(VUID-VkBufferViewCreateInfo-pNext-08780)",
+                      static_cast<unsigned long long>(view_usage));
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if ((view_usage & ~static_cast<VkBufferUsageFlags2KHR>(b->usage)) !=
+            0) {
+            ICD_ERROR("vkCreateBufferView: "
+                      "VkBufferUsageFlags2CreateInfoKHR usage 0x%llx is not "
+                      "a subset of buffer usage 0x%llx "
+                      "(VUID-VkBufferViewCreateInfo-pNext-08781)",
+                      static_cast<unsigned long long>(view_usage),
+                      static_cast<unsigned long long>(b->usage));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
     }
     const VkFormat fmt = pCreateInfo->format;
     if (!is_uniform_texel_buffer_format(fmt) &&
@@ -2722,16 +2784,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBufferView(
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     const bool has_uniform_usage =
-        (b->usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT) != 0;
+        (view_usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT) != 0;
     const bool has_storage_usage =
-        (b->usage & VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT) != 0;
+        (view_usage & VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT) != 0;
     const bool fmt_supports_usage =
         (has_uniform_usage && is_uniform_texel_buffer_format(fmt)) ||
         (has_storage_usage && is_storage_texel_buffer_format(fmt));
     if (!fmt_supports_usage) {
-        ICD_ERROR("vkCreateBufferView: buffer usage 0x%x does not include a "
+        ICD_ERROR("vkCreateBufferView: view usage 0x%llx does not include a "
                   "texel-buffer usage supported by format %d",
-                  static_cast<unsigned>(b->usage), static_cast<int>(fmt));
+                  static_cast<unsigned long long>(view_usage),
+                  static_cast<int>(fmt));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     const uint32_t block_bytes = format_bytes_per_pixel(fmt);
@@ -2827,6 +2890,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBufferView(
     v->device = reinterpret_cast<VkDevice_T*>(device);
     v->buffer = b;
     v->format = fmt;
+    v->usage = static_cast<VkBufferUsageFlags>(view_usage);
     v->offset = pCreateInfo->offset;
     v->range = range;
     v->texel_bytes = block_bytes;

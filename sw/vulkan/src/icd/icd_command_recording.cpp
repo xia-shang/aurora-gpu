@@ -1723,6 +1723,7 @@ bool prepare_indirect_draw(VkCommandBuffer_T* cb, const char* what, Cmd* c) {
         return false;
     std::memcpy(c->push, cb->push, sizeof c->push);
     c->vertex_buffers = cb->vertex_buffers;
+    c->vertex_buffer_sizes = cb->vertex_buffer_sizes;
     return true;
 }
 
@@ -2042,15 +2043,47 @@ bool record_buffer_copy(VkCommandBuffer_T* cb, VkBuffer_T* src, VkBuffer_T* dst,
     return true;
 }
 
+// VK_KHR_maintenance5: resolve VK_REMAINING_ARRAY_LAYERS in a
+// VkImageSubresourceLayers copy-side range against the image's arrayLayers.
+// When the feature is disabled the sentinel is rejected loudly
+// (VUID-VkImageSubresourceLayers-layerCount-09243).
+bool resolve_copy_subresource_layers(const VkDevice_T* dev,
+                                     const VkImage_T* image,
+                                     VkImageSubresourceLayers* sub,
+                                     const char* what, uint32_t index,
+                                     const char* side) {
+    if (!sub || sub->layerCount != VK_REMAINING_ARRAY_LAYERS) return true;
+    if (!maintenance5_feature_enabled(dev)) {
+        ICD_ERROR("%s: region %u %s layerCount VK_REMAINING_ARRAY_LAYERS "
+                  "requires the VK_KHR_maintenance5 extension and maintenance5 "
+                  "feature (VUID-VkImageSubresourceLayers-layerCount-09243)",
+                  what, index, side);
+        return false;
+    }
+    const uint32_t layers = image_array_layers(image);
+    sub->layerCount = sub->baseArrayLayer < layers
+                          ? layers - sub->baseArrayLayer
+                          : 0u;
+    return true;
+}
+
 bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
                               VkBuffer_T* buffer, VkImageLayout layout,
                               bool image_to_buffer,
-                              const std::vector<VkBufferImageCopy>& regions,
+                              const std::vector<VkBufferImageCopy>&
+                                  input_regions,
                               const char* what) {
     if (!image || !is_obj(&image->h, ObjType::Image) || !image->bound ||
         !buffer || !is_obj(&buffer->h, ObjType::Buffer) || !buffer->bound) {
         ICD_ERROR("%s: invalid or unbound image/buffer", what);
         return false;
+    }
+    std::vector<VkBufferImageCopy> regions = input_regions;
+    for (uint32_t i = 0; i < regions.size(); ++i) {
+        if (!resolve_copy_subresource_layers(cb->device, image,
+                                             &regions[i].imageSubresource,
+                                             what, i, "image"))
+            return false;
     }
     if (!(buffer->usage & (image_to_buffer ? VK_BUFFER_USAGE_TRANSFER_DST_BIT
                                            : VK_BUFFER_USAGE_TRANSFER_SRC_BIT))) {
@@ -2468,12 +2501,22 @@ bool image_copy_formats_compatible(const VkImage_T* src,
 bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
                        VkImageLayout src_layout, VkImage_T* dst,
                        VkImageLayout dst_layout,
-                       const std::vector<ImageCopyRegion>& regions,
+                       const std::vector<ImageCopyRegion>& input_regions,
                        const char* what) {
     if (!src || !is_obj(&src->h, ObjType::Image) || !src->bound || !dst ||
         !is_obj(&dst->h, ObjType::Image) || !dst->bound) {
         ICD_ERROR("%s: invalid or unbound source/destination image", what);
         return false;
+    }
+    std::vector<ImageCopyRegion> regions = input_regions;
+    for (uint32_t i = 0; i < regions.size(); ++i) {
+        if (!resolve_copy_subresource_layers(
+                cb->device, src, &regions[i].src_subresource, what, i,
+                "source") ||
+            !resolve_copy_subresource_layers(
+                cb->device, dst, &regions[i].dst_subresource, what, i,
+                "destination"))
+            return false;
     }
     const uint32_t copy_samples = image_sample_count(src);
     if (copy_samples != image_sample_count(dst)) {
@@ -2634,7 +2677,8 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
             aurora::vk11::maint::copy_image_type_rule(
                 src->info.imageType, dst->info.imageType,
                 r.src_subresource.layerCount, r.dst_subresource.layerCount,
-                r.extent.depth, device_has_maintenance1(cb->device));
+                r.extent.depth, device_has_maintenance1(cb->device),
+                maintenance5_feature_enabled(cb->device));
         if (!rule.ok) {
             ICD_ERROR("%s: region %u: %s", what, i,
                       rule.reason ? rule.reason
@@ -2771,12 +2815,22 @@ bool blit_format_supported(VkFormat format, VkFilter filter) {
 bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
                        VkImageLayout src_layout, VkImage_T* dst,
                        VkImageLayout dst_layout,
-                       const std::vector<ImageBlitRegion>& regions,
+                       const std::vector<ImageBlitRegion>& input_regions,
                        VkFilter filter, const char* what) {
     if (!src || !is_obj(&src->h, ObjType::Image) || !src->bound || !dst ||
         !is_obj(&dst->h, ObjType::Image) || !dst->bound) {
         ICD_ERROR("%s: invalid or unbound source/destination image", what);
         return false;
+    }
+    std::vector<ImageBlitRegion> regions = input_regions;
+    for (uint32_t i = 0; i < regions.size(); ++i) {
+        if (!resolve_copy_subresource_layers(
+                cb->device, src, &regions[i].src_subresource, what, i,
+                "source") ||
+            !resolve_copy_subresource_layers(
+                cb->device, dst, &regions[i].dst_subresource, what, i,
+                "destination"))
+            return false;
     }
     if (image_sample_count(src) != 1 || image_sample_count(dst) != 1) {
         ICD_ERROR("%s: multisampled images cannot be blitted", what);
@@ -3071,12 +3125,22 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
 bool record_resolve_image(VkCommandBuffer_T* cb, VkImage_T* src,
                           VkImageLayout src_layout, VkImage_T* dst,
                           VkImageLayout dst_layout,
-                          const std::vector<VkImageResolve>& regions,
+                          const std::vector<VkImageResolve>& input_regions,
                           const char* what) {
     if (!src || !is_obj(&src->h, ObjType::Image) || !src->bound || !dst ||
         !is_obj(&dst->h, ObjType::Image) || !dst->bound) {
         ICD_ERROR("%s: invalid or unbound source/destination image", what);
         return false;
+    }
+    std::vector<VkImageResolve> regions = input_regions;
+    for (uint32_t i = 0; i < regions.size(); ++i) {
+        if (!resolve_copy_subresource_layers(
+                cb->device, src, &regions[i].srcSubresource, what, i,
+                "source") ||
+            !resolve_copy_subresource_layers(
+                cb->device, dst, &regions[i].dstSubresource, what, i,
+                "destination"))
+            return false;
     }
     if (src == dst) {
         ICD_ERROR("%s: source and destination images must be distinct", what);

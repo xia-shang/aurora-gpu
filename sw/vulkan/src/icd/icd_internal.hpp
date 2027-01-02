@@ -54,6 +54,18 @@ inline bool maintenance7_feature_enabled(const VkDevice_T* dev) {
     return maintenance7_extension_enabled(dev) && dev->maintenance7;
 }
 
+// VK_KHR_maintenance5 availability.  The extension exposes the KHR entry
+// points and *2 flag structures; the feature member gates the feature-level
+// behavior list (VK_REMAINING_ARRAY_LAYERS, VK_WHOLE_SIZE vertex size,
+// chained VkShaderModuleCreateInfo, cross-type image copy, buffer-view usage
+// subset and the maintenance5 properties).
+inline bool maintenance5_extension_enabled(const VkDevice_T* dev) {
+    return dev && dev->enabled_extensions.count("VK_KHR_maintenance5") != 0;
+}
+inline bool maintenance5_feature_enabled(const VkDevice_T* dev) {
+    return maintenance5_extension_enabled(dev) && dev->maintenance5;
+}
+
 // VK_EXT_memory_priority availability.  VkMemoryPriorityAllocateInfoEXT
 // requires both the enabled extension and its memoryPriority feature.
 inline bool memory_priority_extension_enabled(const VkDevice_T* dev) {
@@ -728,6 +740,9 @@ VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout2EXT(
 VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout2KHR(
     VkDevice, VkImage, const VkImageSubresource2KHR*,
     VkSubresourceLayout2KHR*);
+VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageSubresourceLayoutKHR(
+    VkDevice, const VkDeviceImageSubresourceInfoKHR*,
+    VkSubresourceLayout2KHR*);
 VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
     VkCommandBuffer, const VkRenderPassBeginInfo*, VkSubpassContents);
 VKAPI_ATTR void VKAPI_CALL vkCmdEndRenderPass(VkCommandBuffer);
@@ -747,6 +762,9 @@ VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers(
     const VkDeviceSize*);
 VKAPI_ATTR void VKAPI_CALL vkCmdBindIndexBuffer(VkCommandBuffer, VkBuffer,
                                                 VkDeviceSize, VkIndexType);
+VKAPI_ATTR void VKAPI_CALL vkCmdBindIndexBuffer2KHR(VkCommandBuffer, VkBuffer,
+                                                    VkDeviceSize, VkDeviceSize,
+                                                    VkIndexType);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetViewport(VkCommandBuffer, uint32_t,
                                             uint32_t, const VkViewport*);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetScissor(VkCommandBuffer, uint32_t, uint32_t,
@@ -839,6 +857,8 @@ VKAPI_ATTR void VKAPI_CALL vkGetImageSparseMemoryRequirements(
     VkDevice, VkImage, uint32_t*, VkSparseImageMemoryRequirements*);
 VKAPI_ATTR void VKAPI_CALL vkGetRenderAreaGranularity(VkDevice, VkRenderPass,
                                                       VkExtent2D*);
+VKAPI_ATTR void VKAPI_CALL vkGetRenderingAreaGranularityKHR(
+    VkDevice, const VkRenderingAreaInfoKHR*, VkExtent2D*);
 VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
     VkCommandBuffer, uint32_t, const VkClearAttachment*, uint32_t,
     const VkClearRect*);
@@ -1875,6 +1895,7 @@ bool external_handle_flags_supported(
     VkExternalMemoryHandleTypeFlags handle_types);
 
 bool buffer_usage_supported(VkBufferUsageFlags usage);
+bool buffer_usage_flags2_supported(VkBufferUsageFlags2KHR usage);
 
 void fill_external_memory_properties(VkExternalMemoryProperties* props,
                                      VkExternalMemoryHandleTypeFlagBits type);

@@ -128,6 +128,10 @@ struct Ctx {
         nonseamless.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT;
         nonseamless.nonSeamlessCubeMap = VK_TRUE;
+        VkPhysicalDeviceMaintenance5FeaturesKHR m5feat{};
+        m5feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
+        m5feat.maintenance5 = VK_TRUE;
         sync2.pNext = &di;
         di.pNext = &pccc;
         pccc.pNext = &smi;
@@ -136,6 +140,7 @@ struct Ctx {
         pe.pNext = &line_feat;
         line_feat.pNext = &icc_feat;
         icc_feat.pNext = &nonseamless;
+        nonseamless.pNext = &m5feat;
         const char* exts[] = {"VK_EXT_descriptor_indexing",
                               "VK_EXT_shader_module_identifier",
                               "VK_EXT_pipeline_creation_cache_control",
@@ -145,14 +150,15 @@ struct Ctx {
                               "VK_EXT_image_compression_control",
                               "VK_EXT_depth_range_unrestricted",
                               "VK_EXT_discard_rectangles",
-                              "VK_EXT_non_seamless_cube_map"};
+                              "VK_EXT_non_seamless_cube_map",
+                              "VK_KHR_maintenance5"};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.pEnabledFeatures = &f;
         dci.pNext = &sync2;
-        dci.enabledExtensionCount = 10;
+        dci.enabledExtensionCount = 11;
         dci.ppEnabledExtensionNames = exts;
         EXPECT_RESULT(vkCreateDevice(phys, &dci, nullptr, &device),
                       VK_SUCCESS, "vkCreateDevice");
@@ -12125,6 +12131,920 @@ bool test_discard_rectangles(Ctx& ctx) {
     return true;
 }
 
+bool test_maintenance5(Ctx& ctx) {
+    const int failures_before = g_failures;
+    // Feature and truthful properties.
+    VkPhysicalDeviceMaintenance5FeaturesKHR m5{};
+    m5.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &m5;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+    EXPECT(m5.maintenance5 == VK_TRUE,
+           "maintenance5 feature query reports true");
+    VkPhysicalDeviceMaintenance5PropertiesKHR props{};
+    props.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR;
+    VkPhysicalDeviceProperties2 p2{};
+    p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    p2.pNext = &props;
+    vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
+    EXPECT(props.earlyFragmentMultisampleCoverageAfterSampleCounting ==
+               VK_FALSE &&
+           props.earlyFragmentSampleMaskTestBeforeSampleCounting == VK_FALSE &&
+           props.depthStencilSwizzleOneSupport == VK_FALSE &&
+           props.polygonModePointSize == VK_TRUE &&
+           props.nonStrictSinglePixelWideLinesUseParallelogram == VK_FALSE &&
+           props.nonStrictWideLinesUseParallelogram == VK_TRUE,
+           "maintenance5 properties truthful");
+
+    // Probe devices with/without extension and feature for feature gating.
+    auto make_device = [&](bool with_ext, bool with_feature,
+                           VkDevice* out) -> VkResult {
+        *out = VK_NULL_HANDLE;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkPhysicalDeviceMaintenance5FeaturesKHR feat{};
+        feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
+        feat.maintenance5 = with_feature ? VK_TRUE : VK_FALSE;
+        const char* ext[] = {"VK_KHR_maintenance5"};
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = with_ext ? 1u : 0u;
+        dci.ppEnabledExtensionNames = with_ext ? ext : nullptr;
+        dci.pNext = &feat;
+        return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+    };
+
+    // ---- vkGetRenderingAreaGranularityKHR ----
+    {
+        VkRenderingAreaInfoKHR rai{};
+        rai.sType = VK_STRUCTURE_TYPE_RENDERING_AREA_INFO_KHR;
+        const VkFormat colors[1] = {VK_FORMAT_R8G8B8A8_UNORM};
+        rai.colorAttachmentCount = 1;
+        rai.pColorAttachmentFormats = colors;
+        rai.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+        VkExtent2D gran{7, 9};
+        vkGetRenderingAreaGranularityKHR(ctx.device, &rai, &gran);
+        EXPECT(gran.width == 1 && gran.height == 1,
+               "rendering area granularity is 1x1");
+        gran = {7, 9};
+        rai.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        vkGetRenderingAreaGranularityKHR(ctx.device, &rai, &gran);
+        EXPECT(gran.width == 0 && gran.height == 0,
+               "bad VkRenderingAreaInfoKHR sType rejected");
+        rai.sType = VK_STRUCTURE_TYPE_RENDERING_AREA_INFO_KHR;
+        VkBaseInStructure bogus{};
+        bogus.sType = static_cast<VkStructureType>(0x7fff0001);
+        rai.pNext = &bogus;
+        gran = {7, 9};
+        vkGetRenderingAreaGranularityKHR(ctx.device, &rai, &gran);
+        EXPECT(gran.width == 0 && gran.height == 0,
+               "non-null VkRenderingAreaInfoKHR pNext rejected");
+        rai.pNext = nullptr;
+        rai.pColorAttachmentFormats = nullptr;
+        gran = {7, 9};
+        vkGetRenderingAreaGranularityKHR(ctx.device, &rai, &gran);
+        EXPECT(gran.width == 0 && gran.height == 0,
+               "null color formats with count rejected");
+    }
+
+    // ---- device/image subresource layout queries ----
+    {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 2;
+        ii.arrayLayers = 2;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage img = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateImage(ctx.device, &ii, nullptr, &img));
+        VkImageSubresource plain{VK_IMAGE_ASPECT_COLOR_BIT, 1, 1};
+        VkSubresourceLayout legacy{};
+        vkGetImageSubresourceLayout(ctx.device, img, &plain, &legacy);
+        VkImageSubresource2KHR sr{};
+        sr.sType = VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2_KHR;
+        sr.imageSubresource = plain;
+        VkSubresourceLayout2KHR dlayout{};
+        dlayout.sType = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_KHR;
+        dlayout.subresourceLayout.offset = 0x11111111ull;
+        VkDeviceImageSubresourceInfoKHR info{};
+        info.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_SUBRESOURCE_INFO_KHR;
+        info.pCreateInfo = &ii;
+        info.pSubresource = &sr;
+        vkGetDeviceImageSubresourceLayoutKHR(ctx.device, &info, &dlayout);
+        EXPECT(dlayout.subresourceLayout.offset == legacy.offset &&
+                   dlayout.subresourceLayout.size == legacy.size &&
+                   dlayout.subresourceLayout.rowPitch == legacy.rowPitch &&
+                   dlayout.subresourceLayout.arrayPitch == legacy.arrayPitch &&
+                   dlayout.subresourceLayout.depthPitch == legacy.depthPitch,
+               "device image layout query matches legacy layout");
+        VkSubresourceLayout2KHR klayout{};
+        klayout.sType = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_KHR;
+        vkGetImageSubresourceLayout2KHR(ctx.device, img, &sr, &klayout);
+        EXPECT(klayout.subresourceLayout.offset == legacy.offset &&
+                   klayout.subresourceLayout.size == legacy.size &&
+                   klayout.subresourceLayout.rowPitch == legacy.rowPitch,
+               "layout2 KHR matches legacy layout under maintenance5");
+        auto expect_device_layout_reject = [&](const char* label) {
+            VkSubresourceLayout2KHR l{};
+            l.sType = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_KHR;
+            l.subresourceLayout.offset = 0x22222222ull;
+            vkGetDeviceImageSubresourceLayoutKHR(ctx.device, &info, &l);
+            EXPECT(l.subresourceLayout.offset == 0x22222222ull, label);
+        };
+        info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        expect_device_layout_reject("device layout bad info sType no write");
+        info.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_SUBRESOURCE_INFO_KHR;
+        VkBaseInStructure inb{};
+        inb.sType = static_cast<VkStructureType>(0x7fff0002);
+        info.pNext = &inb;
+        expect_device_layout_reject("device layout non-null info pNext no write");
+        info.pNext = nullptr;
+        info.pCreateInfo = nullptr;
+        expect_device_layout_reject("device layout null create info no write");
+        info.pCreateInfo = &ii;
+        VkImageSubresource2KHR bad_sr = sr;
+        bad_sr.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        info.pSubresource = &bad_sr;
+        expect_device_layout_reject("device layout bad subresource sType no write");
+        bad_sr = sr;
+        bad_sr.pNext = &inb;
+        info.pSubresource = &bad_sr;
+        expect_device_layout_reject("device layout non-null subresource pNext no write");
+        bad_sr = sr;
+        bad_sr.imageSubresource.aspectMask =
+            VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT;
+        info.pSubresource = &bad_sr;
+        expect_device_layout_reject("device layout multiple aspects no write");
+        bad_sr = sr;
+        bad_sr.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        info.pSubresource = &bad_sr;
+        expect_device_layout_reject("device layout wrong aspect no write");
+        bad_sr = sr;
+        bad_sr.imageSubresource.mipLevel = 2;
+        info.pSubresource = &bad_sr;
+        expect_device_layout_reject("device layout mip out of range no write");
+        bad_sr = sr;
+        bad_sr.imageSubresource.arrayLayer = 2;
+        info.pSubresource = &bad_sr;
+        expect_device_layout_reject("device layout layer out of range no write");
+        info.pSubresource = &sr;
+        VkImageCreateInfo bad_ci = ii;
+        bad_ci.format = VK_FORMAT_UNDEFINED;
+        info.pCreateInfo = &bad_ci;
+        expect_device_layout_reject("device layout invalid create info no write");
+        info.pCreateInfo = &ii;
+        VkSubresourceLayout2KHR bad_l{};
+        bad_l.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        bad_l.subresourceLayout.offset = 0x33333333ull;
+        vkGetDeviceImageSubresourceLayoutKHR(ctx.device, &info, &bad_l);
+        EXPECT(bad_l.subresourceLayout.offset == 0x33333333ull,
+               "device layout bad output sType no write");
+        vkDestroyImage(ctx.device, img, nullptr);
+    }
+
+    // ---- buffer usage flags2 / buffer-view subset ----
+    {
+        auto create_buffer = [&](VkDevice dev, const void* pnext,
+                                 VkBuffer* out_buf, VkDeviceMemory* out_mem,
+                                 VkResult* out_result) {
+            *out_buf = VK_NULL_HANDLE;
+            *out_mem = VK_NULL_HANDLE;
+            VkBufferCreateInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            bi.pNext = pnext;
+            bi.size = 256;
+            bi.usage = 0;
+            bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            VkResult r = vkCreateBuffer(dev, &bi, nullptr, out_buf);
+            *out_result = r;
+            if (r != VK_SUCCESS || !*out_buf) return;
+            VkMemoryRequirements req{};
+            vkGetBufferMemoryRequirements(dev, *out_buf, &req);
+            VkMemoryAllocateInfo ai{};
+            ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            ai.allocationSize = req.size;
+            ai.memoryTypeIndex = 0;
+            if (vkAllocateMemory(dev, &ai, nullptr, out_mem) != VK_SUCCESS)
+                return;
+            if (vkBindBufferMemory(dev, *out_buf, *out_mem, 0) != VK_SUCCESS) {
+                vkDestroyBuffer(dev, *out_buf, nullptr);
+                vkFreeMemory(dev, *out_mem, nullptr);
+                *out_buf = VK_NULL_HANDLE;
+                *out_mem = VK_NULL_HANDLE;
+            }
+        };
+        VkBufferUsageFlags2CreateInfoKHR u2{};
+        u2.sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR;
+        u2.usage = VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT_KHR |
+                   VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT_KHR |
+                   VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT_KHR;
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VkResult br = VK_SUCCESS;
+        create_buffer(ctx.device, &u2, &buf, &mem, &br);
+        EXPECT_RESULT(br, VK_SUCCESS,
+                      "usage2 buffer created with core usage zero ignored");
+        if (buf) {
+            VkBufferUsageFlags2CreateInfoKHR subset{};
+            subset.sType =
+                VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR;
+            subset.usage = VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT_KHR;
+            VkBufferViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO;
+            vi.pNext = &subset;
+            vi.buffer = buf;
+            vi.format = VK_FORMAT_R32_SFLOAT;
+            vi.offset = 0;
+            vi.range = 64;
+            VkBufferView view = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateBufferView(ctx.device, &vi, nullptr, &view),
+                          VK_SUCCESS, "buffer-view uniform subset accepted");
+            if (view) vkDestroyBufferView(ctx.device, view, nullptr);
+            subset.usage = VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT_KHR |
+                           VK_BUFFER_USAGE_2_TRANSFER_DST_BIT_KHR;
+            view = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateBufferView(ctx.device, &vi, nullptr, &view),
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "buffer-view usage beyond uniform/storage rejected");
+            EXPECT(view == VK_NULL_HANDLE, "rejected view handle null");
+            subset.usage = VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT_KHR;
+            view = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateBufferView(ctx.device, &vi, nullptr, &view),
+                          VK_SUCCESS, "buffer-view storage subset accepted");
+            if (view) vkDestroyBufferView(ctx.device, view, nullptr);
+            // Non-subset: create uniform-only buffer then request storage view.
+            VkBufferUsageFlags2CreateInfoKHR only_u{};
+            only_u.sType =
+                VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR;
+            only_u.usage =
+                VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT_KHR;
+            VkBuffer ubuf = VK_NULL_HANDLE;
+            VkDeviceMemory umem = VK_NULL_HANDLE;
+            VkResult ur = VK_SUCCESS;
+            create_buffer(ctx.device, &only_u, &ubuf, &umem, &ur);
+            EXPECT_RESULT(ur, VK_SUCCESS, "uniform-only usage2 buffer created");
+            if (ubuf) {
+                VkBufferUsageFlags2CreateInfoKHR non_sub{};
+                non_sub.sType =
+                    VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR;
+                non_sub.usage =
+                    VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT_KHR;
+                VkBufferViewCreateInfo nvi = vi;
+                nvi.pNext = &non_sub;
+                nvi.buffer = ubuf;
+                VkBufferView nview = VK_NULL_HANDLE;
+                EXPECT_RESULT(
+                    vkCreateBufferView(ctx.device, &nvi, nullptr, &nview),
+                    VK_ERROR_FEATURE_NOT_PRESENT,
+                    "buffer-view usage not subset of buffer usage rejected");
+                vkDestroyBuffer(ctx.device, ubuf, nullptr);
+                if (umem) vkFreeMemory(ctx.device, umem, nullptr);
+            }
+            VkBufferUsageFlags2CreateInfoKHR du2 = u2;
+            VkBufferCreateInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            bi.pNext = &u2;
+            bi.size = 64;
+            bi.usage = 0;
+            bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            u2.pNext = &du2;
+            VkBuffer dup = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateBuffer(ctx.device, &bi, nullptr, &dup),
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "duplicate usage2 struct rejected");
+            u2.pNext = nullptr;
+            u2.usage = 0;
+            dup = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateBuffer(ctx.device, &bi, nullptr, &dup),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "zero usage2 rejected");
+            u2.usage = 1ull << 40;
+            dup = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateBuffer(ctx.device, &bi, nullptr, &dup),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "high usage2 bit rejected");
+            VkBufferUsageFlags2CreateInfoKHR du2_view{};
+            du2_view.sType =
+                VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR;
+            du2_view.usage = VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT_KHR;
+            VkBufferUsageFlags2CreateInfoKHR u2_view{};
+            u2_view.sType =
+                VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR;
+            u2_view.usage = VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT_KHR;
+            u2_view.pNext = &du2_view;
+            VkBufferViewCreateInfo dup_vi = vi;
+            dup_vi.pNext = &u2_view;
+            VkBufferView dup_view = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateBufferView(ctx.device, &dup_vi, nullptr,
+                                             &dup_view),
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "duplicate usage2 pNext on buffer view rejected");
+            if (dup_view) vkDestroyBufferView(ctx.device, dup_view, nullptr);
+            vkDestroyBuffer(ctx.device, buf, nullptr);
+            if (mem) vkFreeMemory(ctx.device, mem, nullptr);
+        }
+        // Feature-off extension-only device rejects buffer-view subset; plain
+        // device rejects the extension structure itself.
+        VkDevice ext_only = VK_NULL_HANDLE;
+        EXPECT_RESULT(make_device(true, false, &ext_only), VK_SUCCESS,
+                      "extension-only maintenance5 device created");
+        if (ext_only) {
+            VkBuffer ebuf = VK_NULL_HANDLE;
+            VkDeviceMemory emem = VK_NULL_HANDLE;
+            u2.usage = VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT_KHR;
+            VkResult er = VK_SUCCESS;
+            create_buffer(ext_only, &u2, &ebuf, &emem, &er);
+            EXPECT_RESULT(er, VK_SUCCESS,
+                          "extension-only usage2 buffer created");
+            if (ebuf) {
+                VkBufferViewCreateInfo vi{};
+                vi.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO;
+                vi.pNext = &u2;
+                vi.buffer = ebuf;
+                vi.format = VK_FORMAT_R32_SFLOAT;
+                vi.range = VK_WHOLE_SIZE;
+                VkBufferView v = VK_NULL_HANDLE;
+                EXPECT_RESULT(vkCreateBufferView(ext_only, &vi, nullptr, &v),
+                              VK_ERROR_FEATURE_NOT_PRESENT,
+                              "feature-off buffer-view subset rejected");
+                vkDestroyBuffer(ext_only, ebuf, nullptr);
+                if (emem) vkFreeMemory(ext_only, emem, nullptr);
+            }
+            vkDestroyDevice(ext_only, nullptr);
+        }
+        VkDevice plain = VK_NULL_HANDLE;
+        EXPECT_RESULT(make_device(false, false, &plain), VK_SUCCESS,
+                      "plain probe device created");
+        if (plain) {
+            VkBuffer pb = VK_NULL_HANDLE;
+            VkDeviceMemory pm = VK_NULL_HANDLE;
+            VkResult pr = VK_SUCCESS;
+            u2.usage = VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT_KHR;
+            create_buffer(plain, &u2, &pb, &pm, &pr);
+            EXPECT_RESULT(pr, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "usage2 struct requires maintenance5 extension");
+            if (pb) vkDestroyBuffer(plain, pb, nullptr);
+            if (pm) vkFreeMemory(plain, pm, nullptr);
+            vkDestroyDevice(plain, nullptr);
+        }
+    }
+
+    // ---- VK_REMAINING_ARRAY_LAYERS and cross-type copy execution ----
+    {
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandPoolCreateInfo pci{};
+        pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pci.queueFamilyIndex = 0;
+        VK_CHECK(vkCreateCommandPool(ctx.device, &pci, nullptr, &pool));
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo cai{};
+        cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cai.commandPool = pool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        VK_CHECK(vkAllocateCommandBuffers(ctx.device, &cai, &cb));
+        auto begin_cb = [&]() {
+            vkResetCommandBuffer(cb, 0);
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            return vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS;
+        };
+        auto submit_cb = [&]() -> VkResult {
+            VkResult r = vkEndCommandBuffer(cb);
+            if (r != VK_SUCCESS) return r;
+            VkSubmitInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cb;
+            r = vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
+            if (r == VK_SUCCESS) r = vkQueueWaitIdle(ctx.queue);
+            return r;
+        };
+        auto make_image = [&](VkImageType type, VkExtent3D extent,
+                              uint32_t layers, VkImage* out_image,
+                              VkDeviceMemory* out_mem) -> bool {
+            *out_image = VK_NULL_HANDLE;
+            *out_mem = VK_NULL_HANDLE;
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = type;
+            ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ii.extent = extent;
+            ii.mipLevels = 1;
+            ii.arrayLayers = layers;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (vkCreateImage(ctx.device, &ii, nullptr, out_image) !=
+                    VK_SUCCESS ||
+                !*out_image)
+                return false;
+            VkMemoryRequirements req{};
+            vkGetImageMemoryRequirements(ctx.device, *out_image, &req);
+            VkMemoryAllocateInfo mai{};
+            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = 0;
+            if (vkAllocateMemory(ctx.device, &mai, nullptr, out_mem) !=
+                    VK_SUCCESS ||
+                vkBindImageMemory(ctx.device, *out_image, *out_mem, 0) !=
+                    VK_SUCCESS)
+                return false;
+            return true;
+        };
+        auto make_buffer = [&](VkDeviceSize bytes, VkBufferUsageFlags usage,
+                               VkBuffer* out_buf, VkDeviceMemory* out_mem,
+                               void** out_map) -> bool {
+            *out_buf = VK_NULL_HANDLE;
+            *out_mem = VK_NULL_HANDLE;
+            *out_map = nullptr;
+            VkBufferCreateInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            bi.size = bytes;
+            bi.usage = usage;
+            bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            if (vkCreateBuffer(ctx.device, &bi, nullptr, out_buf) !=
+                    VK_SUCCESS ||
+                !*out_buf)
+                return false;
+            VkMemoryRequirements req{};
+            vkGetBufferMemoryRequirements(ctx.device, *out_buf, &req);
+            VkMemoryAllocateInfo mai{};
+            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = 0;
+            if (vkAllocateMemory(ctx.device, &mai, nullptr, out_mem) !=
+                    VK_SUCCESS ||
+                vkBindBufferMemory(ctx.device, *out_buf, *out_mem, 0) !=
+                    VK_SUCCESS)
+                return false;
+            if (vkMapMemory(ctx.device, *out_mem, 0, VK_WHOLE_SIZE, 0,
+                            out_map) != VK_SUCCESS) {
+                *out_map = nullptr;
+                return false;
+            }
+            return true;
+        };
+        auto destroy_image = [&](VkImage image, VkDeviceMemory mem) {
+            if (image) vkDestroyImage(ctx.device, image, nullptr);
+            if (mem) vkFreeMemory(ctx.device, mem, nullptr);
+        };
+        auto destroy_buffer = [&](VkBuffer buf, VkDeviceMemory mem) {
+            if (buf) vkDestroyBuffer(ctx.device, buf, nullptr);
+            if (mem) vkFreeMemory(ctx.device, mem, nullptr);
+        };
+
+        // VK_REMAINING_ARRAY_LAYERS resolves to all remaining layers and
+        // copies both array layers exactly.
+        {
+            VkImage src = VK_NULL_HANDLE, dst = VK_NULL_HANDLE;
+            VkDeviceMemory src_mem = VK_NULL_HANDLE,
+                          dst_mem = VK_NULL_HANDLE;
+            VkBuffer in = VK_NULL_HANDLE, out = VK_NULL_HANDLE;
+            VkDeviceMemory in_mem = VK_NULL_HANDLE,
+                          out_mem = VK_NULL_HANDLE;
+            void *in_map = nullptr, *out_map = nullptr;
+            const bool created =
+                make_image(VK_IMAGE_TYPE_2D, {2, 2, 1}, 2, &src, &src_mem) &&
+                make_image(VK_IMAGE_TYPE_2D, {2, 2, 1}, 2, &dst, &dst_mem) &&
+                make_buffer(32, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &in,
+                            &in_mem, &in_map) &&
+                make_buffer(32, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &out,
+                            &out_mem, &out_map);
+            EXPECT(created, "remaining-layer copy resources created");
+            if (created && src && dst && in && out && in_map && out_map) {
+                uint8_t pattern[32];
+                for (size_t i = 0; i < sizeof pattern; ++i)
+                    pattern[i] = static_cast<uint8_t>(0x30 + i);
+                std::memcpy(in_map, pattern, sizeof pattern);
+                std::memset(out_map, 0, sizeof pattern);
+                if (begin_cb()) {
+                    VkBufferImageCopy regions[2]{};
+                    for (uint32_t l = 0; l < 2; ++l) {
+                        regions[l].imageSubresource.aspectMask =
+                            VK_IMAGE_ASPECT_COLOR_BIT;
+                        regions[l].imageSubresource.mipLevel = 0;
+                        regions[l].imageSubresource.baseArrayLayer = l;
+                        regions[l].imageSubresource.layerCount = 1;
+                        regions[l].imageExtent = {2, 2, 1};
+                        regions[l].bufferOffset = l * 16u;
+                    }
+                    vkCmdCopyBufferToImage(cb, in, src,
+                                           VK_IMAGE_LAYOUT_GENERAL, 2,
+                                           regions);
+                    VkImageCopy cp{};
+                    cp.srcSubresource.aspectMask =
+                        VK_IMAGE_ASPECT_COLOR_BIT;
+                    cp.srcSubresource.mipLevel = 0;
+                    cp.srcSubresource.baseArrayLayer = 0;
+                    cp.srcSubresource.layerCount =
+                        VK_REMAINING_ARRAY_LAYERS;
+                    cp.dstSubresource = cp.srcSubresource;
+                    cp.extent = {2, 2, 1};
+                    vkCmdCopyImage(cb, src, VK_IMAGE_LAYOUT_GENERAL, dst,
+                                   VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+                    vkCmdCopyImageToBuffer(cb, dst, VK_IMAGE_LAYOUT_GENERAL,
+                                           out, 2, regions);
+                    const VkResult sr = submit_cb();
+                    EXPECT_RESULT(sr, VK_SUCCESS,
+                                  "remaining-layer copy submit");
+                    EXPECT(sr == VK_SUCCESS &&
+                               std::memcmp(out_map, pattern,
+                                           sizeof pattern) == 0,
+                           "VK_REMAINING_ARRAY_LAYERS copies all layers "
+                           "exactly");
+                }
+            }
+            if (in_mem && in_map) vkUnmapMemory(ctx.device, in_mem);
+            if (out_mem && out_map) vkUnmapMemory(ctx.device, out_mem);
+            destroy_buffer(in, in_mem);
+            destroy_buffer(out, out_mem);
+            destroy_image(src, src_mem);
+            destroy_image(dst, dst_mem);
+        }
+
+        // Cross-type 1D -> 2D copy treats the 1D image as a 2D height-1
+        // image under the maintenance5 feature.
+        {
+            VkImage src = VK_NULL_HANDLE, dst = VK_NULL_HANDLE;
+            VkDeviceMemory src_mem = VK_NULL_HANDLE,
+                          dst_mem = VK_NULL_HANDLE;
+            VkBuffer in = VK_NULL_HANDLE, out = VK_NULL_HANDLE;
+            VkDeviceMemory in_mem = VK_NULL_HANDLE,
+                          out_mem = VK_NULL_HANDLE;
+            void *in_map = nullptr, *out_map = nullptr;
+            const bool created =
+                make_image(VK_IMAGE_TYPE_1D, {4, 1, 1}, 1, &src, &src_mem) &&
+                make_image(VK_IMAGE_TYPE_2D, {4, 1, 1}, 1, &dst, &dst_mem) &&
+                make_buffer(16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &in,
+                            &in_mem, &in_map) &&
+                make_buffer(16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &out,
+                            &out_mem, &out_map);
+            EXPECT(created, "cross-type copy resources created");
+            if (created && src && dst && in && out && in_map && out_map) {
+                uint8_t pattern[16];
+                for (size_t i = 0; i < sizeof pattern; ++i)
+                    pattern[i] = static_cast<uint8_t>(0x80 + i);
+                std::memcpy(in_map, pattern, sizeof pattern);
+                std::memset(out_map, 0, sizeof pattern);
+                if (begin_cb()) {
+                    VkBufferImageCopy region{};
+                    region.imageSubresource.aspectMask =
+                        VK_IMAGE_ASPECT_COLOR_BIT;
+                    region.imageSubresource.layerCount = 1;
+                    region.imageExtent = {4, 1, 1};
+                    vkCmdCopyBufferToImage(cb, in, src,
+                                           VK_IMAGE_LAYOUT_GENERAL, 1,
+                                           &region);
+                    VkImageCopy cp{};
+                    cp.srcSubresource.aspectMask =
+                        VK_IMAGE_ASPECT_COLOR_BIT;
+                    cp.srcSubresource.layerCount = 1;
+                    cp.dstSubresource = cp.srcSubresource;
+                    cp.extent = {4, 1, 1};
+                    vkCmdCopyImage(cb, src, VK_IMAGE_LAYOUT_GENERAL, dst,
+                                   VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+                    vkCmdCopyImageToBuffer(cb, dst, VK_IMAGE_LAYOUT_GENERAL,
+                                           out, 1, &region);
+                    const VkResult sr = submit_cb();
+                    EXPECT_RESULT(sr, VK_SUCCESS,
+                                  "1D-to-2D cross-type copy submit");
+                    EXPECT(sr == VK_SUCCESS &&
+                               std::memcmp(out_map, pattern,
+                                           sizeof pattern) == 0,
+                           "cross-type 1D/2D copy preserves pixels");
+                }
+            }
+            if (in_mem && in_map) vkUnmapMemory(ctx.device, in_mem);
+            if (out_mem && out_map) vkUnmapMemory(ctx.device, out_mem);
+            destroy_buffer(in, in_mem);
+            destroy_buffer(out, out_mem);
+            destroy_image(src, src_mem);
+            destroy_image(dst, dst_mem);
+        }
+
+        // Feature-off extension-only device rejects VK_REMAINING_ARRAY_LAYERS
+        // during recording (the rejected command produces no copy bytes).
+        {
+            VkDevice ext_only = VK_NULL_HANDLE;
+            EXPECT_RESULT(make_device(true, false, &ext_only), VK_SUCCESS,
+                          "remaining-layer feature-off device created");
+            if (ext_only) {
+                VkImage fsrc = VK_NULL_HANDLE, fdst = VK_NULL_HANDLE;
+                VkDeviceMemory fsrc_mem = VK_NULL_HANDLE,
+                              fdst_mem = VK_NULL_HANDLE;
+                VkCommandPool fpool = VK_NULL_HANDLE;
+                VkCommandBuffer fcb = VK_NULL_HANDLE;
+                VK_CHECK(vkCreateCommandPool(ext_only, &pci, nullptr,
+                                             &fpool));
+                VkCommandBufferAllocateInfo fcai = cai;
+                fcai.commandPool = fpool;
+                VK_CHECK(vkAllocateCommandBuffers(ext_only, &fcai, &fcb));
+                auto make_fimage = [&](VkImage* out_image,
+                                       VkDeviceMemory* out_mem) -> bool {
+                    *out_image = VK_NULL_HANDLE;
+                    *out_mem = VK_NULL_HANDLE;
+                    VkImageCreateInfo ii{};
+                    ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+                    ii.imageType = VK_IMAGE_TYPE_2D;
+                    ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+                    ii.extent = {2, 2, 1};
+                    ii.mipLevels = 1;
+                    ii.arrayLayers = 2;
+                    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+                    ii.tiling = VK_IMAGE_TILING_LINEAR;
+                    ii.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                               VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                    ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    if (vkCreateImage(ext_only, &ii, nullptr, out_image) !=
+                            VK_SUCCESS ||
+                        !*out_image)
+                        return false;
+                    VkMemoryRequirements req{};
+                    vkGetImageMemoryRequirements(ext_only, *out_image, &req);
+                    VkMemoryAllocateInfo mai{};
+                    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                    mai.allocationSize = req.size;
+                    mai.memoryTypeIndex = 0;
+                    return vkAllocateMemory(ext_only, &mai, nullptr,
+                                            out_mem) == VK_SUCCESS &&
+                           vkBindImageMemory(ext_only, *out_image, *out_mem,
+                                             0) == VK_SUCCESS;
+                };
+                if (make_fimage(&fsrc, &fsrc_mem) &&
+                    make_fimage(&fdst, &fdst_mem)) {
+                    VkCommandBufferBeginInfo bi{};
+                    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                    VK_CHECK(vkBeginCommandBuffer(fcb, &bi));
+                    VkImageCopy cp{};
+                    cp.srcSubresource.aspectMask =
+                        VK_IMAGE_ASPECT_COLOR_BIT;
+                    cp.srcSubresource.layerCount =
+                        VK_REMAINING_ARRAY_LAYERS;
+                    cp.dstSubresource = cp.srcSubresource;
+                    cp.extent = {2, 2, 1};
+                    vkCmdCopyImage(fcb, fsrc, VK_IMAGE_LAYOUT_GENERAL, fdst,
+                                   VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+                    EXPECT_RESULT(vkEndCommandBuffer(fcb), VK_SUCCESS,
+                                  "feature-off remaining-layer recording "
+                                  "does not corrupt command buffer");
+                }
+                if (fdst) vkDestroyImage(ext_only, fdst, nullptr);
+                if (fsrc) vkDestroyImage(ext_only, fsrc, nullptr);
+                if (fdst_mem) vkFreeMemory(ext_only, fdst_mem, nullptr);
+                if (fsrc_mem) vkFreeMemory(ext_only, fsrc_mem, nullptr);
+                if (fpool) vkDestroyCommandPool(ext_only, fpool, nullptr);
+                vkDestroyDevice(ext_only, nullptr);
+            }
+        }
+
+        if (pool) vkDestroyCommandPool(ctx.device, pool, nullptr);
+    }
+
+    // ---- vkCmdBindIndexBuffer2KHR validation/recording ----
+    {
+        VkBufferCreateInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = 64;
+        bi.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkBuffer ibuf = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateBuffer(ctx.device, &bi, nullptr, &ibuf));
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(ctx.device, ibuf, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        VkDeviceMemory imem = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateMemory(ctx.device, &mai, nullptr, &imem));
+        VK_CHECK(vkBindBufferMemory(ctx.device, ibuf, imem, 0));
+        bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+        VkBuffer vbuf = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateBuffer(ctx.device, &bi, nullptr, &vbuf));
+        VkDeviceMemory vmem = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateMemory(ctx.device, &mai, nullptr, &vmem));
+        VK_CHECK(vkBindBufferMemory(ctx.device, vbuf, vmem, 0));
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandPoolCreateInfo pci{};
+        pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pci.queueFamilyIndex = 0;
+        VK_CHECK(vkCreateCommandPool(ctx.device, &pci, nullptr, &pool));
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo cai{};
+        cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cai.commandPool = pool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        VK_CHECK(vkAllocateCommandBuffers(ctx.device, &cai, &cb));
+        VkCommandBufferBeginInfo cbi{};
+        cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(cb, &cbi));
+        vkCmdBindIndexBuffer2KHR(cb, ibuf, 0, VK_WHOLE_SIZE,
+                                 VK_INDEX_TYPE_UINT16);
+        vkCmdBindIndexBuffer2KHR(cb, ibuf, 2, 30, VK_INDEX_TYPE_UINT16);
+        vkCmdBindIndexBuffer2KHR(cb, ibuf, 0, 0, VK_INDEX_TYPE_UINT32);
+        // Loud negatives must not crash or mutate to a valid binding.
+        vkCmdBindIndexBuffer2KHR(cb, ibuf, 1, 30, VK_INDEX_TYPE_UINT16);
+        vkCmdBindIndexBuffer2KHR(cb, ibuf, 62, 4, VK_INDEX_TYPE_UINT16);
+        vkCmdBindIndexBuffer2KHR(cb, ibuf, 0, 3, VK_INDEX_TYPE_UINT16);
+        vkCmdBindIndexBuffer2KHR(cb, ibuf, 64, VK_WHOLE_SIZE,
+                                 VK_INDEX_TYPE_UINT16);
+        vkCmdBindIndexBuffer2KHR(cb, vbuf, 0, VK_WHOLE_SIZE,
+                                 VK_INDEX_TYPE_UINT16);
+        vkCmdBindIndexBuffer2KHR(cb, VK_NULL_HANDLE, 0, VK_WHOLE_SIZE,
+                                 VK_INDEX_TYPE_UINT16);
+        vkCmdBindIndexBuffer2KHR(cb, ibuf, 0, VK_WHOLE_SIZE,
+                                 VK_INDEX_TYPE_NONE_KHR);
+        vkCmdBindIndexBuffer2KHR(cb, ibuf, 0, VK_WHOLE_SIZE,
+                                 VK_INDEX_TYPE_UINT8_EXT);
+        // vkCmdBindVertexBuffers2 pSizes/VK_WHOLE_SIZE validation.
+        VkDeviceSize voff = 0;
+        vkCmdBindVertexBuffers2(cb, 0, 1, &vbuf, &voff, nullptr, nullptr);
+        VkDeviceSize psize = VK_WHOLE_SIZE;
+        vkCmdBindVertexBuffers2(cb, 0, 1, &vbuf, &voff, &psize, nullptr);
+        psize = 64;
+        vkCmdBindVertexBuffers2(cb, 0, 1, &vbuf, &voff, &psize, nullptr);
+        psize = 32;
+        vkCmdBindVertexBuffers2(cb, 0, 1, &vbuf, &voff, &psize, nullptr);
+        psize = 65;  // > buffer size
+        vkCmdBindVertexBuffers2(cb, 0, 1, &vbuf, &voff, &psize, nullptr);
+        VkDeviceSize too_far = 64;
+        psize = 1;  // offset == buffer size (03357)
+        vkCmdBindVertexBuffers2(cb, 0, 1, &vbuf, &too_far, &psize, nullptr);
+        vkCmdBindVertexBuffers2(cb, 0, 0, nullptr, nullptr, &psize, nullptr);
+        EXPECT_RESULT(vkEndCommandBuffer(cb), VK_SUCCESS,
+                      "index buffer2 validation command buffer ends");
+        vkDestroyCommandPool(ctx.device, pool, nullptr);
+        vkDestroyBuffer(ctx.device, ibuf, nullptr);
+        vkDestroyBuffer(ctx.device, vbuf, nullptr);
+        vkFreeMemory(ctx.device, imem, nullptr);
+        vkFreeMemory(ctx.device, vmem, nullptr);
+    }
+
+    // ---- pipeline create flags2 and chained VkShaderModuleCreateInfo ----
+    {
+        std::vector<uint32_t> spv;
+        auto ins = [&](uint16_t op, std::initializer_list<uint32_t> args) {
+            spv.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 |
+                          op);
+            spv.insert(spv.end(), args.begin(), args.end());
+        };
+        spv = {0x07230203u, 0x00010000u, 0u, 9u, 0u};
+        ins(17, {1});                         // OpCapability Shader
+        ins(14, {0, 1});                      // OpMemoryModel Logical GLSL450
+        ins(15, {5, 4, 0x6e69616du});         // OpEntryPoint GLCompute main
+        ins(16, {4, 17, 1, 1, 1});            // OpExecutionMode LocalSize 1 1 1
+        ins(19, {1});                         // OpTypeVoid
+        ins(33, {2, 1});                      // OpTypeFunction
+        ins(54, {1, 4, 0, 2});                // OpFunction
+        ins(248, {5});                        // OpLabel
+        ins(253, {});                         // OpReturn
+        ins(56, {});                          // OpFunctionEnd
+        VkShaderModuleCreateInfo smi{};
+        smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        smi.codeSize = spv.size() * sizeof(uint32_t);
+        smi.pCode = spv.data();
+        VkShaderModule mod = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateShaderModule(ctx.device, &smi, nullptr, &mod));
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+        VkComputePipelineCreateInfo cpi{};
+        cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpi.stage.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpi.stage.module = mod;
+        cpi.stage.pName = "main";
+        cpi.layout = layout;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        VkPipelineCreateFlags2CreateInfoKHR f2ci{};
+        f2ci.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR;
+        f2ci.flags = VK_PIPELINE_CREATE_2_ALLOW_DERIVATIVES_BIT_KHR;
+        cpi.pNext = &f2ci;
+        cpi.flags = VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &cpi, nullptr, &pipe),
+                      VK_SUCCESS,
+                      "flags2 replaces ignored core flags field");
+        if (pipe) {
+            vkDestroyPipeline(ctx.device, pipe, nullptr);
+            pipe = VK_NULL_HANDLE;
+        }
+        f2ci.flags = VK_PIPELINE_CREATE_2_DISABLE_OPTIMIZATION_BIT_KHR;
+        cpi.flags = 0;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &cpi, nullptr, &pipe),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "unsupported flags2 bit rejected");
+        f2ci.flags = 1ull << 40;
+        pipe = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &cpi, nullptr, &pipe),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "high flags2 bit rejected");
+        f2ci.flags = 0;
+        pipe = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &cpi, nullptr, &pipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "zero flags2 rejected");
+        VkPipelineCreateFlags2CreateInfoKHR dup_f2 = f2ci;
+        f2ci.flags = VK_PIPELINE_CREATE_2_ALLOW_DERIVATIVES_BIT_KHR;
+        f2ci.pNext = &dup_f2;
+        pipe = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &cpi, nullptr, &pipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "duplicate flags2 struct rejected");
+        // Chained VkShaderModuleCreateInfo replaces the VkShaderModule handle.
+        VkShaderModuleCreateInfo chained = smi;
+        VkComputePipelineCreateInfo cpi2 = cpi;
+        cpi2.pNext = nullptr;
+        cpi2.flags = 0;
+        cpi2.stage.module = VK_NULL_HANDLE;
+        cpi2.stage.pNext = &chained;
+        pipe = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &cpi2, nullptr, &pipe),
+                      VK_SUCCESS,
+                      "chained VkShaderModuleCreateInfo compute pipeline "
+                      "created");
+        if (pipe) {
+            vkDestroyPipeline(ctx.device, pipe, nullptr);
+            pipe = VK_NULL_HANDLE;
+        }
+        VkShaderModuleCreateInfo bad_code = smi;
+        bad_code.codeSize = 4;
+        uint32_t bad_magic = 0x12345678u;
+        bad_code.pCode = &bad_magic;
+        cpi2.stage.pNext = &bad_code;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &cpi2, nullptr, &pipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "invalid chained SPIR-V rejected");
+        VkShaderModuleCreateInfo dup_sm = smi;
+        chained.pNext = &dup_sm;
+        cpi2.stage.pNext = &chained;
+        pipe = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &cpi2, nullptr, &pipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "duplicate chained VkShaderModuleCreateInfo rejected");
+        // Extension-only feature-off device rejects chained stage shader code.
+        VkDevice ext_only = VK_NULL_HANDLE;
+        EXPECT_RESULT(make_device(true, false, &ext_only), VK_SUCCESS,
+                      "probe extension-only device for chaining created");
+        if (ext_only) {
+            VkPipelineLayout pl2 = VK_NULL_HANDLE;
+            VK_CHECK(vkCreatePipelineLayout(ext_only, &pli, nullptr, &pl2));
+            chained.pNext = nullptr;
+            cpi2.layout = pl2;
+            cpi2.stage.module = VK_NULL_HANDLE;
+            cpi2.stage.pNext = &chained;
+            pipe = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateComputePipelines(ext_only, VK_NULL_HANDLE, 1,
+                                                   &cpi2, nullptr, &pipe),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "chained shader module requires maintenance5 "
+                          "feature");
+            vkDestroyPipelineLayout(ext_only, pl2, nullptr);
+            vkDestroyDevice(ext_only, nullptr);
+        }
+        vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+        vkDestroyShaderModule(ctx.device, mod, nullptr);
+    }
+
+    std::printf("validation_matrix: VK_KHR_maintenance5 contract checked\n");
+    return g_failures == failures_before;
+}
+
 int main() {
     Ctx ctx;
     if (!ctx.init()) return 1;
@@ -12150,6 +13070,7 @@ int main() {
     ok = test_depth_clamp_zero_one(ctx) && ok;
     ok = test_shader_float_controls2(ctx) && ok;
     ok = test_discard_rectangles(ctx) && ok;
+    ok = test_maintenance5(ctx) && ok;
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD has no live objects");
     if (g_failures || !ok) {

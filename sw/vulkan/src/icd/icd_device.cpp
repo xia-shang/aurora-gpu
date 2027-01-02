@@ -495,6 +495,11 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool separate_ds_layouts_requested = false;
     bool host_query_reset_requested = false;
     bool maintenance4_requested = false;
+    bool maintenance5_requested = false;
+    // A feature struct inside VkPhysicalDeviceFeatures2.pNext is visited by
+    // both the nested-chain loop and the outer pNext walk in this function,
+    // so deduplicate by pointer but reject distinct duplicate structs.
+    std::set<const void*> maintenance5_feature_structs;
     bool maintenance6_requested = false;
     bool maintenance7_requested = false;
     bool memory_priority_requested = false;
@@ -572,6 +577,30 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
             maintenance7_requested = true;
+        }
+        return VK_SUCCESS;
+    };
+    auto capture_maintenance5 =
+        [&](const VkPhysicalDeviceMaintenance5FeaturesKHR* f) -> VkResult {
+        if (!maintenance5_feature_structs.insert(f).second) {
+            // Same pointer revisited by the nested/outer walk above.
+        } else if (maintenance5_feature_structs.size() > 1) {
+            ICD_ERROR("vkCreateDevice: duplicate "
+                      "VkPhysicalDeviceMaintenance5FeaturesKHR in pNext");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (f->maintenance5 != VK_FALSE &&
+            f->maintenance5 != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: maintenance5 must be a boolean value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->maintenance5 == VK_TRUE) {
+            if (enabled_ext_names.count("VK_KHR_maintenance5") == 0) {
+                ICD_ERROR("vkCreateDevice: maintenance5 requires the "
+                          "VK_KHR_maintenance5 extension to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            maintenance5_requested = true;
         }
         return VK_SUCCESS;
     };
@@ -1600,6 +1629,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES) {
                         VkResult rr = capture_subgroup_size_control(
                             reinterpret_cast<const VkPhysicalDeviceSubgroupSizeControlFeatures*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR) {
+                        VkResult rr = capture_maintenance5(
+                            reinterpret_cast<const VkPhysicalDeviceMaintenance5FeaturesKHR*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
@@ -2682,6 +2717,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 if (f->maintenance4) maintenance4_requested = true;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceMaintenance5FeaturesKHR*>(s);
+                VkResult rr = capture_maintenance5(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceMaintenance6FeaturesKHR*>(s);
@@ -3294,6 +3336,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->separate_depth_stencil_layouts = separate_ds_layouts_requested;
     dev->host_query_reset = host_query_reset_requested;
     dev->maintenance4 = maintenance4_requested;
+    dev->maintenance5 = maintenance5_requested;
     dev->maintenance6 = maintenance6_requested;
     dev->maintenance7 = maintenance7_requested;
     dev->memory_priority = memory_priority_requested;

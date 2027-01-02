@@ -2086,11 +2086,11 @@ bool apply_descriptor_write(
             const VkBufferUsageFlags need =
                 uniform ? VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT
                         : VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
-            if ((v->buffer->usage & need) == 0) {
+            if ((v->usage & need) == 0) {
                 ok = false;
-                ICD_ERROR("descriptor write: buffer for %s texel "
+                ICD_ERROR("descriptor write: buffer view for %s texel "
                           "descriptor binding %u element %u lacks the "
-                          "matching texel-buffer usage bit",
+                          "matching texel-buffer view usage bit",
                           uniform ? "UNIFORM" : "STORAGE", w.dstBinding,
                           elem);
                 texel_buffers.erase(key);

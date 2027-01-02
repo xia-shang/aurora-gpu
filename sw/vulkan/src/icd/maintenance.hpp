@@ -242,7 +242,8 @@ inline CopyTypeRule copy_image_type_rule(VkImageType src_type,
                                          uint32_t src_layers,
                                          uint32_t dst_layers,
                                          uint32_t extent_depth,
-                                         bool maintenance1_available) {
+                                         bool maintenance1_available,
+                                         bool maintenance5_enabled = false) {
     CopyTypeRule r;
     r.ok = true;
     r.src_is_3d = src_type == VK_IMAGE_TYPE_3D;
@@ -259,6 +260,62 @@ inline CopyTypeRule copy_image_type_rule(VkImageType src_type,
         !r.dst_is_3d) {
         r.ok = false;
         r.reason = "destination image type is not supported for copy";
+        return r;
+    }
+    if (maintenance5_enabled) {
+        // VK_KHR_maintenance5: all image-type combinations are allowed,
+        // treating 1D images as 2D images with height 1.  3D <-> non-3D
+        // still maps depth slices to/from array layers as maintenance1.
+        if (r.src_is_3d != r.dst_is_3d) {
+            r.cross_type = true;
+            if (!maintenance1_available) {
+                r.ok = false;
+                r.reason = "3D/2D array image copies require Vulkan 1.1 or "
+                           "VK_KHR_maintenance1";
+                return r;
+            }
+            if (r.src_is_3d) {
+                if (src_layers != 1 || dst_layers == 0 ||
+                    extent_depth != dst_layers) {
+                    r.ok = false;
+                    r.reason = "3D source copies require layerCount=1 and "
+                               "extent.depth == destination layerCount";
+                    return r;
+                }
+            } else {
+                if (dst_layers != 1 || src_layers == 0 ||
+                    extent_depth != src_layers) {
+                    r.ok = false;
+                    r.reason = "3D destination copies require layerCount=1 "
+                               "and extent.depth == source layerCount";
+                    return r;
+                }
+            }
+            return r;
+        }
+        if (r.src_is_3d) {
+            if (src_layers != dst_layers) {
+                r.ok = false;
+                r.reason = "same-type copy requires matching layer counts";
+                return r;
+            }
+            if (src_layers != 1 || dst_layers != 1) {
+                r.ok = false;
+                r.reason = "3D image copies require layerCount=1";
+                return r;
+            }
+            return r;
+        }
+        if (src_layers != dst_layers) {
+            r.ok = false;
+            r.reason = "same-type copy requires matching layer counts";
+            return r;
+        }
+        if (extent_depth != 1) {
+            r.ok = false;
+            r.reason = "1D/2D image copies require extent.depth=1";
+            return r;
+        }
         return r;
     }
     if (src_is_1d || dst_is_1d) {

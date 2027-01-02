@@ -78,6 +78,15 @@ bool buffer_usage_supported(VkBufferUsageFlags usage) {
     return usage != 0 && (usage & ~known) == 0;
 }
 
+bool buffer_usage_flags2_supported(VkBufferUsageFlags2KHR usage) {
+    // VK_KHR_maintenance5 introduces the 64-bit usage word; the current
+    // bounded implementation supports the same 32-bit usage subset and
+    // rejects high/unknown bits loudly.
+    if (usage == 0 || (usage & ~static_cast<uint64_t>(0x7FFFFFFFu)) != 0)
+        return false;
+    return buffer_usage_supported(static_cast<VkBufferUsageFlags>(usage));
+}
+
 void fill_external_memory_properties(VkExternalMemoryProperties* props,
                                      VkExternalMemoryHandleTypeFlagBits type) {
     std::memset(props, 0, sizeof *props);
@@ -213,6 +222,7 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkGetImageSubresourceLayout),
     AURORA_FN(vkGetImageSubresourceLayout2EXT),
     AURORA_FN(vkGetImageSubresourceLayout2KHR),
+    AURORA_FN(vkGetDeviceImageSubresourceLayoutKHR),
     AURORA_FN(vkCreateRenderPass),
     AURORA_FN(vkDestroyRenderPass),
     AURORA_FN(vkCreateFramebuffer),
@@ -266,6 +276,7 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdPushDescriptorSetWithTemplate2KHR),
     AURORA_FN(vkCmdBindVertexBuffers),
     AURORA_FN(vkCmdBindIndexBuffer),
+    AURORA_FN(vkCmdBindIndexBuffer2KHR),
     AURORA_FN(vkCmdSetViewport),
     AURORA_FN(vkCmdSetScissor),
     AURORA_FN(vkCmdPushConstants),
@@ -404,6 +415,7 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkGetDeviceGroupPeerMemoryFeaturesKHR),
     AURORA_FN(vkGetImageSparseMemoryRequirements),
     AURORA_FN(vkGetRenderAreaGranularity),
+    AURORA_FN(vkGetRenderingAreaGranularityKHR),
     AURORA_FN(vkCmdClearAttachments),
     AURORA_FN(vkBindBufferMemory2),
     AURORA_FN(vkBindBufferMemory2KHR),

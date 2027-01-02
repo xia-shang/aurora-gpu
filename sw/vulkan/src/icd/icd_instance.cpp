@@ -1747,6 +1747,21 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                         : VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceMaintenance5FeaturesKHR*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
+                // Dependency is (Vulkan 1.1 + VK_KHR_dynamic_rendering) or
+                // Vulkan 1.3; this ICD has no dynamic-rendering extension, so
+                // the extension is visible only on the Vulkan 1.3 profile.
+                f->maintenance5 =
+                    find_device_extension("VK_KHR_maintenance5") != nullptr
+                        ? VK_TRUE
+                        : VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT: {
                 auto* f = reinterpret_cast<
                     VkPhysicalDeviceImageCompressionControlFeaturesEXT*>(s);
@@ -2370,6 +2385,29 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                     kMaxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic;
                 p->maxDescriptorSetUpdateAfterBindTotalBuffersDynamic =
                     kMaxDescriptorSetUpdateAfterBindTotalBuffersDynamic;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceMaintenance5PropertiesKHR*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR;
+                // Early-fragment sample counting/coverage order is not
+                // guaranteed after sample counting (false is the permitted
+                // relaxed behavior), and depth/stencil SWIZZLE_ONE has no
+                // defined guarantee.  Polygon point rasterization uses the
+                // per-vertex PointSize with the feature's 1.0 default on both
+                // backends.  Width-1 non-strict lines use the diamond-exit
+                // (Bresenham) rule (false), while width>1 uses the
+                // rectangular/parallelogram coverage path (true).
+                p->earlyFragmentMultisampleCoverageAfterSampleCounting =
+                    VK_FALSE;
+                p->earlyFragmentSampleMaskTestBeforeSampleCounting = VK_FALSE;
+                p->depthStencilSwizzleOneSupport = VK_FALSE;
+                p->polygonModePointSize = VK_TRUE;
+                p->nonStrictSinglePixelWideLinesUseParallelogram = VK_FALSE;
+                p->nonStrictWideLinesUseParallelogram = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_PROPERTIES_LIST_KHR: {
@@ -3020,19 +3058,45 @@ vkGetPhysicalDeviceExternalBufferProperties(
                   "sType");
         return;
     }
-    if (pExternalBufferInfo->pNext) {
-        ICD_ERROR("vkGetPhysicalDeviceExternalBufferProperties: unsupported "
-                  "pNext structure sType %u",
-                  static_cast<unsigned>(
-                      reinterpret_cast<const VkBaseInStructure*>(
-                          pExternalBufferInfo->pNext)
-                          ->sType));
-        return;
+    VkBufferUsageFlags2KHR effective_usage = pExternalBufferInfo->usage;
+    bool usage2_seen = false;
+    int chain_count = 0;
+    for (const VkBaseInStructure* b =
+             reinterpret_cast<const VkBaseInStructure*>(
+                 pExternalBufferInfo->pNext);
+         b; b = b->pNext) {
+        if (++chain_count > 16) {
+            ICD_ERROR("vkGetPhysicalDeviceExternalBufferProperties: malformed "
+                      "or cyclic pNext chain");
+            return;
+        }
+        if (b->sType !=
+            VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR) {
+            ICD_ERROR("vkGetPhysicalDeviceExternalBufferProperties: "
+                      "unsupported pNext structure sType %u",
+                      static_cast<unsigned>(b->sType));
+            return;
+        }
+        if (usage2_seen) {
+            ICD_ERROR("vkGetPhysicalDeviceExternalBufferProperties: duplicate "
+                      "VkBufferUsageFlags2CreateInfoKHR");
+            return;
+        }
+        if (!aurora_icd::find_device_extension(
+                "VK_KHR_maintenance5", pd->instance_api_version)) {
+            ICD_ERROR("vkGetPhysicalDeviceExternalBufferProperties: "
+                      "VkBufferUsageFlags2CreateInfoKHR requires "
+                      "VK_KHR_maintenance5 support for this API profile");
+            return;
+        }
+        usage2_seen = true;
+        effective_usage = reinterpret_cast<
+            const VkBufferUsageFlags2CreateInfoKHR*>(b)->usage;
     }
     if (!external_handle_type_supported(pExternalBufferInfo->handleType))
         return;
     if (pExternalBufferInfo->flags != 0 ||
-        !buffer_usage_supported(pExternalBufferInfo->usage))
+        !buffer_usage_flags2_supported(effective_usage))
         return;
     fill_external_memory_properties(
         &pExternalBufferProperties->externalMemoryProperties,

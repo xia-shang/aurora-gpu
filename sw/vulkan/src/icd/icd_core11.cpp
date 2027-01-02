@@ -488,6 +488,48 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetRenderAreaGranularity(
     pGranularity->height = 1;
 }
 
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetRenderingAreaGranularityKHR(
+    VkDevice device, const VkRenderingAreaInfoKHR* pRenderingAreaInfo,
+    VkExtent2D* pGranularity) {
+    if (!valid_device(device) || !pGranularity) return;
+    pGranularity->width = 0;
+    pGranularity->height = 0;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (!maintenance5_extension_enabled(d)) {
+        ICD_ERROR("vkGetRenderingAreaGranularityKHR: requires "
+                  "VK_KHR_maintenance5 to be enabled");
+        return;
+    }
+    if (!pRenderingAreaInfo) {
+        ICD_ERROR("vkGetRenderingAreaGranularityKHR: null "
+                  "pRenderingAreaInfo");
+        return;
+    }
+    if (pRenderingAreaInfo->sType !=
+        VK_STRUCTURE_TYPE_RENDERING_AREA_INFO_KHR) {
+        ICD_ERROR("vkGetRenderingAreaGranularityKHR: bad "
+                  "VkRenderingAreaInfoKHR sType");
+        return;
+    }
+    if (pRenderingAreaInfo->pNext != nullptr) {
+        ICD_ERROR("vkGetRenderingAreaGranularityKHR: pNext must be NULL "
+                  "(VUID-VkRenderingAreaInfo-pNext-pNext)");
+        return;
+    }
+    if (pRenderingAreaInfo->colorAttachmentCount > 0 &&
+        !pRenderingAreaInfo->pColorAttachmentFormats) {
+        ICD_ERROR("vkGetRenderingAreaGranularityKHR: "
+                  "pColorAttachmentFormats is NULL with "
+                  "colorAttachmentCount %u",
+                  pRenderingAreaInfo->colorAttachmentCount);
+        return;
+    }
+    // Dynamic-rendering attachment granularity matches the render-pass query;
+    // all render areas begin on pixel boundaries in this implementation.
+    pGranularity->width = 1;
+    pGranularity->height = 1;
+}
+
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceBufferMemoryRequirements(
     VkDevice device, const VkDeviceBufferMemoryRequirements* pInfo,
     VkMemoryRequirements2* pMemoryRequirements) {

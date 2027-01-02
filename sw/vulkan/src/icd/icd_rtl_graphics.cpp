@@ -999,7 +999,11 @@ VkResult fetch_vertex_input_range(VkDevice_T* device, VkPipeline_T* p,
             }
             const uint64_t element_offset =
                 element_index * bd->stride + ad.offset;
-            if (element_offset + attr_bytes > buf->size) {
+            VkDeviceSize bound_size = buf->size;
+            auto sizit = cmd.vertex_buffer_sizes.find(ad.binding);
+            if (sizit != cmd.vertex_buffer_sizes.end())
+                bound_size = sizit->second;
+            if (element_offset + attr_bytes > bound_size) {
                 *error = std::string("vkCmdDraw: ") +
                          (!instance_rate
                               ? "vertex " + std::to_string(vertex_index)
@@ -1015,7 +1019,8 @@ VkResult fetch_vertex_input_range(VkDevice_T* device, VkPipeline_T* p,
                          std::to_string(attr_bytes) + ", binding stride " +
                          std::to_string(bd->stride) + ", attribute offset " +
                          std::to_string(ad.offset) + ", buffer size " +
-                         std::to_string(buf->size) + ", base offset " +
+                         std::to_string(buf->size) + ", bound size " +
+                         std::to_string(bound_size) + ", base offset " +
                          std::to_string(base_offset) + ")";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
@@ -1388,33 +1393,47 @@ VkResult read_draw_indices(VkDevice_T* device, const Cmd& cmd,
         (static_cast<uint64_t>(cmd.first_index) * element);
     const uint64_t bytes =
         static_cast<uint64_t>(cmd.index_count) * element;
-    if (cmd.index_offset > buf->size || begin > buf->size - cmd.index_offset ||
-        bytes > buf->size - cmd.index_offset - begin) {
+    const VkDeviceSize bound_size = cmd.index_size;
+    const bool in_range =
+        begin <= bound_size && bytes <= bound_size - begin;
+    if (!in_range && !device->robust_buffer_access2) {
         *error = "vkCmdDrawIndexed: index range [" +
                  std::to_string(cmd.first_index) + ", +" +
                  std::to_string(cmd.index_count) +
-                 ") is outside the bound index buffer (" +
-                 std::to_string(buf->size) + " bytes)";
+                 ") is outside the bound index buffer range (" +
+                 std::to_string(bound_size) + " bytes) "
+                 "(VUID-vkCmdDrawIndexed-robustBufferAccess2-08798)";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    uint32_t fetch_count = cmd.index_count;
+    if (!in_range)
+        fetch_count = begin < bound_size
+                          ? static_cast<uint32_t>(
+                                std::min<uint64_t>(
+                                    cmd.index_count,
+                                    (bound_size - begin) / element))
+                          : 0u;
+    indices->assign(cmd.index_count, 0u);
+    if (fetch_count == 0) return VK_SUCCESS;
+    const uint64_t fetch_bytes =
+        static_cast<uint64_t>(fetch_count) * element;
     std::string err;
     const void* src = device->memory.host_pointer(
-        buf->device_address + cmd.index_offset + begin, bytes ? bytes : 1u,
-        &err);
+        buf->device_address + cmd.index_offset + begin,
+        fetch_bytes ? fetch_bytes : 1u, &err);
     if (!src) {
         *error = "vkCmdDrawIndexed: index fetch: " + err;
         return VK_ERROR_DEVICE_LOST;
     }
-    indices->resize(cmd.index_count);
     if (element == 1) {
         const uint8_t* p = static_cast<const uint8_t*>(src);
-        for (uint32_t i = 0; i < cmd.index_count; ++i) (*indices)[i] = p[i];
+        for (uint32_t i = 0; i < fetch_count; ++i) (*indices)[i] = p[i];
     } else if (element == 2) {
         const uint16_t* p = static_cast<const uint16_t*>(src);
-        for (uint32_t i = 0; i < cmd.index_count; ++i) (*indices)[i] = p[i];
+        for (uint32_t i = 0; i < fetch_count; ++i) (*indices)[i] = p[i];
     } else {
         const uint32_t* p = static_cast<const uint32_t*>(src);
-        for (uint32_t i = 0; i < cmd.index_count; ++i) (*indices)[i] = p[i];
+        for (uint32_t i = 0; i < fetch_count; ++i) (*indices)[i] = p[i];
     }
     return VK_SUCCESS;
 }

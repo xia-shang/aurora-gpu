@@ -200,6 +200,10 @@ struct Ctx {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
         subgroup_size_control.subgroupSizeControl = VK_TRUE;
         subgroup_size_control.computeFullSubgroups = VK_TRUE;
+        VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5{};
+        maintenance5.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
+        maintenance5.maintenance5 = VK_TRUE;
         VkPhysicalDeviceMaintenance6FeaturesKHR maintenance6{};
         maintenance6.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR;
@@ -243,7 +247,8 @@ struct Ctx {
         line_feat_create.pNext = &pp_create;
         pp_create.pNext = &subgroup_size_control;
         subgroup_size_control.pNext = &pipeline_exec_create;
-        pipeline_exec_create.pNext = &maintenance6;
+        pipeline_exec_create.pNext = &maintenance5;
+        maintenance5.pNext = &maintenance6;
         maintenance6.pNext = &maintenance7;
         maintenance7.pNext = &memory_priority;
         f2.pNext = &di;
@@ -278,13 +283,14 @@ struct Ctx {
                               "VK_EXT_pipeline_properties",
                               "VK_KHR_pipeline_executable_properties",
                               "VK_EXT_astc_decode_mode",
+                              "VK_KHR_maintenance5",
                               "VK_KHR_maintenance6",
                               "VK_KHR_maintenance7",
                               "VK_EXT_image_compression_control",
                               "VK_KHR_push_descriptor",
                               "VK_EXT_discard_rectangles",
                               "VK_EXT_non_seamless_cube_map"};
-        dci.enabledExtensionCount = 32;
+        dci.enabledExtensionCount = 33;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -405,6 +411,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_mutable_descriptor_type",
         "VK_EXT_pipeline_creation_feedback",
         "VK_EXT_astc_decode_mode",
+        "VK_KHR_maintenance5",
         "VK_KHR_maintenance6",
         "VK_KHR_maintenance7",
         "VK_EXT_image_compression_control",
@@ -7930,6 +7937,254 @@ bool test_pipeline_properties(Ctx& ctx) {
     return true;
 }
 
+bool test_maintenance5(Ctx& ctx, std::vector<uint32_t>* dump) {
+    const int failures_before = g_failures;
+    // VK_KHR_maintenance5 shared RefBackend/RTL contract: metadata, feature and
+    // truthful properties, dynamic rendering granularity, device/image
+    // subresource layout queries, buffer usage flags2 subset creation and
+    // index-buffer2 command resolution/recording.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    uint32_t m5_count = 0;
+    uint32_t m5_version = 0;
+    for (const VkExtensionProperties& e : exts) {
+        if (std::strcmp(e.extensionName, "VK_KHR_maintenance5") == 0) {
+            ++m5_count;
+            m5_version = e.specVersion;
+        }
+    }
+    EXPECT(m5_count == 1 && m5_version == 1,
+           "VK_KHR_maintenance5 advertised once at spec version 1");
+    dump_word(dump, m5_count);
+    dump_word(dump, m5_version);
+
+    VkPhysicalDeviceMaintenance5FeaturesKHR feat{};
+    feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &feat;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+    EXPECT(feat.maintenance5 == VK_TRUE,
+           "maintenance5 feature queried true");
+    dump_word(dump, feat.maintenance5);
+
+    VkPhysicalDeviceMaintenance5PropertiesKHR props{};
+    props.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR;
+    VkPhysicalDeviceProperties2 p2{};
+    p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    p2.pNext = &props;
+    vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
+    EXPECT(props.earlyFragmentMultisampleCoverageAfterSampleCounting ==
+               VK_FALSE &&
+           props.earlyFragmentSampleMaskTestBeforeSampleCounting == VK_FALSE &&
+           props.depthStencilSwizzleOneSupport == VK_FALSE &&
+           props.polygonModePointSize == VK_TRUE &&
+           props.nonStrictSinglePixelWideLinesUseParallelogram == VK_FALSE &&
+           props.nonStrictWideLinesUseParallelogram == VK_TRUE,
+           "maintenance5 properties report truthful sample/line/point "
+           "capabilities");
+    dump_word(dump, props.earlyFragmentMultisampleCoverageAfterSampleCounting);
+    dump_word(dump, props.earlyFragmentSampleMaskTestBeforeSampleCounting);
+    dump_word(dump, props.depthStencilSwizzleOneSupport);
+    dump_word(dump, props.polygonModePointSize);
+    dump_word(dump,
+              props.nonStrictSinglePixelWideLinesUseParallelogram);
+    dump_word(dump, props.nonStrictWideLinesUseParallelogram);
+
+    for (const char* cmd : {"vkCmdBindIndexBuffer2KHR",
+                            "vkGetRenderingAreaGranularityKHR",
+                            "vkGetDeviceImageSubresourceLayoutKHR",
+                            "vkGetImageSubresourceLayout2KHR"}) {
+        const bool ok = vkGetDeviceProcAddr(ctx.device, cmd) != nullptr;
+        EXPECT(ok, (std::string("maintenance5 entry point resolves: ") +
+                    cmd).c_str());
+        dump_word(dump, ok ? 1u : 0u);
+    }
+
+    VkRenderingAreaInfoKHR rai{};
+    rai.sType = VK_STRUCTURE_TYPE_RENDERING_AREA_INFO_KHR;
+    rai.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+    VkExtent2D gran{99, 99};
+    vkGetRenderingAreaGranularityKHR(ctx.device, &rai, &gran);
+    EXPECT(gran.width == 1 && gran.height == 1,
+           "dynamic rendering area granularity is 1x1");
+    dump_word(dump, gran.width);
+    dump_word(dump, gran.height);
+
+    // Device/image layout query parity and legacy layout2 parity.
+    {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 2;
+        ii.arrayLayers = 2;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage img = VK_NULL_HANDLE;
+        VkResult cr = vkCreateImage(ctx.device, &ii, nullptr, &img);
+        EXPECT(cr == VK_SUCCESS && img != VK_NULL_HANDLE,
+               "maintenance5 layout image created");
+        if (cr == VK_SUCCESS && img) {
+            VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 1, 1};
+            VkSubresourceLayout legacy{};
+            vkGetImageSubresourceLayout(ctx.device, img, &sub, &legacy);
+            VkImageSubresource2KHR sub2{};
+            sub2.sType = VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2_KHR;
+            sub2.imageSubresource = sub;
+            VkSubresourceLayout2KHR dev_layout{};
+            dev_layout.sType =
+                VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_KHR;
+            VkDeviceImageSubresourceInfoKHR info{};
+            info.sType =
+                VK_STRUCTURE_TYPE_DEVICE_IMAGE_SUBRESOURCE_INFO_KHR;
+            info.pCreateInfo = &ii;
+            info.pSubresource = &sub2;
+            vkGetDeviceImageSubresourceLayoutKHR(ctx.device, &info,
+                                                 &dev_layout);
+            VkSubresourceLayout2KHR img_layout{};
+            img_layout.sType =
+                VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_KHR;
+            vkGetImageSubresourceLayout2KHR(ctx.device, img, &sub2,
+                                            &img_layout);
+            const bool dev_match =
+                dev_layout.subresourceLayout.offset == legacy.offset &&
+                dev_layout.subresourceLayout.size == legacy.size &&
+                dev_layout.subresourceLayout.rowPitch == legacy.rowPitch &&
+                dev_layout.subresourceLayout.arrayPitch ==
+                    legacy.arrayPitch &&
+                dev_layout.subresourceLayout.depthPitch ==
+                    legacy.depthPitch;
+            const bool img_match =
+                img_layout.subresourceLayout.offset == legacy.offset &&
+                img_layout.subresourceLayout.size == legacy.size &&
+                img_layout.subresourceLayout.rowPitch == legacy.rowPitch &&
+                img_layout.subresourceLayout.arrayPitch ==
+                    legacy.arrayPitch &&
+                img_layout.subresourceLayout.depthPitch ==
+                    legacy.depthPitch;
+            EXPECT(dev_match,
+                   "device image subresource layout matches legacy layout");
+            EXPECT(img_match,
+                   "image subresource layout2 KHR matches legacy layout");
+            dump_word(dump, dev_match ? 1u : 0u);
+            dump_word(dump, img_match ? 1u : 0u);
+            dump->push_back(
+                static_cast<uint32_t>(legacy.rowPitch));
+            dump->push_back(static_cast<uint32_t>(legacy.size));
+            vkDestroyImage(ctx.device, img, nullptr);
+        }
+    }
+
+    // VkBufferUsageFlags2CreateInfoKHR buffer creation and buffer-view subset.
+    {
+        VkBufferUsageFlags2CreateInfoKHR u2{};
+        u2.sType =
+            VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR;
+        u2.usage =
+            VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT_KHR |
+            VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT_KHR |
+            VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT_KHR;
+        VkBufferCreateInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.pNext = &u2;
+        bi.size = 256;
+        bi.usage = 0;  // ignored when usage2 structure is present
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkResult br = vkCreateBuffer(ctx.device, &bi, nullptr, &buf);
+        EXPECT(br == VK_SUCCESS && buf != VK_NULL_HANDLE,
+               "buffer created with VkBufferUsageFlags2CreateInfoKHR");
+        if (br == VK_SUCCESS && buf) {
+            VkMemoryRequirements req{};
+            vkGetBufferMemoryRequirements(ctx.device, buf, &req);
+            VkMemoryAllocateInfo ai{};
+            ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            ai.allocationSize = req.size;
+            ai.memoryTypeIndex = 0;
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            VkResult mr = vkAllocateMemory(ctx.device, &ai, nullptr, &mem);
+            EXPECT(mr == VK_SUCCESS &&
+                       vkBindBufferMemory(ctx.device, buf, mem, 0) ==
+                           VK_SUCCESS,
+                   "usage2 buffer memory bound");
+            VkBufferUsageFlags2CreateInfoKHR view_u2{};
+            view_u2.sType =
+                VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR;
+            view_u2.usage = VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT_KHR;
+            VkBufferViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO;
+            vi.pNext = &view_u2;
+            vi.buffer = buf;
+            vi.format = VK_FORMAT_R32_SFLOAT;
+            vi.offset = 0;
+            vi.range = 64;
+            VkBufferView view = VK_NULL_HANDLE;
+            VkResult vr =
+                vkCreateBufferView(ctx.device, &vi, nullptr, &view);
+            EXPECT(vr == VK_SUCCESS && view != VK_NULL_HANDLE,
+                   "buffer view created with usage2 subset");
+            dump_word(dump, vr == VK_SUCCESS ? 1u : 0u);
+            if (view) vkDestroyBufferView(ctx.device, view, nullptr);
+            vkDestroyBuffer(ctx.device, buf, nullptr);
+            if (mem) vkFreeMemory(ctx.device, mem, nullptr);
+        }
+    }
+
+    // vkCmdBindIndexBuffer2KHR recording and range validation shared across
+    // both backends (the actual draw execution is covered by host/index
+    // matrices; here we verify command recording accepts the bounded range).
+    {
+        VkBufferCreateInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = 64;
+        bi.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkBuffer ib = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateBuffer(ctx.device, &bi, nullptr, &ib));
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(ctx.device, ib, &req);
+        VkMemoryAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = 0;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateMemory(ctx.device, &ai, nullptr, &mem));
+        VK_CHECK(vkBindBufferMemory(ctx.device, ib, mem, 0));
+        VkCommandBuffer cb2 = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo cai{};
+        cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cai.commandPool = ctx.pool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        VK_CHECK(vkAllocateCommandBuffers(ctx.device, &cai, &cb2));
+        VkCommandBufferBeginInfo bbi{};
+        bbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(cb2, &bbi));
+        vkCmdBindIndexBuffer2KHR(cb2, ib, 2, 30, VK_INDEX_TYPE_UINT16);
+        vkCmdBindIndexBuffer2KHR(cb2, ib, 0, VK_WHOLE_SIZE,
+                                 VK_INDEX_TYPE_UINT16);
+        VK_CHECK(vkEndCommandBuffer(cb2));
+        dump_word(dump, 1u);
+        vkFreeCommandBuffers(ctx.device, ctx.pool, 1, &cb2);
+        vkDestroyBuffer(ctx.device, ib, nullptr);
+        vkFreeMemory(ctx.device, mem, nullptr);
+    }
+    std::printf("conformance: VK_KHR_maintenance5 contract verified\n");
+    return g_failures == failures_before;
+}
+
 bool test_image_compression_control(Ctx& ctx, std::vector<uint32_t>* dump) {
     // VK_EXT_image_compression_control shared RefBackend/RTL contract: spec
     // version 1 metadata, mandatory feature true, truthful format-query
@@ -11606,6 +11861,7 @@ int main() {
     if (!test_pipeline_properties(ctx)) ++g_failures;
     if (!test_subgroup_size_control(ctx)) ++g_failures;
     if (!test_pipeline_executable_properties(ctx)) ++g_failures;
+    if (!test_maintenance5(ctx, &dump)) ++g_failures;
     if (!test_maintenance6(ctx, &dump)) ++g_failures;
     if (!test_maintenance7(ctx, &dump)) ++g_failures;
     if (!test_image_compression_control(ctx, &dump)) ++g_failures;

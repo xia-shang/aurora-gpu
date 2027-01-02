@@ -452,6 +452,12 @@ int main(int argc, char** argv) {
                          "profile\n");
             ++failures;
         }
+        if (has_extension(exts, "VK_KHR_maintenance5")) {
+            std::fprintf(stderr,
+                         "FAIL: maintenance5 extension visible at Vulkan 1.0 "
+                         "profile\n");
+            ++failures;
+        }
         if (!has_extension(exts, "VK_EXT_memory_priority")) {
             std::fprintf(stderr,
                          "FAIL: memory priority extension missing at Vulkan "
@@ -857,6 +863,52 @@ int main(int argc, char** argv) {
             ++failures;
         }
         if (m7d10) vkDestroyDevice(m7d10, nullptr);
+        VkPhysicalDeviceMaintenance5FeaturesKHR m5f{};
+        m5f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 m5f2{};
+        m5f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        m5f2.pNext = &m5f;
+        vkGetPhysicalDeviceFeatures2(phys, &m5f2);
+        if (m5f.maintenance5 != VK_FALSE) {
+            std::fprintf(stderr,
+                         "FAIL: maintenance5 feature true at Vulkan 1.0 "
+                         "profile\n");
+            ++failures;
+        }
+        VkPhysicalDeviceMaintenance5PropertiesKHR m5p{};
+        m5p.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR;
+        VkPhysicalDeviceProperties2 m5p2{};
+        m5p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        m5p2.pNext = &m5p;
+        vkGetPhysicalDeviceProperties2(phys, &m5p2);
+        if (m5p.polygonModePointSize != VK_TRUE ||
+            m5p.nonStrictWideLinesUseParallelogram != VK_TRUE ||
+            m5p.earlyFragmentMultisampleCoverageAfterSampleCounting !=
+                VK_FALSE ||
+            m5p.depthStencilSwizzleOneSupport != VK_FALSE) {
+            std::fprintf(stderr,
+                         "FAIL: maintenance5 properties inconsistent at "
+                         "Vulkan 1.0 profile\n");
+            ++failures;
+        }
+        const char* m5_ext[] = {"VK_KHR_maintenance5"};
+        VkDeviceCreateInfo m5dci{};
+        m5dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        m5dci.queueCreateInfoCount = 1;
+        m5dci.pQueueCreateInfos = &m6qci10;
+        m5dci.enabledExtensionCount = 1;
+        m5dci.ppEnabledExtensionNames = m5_ext;
+        VkDevice m5d10 = VK_NULL_HANDLE;
+        if (vkCreateDevice(phys, &m5dci, nullptr, &m5d10) !=
+            VK_ERROR_EXTENSION_NOT_PRESENT) {
+            std::fprintf(stderr,
+                         "FAIL: maintenance5 extension accepted at Vulkan "
+                         "1.0 profile\n");
+            ++failures;
+        }
+        if (m5d10) vkDestroyDevice(m5d10, nullptr);
         VkDevice d10 = VK_NULL_HANDLE;
         float prio10 = 1.0f;
         VkDeviceQueueCreateInfo qci10{};
@@ -2962,6 +3014,156 @@ int main(int argc, char** argv) {
         EXPECT(make_dev(m7_ext, 1, &m7, &feature_false) == VK_SUCCESS &&
                    feature_false != VK_NULL_HANDLE,
                "VK_KHR_maintenance7 extension with maintenance7=FALSE device "
+               "created");
+        if (feature_false) vkDestroyDevice(feature_false, nullptr);
+    }
+
+    // VK_KHR_maintenance5 metadata, feature/property queries, dependency
+    // visibility, direct/nested device gating and entry-point resolution.
+    {
+        uint32_t m5_count = 0;
+        uint32_t m5_version = 0;
+        uint32_t n = 0;
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &n,
+                                                      nullptr));
+        std::vector<VkExtensionProperties> exts(n);
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &n,
+                                                      exts.data()));
+        for (const auto& e : exts)
+            if (std::strcmp(e.extensionName, "VK_KHR_maintenance5") == 0) {
+                ++m5_count;
+                m5_version = e.specVersion;
+            }
+        EXPECT(m5_count == 1 && m5_version == 1,
+               "VK_KHR_maintenance5 advertised once at spec version 1");
+        VkPhysicalDeviceMaintenance5FeaturesKHR m5{};
+        m5.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &m5;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(m5.maintenance5 == VK_TRUE,
+               "maintenance5 feature queried true on Vulkan 1.3");
+        VkPhysicalDeviceMaintenance5PropertiesKHR props{};
+        props.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR;
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &props;
+        vkGetPhysicalDeviceProperties2(phys, &p2);
+        EXPECT(props.sType ==
+                   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR &&
+               props.earlyFragmentMultisampleCoverageAfterSampleCounting ==
+                   VK_FALSE &&
+               props.earlyFragmentSampleMaskTestBeforeSampleCounting ==
+                   VK_FALSE &&
+               props.depthStencilSwizzleOneSupport == VK_FALSE &&
+               props.polygonModePointSize == VK_TRUE &&
+               props.nonStrictSinglePixelWideLinesUseParallelogram ==
+                   VK_FALSE &&
+               props.nonStrictWideLinesUseParallelogram == VK_TRUE,
+               "maintenance5 properties report truthful sample/line/point "
+               "capabilities");
+        EXPECT(vkGetDeviceProcAddr(dev, "vkCmdBindIndexBuffer2KHR") ==
+                       nullptr &&
+                   vkGetDeviceProcAddr(
+                       dev, "vkGetRenderingAreaGranularityKHR") == nullptr &&
+                   vkGetDeviceProcAddr(
+                       dev, "vkGetDeviceImageSubresourceLayoutKHR") ==
+                       nullptr &&
+                   vkGetDeviceProcAddr(
+                       dev, "vkGetImageSubresourceLayout2KHR") == nullptr,
+               "maintenance5 entry points do not resolve without the "
+               "extension");
+        const char* m5_ext[] = {"VK_KHR_maintenance5"};
+        auto make_m5_dev = [&](const char* const* exts2, uint32_t ext_count,
+                               const void* pnext, VkDevice* out) -> VkResult {
+            *out = VK_NULL_HANDLE;
+            float p = 1.0f;
+            VkDeviceQueueCreateInfo mqci{};
+            mqci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            mqci.queueFamilyIndex = 0;
+            mqci.queueCount = 1;
+            mqci.pQueuePriorities = &p;
+            VkDeviceCreateInfo d{};
+            d.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            d.queueCreateInfoCount = 1;
+            d.pQueueCreateInfos = &mqci;
+            d.enabledExtensionCount = ext_count;
+            d.ppEnabledExtensionNames = ext_count ? exts2 : nullptr;
+            d.pNext = const_cast<void*>(pnext);
+            return vkCreateDevice(phys, &d, nullptr, out);
+        };
+        m5.maintenance5 = VK_TRUE;
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 wrap{};
+            wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            wrap.pNext = &m5;
+            const void* pnext =
+                nested ? static_cast<const void*>(&wrap)
+                       : static_cast<const void*>(&m5);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(make_m5_dev(nullptr, 0, pnext, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested maintenance5 feature requires the "
+                            "extension"
+                          : "direct maintenance5 feature requires the "
+                            "extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            VkDevice ok = VK_NULL_HANDLE;
+            EXPECT(make_m5_dev(m5_ext, 1, pnext, &ok) == VK_SUCCESS &&
+                       ok != VK_NULL_HANDLE,
+                   nested ? "nested maintenance5 extension+feature device "
+                            "created"
+                          : "direct maintenance5 extension+feature device "
+                            "created");
+            if (ok) vkDestroyDevice(ok, nullptr);
+        }
+        m5.maintenance5 = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 wrap{};
+            wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            wrap.pNext = &m5;
+            const void* pnext =
+                nested ? static_cast<const void*>(&wrap)
+                       : static_cast<const void*>(&m5);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(make_m5_dev(m5_ext, 1, pnext, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean maintenance5 rejected"
+                          : "direct non-boolean maintenance5 rejected");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        m5.maintenance5 = VK_TRUE;
+        VkDevice ext_only = VK_NULL_HANDLE;
+        EXPECT(make_m5_dev(m5_ext, 1, nullptr, &ext_only) == VK_SUCCESS &&
+                   ext_only != VK_NULL_HANDLE,
+               "VK_KHR_maintenance5 extension-only device created");
+        if (ext_only) {
+            EXPECT(vkGetDeviceProcAddr(ext_only,
+                                       "vkCmdBindIndexBuffer2KHR") !=
+                           nullptr &&
+                       vkGetDeviceProcAddr(
+                           ext_only, "vkGetRenderingAreaGranularityKHR") !=
+                           nullptr &&
+                       vkGetDeviceProcAddr(
+                           ext_only,
+                           "vkGetDeviceImageSubresourceLayoutKHR") !=
+                           nullptr &&
+                       vkGetDeviceProcAddr(
+                           ext_only, "vkGetImageSubresourceLayout2KHR") !=
+                           nullptr,
+                   "maintenance5 macro commands resolve with the extension");
+            vkDestroyDevice(ext_only, nullptr);
+        }
+        m5.maintenance5 = VK_FALSE;
+        VkDevice feature_false = VK_NULL_HANDLE;
+        EXPECT(make_m5_dev(m5_ext, 1, &m5, &feature_false) == VK_SUCCESS &&
+                   feature_false != VK_NULL_HANDLE,
+               "VK_KHR_maintenance5 extension with maintenance5=FALSE device "
                "created");
         if (feature_false) vkDestroyDevice(feature_false, nullptr);
     }

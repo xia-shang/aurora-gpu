@@ -120,6 +120,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_pipeline_creation_feedback", 1},
     {"VK_EXT_load_store_op_none", 1},
     {"VK_KHR_maintenance4", 2},
+    {"VK_KHR_maintenance5", 1},
     {"VK_KHR_maintenance6", 1},
     {"VK_KHR_maintenance7", 1},
     {"VK_EXT_inline_uniform_block", 1},
@@ -399,6 +400,11 @@ const DepAtom kDepAtoms[] = {
     {"VK_KHR_shader_float_controls", 0u, false},
     // VK_KHR_maintenance7: VK_VERSION_1_1
     {"VK_VERSION_1_1", 0x00401000u, false},
+    // VK_KHR_maintenance5: (VK_VERSION_1_1 AND VK_KHR_dynamic_rendering) OR
+    // VK_VERSION_1_3
+    {"VK_VERSION_1_1", 0x00401000u, false},
+    {"VK_KHR_dynamic_rendering", 0u, false},
+    {"VK_VERSION_1_3", 0x00403000u, false},
 };
 const DepTerm kDepTerms[] = {
     {0, 1},  // VK_KHR_get_physical_device_properties2
@@ -558,6 +564,8 @@ const DepTerm kDepTerms[] = {
     {174, 1},  // VK_EXT_shader_replicated_composites: VK_VERSION_1_1
     {175, 2},  // VK_KHR_shader_float_controls2: VK_VERSION_1_1 AND VK_KHR_shader_float_controls
     {177, 1},  // VK_KHR_maintenance7: VK_VERSION_1_1
+    {178, 2},  // VK_KHR_maintenance5: VK_VERSION_1_1 AND VK_KHR_dynamic_rendering
+    {180, 1},  // VK_KHR_maintenance5: VK_VERSION_1_3
 };
 const DepExtension kDepExtensions[] = {
     {"VK_EXT_color_write_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
@@ -662,6 +670,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_EXT_shader_replicated_composites", 153, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_shader_float_controls2", 155, 1},  // VK_VERSION_1_1 AND VK_KHR_shader_float_controls
     {"VK_KHR_maintenance7", 156, 1},  // VK_VERSION_1_1
+    {"VK_KHR_maintenance5", 157, 2},  // (VK_VERSION_1_1 AND VK_KHR_dynamic_rendering) OR VK_VERSION_1_3
 };
 
 struct CommandEntry {
@@ -933,6 +942,7 @@ const CommandEntry kCommands[] = {
     {"vkCmdBindDescriptorSets", 0x00400000u, nullptr, nullptr, 0},
     {"vkCmdBindDescriptorSets2KHR", 0u, kOwners_324, kOwnerIsInstance_324, 1},
     {"vkCmdBindIndexBuffer", 0x00400000u, nullptr, nullptr, 0},
+    {"vkCmdBindIndexBuffer2KHR", 0u, kOwners_326, kOwnerIsInstance_326, 1},
     {"vkCmdBindPipeline", 0x00400000u, nullptr, nullptr, 0},
     {"vkCmdBindVertexBuffers", 0x00400000u, nullptr, nullptr, 0},
     {"vkCmdBindVertexBuffers2", 0x00403000u, nullptr, nullptr, 0},
@@ -1164,6 +1174,7 @@ const CommandEntry kCommands[] = {
     {"vkGetDeviceImageMemoryRequirementsKHR", 0u, kOwners_227, kOwnerIsInstance_227, 1},
     {"vkGetDeviceImageSparseMemoryRequirements", 0x00403000u, nullptr, nullptr, 0},
     {"vkGetDeviceImageSparseMemoryRequirementsKHR", 0u, kOwners_229, kOwnerIsInstance_229, 1},
+    {"vkGetDeviceImageSubresourceLayoutKHR", 0u, kOwners_326, kOwnerIsInstance_326, 1},
     {"vkGetDeviceMemoryCommitment", 0x00400000u, nullptr, nullptr, 0},
     {"vkGetDeviceMemoryOpaqueCaptureAddress", 0x00402000u, nullptr, nullptr, 0},
     {"vkGetDeviceMemoryOpaqueCaptureAddressKHR", 0u, kOwners_232, kOwnerIsInstance_232, 1},
@@ -1221,6 +1232,7 @@ const CommandEntry kCommands[] = {
     {"vkGetPrivateDataEXT", 0u, kOwners_279, kOwnerIsInstance_279, 1},
     {"vkGetQueryPoolResults", 0x00400000u, nullptr, nullptr, 0},
     {"vkGetRenderAreaGranularity", 0x00400000u, nullptr, nullptr, 0},
+    {"vkGetRenderingAreaGranularityKHR", 0u, kOwners_326, kOwnerIsInstance_326, 1},
     {"vkGetShaderModuleCreateInfoIdentifierEXT", 0u, kOwners_319, kOwnerIsInstance_319, 1},
     {"vkGetShaderModuleIdentifierEXT", 0u, kOwners_320, kOwnerIsInstance_320, 1},
     {"vkGetSemaphoreCounterValue", 0x00402000u, nullptr, nullptr, 0},
@@ -1349,6 +1361,13 @@ bool atom_satisfied(const DepAtom& a, uint32_t api_version,
 
 bool extension_hidden_for_api_profile(const char* name, uint32_t api_version) {
     if (!name) return true;
+    // VK_KHR_maintenance5 depends on
+    // (VK_VERSION_1_1 AND VK_KHR_dynamic_rendering) OR VK_VERSION_1_3.
+    // This ICD does not advertise VK_KHR_dynamic_rendering, so the extension
+    // is only available on the Vulkan 1.3 profile.
+    if (api_version != 0 && api_version < VK_API_VERSION_1_3 &&
+        std::strcmp(name, "VK_KHR_maintenance5") == 0)
+        return true;
     if (api_version != 0 && api_version < VK_API_VERSION_1_1 &&
         (std::strcmp(name, "VK_KHR_shader_subgroup_rotate") == 0 ||
          std::strcmp(name,

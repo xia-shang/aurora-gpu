@@ -949,6 +949,8 @@ struct VkBufferView_T {
     VkDevice_T* device = nullptr;
     VkBuffer_T* buffer = nullptr;
     VkFormat format = VK_FORMAT_UNDEFINED;
+    // Effective view usage (uniform/storage texel subset, or buffer usage).
+    VkBufferUsageFlags usage = 0;
     VkDeviceSize offset = 0;
     VkDeviceSize range = 0;
     uint32_t texel_bytes = 0;
@@ -1710,6 +1712,10 @@ struct Cmd {
     // G6.9: all colour clear values in attachment order (clear_value is [0]).
     std::vector<VkClearValue> clear_values;
     std::map<uint32_t, std::pair<VkBuffer_T*, VkDeviceSize>> vertex_buffers;
+    // VK_KHR_maintenance5 vertex-binding sizes captured from
+    // vkCmdBindVertexBuffers2::pSizes; entries with no size keep the legacy
+    // buffer-size bound check.
+    std::map<uint32_t, VkDeviceSize> vertex_buffer_sizes;
     uint32_t vertex_count = 0;
     uint32_t first_vertex = 0;
     // G6.9g.4/P1 captured effective viewport/scissor state and optional
@@ -1740,6 +1746,7 @@ struct Cmd {
     VkBuffer_T* index_buffer = nullptr;
     bool null_index_buffer = false;
     VkDeviceSize index_offset = 0;
+    VkDeviceSize index_size = 0;
     VkIndexType index_type = VK_INDEX_TYPE_UINT16;
     uint32_t index_count = 0;
     uint32_t first_index = 0;
@@ -1863,9 +1870,11 @@ struct VkCommandBuffer_T {
     PushDescriptorBank push_compute;
     uint8_t push[kMaxPushConstantBytes] = {0};
     std::map<uint32_t, std::pair<VkBuffer_T*, VkDeviceSize>> vertex_buffers;
+    std::map<uint32_t, VkDeviceSize> vertex_buffer_sizes;
     VkBuffer_T* index_buffer = nullptr;
     bool null_index_buffer = false;
     VkDeviceSize index_offset = 0;
+    VkDeviceSize index_size = 0;
     VkIndexType index_type = VK_INDEX_TYPE_UINT16;
     bool active_render_area_valid = false;
     VkRect2D active_render_area{};
@@ -2440,6 +2449,12 @@ struct VkDevice_T {
     // inline/secondary render-pass contents and the maintenance7 dynamic
     // descriptor total limit rules.
     bool maintenance7 = false;
+    // VK_KHR_maintenance5 feature enabled at device creation.  Gates the
+    // feature-level behaviors (VK_REMAINING_ARRAY_LAYERS, VK_WHOLE_SIZE vertex
+    // binding sizes, chained VkShaderModuleCreateInfo, cross-type image
+    // copies, buffer-view usage subsets) while extension-only devices keep
+    // the maintenance5 entry points available.
+    bool maintenance5 = false;
     // VK_EXT_memory_priority feature enabled at device creation.  Gates
     // VkMemoryPriorityAllocateInfoEXT on VkMemoryAllocateInfo pNext chains.
     // VK_EXT_pageable_device_local_memory is intentionally not advertised:

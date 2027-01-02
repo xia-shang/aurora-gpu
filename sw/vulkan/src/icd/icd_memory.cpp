@@ -937,6 +937,8 @@ vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo,
     }
     VkExternalMemoryHandleTypeFlags external_handle_types = 0;
     bool external_info_seen = false;
+    VkBufferUsageFlags2KHR effective_usage = pCreateInfo->usage;
+    bool usage2_seen = false;
     int chain_count = 0;
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
@@ -970,6 +972,25 @@ vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo,
             external_info_seen = true;
             continue;
         }
+        if (s->sType ==
+            VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR) {
+            if (!maintenance5_extension_enabled(dev)) {
+                ICD_ERROR("vkCreateBuffer: "
+                          "VkBufferUsageFlags2CreateInfoKHR requires the "
+                          "VK_KHR_maintenance5 extension to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (usage2_seen) {
+                ICD_ERROR("vkCreateBuffer: duplicate "
+                          "VkBufferUsageFlags2CreateInfoKHR");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* u =
+                reinterpret_cast<const VkBufferUsageFlags2CreateInfoKHR*>(s);
+            effective_usage = u->usage;
+            usage2_seen = true;
+            continue;
+        }
         ICD_ERROR("vkCreateBuffer: unsupported pNext structure sType %u",
                   static_cast<unsigned>(s->sType));
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -979,10 +1000,10 @@ vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo,
                   "supported");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (!buffer_usage_supported(pCreateInfo->usage)) {
-        ICD_ERROR("vkCreateBuffer: usage 0x%x is outside the supported "
-                  "buffer usage subset",
-                  static_cast<unsigned>(pCreateInfo->usage));
+    if (!buffer_usage_flags2_supported(effective_usage)) {
+        ICD_ERROR("vkCreateBuffer: effective usage 0x%llx is outside the "
+                  "supported buffer usage subset",
+                  static_cast<unsigned long long>(effective_usage));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     // Protected-memory access restrictions are enforced at command/resource
@@ -1005,7 +1026,7 @@ vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo,
     b->h.type = ObjType::Buffer;
     b->device = dev;
     b->size = pCreateInfo->size;
-    b->usage = pCreateInfo->usage;
+    b->usage = static_cast<VkBufferUsageFlags>(effective_usage);
     b->external_handle_types = external_handle_types;
     b->protected_resource = protected_buffer;
     *pBuffer = reinterpret_cast<VkBuffer>(b);
@@ -3174,35 +3195,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout(
     *pLayout = layout;
 }
 
-static void get_image_subresource_layout2_impl(
-    VkDevice device, VkImage image,
-    const VkImageSubresource2KHR* pSubresource,
-    VkSubresourceLayout2KHR* pLayout, const char* api) {
-    if (!valid_device(device) || !image || !pSubresource || !pLayout) {
-        ICD_ERROR("%s: invalid or null argument", api);
-        return;
-    }
-    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
-    if (!image_compression_control_feature_enabled(dev)) {
-        ICD_ERROR("%s: requires the enabled VK_EXT_image_compression_control "
-                  "extension and imageCompressionControl feature", api);
-        return;
-    }
-    if (pSubresource->sType !=
-        VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2_KHR) {
-        ICD_ERROR("%s: bad VkImageSubresource2EXT sType", api);
-        return;
-    }
-    // VUID-VkImageSubresource2KHR-pNext-pNext requires pNext to be NULL.
-    if (pSubresource->pNext != nullptr) {
-        ICD_ERROR("%s: VkImageSubresource2EXT pNext must be NULL", api);
-        return;
-    }
-    if (pLayout->sType != VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_KHR) {
-        ICD_ERROR("%s: bad VkSubresourceLayout2EXT sType", api);
-        return;
-    }
-    VkImageCompressionPropertiesEXT* compression_props = nullptr;
+static bool parse_layout2_output_pnext(
+    VkDevice_T* dev, VkSubresourceLayout2KHR* pLayout,
+    VkImageCompressionPropertiesEXT** out_props, const char* api) {
+    *out_props = nullptr;
     int chain_count = 0;
     for (VkBaseOutStructure* s =
              reinterpret_cast<VkBaseOutStructure*>(pLayout->pNext);
@@ -3210,16 +3206,23 @@ static void get_image_subresource_layout2_impl(
         VkBaseOutStructure* next = s->pNext;
         if (++chain_count > 64) {
             ICD_ERROR("%s: malformed or cyclic output pNext chain", api);
-            return;
+            return false;
         }
         if (s->sType ==
             VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT) {
-            if (compression_props) {
+            if (!image_compression_control_feature_enabled(dev)) {
+                ICD_ERROR("%s: VkImageCompressionPropertiesEXT requires the "
+                          "enabled VK_EXT_image_compression_control "
+                          "extension and imageCompressionControl feature",
+                          api);
+                return false;
+            }
+            if (*out_props) {
                 ICD_ERROR("%s: duplicate VkImageCompressionPropertiesEXT in "
                           "pNext", api);
-                return;
+                return false;
             }
-            compression_props =
+            *out_props =
                 reinterpret_cast<VkImageCompressionPropertiesEXT*>(s);
             s = next;
             continue;
@@ -3228,8 +3231,47 @@ static void get_image_subresource_layout2_impl(
         // reject unknown/unavailable output structures loudly.
         ICD_ERROR("%s: unsupported output pNext structure sType %u", api,
                   static_cast<unsigned>(s->sType));
+        return false;
+    }
+    return true;
+}
+
+static void get_image_subresource_layout2_impl(
+    VkDevice device, VkImage image,
+    const VkImageSubresource2KHR* pSubresource,
+    VkSubresourceLayout2KHR* pLayout, const char* api, bool khr_entry) {
+    if (!valid_device(device) || !image || !pSubresource || !pLayout) {
+        ICD_ERROR("%s: invalid or null argument", api);
         return;
     }
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
+    const bool compression_ok =
+        image_compression_control_feature_enabled(dev);
+    if (!compression_ok &&
+        !(khr_entry && maintenance5_extension_enabled(dev))) {
+        ICD_ERROR("%s: requires the enabled VK_EXT_image_compression_control "
+                  "extension and imageCompressionControl feature or the "
+                  "VK_KHR_maintenance5 extension",
+                  api);
+        return;
+    }
+    if (pSubresource->sType !=
+        VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2_KHR) {
+        ICD_ERROR("%s: bad VkImageSubresource2KHR sType", api);
+        return;
+    }
+    // VUID-VkImageSubresource2KHR-pNext-pNext requires pNext to be NULL.
+    if (pSubresource->pNext != nullptr) {
+        ICD_ERROR("%s: VkImageSubresource2KHR pNext must be NULL", api);
+        return;
+    }
+    if (pLayout->sType != VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_KHR) {
+        ICD_ERROR("%s: bad VkSubresourceLayout2KHR sType", api);
+        return;
+    }
+    VkImageCompressionPropertiesEXT* compression_props = nullptr;
+    if (!parse_layout2_output_pnext(dev, pLayout, &compression_props, api))
+        return;
     VkImage_T* img = reinterpret_cast<VkImage_T*>(image);
     if (!is_obj(&img->h, ObjType::Image) || img->device != dev) {
         ICD_ERROR("%s: invalid image or image is not owned by device", api);
@@ -3266,7 +3308,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout2EXT(
     VkSubresourceLayout2KHR* pLayout) {
     get_image_subresource_layout2_impl(
         device, image, pSubresource, pLayout,
-        "vkGetImageSubresourceLayout2EXT");
+        "vkGetImageSubresourceLayout2EXT", false);
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout2KHR(
@@ -3275,5 +3317,92 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout2KHR(
     VkSubresourceLayout2KHR* pLayout) {
     get_image_subresource_layout2_impl(
         device, image, pSubresource, pLayout,
-        "vkGetImageSubresourceLayout2KHR");
+        "vkGetImageSubresourceLayout2KHR", true);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageSubresourceLayoutKHR(
+    VkDevice device, const VkDeviceImageSubresourceInfoKHR* pInfo,
+    VkSubresourceLayout2KHR* pLayout) {
+    if (!valid_device(device) || !pInfo || !pLayout) {
+        ICD_ERROR("vkGetDeviceImageSubresourceLayoutKHR: invalid or null "
+                  "argument");
+        return;
+    }
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
+    if (!maintenance5_extension_enabled(dev)) {
+        ICD_ERROR("vkGetDeviceImageSubresourceLayoutKHR: requires "
+                  "VK_KHR_maintenance5 to be enabled");
+        return;
+    }
+    if (pInfo->sType !=
+        VK_STRUCTURE_TYPE_DEVICE_IMAGE_SUBRESOURCE_INFO_KHR) {
+        ICD_ERROR("vkGetDeviceImageSubresourceLayoutKHR: bad "
+                  "VkDeviceImageSubresourceInfoKHR sType");
+        return;
+    }
+    if (pInfo->pNext != nullptr) {
+        ICD_ERROR("vkGetDeviceImageSubresourceLayoutKHR: "
+                  "VkDeviceImageSubresourceInfoKHR pNext must be NULL");
+        return;
+    }
+    if (!pInfo->pCreateInfo || !pInfo->pSubresource) {
+        ICD_ERROR("vkGetDeviceImageSubresourceLayoutKHR: null pCreateInfo or "
+                  "pSubresource");
+        return;
+    }
+    if (pInfo->pSubresource->sType !=
+        VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2_KHR) {
+        ICD_ERROR("vkGetDeviceImageSubresourceLayoutKHR: bad "
+                  "VkImageSubresource2KHR sType");
+        return;
+    }
+    if (pInfo->pSubresource->pNext != nullptr) {
+        ICD_ERROR("vkGetDeviceImageSubresourceLayoutKHR: "
+                  "VkImageSubresource2KHR pNext must be NULL");
+        return;
+    }
+    if (pLayout->sType != VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_KHR) {
+        ICD_ERROR("vkGetDeviceImageSubresourceLayoutKHR: bad "
+                  "VkSubresourceLayout2KHR sType");
+        return;
+    }
+    VkImageCompressionPropertiesEXT* compression_props = nullptr;
+    if (!parse_layout2_output_pnext(
+            dev, pLayout, &compression_props,
+            "vkGetDeviceImageSubresourceLayoutKHR"))
+        return;
+    const VkImageAspectFlags aspect =
+        pInfo->pSubresource->imageSubresource.aspectMask;
+    if (aspect != 0 && (aspect & (aspect - 1u)) != 0) {
+        ICD_ERROR("vkGetDeviceImageSubresourceLayoutKHR: aspectMask must only "
+                  "have a single bit set "
+                  "(VUID-VkDeviceImageSubresourceInfo-aspectMask-00997)");
+        return;
+    }
+    // Validate the create info and derive the exact layout through the same
+    // image-create/layout machinery used for a real image, then release the
+    // temporary object without binding memory.
+    VkImage temp_image = VK_NULL_HANDLE;
+    const VkResult cr =
+        vkCreateImage(device, pInfo->pCreateInfo, nullptr, &temp_image);
+    if (cr != VK_SUCCESS || !temp_image) {
+        ICD_ERROR("vkGetDeviceImageSubresourceLayoutKHR: invalid or "
+                  "unsupported image create info (VkResult %d)",
+                  static_cast<int>(cr));
+        return;
+    }
+    VkImage_T* img = reinterpret_cast<VkImage_T*>(temp_image);
+    VkSubresourceLayout computed{};
+    const bool ok = compute_image_subresource_layout(
+        img, &pInfo->pSubresource->imageSubresource, &computed,
+        "vkGetDeviceImageSubresourceLayoutKHR");
+    vkDestroyImage(device, temp_image, nullptr);
+    if (!ok) return;
+    pLayout->subresourceLayout = computed;
+    if (compression_props) {
+        compression_props->imageCompressionFlags =
+            VK_IMAGE_COMPRESSION_DISABLED_EXT;
+        compression_props->imageCompressionFixedRateFlags =
+            VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT;
+    }
 }
