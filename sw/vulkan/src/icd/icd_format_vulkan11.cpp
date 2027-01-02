@@ -86,6 +86,9 @@ bool format_usage_bit_supported(VkFormat format, VkImageUsageFlags bit) {
             return (f & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) != 0;
         case VK_IMAGE_USAGE_TRANSFER_DST_BIT:
             return (f & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) != 0;
+        case VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT:
+            return (f & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                         VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
         default:
             return false;
     }

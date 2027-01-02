@@ -140,6 +140,7 @@ struct Ctx {
             "VK_KHR_maintenance3", "VK_EXT_mutable_descriptor_type",
             "VK_EXT_load_store_op_none",
             "VK_EXT_subpass_merge_feedback",
+            "VK_EXT_separate_stencil_usage",
         };
         if (enable_image_2d_view)
             exts.push_back("VK_EXT_image_2d_view_of_3d");
@@ -2528,6 +2529,299 @@ void test_maintenance2_input_aspect(Ctx& c) {
 }
 
 // ---------------------------------------------------------------------------
+// VK_EXT_separate_stencil_usage / Vulkan 1.2 attachment, transfer and clear
+// paths with combined D24S8/D32S8 depth-stencil images.
+// ---------------------------------------------------------------------------
+void test_separate_stencil_usage(Ctx& c) {
+    const uint32_t kSize = 4;
+    auto make_su_image = [&](VkFormat fmt, VkImageUsageFlags usage,
+                             VkImageUsageFlags stencil, Image* out) {
+        *out = Image{};
+        out->format = fmt;
+        VkImageStencilUsageCreateInfo su{};
+        su.sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO;
+        su.stencilUsage = stencil;
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.pNext = &su;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = fmt;
+        ii.extent = {kSize, kSize, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = usage;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkResult r = vkCreateImage(c.device, &ii, nullptr, &out->image);
+        if (r != VK_SUCCESS) {
+            out->image = VK_NULL_HANDLE;
+            return r;
+        }
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(c.device, out->image, &req);
+        out->size = req.size;
+        VkMemoryAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = c.mem_type(0, req.memoryTypeBits);
+        VK_CHECK(vkAllocateMemory(c.device, &ai, nullptr, &out->memory));
+        VK_CHECK(vkBindImageMemory(c.device, out->image, out->memory, 0));
+        return VK_SUCCESS;
+    };
+
+    // Render-pass clear through a combined view honors separate stencil usage.
+    {
+        Image img;
+        EXPECT_RESULT(
+            make_su_image(VK_FORMAT_D24_UNORM_S8_UINT,
+                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                          &img),
+            VK_SUCCESS, "separate stencil usage render-pass image created");
+        if (img.image) {
+            VkImageView view = c.make_view(
+                img.image, VK_IMAGE_VIEW_TYPE_2D,
+                VK_FORMAT_D24_UNORM_S8_UINT,
+                VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0,
+                1, 0, 1);
+            VkAttachmentDescription att{};
+            att.format = VK_FORMAT_D24_UNORM_S8_UINT;
+            att.samples = VK_SAMPLE_COUNT_1_BIT;
+            att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+            att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            att.finalLayout =
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            VkAttachmentReference dref{
+                0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+            VkSubpassDescription sub{};
+            sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            sub.pDepthStencilAttachment = &dref;
+            VkRenderPassCreateInfo rpi{};
+            rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+            rpi.attachmentCount = 1;
+            rpi.pAttachments = &att;
+            rpi.subpassCount = 1;
+            rpi.pSubpasses = &sub;
+            VkRenderPass rp = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateRenderPass(c.device, &rpi, nullptr, &rp),
+                          VK_SUCCESS,
+                          "separate stencil usage render pass created");
+            VkFramebufferCreateInfo fbi{};
+            fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+            fbi.renderPass = rp;
+            fbi.attachmentCount = 1;
+            fbi.pAttachments = &view;
+            fbi.width = kSize;
+            fbi.height = kSize;
+            fbi.layers = 1;
+            VkFramebuffer fb = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateFramebuffer(c.device, &fbi, nullptr, &fb),
+                          VK_SUCCESS,
+                          "separate stencil usage framebuffer created");
+            if (fb) {
+                c.begin();
+                VkClearValue clear{};
+                clear.depthStencil.depth = 0.25f;
+                clear.depthStencil.stencil = 0x5A;
+                VkRenderPassBeginInfo rbi{};
+                rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+                rbi.renderPass = rp;
+                rbi.framebuffer = fb;
+                rbi.renderArea = {{0, 0}, {kSize, kSize}};
+                rbi.clearValueCount = 1;
+                rbi.pClearValues = &clear;
+                vkCmdBeginRenderPass(c.cb, &rbi,
+                                     VK_SUBPASS_CONTENTS_INLINE);
+                vkCmdEndRenderPass(c.cb);
+                c.submit();
+                std::vector<uint8_t> got =
+                    c.map_image(img, kSize * kSize * 4);
+                bool stencil_ok = true;
+                for (uint32_t i = 0; i < kSize * kSize; ++i)
+                    if (got[i * 4 + 3] != 0x5A) stencil_ok = false;
+                EXPECT(stencil_ok,
+                       "render-pass clear writes stencil aspect with separate "
+                       "usage");
+                vkDestroyFramebuffer(c.device, fb, nullptr);
+            }
+            if (rp) vkDestroyRenderPass(c.device, rp, nullptr);
+            if (view) vkDestroyImageView(c.device, view, nullptr);
+        }
+        c.destroy_image(img);
+    }
+
+    // Dynamic rendering clear through combined D32S8 view.
+    {
+        Image img;
+        EXPECT_RESULT(
+            make_su_image(
+                VK_FORMAT_D32_SFLOAT_S8_UINT,
+                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                &img),
+            VK_SUCCESS, "separate stencil usage dynamic image created");
+        if (img.image) {
+            VkImageView view = c.make_view(
+                img.image, VK_IMAGE_VIEW_TYPE_2D,
+                VK_FORMAT_D32_SFLOAT_S8_UINT,
+                VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0,
+                1, 0, 1);
+            c.begin();
+            VkRenderingAttachmentInfo da{};
+            da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            da.imageView = view;
+            da.imageLayout =
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            da.clearValue.depthStencil.depth = 0.5f;
+            da.clearValue.depthStencil.stencil = 0xA5;
+            VkRenderingAttachmentInfo sa = da;
+            VkRenderingInfo ri{};
+            ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+            ri.renderArea = {{0, 0}, {kSize, kSize}};
+            ri.layerCount = 1;
+            ri.pDepthAttachment = &da;
+            ri.pStencilAttachment = &sa;
+            vkCmdBeginRendering(c.cb, &ri);
+            vkCmdEndRendering(c.cb);
+            c.submit();
+            std::vector<uint8_t> got =
+                c.map_image(img, kSize * kSize * 8);
+            bool ds_ok = true;
+            for (uint32_t i = 0; i < kSize * kSize; ++i) {
+                float depth = 0.0f;
+                std::memcpy(&depth, got.data() + i * 8, 4);
+                if (std::fabs(depth - 0.5f) > 1e-5f ||
+                    got[i * 8 + 4] != 0xA5)
+                    ds_ok = false;
+            }
+            EXPECT(ds_ok,
+                   "dynamic rendering clear writes depth and stencil with "
+                   "separate usage");
+            if (view) vkDestroyImageView(c.device, view, nullptr);
+        }
+        c.destroy_image(img);
+    }
+
+    // Clear and copy the stencil aspect with per-aspect transfer usage.
+    {
+        Image img;
+        EXPECT_RESULT(
+            make_su_image(VK_FORMAT_D24_UNORM_S8_UINT,
+                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                          &img),
+            VK_SUCCESS, "separate stencil usage transfer image created");
+        Buffer buf = c.make_buffer(kSize * kSize,
+                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        if (img.image) {
+            c.begin();
+            VkClearDepthStencilValue clear{0.25f, 0x3C};
+            VkImageSubresourceRange both{
+                VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0,
+                1, 0, 1};
+            vkCmdClearDepthStencilImage(c.cb, img.image,
+                                        VK_IMAGE_LAYOUT_GENERAL, &clear, 1,
+                                        &both);
+            VkBufferImageCopy region{};
+            region.imageSubresource.aspectMask =
+                VK_IMAGE_ASPECT_STENCIL_BIT;
+            region.imageSubresource.layerCount = 1;
+            region.imageExtent = {kSize, kSize, 1};
+            vkCmdCopyImageToBuffer(c.cb, img.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, buf.buffer, 1,
+                                   &region);
+            c.submit();
+            std::vector<uint8_t> got = c.read_buffer(buf, kSize * kSize);
+            bool ok = true;
+            for (uint8_t b : got)
+                if (b != 0x3C) ok = false;
+            EXPECT(ok,
+                   "separate stencil usage clear/copy-to-buffer stencil "
+                   "aspect matches");
+        }
+        c.destroy_buffer(buf);
+        c.destroy_image(img);
+    }
+
+    // Framebuffer rejects a combined view whose separate stencil usage
+    // removes depth-stencil attachment permission from the intersection.
+    {
+        Image img;
+        EXPECT_RESULT(make_su_image(VK_FORMAT_D24_UNORM_S8_UINT,
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &img),
+                      VK_SUCCESS,
+                      "transfer-only separate stencil usage image created");
+        if (img.image) {
+            VkImageView view = c.make_view(
+                img.image, VK_IMAGE_VIEW_TYPE_2D,
+                VK_FORMAT_D24_UNORM_S8_UINT,
+                VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0,
+                1, 0, 1);
+            VkAttachmentDescription att{};
+            att.format = VK_FORMAT_D24_UNORM_S8_UINT;
+            att.samples = VK_SAMPLE_COUNT_1_BIT;
+            att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+            att.initialLayout =
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            att.finalLayout =
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            VkAttachmentReference dref{
+                0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+            VkSubpassDescription sub{};
+            sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            sub.pDepthStencilAttachment = &dref;
+            VkRenderPassCreateInfo rpi{};
+            rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+            rpi.attachmentCount = 1;
+            rpi.pAttachments = &att;
+            rpi.subpassCount = 1;
+            rpi.pSubpasses = &sub;
+            VkRenderPass rp = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateRenderPass(c.device, &rpi, nullptr, &rp));
+            VkFramebufferCreateInfo fbi{};
+            fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+            fbi.renderPass = rp;
+            fbi.attachmentCount = 1;
+            fbi.pAttachments = &view;
+            fbi.width = kSize;
+            fbi.height = kSize;
+            fbi.layers = 1;
+            VkFramebuffer fb = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateFramebuffer(c.device, &fbi, nullptr, &fb),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "framebuffer rejects view usage without DS "
+                          "attachment permission");
+            if (fb) vkDestroyFramebuffer(c.device, fb, nullptr);
+            vkDestroyRenderPass(c.device, rp, nullptr);
+            if (view) vkDestroyImageView(c.device, view, nullptr);
+        }
+        c.destroy_image(img);
+    }
+    std::printf("separate stencil usage contract PASS\n");
+}
+
+// ---------------------------------------------------------------------------
 // maintenance3: descriptor set layout support and property limits
 // ---------------------------------------------------------------------------
 void test_maintenance3(Ctx& c) {
@@ -4332,6 +4626,7 @@ int main() {
     test_maintenance2_3d_views(c);
     test_maintenance2_block_texel(c);
     test_maintenance2_input_aspect(c);
+    test_separate_stencil_usage(c);
     test_maintenance3(c);
     test_mutable_descriptor_graphics(c);
     test_image_2d_view_of_3d(c);

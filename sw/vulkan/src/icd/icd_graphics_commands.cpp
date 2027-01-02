@@ -3428,6 +3428,25 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearDepthStencilImage(
                       mips, img_mips, r.baseArrayLayer, layers, img_layers);
             return;
         }
+        if (img->has_separate_stencil_usage) {
+            if ((r.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 &&
+                (img->info.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0) {
+                ICD_ERROR("vkCmdClearDepthStencilImage: depth aspect clear "
+                          "requires VK_IMAGE_USAGE_TRANSFER_DST_BIT in the "
+                          "image usage "
+                          "(VUID-vkCmdClearDepthStencilImage-pRanges-02660)");
+                return;
+            }
+            if ((r.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0 &&
+                (img->stencil_usage &
+                 VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0) {
+                ICD_ERROR("vkCmdClearDepthStencilImage: stencil aspect clear "
+                          "requires VK_IMAGE_USAGE_TRANSFER_DST_BIT in "
+                          "stencilUsage "
+                          "(VUID-vkCmdClearDepthStencilImage-pRanges-02658)");
+                return;
+            }
+        }
         for (uint32_t m = 0; m < mips; ++m) {
             for (uint32_t l = 0; l < layers; ++l) {
                 Cmd c;

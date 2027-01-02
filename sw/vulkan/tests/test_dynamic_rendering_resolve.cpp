@@ -151,9 +151,12 @@ struct Image {
 
 bool create_image(GfxContext& ctx, Image* out, VkFormat format,
                   uint32_t samples, VkImageUsageFlags usage,
-                  uint32_t width = kW, uint32_t height = kH) {
+                  uint32_t width = kW, uint32_t height = kH,
+                  const VkImageStencilUsageCreateInfo* stencil_usage =
+                      nullptr) {
     VkImageCreateInfo ii{};
     ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ii.pNext = stencil_usage;
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = format;
     ii.extent = {width, height, 1};
@@ -935,14 +938,25 @@ bool run_ds_resolve_case(GfxContext& ctx, uint32_t samples, VkFormat depth_fmt,
                          VkResolveModeFlagBits smode,
                          const std::string& tag) {
     Image color{}, depth{}, color_res{}, ds_res{};
+    const bool separate_stencil = is_depth_format(depth_fmt) &&
+                                  (depth_fmt == VK_FORMAT_D24_UNORM_S8_UINT ||
+                                   depth_fmt ==
+                                       VK_FORMAT_D32_SFLOAT_S8_UINT);
+    VkImageStencilUsageCreateInfo su{};
+    su.sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO;
+    su.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    const VkImageStencilUsageCreateInfo* sup =
+        separate_stencil ? &su : nullptr;
     if (!create_image(ctx, &color, VK_FORMAT_R8G8B8A8_UNORM, samples,
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
         !create_image(ctx, &depth, depth_fmt, samples,
-                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, kW, kH,
+                      sup) ||
         !create_image(ctx, &color_res, VK_FORMAT_R8G8B8A8_UNORM, 1,
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
         !create_image(ctx, &ds_res, depth_fmt, 1,
-                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, kW, kH,
+                      sup))
         return false;
     // Seed the resolve destination so NONE aspects can be checked as
     // preserved raw bytes.
@@ -1157,10 +1171,14 @@ bool run_ds_resolve_case(GfxContext& ctx, uint32_t samples, VkFormat depth_fmt,
 bool run_1x_ds_case(GfxContext& ctx, VkFormat depth_fmt,
                     const std::string& tag) {
     Image color{}, depth{};
+    VkImageStencilUsageCreateInfo su{};
+    su.sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO;
+    su.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     if (!create_image(ctx, &color, VK_FORMAT_R8G8B8A8_UNORM, 1,
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
         !create_image(ctx, &depth, depth_fmt, 1,
-                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, kW, kH,
+                      &su))
         return false;
     PipeOpts po;
     po.samples = 1;
@@ -1317,10 +1335,14 @@ bool run_clear_only_case(GfxContext& ctx) {
 
 bool run_general_layout_case(GfxContext& ctx) {
     Image color{}, depth{};
+    VkImageStencilUsageCreateInfo su{};
+    su.sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO;
+    su.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     if (!create_image(ctx, &color, VK_FORMAT_R8G8B8A8_UNORM, 1,
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
         !create_image(ctx, &depth, VK_FORMAT_D24_UNORM_S8_UINT, 1,
-                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, kW, kH,
+                      &su))
         return false;
     const float clear[4] = {0.25f, 0.5f, 0.75f, 1.0f};
     if (!begin(ctx)) return false;

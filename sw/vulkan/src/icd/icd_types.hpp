@@ -601,6 +601,11 @@ struct VkImage_T {
     bool compression_control_requested = false;
     VkImageCompressionFlagsEXT compression_control_flags =
         VK_IMAGE_COMPRESSION_DEFAULT_EXT;
+    // VK_EXT_separate_stencil_usage / Vulkan 1.2
+    // VkImageStencilUsageCreateInfo.  When present, the stencil aspect is
+    // limited to stencil_usage and the depth/other aspects keep info.usage.
+    bool has_separate_stencil_usage = false;
+    VkImageUsageFlags stencil_usage = 0;
 };
 
 struct VkImageView_T {

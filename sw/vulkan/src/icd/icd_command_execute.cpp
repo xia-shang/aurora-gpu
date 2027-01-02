@@ -357,6 +357,30 @@ bool validate_image_barrier_layout_and_range(
             return false;
         }
     }
+    if (img->has_separate_stencil_usage &&
+        (old_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+         new_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) {
+        const VkImageUsageFlags read_usage =
+            VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        if (r.aspectMask != VK_IMAGE_ASPECT_STENCIL_BIT &&
+            (img->info.usage & read_usage) == 0) {
+            ICD_ERROR("%s: %s SHADER_READ_ONLY_OPTIMAL layout requires "
+                      "SAMPLED or INPUT_ATTACHMENT image usage "
+                      "(VUID-VkImageMemoryBarrier-oldLayout-01211)",
+                      api, which);
+            return false;
+        }
+        if ((r.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0 &&
+            (img->stencil_usage & read_usage) == 0) {
+            ICD_ERROR("%s: %s SHADER_READ_ONLY_OPTIMAL layout with a stencil "
+                      "aspect requires SAMPLED or INPUT_ATTACHMENT in the "
+                      "separate stencil usage "
+                      "(VUID-VkImageMemoryBarrier-oldLayout-12565)",
+                      api, which);
+            return false;
+        }
+    }
     return true;
 }
 

@@ -4431,6 +4431,819 @@ bool test_clear_raw_and_d16_aspects(Ctx& ctx) {
     return g_failures == failures_before;
 }
 
+bool test_separate_stencil_usage(Ctx& ctx) {
+    const int failures_before = g_failures;
+    VkCommandPoolCreateInfo pci{};
+    pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pci.queueFamilyIndex = 0;
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkCreateCommandPool(ctx.device, &pci, nullptr, &pool),
+                  VK_SUCCESS, "separate stencil usage command pool");
+    VkCommandBufferAllocateInfo cai{};
+    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = pool;
+    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 1;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    if (pool) {
+        EXPECT_RESULT(vkAllocateCommandBuffers(ctx.device, &cai, &cb),
+                      VK_SUCCESS, "separate stencil usage command buffer");
+    }
+    auto begin = [&]() {
+        if (!cb) return false;
+        if (vkResetCommandBuffer(cb, 0) != VK_SUCCESS) return false;
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        return vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS;
+    };
+    struct OwnedImage {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+    };
+    auto make_info = [](VkFormat fmt, VkImageUsageFlags usage,
+                        const VkImageStencilUsageCreateInfo* su) {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.pNext = su;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = fmt;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = usage;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        return ii;
+    };
+    auto create_image = [&](VkFormat fmt, VkImageUsageFlags usage,
+                            const VkImageStencilUsageCreateInfo* su,
+                            OwnedImage* out) {
+        VkImageCreateInfo ii = make_info(fmt, usage, su);
+        VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &out->image);
+        return r;
+    };
+    auto bind_image = [&](OwnedImage* img) {
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(ctx.device, img->image, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        if (vkAllocateMemory(ctx.device, &mai, nullptr, &img->memory) !=
+            VK_SUCCESS)
+            return false;
+        return vkBindImageMemory(ctx.device, img->image, img->memory, 0) ==
+               VK_SUCCESS;
+    };
+    auto destroy_image = [&](OwnedImage* img) {
+        if (img->image) vkDestroyImage(ctx.device, img->image, nullptr);
+        if (img->memory) vkFreeMemory(ctx.device, img->memory, nullptr);
+        *img = OwnedImage{};
+    };
+    struct OwnedBuffer {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+    };
+    auto make_buffer = [&](VkDeviceSize size, VkBufferUsageFlags usage,
+                           OwnedBuffer* out) {
+        VkBufferCreateInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = size;
+        bi.usage = usage;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(ctx.device, &bi, nullptr, &out->buffer) !=
+            VK_SUCCESS)
+            return false;
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(ctx.device, out->buffer, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        if (vkAllocateMemory(ctx.device, &mai, nullptr, &out->memory) !=
+            VK_SUCCESS)
+            return false;
+        return vkBindBufferMemory(ctx.device, out->buffer, out->memory, 0) ==
+               VK_SUCCESS;
+    };
+    auto destroy_buffer = [&](OwnedBuffer* b) {
+        if (b->buffer) vkDestroyBuffer(ctx.device, b->buffer, nullptr);
+        if (b->memory) vkFreeMemory(ctx.device, b->memory, nullptr);
+        *b = OwnedBuffer{};
+    };
+    const VkFormat ds_fmts[] = {VK_FORMAT_D24_UNORM_S8_UINT,
+                                VK_FORMAT_D32_SFLOAT_S8_UINT};
+    const VkImageUsageFlags depth_usage =
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+    const VkImageUsageFlags stencil_usage =
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+
+    // Positive create/view/query matrix on the default 1.3 device (core 1.2
+    // allows VkImageStencilUsageCreateInfo without the extension enabled).
+    for (VkFormat fmt : ds_fmts) {
+        VkImageStencilUsageCreateInfo su{};
+        su.sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO;
+        su.stencilUsage = stencil_usage;
+        OwnedImage img;
+        EXPECT_RESULT(create_image(fmt, depth_usage, &su, &img),
+                      VK_SUCCESS,
+                      "separate stencil usage image created on core 1.2");
+        if (img.image) {
+            auto make_view = [&](VkImageAspectFlags aspect,
+                                 VkImageUsageFlags override_usage,
+                                 bool with_override, VkImageView* out) {
+                VkImageViewUsageCreateInfo vi_usage{};
+                vi_usage.sType =
+                    VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+                vi_usage.usage = override_usage;
+                VkImageViewCreateInfo vi{};
+                vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                vi.pNext = with_override ? &vi_usage : nullptr;
+                vi.image = img.image;
+                vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                vi.format = fmt;
+                vi.subresourceRange = {aspect, 0, 1, 0, 1};
+                *out = VK_NULL_HANDLE;
+                return vkCreateImageView(ctx.device, &vi, nullptr, out);
+            };
+            VkImageView v = VK_NULL_HANDLE;
+            EXPECT_RESULT(make_view(VK_IMAGE_ASPECT_DEPTH_BIT, 0, false, &v),
+                          VK_SUCCESS, "depth-only view implicit usage");
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            v = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                make_view(VK_IMAGE_ASPECT_STENCIL_BIT, 0, false, &v),
+                VK_SUCCESS, "stencil-only view implicit usage");
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            v = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                make_view(VK_IMAGE_ASPECT_DEPTH_BIT |
+                              VK_IMAGE_ASPECT_STENCIL_BIT,
+                          0, false, &v),
+                VK_SUCCESS, "combined view implicit usage intersection");
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            v = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                make_view(VK_IMAGE_ASPECT_STENCIL_BIT,
+                          VK_IMAGE_USAGE_TRANSFER_DST_BIT, true, &v),
+                VK_SUCCESS,
+                "stencil view override subset of stencilUsage accepted");
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            v = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                make_view(VK_IMAGE_ASPECT_STENCIL_BIT,
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT, true, &v),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "stencil view override using depth-only usage rejected");
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            v = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                make_view(VK_IMAGE_ASPECT_DEPTH_BIT,
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT, true, &v),
+                VK_SUCCESS,
+                "depth view override subset of image usage accepted");
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            v = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                make_view(VK_IMAGE_ASPECT_DEPTH_BIT,
+                          VK_IMAGE_USAGE_TRANSFER_DST_BIT, true, &v),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "depth view override using stencil-only usage rejected");
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            v = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                make_view(VK_IMAGE_ASPECT_DEPTH_BIT |
+                              VK_IMAGE_ASPECT_STENCIL_BIT,
+                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                              VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+                          true, &v),
+                VK_SUCCESS, "combined view override subset of intersection");
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            v = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                make_view(VK_IMAGE_ASPECT_DEPTH_BIT |
+                              VK_IMAGE_ASPECT_STENCIL_BIT,
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT, true, &v),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "combined view override with stencil-absent bit rejected");
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            v = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                make_view(VK_IMAGE_ASPECT_DEPTH_BIT |
+                              VK_IMAGE_ASPECT_STENCIL_BIT,
+                          VK_IMAGE_USAGE_TRANSFER_DST_BIT, true, &v),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "combined view override with depth-absent bit rejected");
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+        }
+        destroy_image(&img);
+
+        VkImageStencilUsageCreateInfo su_ext{};
+        su_ext.sType =
+            VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO_EXT;
+        su_ext.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        OwnedImage alias_img;
+        EXPECT_RESULT(create_image(fmt,
+                                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                   &su_ext, &alias_img),
+                      VK_SUCCESS,
+                      "VkImageStencilUsageCreateInfoEXT alias accepted");
+        destroy_image(&alias_img);
+
+        VkPhysicalDeviceImageFormatInfo2 qinfo{};
+        qinfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+        qinfo.pNext = &su;
+        qinfo.format = fmt;
+        qinfo.type = VK_IMAGE_TYPE_2D;
+        qinfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+        qinfo.usage = depth_usage;
+        VkImageFormatProperties2 qprops{};
+        qprops.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+        EXPECT_RESULT(
+            vkGetPhysicalDeviceImageFormatProperties2(ctx.phys, &qinfo,
+                                                       &qprops),
+            VK_SUCCESS, "image format query with stencilUsage accepted");
+    }
+
+    // Zero stencilUsage is spec-legal; the stencil aspect has no usable
+    // view/transfer and is rejected loudly at use time.
+    {
+        VkImageStencilUsageCreateInfo su{};
+        su.sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO;
+        su.stencilUsage = 0;
+        OwnedImage zero_img;
+        EXPECT_RESULT(
+            create_image(VK_FORMAT_D24_UNORM_S8_UINT,
+                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &su, &zero_img),
+            VK_SUCCESS, "zero stencilUsage image creation accepted");
+        if (zero_img.image) {
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = zero_img.image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = VK_FORMAT_D24_UNORM_S8_UINT;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            VkImageView v = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateImageView(ctx.device, &vi, nullptr, &v),
+                          VK_SUCCESS,
+                          "depth-only view with zero stencilUsage accepted");
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+            v = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateImageView(ctx.device, &vi, nullptr, &v),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "stencil-only view with zero stencilUsage rejected");
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            vi.subresourceRange.aspectMask =
+                VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+            v = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateImageView(ctx.device, &vi, nullptr, &v),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "combined view with zero stencilUsage rejected");
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+        }
+        destroy_image(&zero_img);
+    }
+
+    // Negative pNext / format / aspect / usage matrix.
+    {
+        VkImageStencilUsageCreateInfo su{};
+        su.sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO;
+        su.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        const VkFormat bad_formats[] = {
+            VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_D32_SFLOAT,
+            VK_FORMAT_D16_UNORM, VK_FORMAT_X8_D24_UNORM_PACK32,
+            VK_FORMAT_S8_UINT};
+        for (VkFormat fmt : bad_formats) {
+            OwnedImage img;
+            EXPECT_RESULT(create_image(fmt,
+                                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                       &su, &img),
+                          VK_ERROR_FORMAT_NOT_SUPPORTED,
+                          "stencilUsage requires combined depth+stencil format");
+            EXPECT(img.image == VK_NULL_HANDLE,
+                   "rejected image handle remains null");
+            destroy_image(&img);
+        }
+        VkImageStencilUsageCreateInfo su2 = su;
+        su.pNext = &su2;
+        OwnedImage img;
+        EXPECT_RESULT(
+            create_image(VK_FORMAT_D24_UNORM_S8_UINT,
+                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, &su,
+                         &img),
+            VK_ERROR_INITIALIZATION_FAILED,
+            "duplicate VkImageStencilUsageCreateInfo rejected");
+        destroy_image(&img);
+        su.pNext = nullptr;
+        VkBaseInStructure unknown{};
+        unknown.sType = static_cast<VkStructureType>(0x7fff0001);
+        su.pNext = &unknown;
+        EXPECT_RESULT(
+            create_image(VK_FORMAT_D24_UNORM_S8_UINT,
+                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, &su,
+                         &img),
+            VK_ERROR_FEATURE_NOT_PRESENT,
+            "unknown structure after VkImageStencilUsageCreateInfo rejected");
+        destroy_image(&img);
+        su.pNext = &su;
+        EXPECT_RESULT(
+            create_image(VK_FORMAT_D24_UNORM_S8_UINT,
+                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, &su,
+                         &img),
+            VK_ERROR_INITIALIZATION_FAILED,
+            "cyclic VkImageStencilUsageCreateInfo chain rejected");
+        destroy_image(&img);
+        su.pNext = nullptr;
+        su.stencilUsage = static_cast<VkImageUsageFlags>(0x80000000u);
+        EXPECT_RESULT(
+            create_image(VK_FORMAT_D24_UNORM_S8_UINT,
+                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, &su,
+                         &img),
+            VK_ERROR_INITIALIZATION_FAILED,
+            "invalid stencilUsage flag bits rejected");
+        destroy_image(&img);
+        su.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                          VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        EXPECT_RESULT(
+            create_image(VK_FORMAT_D24_UNORM_S8_UINT,
+                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                             VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                         &su, &img),
+            VK_ERROR_INITIALIZATION_FAILED,
+            "stencilUsage TRANSIENT with transfer bit rejected (VUID 02539)");
+        destroy_image(&img);
+        su.stencilUsage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        EXPECT_RESULT(
+            create_image(VK_FORMAT_D24_UNORM_S8_UINT,
+                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &su, &img),
+            VK_SUCCESS, "stencilUsage without DS/transient relation accepted");
+        destroy_image(&img);
+        su.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        EXPECT_RESULT(
+            create_image(VK_FORMAT_D24_UNORM_S8_UINT,
+                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &su, &img),
+            VK_ERROR_INITIALIZATION_FAILED,
+            "stencilUsage DS mismatch rejected (VUID 02796)");
+        destroy_image(&img);
+        su.stencilUsage = 0;
+        EXPECT_RESULT(
+            create_image(VK_FORMAT_D24_UNORM_S8_UINT,
+                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, &su,
+                         &img),
+            VK_ERROR_INITIALIZATION_FAILED,
+            "usage DS with stencilUsage lacking DS rejected (VUID 02795)");
+        destroy_image(&img);
+        su.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        EXPECT_RESULT(
+            create_image(VK_FORMAT_D24_UNORM_S8_UINT,
+                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                             VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT,
+                         &su, &img),
+            VK_ERROR_INITIALIZATION_FAILED,
+            "usage TRANSIENT with stencilUsage lacking TRANSIENT rejected "
+            "(VUID 02797)");
+        destroy_image(&img);
+        su.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                          VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+        EXPECT_RESULT(
+            create_image(VK_FORMAT_D24_UNORM_S8_UINT,
+                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, &su,
+                         &img),
+            VK_ERROR_INITIALIZATION_FAILED,
+            "stencilUsage TRANSIENT with usage lacking TRANSIENT rejected "
+            "(VUID 02798)");
+        destroy_image(&img);
+        const VkImageUsageFlags unsupported_bits[] = {
+            VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_USAGE_STORAGE_BIT,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
+        for (VkImageUsageFlags bit : unsupported_bits) {
+            su.stencilUsage = bit;
+            EXPECT_RESULT(
+                create_image(VK_FORMAT_D24_UNORM_S8_UINT,
+                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                             &su, &img),
+                VK_ERROR_FORMAT_NOT_SUPPORTED,
+                "unsupported stencilUsage format bit rejected");
+            destroy_image(&img);
+        }
+    }
+
+    // Query path validation and no-write failures.
+    {
+        VkImageStencilUsageCreateInfo su{};
+        su.sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO;
+        su.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        VkPhysicalDeviceImageFormatInfo2 qi{};
+        qi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+        qi.pNext = &su;
+        qi.format = VK_FORMAT_D24_UNORM_S8_UINT;
+        qi.type = VK_IMAGE_TYPE_2D;
+        qi.tiling = VK_IMAGE_TILING_OPTIMAL;
+        qi.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        VkImageFormatProperties2 out{};
+        out.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+        out.imageFormatProperties.maxMipLevels = 0x12345678u;
+        auto query = [&]() {
+            return vkGetPhysicalDeviceImageFormatProperties2(ctx.phys, &qi,
+                                                              &out);
+        };
+        VkImageStencilUsageCreateInfo su2 = su;
+        su.pNext = &su2;
+        EXPECT_RESULT(query(), VK_ERROR_INITIALIZATION_FAILED,
+                      "duplicate stencilUsage in query pNext rejected");
+        EXPECT(out.imageFormatProperties.maxMipLevels == 0x12345678u,
+               "rejected query leaves output untouched");
+        su.pNext = &su;
+        EXPECT_RESULT(query(), VK_ERROR_INITIALIZATION_FAILED,
+                      "cyclic stencilUsage query pNext rejected");
+        su.pNext = nullptr;
+        qi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        EXPECT_RESULT(query(), VK_ERROR_FORMAT_NOT_SUPPORTED,
+                      "query stencilUsage on colour format rejected");
+        qi.format = VK_FORMAT_D32_SFLOAT;
+        EXPECT_RESULT(query(), VK_ERROR_FORMAT_NOT_SUPPORTED,
+                      "query stencilUsage on depth-only format rejected");
+        qi.format = VK_FORMAT_D24_UNORM_S8_UINT;
+        su.stencilUsage = static_cast<VkImageUsageFlags>(0x80000000u);
+        EXPECT_RESULT(query(), VK_ERROR_INITIALIZATION_FAILED,
+                      "query invalid stencilUsage bits rejected");
+        su.stencilUsage = VK_IMAGE_USAGE_SAMPLED_BIT;
+        qi.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        EXPECT_RESULT(query(), VK_ERROR_FORMAT_NOT_SUPPORTED,
+                      "query unsupported stencilUsage bit rejected");
+        su.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        qi.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        EXPECT_RESULT(query(), VK_ERROR_INITIALIZATION_FAILED,
+                      "query stencilUsage DS mismatch rejected");
+        qi.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        su.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        qi.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+        EXPECT_RESULT(query(), VK_ERROR_INITIALIZATION_FAILED,
+                      "query stencilUsage TRANSIENT mismatch rejected");
+        // Positive query with distinct depth/stencil transfer bits.
+        qi.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        su.stencilUsage = VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        EXPECT_RESULT(query(), VK_SUCCESS,
+                      "query distinct depth/stencil usages accepted");
+    }
+
+    // Gating below Vulkan 1.2: extension required, visible and enableable on
+    // 1.0/1.1, and query accepts the extension-supported struct.
+    for (uint32_t api : {VK_API_VERSION_1_0, VK_API_VERSION_1_1}) {
+        VkApplicationInfo app{};
+        app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        app.apiVersion = api;
+        VkInstanceCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ici.pApplicationInfo = &app;
+        VkInstance inst = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateInstance(&ici, nullptr, &inst), VK_SUCCESS,
+                      "pre-1.2 gating instance created");
+        if (!inst) continue;
+        uint32_t pn = 1;
+        VkPhysicalDevice pd = VK_NULL_HANDLE;
+        vkEnumeratePhysicalDevices(inst, &pn, &pd);
+        uint32_t ec = 0;
+        vkEnumerateDeviceExtensionProperties(pd, nullptr, &ec, nullptr);
+        std::vector<VkExtensionProperties> exts(ec);
+        if (ec)
+            vkEnumerateDeviceExtensionProperties(pd, nullptr, &ec,
+                                                 exts.data());
+        bool advertised = false;
+        for (const auto& e : exts)
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_separate_stencil_usage") == 0)
+                advertised = e.specVersion == 1;
+        EXPECT(advertised,
+               "VK_EXT_separate_stencil_usage advertised spec 1 pre-1.2");
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        VkDevice dev_no = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDevice(pd, &dci, nullptr, &dev_no),
+                      VK_SUCCESS, "pre-1.2 device without extension created");
+        VkImageStencilUsageCreateInfo su{};
+        su.sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO;
+        su.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.pNext = &su;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_D24_UNORM_S8_UINT;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (dev_no) {
+            VkImage img = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateImage(dev_no, &ii, nullptr, &img),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "pre-1.2 image stencilUsage requires extension");
+            EXPECT(img == VK_NULL_HANDLE,
+                   "gated image handle remains null");
+            vkDestroyDevice(dev_no, nullptr);
+        }
+        const char* ext_name[] = {"VK_EXT_separate_stencil_usage"};
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = ext_name;
+        VkDevice dev_ext = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDevice(pd, &dci, nullptr, &dev_ext),
+                      VK_SUCCESS,
+                      "pre-1.2 device with separate stencil extension created");
+        if (dev_ext) {
+            VkImage img = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateImage(dev_ext, &ii, nullptr, &img),
+                          VK_SUCCESS,
+                          "pre-1.2 extension-enabled image stencilUsage "
+                          "accepted");
+            if (img) vkDestroyImage(dev_ext, img, nullptr);
+            vkDestroyDevice(dev_ext, nullptr);
+        }
+        VkPhysicalDeviceImageFormatInfo2 qi{};
+        qi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+        qi.pNext = &su;
+        qi.format = VK_FORMAT_D24_UNORM_S8_UINT;
+        qi.type = VK_IMAGE_TYPE_2D;
+        qi.tiling = VK_IMAGE_TILING_OPTIMAL;
+        qi.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        VkImageFormatProperties2 qp{};
+        qp.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+        EXPECT_RESULT(
+            vkGetPhysicalDeviceImageFormatProperties2(pd, &qi, &qp),
+            VK_SUCCESS,
+            "pre-1.2 query accepts advertised stencilUsage struct");
+        vkDestroyInstance(inst, nullptr);
+    }
+
+    // View aspect usage reaches descriptors.
+    {
+        OwnedImage img_stencil_no_input;
+        OwnedImage img_stencil_input;
+        VkImageStencilUsageCreateInfo su{};
+        su.sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO;
+        su.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        EXPECT_RESULT(
+            create_image(VK_FORMAT_D24_UNORM_S8_UINT,
+                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                             VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+                         &su, &img_stencil_no_input),
+            VK_SUCCESS, "descriptor test image without stencil input created");
+        su.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                          VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        EXPECT_RESULT(
+            create_image(VK_FORMAT_D24_UNORM_S8_UINT,
+                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                             VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+                         &su, &img_stencil_input),
+            VK_SUCCESS, "descriptor test image with stencil input created");
+        if (img_stencil_no_input.image && img_stencil_input.image) {
+            EXPECT(bind_image(&img_stencil_no_input) &&
+                       bind_image(&img_stencil_input),
+                   "descriptor test images bound");
+            auto make_aspect_view = [&](VkImage image,
+                                        VkImageAspectFlags aspect) {
+                VkImageViewCreateInfo vi{};
+                vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                vi.image = image;
+                vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                vi.format = VK_FORMAT_D24_UNORM_S8_UINT;
+                vi.subresourceRange = {aspect, 0, 1, 0, 1};
+                VkImageView v = VK_NULL_HANDLE;
+                vkCreateImageView(ctx.device, &vi, nullptr, &v);
+                return v;
+            };
+            VkImageView s_no = make_aspect_view(
+                img_stencil_no_input.image, VK_IMAGE_ASPECT_STENCIL_BIT);
+            VkImageView s_yes = make_aspect_view(
+                img_stencil_input.image, VK_IMAGE_ASPECT_STENCIL_BIT);
+            VkImageView d_yes = make_aspect_view(
+                img_stencil_input.image, VK_IMAGE_ASPECT_DEPTH_BIT);
+            EXPECT(s_no != VK_NULL_HANDLE && s_yes != VK_NULL_HANDLE &&
+                       d_yes != VK_NULL_HANDLE,
+                   "descriptor aspect views created");
+            VkDescriptorSetLayoutBinding lb{};
+            lb.binding = 0;
+            lb.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+            lb.descriptorCount = 1;
+            lb.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+            VkDescriptorSetLayoutCreateInfo dli{};
+            dli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+            dli.bindingCount = 1;
+            dli.pBindings = &lb;
+            VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+            VkDescriptorPoolSize ps{
+                VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1};
+            VkDescriptorPoolCreateInfo dpci{};
+            dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+            dpci.maxSets = 1;
+            dpci.poolSizeCount = 1;
+            dpci.pPoolSizes = &ps;
+            VkDescriptorPool dpool = VK_NULL_HANDLE;
+            VkDescriptorSet dset = VK_NULL_HANDLE;
+            if (vkCreateDescriptorSetLayout(ctx.device, &dli, nullptr,
+                                            &dsl) == VK_SUCCESS &&
+                vkCreateDescriptorPool(ctx.device, &dpci, nullptr, &dpool) ==
+                    VK_SUCCESS) {
+                VkDescriptorSetAllocateInfo dsai{};
+                dsai.sType =
+                    VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                dsai.descriptorPool = dpool;
+                dsai.descriptorSetCount = 1;
+                dsai.pSetLayouts = &dsl;
+                vkAllocateDescriptorSets(ctx.device, &dsai, &dset);
+            }
+            if (dset) {
+                auto update = [&](VkImageView view) {
+                    VkDescriptorImageInfo dii{};
+                    dii.imageView = view;
+                    dii.imageLayout =
+                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+                    VkWriteDescriptorSet w{};
+                    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    w.dstSet = dset;
+                    w.dstBinding = 0;
+                    w.descriptorCount = 1;
+                    w.descriptorType =
+                        VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+                    w.pImageInfo = &dii;
+                    return capture_stderr([&] {
+                        vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+                    });
+                };
+                EXPECT(!update(s_no).empty(),
+                       "stencil-only input descriptor without stencilUsage "
+                       "INPUT rejected");
+                EXPECT(update(s_yes).empty(),
+                       "stencil-only input descriptor with stencilUsage "
+                       "INPUT accepted");
+                EXPECT(update(d_yes).empty(),
+                       "depth-only input descriptor with image INPUT accepted");
+            }
+            if (dpool) vkDestroyDescriptorPool(ctx.device, dpool, nullptr);
+            if (dsl)
+                vkDestroyDescriptorSetLayout(ctx.device, dsl, nullptr);
+            if (s_no) vkDestroyImageView(ctx.device, s_no, nullptr);
+            if (s_yes) vkDestroyImageView(ctx.device, s_yes, nullptr);
+            if (d_yes) vkDestroyImageView(ctx.device, d_yes, nullptr);
+        }
+        destroy_image(&img_stencil_no_input);
+        destroy_image(&img_stencil_input);
+    }
+
+    // Transfer, clear and barrier validation use the aspect-specific usage.
+    if (cb) {
+        OwnedBuffer buf;
+        make_buffer(8 * 8 * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                  VK_BUFFER_USAGE_TRANSFER_DST_BIT, &buf);
+        struct Case {
+            VkImageUsageFlags usage;
+            VkImageUsageFlags stencil;
+        };
+        const Case cases[] = {
+            {VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                 VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT},
+            {VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                 VK_IMAGE_USAGE_TRANSFER_DST_BIT},
+            {VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                 VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT},
+            {VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                 VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT},
+        };
+        for (const Case& tc : cases) {
+            OwnedImage img;
+            VkImageStencilUsageCreateInfo su{};
+            su.sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO;
+            su.stencilUsage = tc.stencil;
+            EXPECT_RESULT(
+                create_image(VK_FORMAT_D24_UNORM_S8_UINT, tc.usage, &su,
+                             &img),
+                VK_SUCCESS, "command validation image created");
+            if (!img.image || !bind_image(&img) || !begin()) {
+                destroy_image(&img);
+                continue;
+            }
+            VkClearDepthStencilValue clear{0.25f, 0x5A};
+            VkImageSubresourceRange depth_range{
+                VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            VkImageSubresourceRange stencil_range{
+                VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+            VkImageSubresourceRange both_range{
+                VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0,
+                1, 0, 1};
+            auto clear_err = [&](VkImageSubresourceRange range) {
+                return capture_stderr([&] {
+                    vkCmdClearDepthStencilImage(
+                        cb, img.image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1,
+                        &range);
+                });
+            };
+            const bool depth_tdst =
+                (tc.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
+            const bool stencil_tdst =
+                (tc.stencil & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
+            EXPECT(clear_err(depth_range).empty() == depth_tdst,
+                   "depth clear follows image usage TRANSFER_DST");
+            EXPECT(clear_err(stencil_range).empty() == stencil_tdst,
+                   "stencil clear follows stencilUsage TRANSFER_DST");
+            EXPECT(clear_err(both_range).empty() ==
+                       (depth_tdst && stencil_tdst),
+                   "combined clear requires both aspect transfer usage");
+
+            auto copy_err = [&](VkImageAspectFlags aspect) {
+                VkBufferImageCopy region{};
+                region.imageSubresource.aspectMask = aspect;
+                region.imageSubresource.layerCount = 1;
+                region.imageExtent = {8, 8, 1};
+                return capture_stderr([&] {
+                    vkCmdCopyImageToBuffer(
+                        cb, img.image, VK_IMAGE_LAYOUT_GENERAL, buf.buffer,
+                        1, &region);
+                });
+            };
+            const bool depth_tsrc =
+                (tc.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+            const bool stencil_tsrc =
+                (tc.stencil & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+            EXPECT(copy_err(VK_IMAGE_ASPECT_DEPTH_BIT).empty() ==
+                       depth_tsrc,
+                   "depth copy-to-buffer follows image usage TRANSFER_SRC");
+            EXPECT(copy_err(VK_IMAGE_ASPECT_STENCIL_BIT).empty() ==
+                       stencil_tsrc,
+                   "stencil copy-to-buffer follows stencilUsage TRANSFER_SRC");
+            auto barrier_err = [&](VkImageAspectFlags aspect) {
+                VkImageMemoryBarrier b{};
+                b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+                b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = img.image;
+                b.subresourceRange = {aspect, 0, 1, 0, 1};
+                return capture_stderr([&] {
+                    vkCmdPipelineBarrier(
+                        cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
+                        0, nullptr, 1, &b);
+                });
+            };
+            const bool depth_read =
+                (tc.usage & (VK_IMAGE_USAGE_SAMPLED_BIT |
+                             VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) != 0;
+            const bool stencil_read =
+                (tc.stencil &
+                 (VK_IMAGE_USAGE_SAMPLED_BIT |
+                  VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) != 0;
+            EXPECT(barrier_err(VK_IMAGE_ASPECT_DEPTH_BIT).empty() ==
+                       depth_read,
+                   "depth SHADER_READ_ONLY barrier follows image usage");
+            EXPECT(barrier_err(VK_IMAGE_ASPECT_STENCIL_BIT).empty() ==
+                       stencil_read,
+                   "stencil SHADER_READ_ONLY barrier follows stencilUsage");
+            EXPECT(barrier_err(VK_IMAGE_ASPECT_DEPTH_BIT |
+                               VK_IMAGE_ASPECT_STENCIL_BIT)
+                           .empty() == (depth_read && stencil_read),
+                   "combined SHADER_READ_ONLY barrier requires both usages");
+            vkEndCommandBuffer(cb);
+            destroy_image(&img);
+        }
+        destroy_buffer(&buf);
+    }
+
+    if (pool) vkDestroyCommandPool(ctx.device, pool, nullptr);
+    return g_failures == failures_before;
+}
+
 bool test_pipeline_properties(Ctx& ctx) {
     // VK_EXT_pipeline_properties validation matrix: metadata/feature query,
     // pPipelineInfo/pPipelineProperties negative inputs, required null-output
@@ -8613,6 +9426,7 @@ int main() {
     ok = test_map_memory2(ctx) && ok;
     ok = test_maintenance6(ctx) && ok;
     ok = test_image_compression_control(ctx) && ok;
+    ok = test_separate_stencil_usage(ctx) && ok;
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD has no live objects");
     if (g_failures || !ok) {

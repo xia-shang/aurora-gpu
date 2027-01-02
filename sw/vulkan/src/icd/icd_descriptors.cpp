@@ -2412,8 +2412,12 @@ bool apply_descriptor_write(
                         v->aspect_mask &
                         (VK_IMAGE_ASPECT_DEPTH_BIT |
                          VK_IMAGE_ASPECT_STENCIL_BIT);
+                    // VUID-VkDescriptorImageInfo-imageView-01976: a
+                    // depth/stencil descriptor view selects either the depth
+                    // or stencil aspect, not both.
                     aspect_ok = view_aspect != 0 &&
-                                (view_aspect & ~present) == 0;
+                                (view_aspect & ~present) == 0 &&
+                                (view_aspect & (view_aspect - 1)) == 0;
                 } else if (color_input_fmt) {
                     aspect_ok =
                         (v->aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
@@ -2441,7 +2445,7 @@ bool apply_descriptor_write(
                     continue;
                 }
                 const bool input_usage_ok =
-                    v->usage_override
+                    (v->usage_override || v->image->has_separate_stencil_usage)
                         ? ((v->usage &
                             VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) != 0)
                         : ((v->usage &

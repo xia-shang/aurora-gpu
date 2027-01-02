@@ -1199,6 +1199,8 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     bool chain_has_non_compression_struct = false;
     VkImageCompressionFlagsEXT compression_control_flags =
         VK_IMAGE_COMPRESSION_DEFAULT_EXT;
+    bool has_stencil_usage_info = false;
+    VkImageUsageFlags stencil_usage = 0;
     int chain_count = 0;
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
@@ -1233,6 +1235,53 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             if (fl->viewFormatCount != 0)
                 format_list.assign(fl->pViewFormats,
                                    fl->pViewFormats + fl->viewFormatCount);
+            s = next;
+            continue;
+        }
+        if (s->sType == VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO) {
+            const bool core12 =
+                dev->instance_api_version >= VK_API_VERSION_1_2;
+            if (!core12 &&
+                dev->enabled_extensions.count(
+                    "VK_EXT_separate_stencil_usage") == 0) {
+                ICD_ERROR("vkCreateImage: VkImageStencilUsageCreateInfo "
+                          "requires Vulkan 1.2 or the enabled "
+                          "VK_EXT_separate_stencil_usage extension");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (has_stencil_usage_info) {
+                ICD_ERROR("vkCreateImage: duplicate "
+                          "VkImageStencilUsageCreateInfo in pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* su =
+                reinterpret_cast<const VkImageStencilUsageCreateInfo*>(s);
+            if ((su->stencilUsage & ~kKnownImageUsageMask) != 0) {
+                ICD_ERROR("vkCreateImage: VkImageStencilUsageCreateInfo "
+                          "stencilUsage 0x%x is not a valid combination of "
+                          "VkImageUsageFlagBits "
+                          "(VUID-VkImageStencilUsageCreateInfo-stencilUsage-"
+                          "parameter)",
+                          static_cast<unsigned>(su->stencilUsage));
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if ((su->stencilUsage &
+                 VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0 &&
+                (su->stencilUsage &
+                 ~(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)) != 0) {
+                ICD_ERROR("vkCreateImage: VkImageStencilUsageCreateInfo "
+                          "stencilUsage 0x%x with TRANSIENT_ATTACHMENT may "
+                          "only contain DEPTH_STENCIL_ATTACHMENT or "
+                          "INPUT_ATTACHMENT bits "
+                          "(VUID-VkImageStencilUsageCreateInfo-stencilUsage-"
+                          "02539)",
+                          static_cast<unsigned>(su->stencilUsage));
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            has_stencil_usage_info = true;
+            stencil_usage = su->stencilUsage;
             s = next;
             continue;
         }
@@ -1309,6 +1358,62 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                   static_cast<unsigned>(s->sType));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    if (has_stencil_usage_info) {
+        // Separate stencil usage is defined for depth-stencil images
+        // with both a depth and a stencil aspect.  Bounded supported formats
+        // are D24_UNORM_S8_UINT and D32_SFLOAT_S8_UINT; other formats reject
+        // loudly instead of silently ignoring stencilUsage.
+        if (!format_has_depth_aspect(pCreateInfo->format) ||
+            !format_has_stencil_aspect(pCreateInfo->format)) {
+            ICD_ERROR("vkCreateImage: VkImageStencilUsageCreateInfo requires "
+                      "a depth-stencil format with both depth and stencil "
+                      "aspects (D24_UNORM_S8_UINT or D32_SFLOAT_S8_UINT); "
+                      "format %d rejected",
+                      static_cast<int>(pCreateInfo->format));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        const bool usage_ds =
+            (pCreateInfo->usage &
+             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+        const bool stencil_ds =
+            (stencil_usage &
+             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+        if (usage_ds != stencil_ds) {
+            ICD_ERROR("vkCreateImage: VkImageStencilUsageCreateInfo "
+                      "stencilUsage 0x%x and usage 0x%x must agree on "
+                      "VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT "
+                      "(VUID-VkImageCreateInfo-format-02795 / 02796)",
+                      static_cast<unsigned>(stencil_usage),
+                      static_cast<unsigned>(pCreateInfo->usage));
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const bool usage_transient =
+            (pCreateInfo->usage &
+             VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0;
+        const bool stencil_transient =
+            (stencil_usage &
+             VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0;
+        if (usage_transient != stencil_transient) {
+            ICD_ERROR("vkCreateImage: VkImageStencilUsageCreateInfo "
+                      "stencilUsage 0x%x and usage 0x%x must agree on "
+                      "VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT "
+                      "(VUID-VkImageCreateInfo-format-02797 / 02798)",
+                      static_cast<unsigned>(stencil_usage),
+                      static_cast<unsigned>(pCreateInfo->usage));
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (!is_supported_separate_stencil_usage(pCreateInfo->format,
+                                                 stencil_usage)) {
+            ICD_ERROR("vkCreateImage: VkImageStencilUsageCreateInfo "
+                      "stencilUsage 0x%x is outside the supported usage bits "
+                      "for format %d",
+                      static_cast<unsigned>(stencil_usage),
+                      static_cast<int>(pCreateInfo->format));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+    }
+    const VkImageUsageFlags structural_usage =
+        pCreateInfo->usage | (has_stencil_usage_info ? stencil_usage : 0);
     if (external_handle_types != 0 &&
         pCreateInfo->initialLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
         ICD_ERROR("vkCreateImage: an image with external handle types 0x%x "
@@ -1635,7 +1740,7 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     }
     if (pCreateInfo->mipLevels != 1 &&
         format_single_mip_for_usage(pCreateInfo->format,
-                                    pCreateInfo->usage)) {
+                                    structural_usage)) {
         ICD_ERROR("vkCreateImage: %d mip levels are not supported for this "
                   "format/usage (sampled numeric/RGBA32F/non-legacy integer "
                   "or sampled/attachment depth images require mipLevels=1)",
@@ -1906,12 +2011,12 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         const bool msaa_bad =
             depth_msaa
-                ? (pCreateInfo->usage == 0 ||
-                   (pCreateInfo->usage &
+                ? (structural_usage == 0 ||
+                   (structural_usage &
                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0 ||
-                   (pCreateInfo->usage & ~msaa_depth_allowed) != 0)
-                : (pCreateInfo->usage == 0 ||
-                   (pCreateInfo->usage & ~msaa_color_allowed) != 0);
+                   (structural_usage & ~msaa_depth_allowed) != 0)
+                : (structural_usage == 0 ||
+                   (structural_usage & ~msaa_color_allowed) != 0);
         if (msaa_bad) {
             ICD_ERROR("vkCreateImage: 4x/8x colour images support only "
                       "COLOR_ATTACHMENT/TRANSFER_SRC/TRANSFER_DST/"
@@ -1938,7 +2043,7 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
             VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
         if (one_d_image) array_usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-        if ((pCreateInfo->usage & ~array_usage) != 0) {
+        if ((structural_usage & ~array_usage) != 0) {
             ICD_ERROR("vkCreateImage: %s array images support only "
                       "SAMPLED/TRANSFER/COLOUR_ATTACHMENT/INPUT_ATTACHMENT/"
                       "DEPTH_STENCIL_ATTACHMENT usage%s",
@@ -1948,7 +2053,7 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         }
         if (pCreateInfo->mipLevels != 1 &&
             format_single_mip_for_usage(pCreateInfo->format,
-                                        pCreateInfo->usage)) {
+                                        structural_usage)) {
             ICD_ERROR("vkCreateImage: arrayed %d images do not support mip "
                       "levels for this sampled/attachment role "
                       "(mipLevels must be 1)",
@@ -1984,7 +2089,7 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
             VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
-        if ((pCreateInfo->usage & ~cube_usage) != 0) {
+        if ((structural_usage & ~cube_usage) != 0) {
             ICD_ERROR("vkCreateImage: cube-compatible images support only "
                       "SAMPLED/TRANSFER/colour/depth-stencil/input-attachment "
                       "usage (no storage usage)");
@@ -2030,6 +2135,8 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     img->view_formats = format_list;
     img->compression_control_requested = compression_control_seen;
     img->compression_control_flags = compression_control_flags;
+    img->has_separate_stencil_usage = has_stencil_usage_info;
+    img->stencil_usage = stencil_usage;
     const uint32_t samples = multisampled
         ? static_cast<uint32_t>(pCreateInfo->samples)
         : 1u;
@@ -2491,16 +2598,44 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                   static_cast<int>(img->info.imageType));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
-    if (!has_view_usage_info) view_usage = img->info.usage;
+    const VkImageUsageFlags implicit_view_usage =
+        image_aspect_usage(img, create_aspect);
+    if (!has_view_usage_info) view_usage = implicit_view_usage;
     const bool extended_usage_image =
         (img->info.flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) != 0;
-    if (has_view_usage_info &&
-        (view_usage == 0 || (view_usage & ~img->info.usage) != 0 ||
-         (view_usage & ~kKnownImageUsageMask) != 0)) {
-        ICD_ERROR("vkCreateImageView: VkImageViewUsageCreateInfo usage 0x%x "
-                  "must be a non-zero subset of image usage 0x%x",
-                  static_cast<unsigned>(view_usage),
-                  static_cast<unsigned>(img->info.usage));
+    bool view_usage_ok =
+        view_usage != 0 && (view_usage & ~kKnownImageUsageMask) == 0;
+    if (view_usage_ok) {
+        if (img->has_separate_stencil_usage) {
+            if ((create_aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0 &&
+                (view_usage & ~img->stencil_usage) != 0)
+                view_usage_ok = false;
+            if ((create_aspect & ~VK_IMAGE_ASPECT_STENCIL_BIT) != 0 &&
+                (view_usage & ~img->info.usage) != 0)
+                view_usage_ok = false;
+        } else if ((view_usage & ~img->info.usage) != 0) {
+            view_usage_ok = false;
+        }
+    }
+    if (!view_usage_ok) {
+        if (has_view_usage_info) {
+            ICD_ERROR("vkCreateImageView: VkImageViewUsageCreateInfo usage "
+                      "0x%x must be a non-zero subset of image usage 0x%x"
+                      " (separate stencil usage 0x%x for aspect 0x%x; "
+                      "VUID-VkImageViewCreateInfo-pNext-02662/02663/02664)",
+                      static_cast<unsigned>(view_usage),
+                      static_cast<unsigned>(img->info.usage),
+                      static_cast<unsigned>(img->stencil_usage),
+                      static_cast<unsigned>(create_aspect));
+        } else {
+            ICD_ERROR("vkCreateImageView: implicit image view usage 0x%x is "
+                      "empty or unsupported for aspect 0x%x (image usage "
+                      "0x%x, separate stencil usage 0x%x)",
+                      static_cast<unsigned>(view_usage),
+                      static_cast<unsigned>(create_aspect),
+                      static_cast<unsigned>(img->info.usage),
+                      static_cast<unsigned>(img->stencil_usage));
+        }
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (has_view_usage_info || view_format != img->info.format ||

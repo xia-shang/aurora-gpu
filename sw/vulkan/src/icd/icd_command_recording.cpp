@@ -1943,7 +1943,8 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
     const VkImageUsageFlags want_usage =
         image_to_buffer ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT
                         : VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (!(image->info.usage & want_usage)) {
+    if (!image->has_separate_stencil_usage &&
+        !(image->info.usage & want_usage)) {
         ICD_ERROR("%s: image was not created with %s", what,
                   image_to_buffer ? "VK_IMAGE_USAGE_TRANSFER_SRC_BIT"
                                   : "VK_IMAGE_USAGE_TRANSFER_DST_BIT");
@@ -2016,6 +2017,22 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
                       static_cast<unsigned>(r.imageSubresource.aspectMask),
                       static_cast<int>(fmt));
             return false;
+        }
+        if (image->has_separate_stencil_usage) {
+            const VkImageUsageFlags region_usage =
+                image_aspect_usage(image, r.imageSubresource.aspectMask);
+            if (!(region_usage & want_usage)) {
+                ICD_ERROR("%s: region %u aspect 0x%x usage 0x%x does not "
+                          "include %s",
+                          what, i,
+                          static_cast<unsigned>(
+                              r.imageSubresource.aspectMask),
+                          static_cast<unsigned>(region_usage),
+                          image_to_buffer
+                              ? "VK_IMAGE_USAGE_TRANSFER_SRC_BIT"
+                              : "VK_IMAGE_USAGE_TRANSFER_DST_BIT");
+                return false;
+            }
         }
         if (mip >= mips) {
             ICD_ERROR("%s: region %u mip %u is outside 0..%u", what, i, mip,
@@ -2349,8 +2366,10 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
                   "destination layout TRANSFER_DST_OPTIMAL/GENERAL", what);
         return false;
     }
-    if (!(src->info.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
-        !(dst->info.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+    if ((!src->has_separate_stencil_usage &&
+         !(src->info.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) ||
+        (!dst->has_separate_stencil_usage &&
+         !(dst->info.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT))) {
         ICD_ERROR("%s: source needs TRANSFER_SRC and destination needs "
                   "TRANSFER_DST usage", what);
         return false;
@@ -2526,6 +2545,26 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
             ICD_ERROR("%s: region %u depth/stencil source aspect 0x%x differs "
                       "from destination aspect 0x%x", what, i,
                       static_cast<unsigned>(r.src_subresource.aspectMask),
+                      static_cast<unsigned>(r.dst_subresource.aspectMask));
+            return false;
+        }
+        if (src->has_separate_stencil_usage &&
+            !(image_aspect_usage(src, r.src_subresource.aspectMask) &
+              VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+            ICD_ERROR("%s: region %u source aspect 0x%x does not include "
+                      "VK_IMAGE_USAGE_TRANSFER_SRC_BIT for the selected "
+                      "aspect usage",
+                      what, i,
+                      static_cast<unsigned>(r.src_subresource.aspectMask));
+            return false;
+        }
+        if (dst->has_separate_stencil_usage &&
+            !(image_aspect_usage(dst, r.dst_subresource.aspectMask) &
+              VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+            ICD_ERROR("%s: region %u destination aspect 0x%x does not include "
+                      "VK_IMAGE_USAGE_TRANSFER_DST_BIT for the selected "
+                      "aspect usage",
+                      what, i,
                       static_cast<unsigned>(r.dst_subresource.aspectMask));
             return false;
         }

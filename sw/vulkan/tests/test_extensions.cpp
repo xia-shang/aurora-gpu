@@ -445,6 +445,112 @@ int main(int argc, char** argv) {
                 vkDestroyDevice(mm2d, nullptr);
             }
         }
+        bool sep_visible = false;
+        bool sep_v1 = false;
+        for (const auto& e : exts)
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_separate_stencil_usage") == 0) {
+                sep_visible = true;
+                sep_v1 = e.specVersion == 1;
+            }
+        if (!sep_visible || !sep_v1) {
+            std::fprintf(stderr,
+                         "FAIL: separate stencil usage extension missing or "
+                         "wrong spec version at Vulkan 1.0 profile\n");
+            ++failures;
+        } else {
+            float sep_prio = 1.0f;
+            VkDeviceQueueCreateInfo sep_qci{};
+            sep_qci.sType =
+                VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            sep_qci.queueFamilyIndex = 0;
+            sep_qci.queueCount = 1;
+            sep_qci.pQueuePriorities = &sep_prio;
+            VkDeviceCreateInfo sep_dci{};
+            sep_dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            sep_dci.queueCreateInfoCount = 1;
+            sep_dci.pQueueCreateInfos = &sep_qci;
+            VkDevice sep_dev = VK_NULL_HANDLE;
+            if (vkCreateDevice(phys, &sep_dci, nullptr, &sep_dev) !=
+                VK_SUCCESS) {
+                std::fprintf(stderr,
+                             "FAIL: 1.0 device without separate stencil "
+                             "extension rejected\n");
+                ++failures;
+            } else {
+                VkImageStencilUsageCreateInfo su{};
+                su.sType =
+                    VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO;
+                su.stencilUsage =
+                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+                VkImageCreateInfo ii{};
+                ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+                ii.pNext = &su;
+                ii.imageType = VK_IMAGE_TYPE_2D;
+                ii.format = VK_FORMAT_D24_UNORM_S8_UINT;
+                ii.extent = {8, 8, 1};
+                ii.mipLevels = 1;
+                ii.arrayLayers = 1;
+                ii.samples = VK_SAMPLE_COUNT_1_BIT;
+                ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+                ii.usage =
+                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+                ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                VkImage img = VK_NULL_HANDLE;
+                if (vkCreateImage(sep_dev, &ii, nullptr, &img) !=
+                        VK_ERROR_FEATURE_NOT_PRESENT ||
+                    img != VK_NULL_HANDLE) {
+                    std::fprintf(stderr,
+                                 "FAIL: 1.0 image stencilUsage accepted "
+                                 "without extension\n");
+                    ++failures;
+                }
+                if (img) vkDestroyImage(sep_dev, img, nullptr);
+                vkDestroyDevice(sep_dev, nullptr);
+            }
+            const char* sep_ext[] = {"VK_EXT_separate_stencil_usage"};
+            sep_dci.enabledExtensionCount = 1;
+            sep_dci.ppEnabledExtensionNames = sep_ext;
+            sep_dev = VK_NULL_HANDLE;
+            if (vkCreateDevice(phys, &sep_dci, nullptr, &sep_dev) !=
+                VK_SUCCESS) {
+                std::fprintf(stderr,
+                             "FAIL: 1.0 separate stencil extension device "
+                             "creation failed\n");
+                ++failures;
+            } else {
+                VkImageStencilUsageCreateInfo su{};
+                su.sType =
+                    VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO;
+                su.stencilUsage =
+                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+                VkImageCreateInfo ii{};
+                ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+                ii.pNext = &su;
+                ii.imageType = VK_IMAGE_TYPE_2D;
+                ii.format = VK_FORMAT_D24_UNORM_S8_UINT;
+                ii.extent = {8, 8, 1};
+                ii.mipLevels = 1;
+                ii.arrayLayers = 1;
+                ii.samples = VK_SAMPLE_COUNT_1_BIT;
+                ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+                ii.usage =
+                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+                ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                VkImage img = VK_NULL_HANDLE;
+                if (vkCreateImage(sep_dev, &ii, nullptr, &img) !=
+                    VK_SUCCESS) {
+                    std::fprintf(stderr,
+                                 "FAIL: 1.0 extension-enabled image "
+                                 "stencilUsage rejected\n");
+                    ++failures;
+                }
+                if (img) vkDestroyImage(sep_dev, img, nullptr);
+                vkDestroyDevice(sep_dev, nullptr);
+            }
+        }
         VkPhysicalDeviceMaintenance6FeaturesKHR m6f{};
         m6f.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR;
@@ -834,6 +940,18 @@ int main(int argc, char** argv) {
                "version 1");
         EXPECT(map_memory2_v1 && map_memory2_count == 1,
                "VK_KHR_map_memory2 advertised once at spec version 1");
+        bool separate_stencil_v1 = false;
+        uint32_t separate_stencil_count = 0;
+        for (const auto& e : exts) {
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_separate_stencil_usage") == 0) {
+                separate_stencil_v1 = e.specVersion == 1;
+                ++separate_stencil_count;
+            }
+        }
+        EXPECT(separate_stencil_v1 && separate_stencil_count == 1,
+               "VK_EXT_separate_stencil_usage advertised once at spec "
+               "version 1");
         EXPECT(n == exts.size(),
                "device extension count matches enumerated entries");
         EXPECT(!has_extension(exts, "VK_EXT_transform_feedback"),
@@ -4389,6 +4507,101 @@ int main(int argc, char** argv) {
                 vkDestroyDevice(d10no, nullptr);
             }
             vkDestroyInstance(i10, nullptr);
+        }
+    }
+
+    // VK_EXT_separate_stencil_usage: no feature struct and no dependency;
+    // core Vulkan 1.2 accepts VkImageStencilUsageCreateInfo without the
+    // extension, while 1.0/1.1 require the enabled extension.
+    {
+        auto make_ii = [](VkImageStencilUsageCreateInfo* su,
+                          VkImageUsageFlags usage) {
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.pNext = su;
+            ii.imageType = VK_IMAGE_TYPE_2D;
+            ii.format = VK_FORMAT_D24_UNORM_S8_UINT;
+            ii.extent = {8, 8, 1};
+            ii.mipLevels = 1;
+            ii.arrayLayers = 1;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ii.usage = usage;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            return ii;
+        };
+        VkImageStencilUsageCreateInfo su{};
+        su.sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO;
+        su.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        su.stencilUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VkImageCreateInfo core_ii = make_ii(
+            &su, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        VkImage core_img = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(dev, &core_ii, nullptr, &core_img) ==
+                       VK_SUCCESS &&
+                   core_img != VK_NULL_HANDLE,
+               "1.3 core accepts separate stencil usage without extension");
+        if (core_img) vkDestroyImage(dev, core_img, nullptr);
+        for (uint32_t api : {VK_API_VERSION_1_0, VK_API_VERSION_1_1}) {
+            VkApplicationInfo a{};
+            a.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+            a.apiVersion = api;
+            VkInstanceCreateInfo ici{};
+            ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+            ici.pApplicationInfo = &a;
+            VkInstance inst = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateInstance(&ici, nullptr, &inst));
+            if (!inst) continue;
+            uint32_t pn = 1;
+            VkPhysicalDevice pd = VK_NULL_HANDLE;
+            VK_CHECK(vkEnumeratePhysicalDevices(inst, &pn, &pd));
+            uint32_t en = 0;
+            vkEnumerateDeviceExtensionProperties(pd, nullptr, &en, nullptr);
+            std::vector<VkExtensionProperties> pexts(en);
+            if (en)
+                vkEnumerateDeviceExtensionProperties(pd, nullptr, &en,
+                                                     pexts.data());
+            bool psep = false;
+            for (const auto& e : pexts)
+                if (std::strcmp(e.extensionName,
+                                "VK_EXT_separate_stencil_usage") == 0)
+                    psep = e.specVersion == 1;
+            EXPECT(psep,
+                   "pre-1.2 profile advertises separate stencil usage spec 1");
+            float p = 1.0f;
+            VkDeviceQueueCreateInfo q{};
+            q.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            q.queueFamilyIndex = 0;
+            q.queueCount = 1;
+            q.pQueuePriorities = &p;
+            VkDeviceCreateInfo d{};
+            d.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            d.queueCreateInfoCount = 1;
+            d.pQueueCreateInfos = &q;
+            VkDevice dno = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateDevice(pd, &d, nullptr, &dno));
+            VkImage img = VK_NULL_HANDLE;
+            EXPECT(vkCreateImage(dno, &core_ii, nullptr, &img) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       img == VK_NULL_HANDLE,
+                   "pre-1.2 image stencilUsage requires extension");
+            if (img) vkDestroyImage(dno, img, nullptr);
+            vkDestroyDevice(dno, nullptr);
+            const char* ext[] = {"VK_EXT_separate_stencil_usage"};
+            d.enabledExtensionCount = 1;
+            d.ppEnabledExtensionNames = ext;
+            VkDevice dext = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateDevice(pd, &d, nullptr, &dext));
+            img = VK_NULL_HANDLE;
+            EXPECT(vkCreateImage(dext, &core_ii, nullptr, &img) ==
+                           VK_SUCCESS &&
+                       img != VK_NULL_HANDLE,
+                   "pre-1.2 extension-enabled image stencilUsage accepted");
+            if (img) vkDestroyImage(dext, img, nullptr);
+            vkDestroyDevice(dext, nullptr);
+            vkDestroyInstance(inst, nullptr);
         }
     }
 

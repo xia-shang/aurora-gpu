@@ -1565,6 +1565,15 @@ bool is_volume_image_format(VkFormat format);
 bool is_1d_image_format(VkFormat format);
 
 bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage);
+// VK_EXT_separate_stencil_usage / Vulkan 1.2 stencilUsage validation for a
+// combined depth+stencil format.  A zero mask is legal (no stencil use).
+bool is_supported_separate_stencil_usage(VkFormat format,
+                                         VkImageUsageFlags usage);
+// Effective usage of an image aspect selection: stencil-only selections use
+// the separate stencilUsage, non-stencil selections use VkImageCreateInfo::
+// usage, and combined depth+stencil selections use their intersection.
+VkImageUsageFlags image_aspect_usage(const VkImage_T* image,
+                                     VkImageAspectFlags aspect);
 
 bool is_supported_1d_image_usage(VkFormat format, VkImageUsageFlags usage);
 

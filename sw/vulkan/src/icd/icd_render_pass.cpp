@@ -1995,11 +1995,14 @@ VkResult resolve_imageless_framebuffer_views(
                       static_cast<unsigned>(info.flags));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if ((v->image->info.usage & info.usage) != info.usage) {
-            ICD_ERROR("%s: %s attachment %u image usage 0x%x does not include "
-                      "the imageless framebuffer image info usage 0x%x",
+        const VkImageUsageFlags inherited_usage =
+            image_aspect_usage(v->image, v->aspect_mask);
+        if ((inherited_usage & info.usage) != info.usage) {
+            ICD_ERROR("%s: %s attachment %u inherited image usage 0x%x does "
+                      "not include the imageless framebuffer image info usage "
+                      "0x%x",
                       what, e.role, e.index,
-                      static_cast<unsigned>(v->image->info.usage),
+                      static_cast<unsigned>(inherited_usage),
                       static_cast<unsigned>(info.usage));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }

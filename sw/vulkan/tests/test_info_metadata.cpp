@@ -1116,6 +1116,11 @@ void test_default_api13() {
                    &image_compression_ver) &&
                image_compression_ver == 1,
            "VK_EXT_image_compression_control advertised at spec version 1");
+    uint32_t separate_stencil_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_separate_stencil_usage",
+                   &separate_stencil_ver) &&
+               separate_stencil_ver == 1,
+           "VK_EXT_separate_stencil_usage advertised at spec version 1");
     {
         VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg{};
         wg.sType =
@@ -3288,6 +3293,62 @@ void test_profile11() {
         VK_CHECK(create_device(
             phys, {"VK_EXT_load_store_op_none"}, nullptr, &lsn));
         if (lsn) vkDestroyDevice(lsn, nullptr);
+    }
+    uint32_t separate_stencil11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_separate_stencil_usage",
+                   &separate_stencil11_ver) &&
+               separate_stencil11_ver == 1,
+           "1.1 profile advertises VK_EXT_separate_stencil_usage at spec "
+           "version 1");
+    {
+        VkImageStencilUsageCreateInfo su{};
+        su.sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO;
+        su.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.pNext = &su;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_D24_UNORM_S8_UINT;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkDevice dno = VK_NULL_HANDLE;
+        VK_CHECK(create_device(phys, {}, nullptr, &dno));
+        if (dno) {
+            VkImage img = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateImage(dno, &ii, nullptr, &img),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.1 image stencilUsage requires extension");
+            if (img) vkDestroyImage(dno, img, nullptr);
+            vkDestroyDevice(dno, nullptr);
+        }
+        VkDevice dext = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_EXT_separate_stencil_usage"}, nullptr, &dext));
+        if (dext) {
+            VkImage img = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateImage(dext, &ii, nullptr, &img));
+            if (img) vkDestroyImage(dext, img, nullptr);
+            vkDestroyDevice(dext, nullptr);
+        }
+        VkPhysicalDeviceImageFormatInfo2 qi{};
+        qi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+        qi.pNext = &su;
+        qi.format = VK_FORMAT_D24_UNORM_S8_UINT;
+        qi.type = VK_IMAGE_TYPE_2D;
+        qi.tiling = VK_IMAGE_TILING_OPTIMAL;
+        qi.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        VkImageFormatProperties2 qp{};
+        qp.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+        EXPECT_RESULT(
+            vkGetPhysicalDeviceImageFormatProperties2(phys, &qi, &qp),
+            VK_SUCCESS,
+            "1.1 profile query accepts advertised stencilUsage struct");
     }
     uint32_t astc_decode11_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_astc_decode_mode", &astc_decode11_ver) &&

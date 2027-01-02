@@ -979,6 +979,125 @@ void test_separate_depth_stencil_layouts(Ctx& ctx) {
     EXPECT_RESULT(vkCreateRenderPass2(ctx.device, &rpci, nullptr, &rp),
                   VK_SUCCESS,
                   "render pass 2 with separate depth/stencil layouts");
+    // Separate stencil usage composes with separate depth/stencil layouts:
+    // creation with a depth-only initial layout, combined view and framebuffer
+    // attachment succeeds; a transfer-only separate usage is rejected as a
+    // depth/stencil attachment.
+    {
+        auto make_su_image = [&](VkImageUsageFlags usage,
+                                 VkImageUsageFlags stencil,
+                                 VkImageLayout initial,
+                                 VkImage* out) {
+            VkImageStencilUsageCreateInfo su{};
+            su.sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO;
+            su.stencilUsage = stencil;
+            VkImageCreateInfo ci = ici;
+            ci.pNext = &su;
+            ci.usage = usage;
+            ci.initialLayout = initial;
+            *out = VK_NULL_HANDLE;
+            return vkCreateImage(ctx.device, &ci, nullptr, out);
+        };
+        VkImage su_img = VK_NULL_HANDLE;
+        EXPECT_RESULT(
+            make_su_image(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                          VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, &su_img),
+            VK_SUCCESS,
+            "separate stencil usage with separate depth layout accepted");
+        if (su_img) {
+            VkMemoryRequirements req{};
+            vkGetImageMemoryRequirements(ctx.device, su_img, &req);
+            VkMemoryAllocateInfo mai{};
+            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = 0;
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkAllocateMemory(ctx.device, &mai, nullptr, &mem),
+                          VK_SUCCESS, "separate stencil usage memory allocated");
+            EXPECT_RESULT(vkBindImageMemory(ctx.device, su_img, mem, 0),
+                          VK_SUCCESS, "separate stencil usage image bound");
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = su_img;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = VK_FORMAT_D24_UNORM_S8_UINT;
+            vi.subresourceRange = {
+                VK_IMAGE_ASPECT_DEPTH_BIT |
+                    VK_IMAGE_ASPECT_STENCIL_BIT,
+                0, 1, 0, 1};
+            VkImageView view = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateImageView(ctx.device, &vi, nullptr, &view),
+                          VK_SUCCESS, "separate stencil usage view created");
+            VkFramebufferCreateInfo fbi{};
+            fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+            fbi.renderPass = rp;
+            fbi.attachmentCount = 1;
+            fbi.pAttachments = &view;
+            fbi.width = 16;
+            fbi.height = 16;
+            fbi.layers = 1;
+            VkFramebuffer fb = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateFramebuffer(ctx.device, &fbi, nullptr, &fb),
+                          VK_SUCCESS,
+                          "framebuffer accepts separate stencil usage sound "
+                          "combined view");
+            if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+            if (view) vkDestroyImageView(ctx.device, view, nullptr);
+            vkDestroyImage(ctx.device, su_img, nullptr);
+            vkFreeMemory(ctx.device, mem, nullptr);
+        }
+        VkImage no_ds_img = VK_NULL_HANDLE;
+        EXPECT_RESULT(
+            make_su_image(VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                          VK_IMAGE_LAYOUT_UNDEFINED, &no_ds_img),
+            VK_SUCCESS,
+            "transfer-only separate stencil usage image accepted");
+        if (no_ds_img) {
+            VkMemoryRequirements req{};
+            vkGetImageMemoryRequirements(ctx.device, no_ds_img, &req);
+            VkMemoryAllocateInfo mai{};
+            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = 0;
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkAllocateMemory(ctx.device, &mai, nullptr, &mem),
+                          VK_SUCCESS, "separate stencil usage memory allocated");
+            EXPECT_RESULT(vkBindImageMemory(ctx.device, no_ds_img, mem, 0),
+                          VK_SUCCESS, "transfer-only image bound");
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = no_ds_img;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = VK_FORMAT_D24_UNORM_S8_UINT;
+            vi.subresourceRange = {
+                VK_IMAGE_ASPECT_DEPTH_BIT |
+                    VK_IMAGE_ASPECT_STENCIL_BIT,
+                0, 1, 0, 1};
+            VkImageView view = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateImageView(ctx.device, &vi, nullptr, &view),
+                          VK_SUCCESS, "separate stencil usage view created");
+            VkFramebufferCreateInfo fbi{};
+            fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+            fbi.renderPass = rp;
+            fbi.attachmentCount = 1;
+            fbi.pAttachments = &view;
+            fbi.width = 16;
+            fbi.height = 16;
+            fbi.layers = 1;
+            VkFramebuffer fb = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateFramebuffer(ctx.device, &fbi, nullptr, &fb),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "framebuffer rejects combined view lacking DS usage");
+            if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+            if (view) vkDestroyImageView(ctx.device, view, nullptr);
+            vkDestroyImage(ctx.device, no_ds_img, nullptr);
+            vkFreeMemory(ctx.device, mem, nullptr);
+        }
+    }
     if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
 
     // Feature-disabled v2 pNext chain is rejected: artifically build a

@@ -2458,6 +2458,13 @@ vkGetPhysicalDeviceImageFormatProperties2(
     std::vector<VkFormat> format_list;
     bool seen_format_list = false;
     bool seen_compression_control = false;
+    bool has_stencil_usage_info = false;
+    VkImageUsageFlags stencil_usage = 0;
+    uint32_t chain_api = kApiVersion;
+    const VkPhysicalDevice_T* chain_pd =
+        reinterpret_cast<const VkPhysicalDevice_T*>(physicalDevice);
+    if (chain_pd && is_obj(&chain_pd->h, ObjType::PhysicalDevice))
+        chain_api = chain_pd->instance_api_version;
     int chain_count = 0;
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(
@@ -2481,6 +2488,51 @@ vkGetPhysicalDeviceImageFormatProperties2(
                     s);
             has_external_info = true;
             external_handle_type = ext->handleType;
+            s = next;
+            continue;
+        }
+        if (s->sType == VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO) {
+            if (chain_api < VK_API_VERSION_1_2 &&
+                find_device_extension("VK_EXT_separate_stencil_usage",
+                                      chain_api) == nullptr) {
+                ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: "
+                          "VkImageStencilUsageCreateInfo requires Vulkan 1.2 "
+                          "or the VK_EXT_separate_stencil_usage extension");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (has_stencil_usage_info) {
+                ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: "
+                          "duplicate VkImageStencilUsageCreateInfo in pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* su =
+                reinterpret_cast<const VkImageStencilUsageCreateInfo*>(s);
+            if ((su->stencilUsage & ~kKnownImageUsageMask) != 0) {
+                ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: "
+                          "VkImageStencilUsageCreateInfo stencilUsage 0x%x is "
+                          "not a valid combination of VkImageUsageFlagBits "
+                          "(VUID-VkImageStencilUsageCreateInfo-stencilUsage-"
+                          "parameter)",
+                          static_cast<unsigned>(su->stencilUsage));
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if ((su->stencilUsage &
+                 VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0 &&
+                (su->stencilUsage &
+                 ~(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)) != 0) {
+                ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: "
+                          "VkImageStencilUsageCreateInfo stencilUsage 0x%x "
+                          "with TRANSIENT_ATTACHMENT may only contain "
+                          "DEPTH_STENCIL_ATTACHMENT or INPUT_ATTACHMENT bits "
+                          "(VUID-VkImageStencilUsageCreateInfo-stencilUsage-"
+                          "02539)",
+                          static_cast<unsigned>(su->stencilUsage));
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            has_stencil_usage_info = true;
+            stencil_usage = su->stencilUsage;
             s = next;
             continue;
         }
@@ -2535,6 +2587,53 @@ vkGetPhysicalDeviceImageFormatProperties2(
                   "pImageFormatInfo pNext structure sType %u",
                   static_cast<unsigned>(s->sType));
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkImageUsageFlags effective_query_usage = pImageFormatInfo->usage;
+    if (has_stencil_usage_info) {
+        const VkFormat fmt = pImageFormatInfo->format;
+        if (!format_has_depth_aspect(fmt) || !format_has_stencil_aspect(fmt)) {
+            ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: "
+                      "VkImageStencilUsageCreateInfo requires a format with "
+                      "both depth and stencil aspects (D24_UNORM_S8_UINT or "
+                      "D32_SFLOAT_S8_UINT); format %d rejected",
+                      static_cast<int>(fmt));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        const bool usage_ds =
+            (pImageFormatInfo->usage &
+             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+        const bool stencil_ds =
+            (stencil_usage &
+             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+        const bool usage_transient =
+            (pImageFormatInfo->usage &
+             VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0;
+        const bool stencil_transient =
+            (stencil_usage &
+             VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0;
+        if (pImageFormatInfo->usage == 0) {
+            ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: query "
+                      "usage must not be zero with VkImageStencilUsageCreateInfo");
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        if (usage_ds != stencil_ds || usage_transient != stencil_transient) {
+            ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: query "
+                      "usage 0x%x and VkImageStencilUsageCreateInfo "
+                      "stencilUsage 0x%x must agree on "
+                      "DEPTH_STENCIL_ATTACHMENT and TRANSIENT_ATTACHMENT bits",
+                      static_cast<unsigned>(pImageFormatInfo->usage),
+                      static_cast<unsigned>(stencil_usage));
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (!is_supported_separate_stencil_usage(fmt, stencil_usage)) {
+            ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: "
+                      "VkImageStencilUsageCreateInfo stencilUsage 0x%x is "
+                      "outside the supported usage bits for format %d",
+                      static_cast<unsigned>(stencil_usage),
+                      static_cast<int>(fmt));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        effective_query_usage |= stencil_usage;
     }
     if (pImageFormatProperties->sType !=
         VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2) {
@@ -2636,7 +2735,7 @@ vkGetPhysicalDeviceImageFormatProperties2(
         api = pd->instance_api_version;
     const VkResult base_result = query_image_format_properties_impl(
         pImageFormatInfo->format, pImageFormatInfo->type,
-        pImageFormatInfo->tiling, pImageFormatInfo->usage,
+        pImageFormatInfo->tiling, effective_query_usage,
         pImageFormatInfo->flags,
         seen_format_list ? &format_list : nullptr, api,
         &pImageFormatProperties->imageFormatProperties);

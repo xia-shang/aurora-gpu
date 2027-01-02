@@ -610,6 +610,18 @@ bool image_uses_depth_aspect(const VkImage_T* image) {
     return format_uses_depth_aspect(image->info.format, image->info.usage);
 }
 
+VkImageUsageFlags image_aspect_usage(const VkImage_T* image,
+                                     VkImageAspectFlags aspect) {
+    if (!image) return 0;
+    if (!image->has_separate_stencil_usage) return image->info.usage;
+    const bool stencil = (aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+    const bool other = (aspect & ~VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+    if (stencil && !other) return image->stencil_usage;
+    if (stencil && other)
+        return image->info.usage & image->stencil_usage;
+    return image->info.usage;
+}
+
 // Allowed view/barrier/copy aspects for an image. D16_UNORM depth-attachment
 // images expose DEPTH, transfer-only shadow images accept both the legacy
 // COLOR view aspect and the Vulkan DEPTH aspect; combined formats expose their
@@ -1218,6 +1230,31 @@ static VkFormatFeatureFlags color_table_image_features(VkFormat format,
                VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     }
     return fd ? fd->optimal_features : 0;
+}
+
+bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage);
+
+bool is_supported_separate_stencil_usage(VkFormat format,
+                                         VkImageUsageFlags usage) {
+    // VUID-VkImageStencilUsageCreateInfo-stencilUsage-parameter: stencilUsage
+    // must be a valid combination of VkImageUsageFlagBits (zero is legal and
+    // means the stencil aspect has no usage).
+    if ((usage & ~kKnownImageUsageMask) != 0) return false;
+    if (!format_has_depth_aspect(format) ||
+        !format_has_stencil_aspect(format))
+        return false;
+    if (usage == 0) return true;
+    // VUID-VkImageStencilUsageCreateInfo-stencilUsage-02539.
+    if ((usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0 &&
+        (usage & ~(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)) != 0)
+        return false;
+    for (uint32_t bit = 1; bit != 0; bit <<= 1) {
+        if ((usage & bit) == 0) continue;
+        if (!format_usage_bit_supported(format, bit)) return false;
+    }
+    return true;
 }
 
 bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {

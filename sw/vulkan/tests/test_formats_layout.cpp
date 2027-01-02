@@ -1122,6 +1122,83 @@ int main() {
                   VK_ERROR_FEATURE_NOT_PRESENT,
               "unknown query pNext rejected loudly");
         info.pNext = nullptr;
+
+        // VK_EXT_separate_stencil_usage / core 1.2 query and image create.
+        VkImageStencilUsageCreateInfo su{};
+        su.sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO;
+        su.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                          VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        VkPhysicalDeviceImageFormatInfo2 qsi{};
+        qsi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+        qsi.pNext = &su;
+        qsi.format = VK_FORMAT_D24_UNORM_S8_UINT;
+        qsi.type = VK_IMAGE_TYPE_2D;
+        qsi.tiling = VK_IMAGE_TILING_OPTIMAL;
+        qsi.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                    VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        VkImageFormatProperties2 qp2{};
+        qp2.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+        CHECK(vkGetPhysicalDeviceImageFormatProperties2(c.phys, &qsi,
+                                                        &qp2) == VK_SUCCESS,
+              "separate stencil usage query accepted");
+        qsi.pNext = &su;
+        su.stencilUsage = VK_IMAGE_USAGE_SAMPLED_BIT;
+        CHECK(vkGetPhysicalDeviceImageFormatProperties2(c.phys, &qsi,
+                                                        &qp2) != VK_SUCCESS,
+              "separate stencil usage query rejects unsupported format bit");
+        su.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                          VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        VkImageCreateInfo sii{};
+        sii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        sii.pNext = &su;
+        sii.imageType = VK_IMAGE_TYPE_2D;
+        sii.format = VK_FORMAT_D24_UNORM_S8_UINT;
+        sii.extent = {8, 8, 1};
+        sii.mipLevels = 1;
+        sii.arrayLayers = 1;
+        sii.samples = VK_SAMPLE_COUNT_1_BIT;
+        sii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        sii.usage = qsi.usage;
+        sii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        sii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage su_img = VK_NULL_HANDLE;
+        CHECK(vkCreateImage(c.device, &sii, nullptr, &su_img) == VK_SUCCESS &&
+                  su_img != VK_NULL_HANDLE,
+              "separate stencil usage image created");
+        if (su_img) {
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = su_img;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = VK_FORMAT_D24_UNORM_S8_UINT;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+            VkImageView v = VK_NULL_HANDLE;
+            CHECK(vkCreateImageView(c.device, &vi, nullptr, &v) ==
+                          VK_SUCCESS &&
+                      v != VK_NULL_HANDLE,
+                  "separate stencil usage stencil view created");
+            if (v) vkDestroyImageView(c.device, v, nullptr);
+            VkImageViewUsageCreateInfo vu{};
+            vu.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+            vu.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            vi.pNext = &vu;
+            v = VK_NULL_HANDLE;
+            CHECK(vkCreateImageView(c.device, &vi, nullptr, &v) !=
+                          VK_SUCCESS &&
+                      v == VK_NULL_HANDLE,
+                  "stencil view using depth-only usage rejected");
+            if (v) vkDestroyImageView(c.device, v, nullptr);
+            vkDestroyImage(c.device, su_img, nullptr);
+        }
+        sii.format = VK_FORMAT_D32_SFLOAT;
+        su_img = VK_NULL_HANDLE;
+        CHECK(vkCreateImage(c.device, &sii, nullptr, &su_img) != VK_SUCCESS &&
+                  su_img == VK_NULL_HANDLE,
+              "separate stencil usage depth-only format rejected");
+        if (su_img) vkDestroyImage(c.device, su_img, nullptr);
     }
     std::printf("formats_layout extension/feature contract PASS\n");
 

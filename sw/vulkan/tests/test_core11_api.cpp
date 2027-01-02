@@ -2276,6 +2276,68 @@ bool test_maintenance2_contract(Ctx& c) {
         c.destroy_image(img);
     }
 
+    // VK_EXT_separate_stencil_usage / Vulkan 1.2 view usage: depth, stencil
+    // and combined aspect implicit usage, plus per-aspect override subset
+    // rules (VUIDs 02663/02664).
+    {
+        VkImageStencilUsageCreateInfo su{};
+        su.sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO;
+        su.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                          VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.pNext = &su;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_D24_UNORM_S8_UINT;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage si = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateImage(c.device, &ii, nullptr, &si), VK_SUCCESS,
+                      "separate stencil usage image created on core 1.2");
+        if (si) {
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = si;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = VK_FORMAT_D24_UNORM_S8_UINT;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+            VkImageView sv = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateImageView(c.device, &vi, nullptr, &sv),
+                          VK_SUCCESS,
+                          "stencil-only view implicit stencilUsage accepted");
+            if (sv) vkDestroyImageView(c.device, sv, nullptr);
+            VkImageViewUsageCreateInfo vu{};
+            vu.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+            vu.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            vi.pNext = &vu;
+            sv = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateImageView(c.device, &vi, nullptr, &sv),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "stencil view override outside stencilUsage "
+                          "rejected");
+            if (sv) vkDestroyImageView(c.device, sv, nullptr);
+            vi.pNext = nullptr;
+            vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+            vi.pNext = &vu;
+            sv = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateImageView(c.device, &vi, nullptr, &sv),
+                          VK_SUCCESS,
+                          "depth view override subset of image usage "
+                          "accepted");
+            if (sv) vkDestroyImageView(c.device, sv, nullptr);
+            vkDestroyImage(c.device, si, nullptr);
+        }
+    }
+
     // VkRenderPassInputAttachmentAspectCreateInfo: valid color aspect accepted;
     // invalid subpass/index/aspect combinations rejected loudly.
     {

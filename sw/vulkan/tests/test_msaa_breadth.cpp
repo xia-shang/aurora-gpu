@@ -152,9 +152,12 @@ struct Image {
 };
 
 bool create_image(GfxContext& ctx, Image* out, VkFormat format,
-                  uint32_t samples, VkImageUsageFlags usage) {
+                  uint32_t samples, VkImageUsageFlags usage,
+                  const VkImageStencilUsageCreateInfo* stencil_usage =
+                      nullptr) {
     VkImageCreateInfo ii{};
     ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ii.pNext = stencil_usage;
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = format;
     ii.extent = {kW, kH, 1};
@@ -911,12 +914,17 @@ bool run_renderpass_resolve_case(GfxContext& ctx, uint32_t samples,
                                  const std::string& tag,
                                  const std::string& outdir) {
     Image color{}, depth{}, resolve{};
+    VkImageStencilUsageCreateInfo su{};
+    su.sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO;
+    su.stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    const VkImageStencilUsageCreateInfo* sup =
+        is_stencil_fmt(depth_fmt) ? &su : nullptr;
     if (!create_image(ctx, &color, VK_FORMAT_R8G8B8A8_UNORM, samples,
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
         !create_image(ctx, &depth, depth_fmt, samples,
-                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, sup) ||
         !create_image(ctx, &resolve, depth_fmt, 1,
-                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, sup))
         return false;
     VkRenderPass rp = VK_NULL_HANDLE;
     if (!create_ds_resolve_pass(ctx, samples, depth_fmt, dmode, smode, &rp)) {
