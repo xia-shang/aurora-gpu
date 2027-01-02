@@ -424,11 +424,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     }
     if (!validate_16bit_varyings(vi, fi, error))
         return VK_ERROR_FEATURE_NOT_PRESENT;
-    if (!depth_clamp_zero_one_draw_supported(
-            device, p->graphics, depth_fmt, depth_image != nullptr,
-            fi.has_frag_depth, fi.early_fragment_tests,
-            vi.has_viewport_index && effective_viewports(cmd).size() > 1,
-            "vkCmdDraw"))
+    const std::vector<VkViewport> draw_viewports = effective_viewports(cmd);
+    if (!depth_clamp_draw_supported(
+            device, p->graphics, draw_viewports, depth_fmt,
+            depth_image != nullptr, fi.has_frag_depth,
+            fi.early_fragment_tests,
+            vi.has_viewport_index && draw_viewports.size() > 1, "vkCmdDraw"))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     const bool shader_layer = vi.has_layer;
     uint32_t rtl_layer_count = cmd.layer_count;
@@ -1094,9 +1095,25 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // and host glue/late ROP. Depth bias (constant+slope, clamped together) is
     // applied in the same staging pass in the attachment's raw depth domain
     // so early-Z/Hi-Z and the late ROP test/write the identical biased value.
+    // VK_EXT_depth_clamp_control USER_DEFINED_RANGE_EXT clamps the same
+    // rasterized depths in [0,1] before bias/early-Z/Rop; the draw validation
+    // guarantees the user range is contained in every viewport range so the
+    // RTL rasterizer's viewport clamp does not discard information first.
+    const bool rtl_user_clamp =
+        depth_clamp_range_user_defined(device, p->graphics) &&
+        p->graphics.depth_clamp_requested;
+    uint32_t rtl_clamp_lo = 0;
+    uint32_t rtl_clamp_hi = 0xFFFFFFu;
+    if (rtl_user_clamp) {
+        rtl_clamp_lo = depth24_from_float(
+            p->graphics.depth_clamp_range.minDepthClamp);
+        rtl_clamp_hi = depth24_from_float(
+            p->graphics.depth_clamp_range.maxDepthClamp);
+        if (rtl_clamp_lo > rtl_clamp_hi) std::swap(rtl_clamp_lo, rtl_clamp_hi);
+    }
     const bool rtl_stage_depths =
         (depth_format == 2 || depth_format == 3) ||
-        (rtl_bias_active && rtl_bias_raw_max > 0);
+        (rtl_bias_active && rtl_bias_raw_max > 0) || rtl_user_clamp;
     if (rtl_stage_depths && produced != 0) {
         const size_t bytes = static_cast<size_t>(produced) * frag_stride;
         std::vector<uint8_t> frecs(bytes);
@@ -1106,6 +1123,21 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         }
         for (uint32_t i = 0; i < produced; ++i) {
             uint8_t* rec = frecs.data() + static_cast<size_t>(i) * frag_stride;
+            if (rtl_user_clamp) {
+                auto clamp24 = [&](size_t off) {
+                    uint32_t v = 0;
+                    std::memcpy(&v, rec + off, 4);
+                    v &= 0xFFFFFFu;
+                    if (v < rtl_clamp_lo) v = rtl_clamp_lo;
+                    if (v > rtl_clamp_hi) v = rtl_clamp_hi;
+                    std::memcpy(rec + off, &v, 4);
+                };
+                clamp24(8);
+                if (samples >= 4) {
+                    for (uint32_t s = 0; s < samples; ++s)
+                        clamp24(68 + 4 * s);
+                }
+            }
             const int32_t bias_units =
                 (rtl_bias_active && rtl_bias_raw_max > 0)
                     ? rtl_bias_units_for_record(rec)

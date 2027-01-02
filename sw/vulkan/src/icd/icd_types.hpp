@@ -1231,6 +1231,11 @@ struct GraphicsPipelineState {
     // Actual depthClampEnable state before apply_dynamic_state folds the
     // separate depth-clipping disable state into depth_clamp_enable.
     bool depth_clamp_requested = false;
+    // VK_EXT_depth_clamp_control effective clamp mode/range (static or dynamic
+    // snapshot); only USER_DEFINED changes the clamp range.
+    VkDepthClampModeEXT depth_clamp_mode =
+        VK_DEPTH_CLAMP_MODE_VIEWPORT_RANGE_EXT;
+    VkDepthClampRangeEXT depth_clamp_range{0.0f, 1.0f};
     // VK_EXT_depth_clip_control static pipeline state
     // (VkPipelineViewportDepthClipControlCreateInfoEXT::negativeOneToOne):
     // clip-space z in [-w, w] and NDC z in [-1, 1] mapped to window [0, 1].
@@ -1302,6 +1307,7 @@ struct GraphicsPipelineState {
     bool dyn_scissor_count = false;
     bool dyn_rasterizer_discard = false;
     bool dyn_depth_clamp = false;
+    bool dyn_depth_clamp_range = false;
     bool dyn_polygon_mode = false;
     bool dyn_logic_op = false;
     bool dyn_logic_op_enable = false;
@@ -1891,6 +1897,10 @@ struct VkCommandBuffer_T {
     bool dyn_rasterizer_discard = false;
     bool dyn_has_depth_clamp = false;
     bool dyn_depth_clamp = false;
+    bool dyn_has_depth_clamp_range = false;
+    VkDepthClampModeEXT dyn_depth_clamp_mode =
+        VK_DEPTH_CLAMP_MODE_VIEWPORT_RANGE_EXT;
+    VkDepthClampRangeEXT dyn_depth_clamp_range{0.0f, 1.0f};
     bool dyn_has_depth_clip_enable = false;
     bool dyn_depth_clip_enable = false;
     bool dyn_has_depth_clip_negative_one_to_one = false;
@@ -2572,6 +2582,9 @@ struct VkDevice_T {
     // VK_EXT_depth_clamp_zero_one / VK_KHR_depth_clamp_zero_one
     // VkPhysicalDeviceDepthClampZeroOneFeatures::depthClampZeroOne.
     bool depth_clamp_zero_one = false;
+    // VK_EXT_depth_clamp_control
+    // VkPhysicalDeviceDepthClampControlFeaturesEXT::depthClampControl.
+    bool depth_clamp_control = false;
     // VK_EXT_depth_clip_control enabled feature (depthClipControl).
     bool depth_clip_control = false;
     // VK_EXT_depth_clip_enable enabled feature (depthClipEnable).

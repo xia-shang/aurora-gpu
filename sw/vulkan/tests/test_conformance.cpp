@@ -1029,9 +1029,96 @@ bool test_depth_clamp_zero_one(Ctx& ctx) {
             if (nofeat) vkDestroyDevice(nofeat, nullptr);
         }
     }
+    {
+        uint32_t dcc_count = 0, dcc_khr_count = 0;
+        bool dcc_v1 = false;
+        for (const VkExtensionProperties& e : exts) {
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_depth_clamp_control") == 0) {
+                ++dcc_count;
+                dcc_v1 = e.specVersion == 1;
+            }
+            if (std::strcmp(e.extensionName,
+                            "VK_KHR_depth_clamp_control") == 0)
+                ++dcc_khr_count;
+        }
+        EXPECT(dcc_count == 1 && dcc_v1 && dcc_khr_count == 0,
+               "VK_EXT_depth_clamp_control advertised once at spec version 1 "
+               "with no KHR alias");
+        VkPhysicalDeviceDepthClampControlFeaturesEXT dq{};
+        dq.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 dqf2{};
+        dqf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        dqf2.pNext = &dq;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &dqf2);
+        EXPECT(dq.depthClampControl == VK_TRUE,
+               "depthClampControl feature advertised true on both backends");
+        auto make_dcc_dev =
+            [&](VkPhysicalDeviceDepthClampControlFeaturesEXT* feat,
+                bool nested, bool with_ext, VkDevice* out) -> VkResult {
+            *out = VK_NULL_HANDLE;
+            float prio = 1.0f;
+            VkDeviceQueueCreateInfo qci{};
+            qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            qci.queueFamilyIndex = 0;
+            qci.queueCount = 1;
+            qci.pQueuePriorities = &prio;
+            VkDeviceCreateInfo dci{};
+            dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            dci.queueCreateInfoCount = 1;
+            dci.pQueueCreateInfos = &qci;
+            const char* ext = "VK_EXT_depth_clamp_control";
+            dci.enabledExtensionCount = with_ext ? 1u : 0u;
+            dci.ppEnabledExtensionNames = with_ext ? &ext : nullptr;
+            VkPhysicalDeviceFeatures2 wrap{};
+            if (feat && nested) {
+                wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                wrap.pNext = feat;
+                dci.pNext = &wrap;
+            } else if (feat) {
+                dci.pNext = feat;
+            }
+            return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+        };
+        VkPhysicalDeviceDepthClampControlFeaturesEXT feat{};
+        feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT;
+        feat.depthClampControl = VK_TRUE;
+        for (bool nested : {false, true}) {
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(make_dcc_dev(&feat, nested, false, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   "depthClampControl feature without extension rejected");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            VkDevice okay = VK_NULL_HANDLE;
+            VK_CHECK(make_dcc_dev(&feat, nested, true, &okay));
+            if (okay) {
+                EXPECT(vkGetDeviceProcAddr(
+                           okay, "vkCmdSetDepthClampRangeEXT") != nullptr,
+                       "depth clamp range command resolves with extension");
+                vkDestroyDevice(okay, nullptr);
+            }
+        }
+        feat.depthClampControl = static_cast<VkBool32>(2);
+        VkDevice badval = VK_NULL_HANDLE;
+        EXPECT(make_dcc_dev(&feat, true, true, &badval) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   badval == VK_NULL_HANDLE,
+               "non-boolean depthClampControl feature value rejected");
+        if (badval) vkDestroyDevice(badval, nullptr);
+        VkDevice nofeat = VK_NULL_HANDLE;
+        EXPECT(make_dcc_dev(nullptr, false, true, &nofeat) == VK_SUCCESS &&
+                   nofeat != VK_NULL_HANDLE,
+               "depth-clamp-control extension-only device accepted");
+        if (nofeat) vkDestroyDevice(nofeat, nullptr);
+    }
     std::printf("conformance: VK_EXT_depth_clamp_zero_one / "
                 "VK_KHR_depth_clamp_zero_one metadata/feature/gating "
                 "verified\n");
+    std::printf("conformance: VK_EXT_depth_clamp_control "
+                "metadata/feature/gating verified\n");
     return true;
 }
 

@@ -1196,6 +1196,30 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
     if (gs->depth_clamp_enable && (!cb->device || !cb->device->depth_clamp))
         return reject("depthClampEnable requires the depthClamp feature to "
                       "be enabled");
+    if (gs->dyn_depth_clamp_range) {
+        if (!cb->device ||
+            !cb->device->enabled_extensions.count(
+                "VK_EXT_depth_clamp_control") ||
+            !cb->device->depth_clamp_control)
+            return reject("dynamic depth clamp range requires the "
+                          "VK_EXT_depth_clamp_control extension and "
+                          "depthClampControl feature");
+        if (gs->depth_clamp_enable) {
+            if (!cb->dyn_has_depth_clamp_range)
+                return reject("VK_DYNAMIC_STATE_DEPTH_CLAMP_RANGE_EXT was "
+                              "declared but vkCmdSetDepthClampRangeEXT was "
+                              "not recorded before draw");
+            gs->depth_clamp_mode = cb->dyn_depth_clamp_mode;
+            gs->depth_clamp_range = cb->dyn_depth_clamp_range;
+        } else if (cb->dyn_has_depth_clamp_range) {
+            gs->depth_clamp_mode = cb->dyn_depth_clamp_mode;
+            gs->depth_clamp_range = cb->dyn_depth_clamp_range;
+        } else {
+            gs->depth_clamp_mode =
+                VK_DEPTH_CLAMP_MODE_VIEWPORT_RANGE_EXT;
+            gs->depth_clamp_range = VkDepthClampRangeEXT{0.0f, 1.0f};
+        }
+    }
     if (gs->dyn_depth_clip_enable) {
         if (!cb->device ||
             !cb->device->enabled_extensions.count(

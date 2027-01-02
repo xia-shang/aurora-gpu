@@ -343,6 +343,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool depth_clip_control_requested = false;
     bool depth_clip_enable_requested = false;
     bool depth_clamp_zero_one_requested = false;
+    bool depth_clamp_control_requested = false;
     bool texel_buffer_alignment_requested = false;
     bool image_sliced_view_of_3d_requested = false;
     bool image_view_min_lod_requested = false;
@@ -749,6 +750,26 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
             depth_clamp_zero_one_requested = true;
+        }
+        return VK_SUCCESS;
+    };
+    auto capture_depth_clamp_control =
+        [&](const VkPhysicalDeviceDepthClampControlFeaturesEXT* f)
+        -> VkResult {
+        if (f->depthClampControl != VK_FALSE &&
+            f->depthClampControl != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: depthClampControl must be a boolean "
+                      "value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->depthClampControl) {
+            if (enabled_ext_names.count("VK_EXT_depth_clamp_control") == 0) {
+                ICD_ERROR("vkCreateDevice: depthClampControl requires the "
+                          "VK_EXT_depth_clamp_control extension to be "
+                          "enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            depth_clamp_control_requested = true;
         }
         return VK_SUCCESS;
     };
@@ -1361,6 +1382,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_ZERO_ONE_FEATURES_EXT) {
                         VkResult rr = capture_depth_clamp_zero_one(
                             reinterpret_cast<const VkPhysicalDeviceDepthClampZeroOneFeaturesEXT*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT) {
+                        VkResult rr = capture_depth_clamp_control(
+                            reinterpret_cast<const VkPhysicalDeviceDepthClampControlFeaturesEXT*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
@@ -2918,6 +2945,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 if (rr != VK_SUCCESS) return rr;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceDepthClampControlFeaturesEXT*>(s);
+                VkResult rr = capture_depth_clamp_control(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceDepthBiasControlFeaturesEXT*>(s);
@@ -3130,6 +3164,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->conditional_rendering = conditional_enabled;
     dev->depth_clamp = depth_clamp_enabled;
     dev->depth_clamp_zero_one = depth_clamp_zero_one_requested;
+    dev->depth_clamp_control = depth_clamp_control_requested;
     dev->depth_clip_control = depth_clip_control_requested;
     dev->depth_clip_enable = depth_clip_enable_requested;
     dev->texel_buffer_alignment = texel_buffer_alignment_requested;

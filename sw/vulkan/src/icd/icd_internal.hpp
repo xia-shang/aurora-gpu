@@ -159,6 +159,11 @@ inline bool depth_clamp_zero_one_enabled(const VkDevice_T* dev) {
     return dev && dev->depth_clamp_zero_one;
 }
 
+// VK_EXT_depth_clamp_control feature enabled at device creation.
+inline bool depth_clamp_control_enabled(const VkDevice_T* dev) {
+    return dev && dev->depth_clamp_control;
+}
+
 // 2-plane 4:4:4 formats are optional core Vulkan 1.3 formats; before 1.3 they
 // require the VK_EXT_ycbcr_2plane_444_formats extension and its
 // ycbcr2plane444Formats feature (VUID-VkImageCreateInfo-None-12279).
@@ -903,6 +908,8 @@ VKAPI_ATTR void VKAPI_CALL vkCmdSetRasterizerDiscardEnable(VkCommandBuffer,
                                                            VkBool32);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthClampEnableEXT(VkCommandBuffer,
                                                        VkBool32);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthClampRangeEXT(
+    VkCommandBuffer, VkDepthClampModeEXT, const VkDepthClampRangeEXT*);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetPolygonModeEXT(VkCommandBuffer,
                                                   VkPolygonMode);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetLogicOpEXT(VkCommandBuffer, VkLogicOp);
@@ -1511,23 +1518,37 @@ bool viewport_depth_format_supported(const VkDevice_T* dev,
                                      VkFormat depth_format, bool has_depth,
                                      const char* what);
 
-// Validate the bounded VK_EXT_depth_clamp_zero_one slice at draw time.  When
-// the feature is disabled this always accepts (preserving the legacy path).
-// When enabled it rejects loudly combinations whose spec-mandated out-of-range
-// behavior cannot be represented by the bounded depth pipeline (floating-point
-// depth + VK_EXT_depth_range_unrestricted "unchanged" zf, depth-bias-before-
-// clamp on fixed-point out-of-range depth, explicit depth-clipping disable
-// without depthClamp with a depth attachment, and multi-viewport FragDepth
-// viewport clamping).
-bool depth_clamp_zero_one_draw_supported(
+// VK_EXT_depth_clamp_control range validation shared by pipeline creation and
+// vkCmdSetDepthClampRangeEXT: finite min <= max and, without
+// VK_EXT_depth_range_unrestricted, both endpoints in [0,1].
+bool validate_depth_clamp_range(const VkDevice_T* dev,
+                                const VkDepthClampRangeEXT& range,
+                                const char* what);
+
+// True when the effective pipeline state selects the extension's
+// USER_DEFINED_RANGE_EXT clamp mode with the feature enabled.
+bool depth_clamp_range_user_defined(const VkDevice_T* dev,
+                                    const GraphicsPipelineState& gs);
+
+// Validate the bounded depth clamp/zero-one slice at draw time.  When neither
+// relevant feature is active this always accepts (preserving the legacy path).
+// It rejects loudly combinations whose spec-mandated behavior cannot be
+// represented by the bounded depth pipeline (floating-point depth +
+// VK_EXT_depth_range_unrestricted "unchanged" zf, depth-bias-before-clamp on
+// fixed-point out-of-range depth, explicit depth-clipping disable without
+// depthClamp with a depth attachment, multi-viewport FragDepth viewport
+// clamping, and user-defined clamp ranges outside the bounded [0,1] domain or
+// not contained in the active viewport depth ranges).
+bool depth_clamp_draw_supported(
     const VkDevice_T* dev, const GraphicsPipelineState& gs,
-    VkFormat depth_format, bool has_depth_attachment, bool has_frag_depth,
-    bool early_fragment_tests, bool shader_multiviewport, const char* what);
+    const std::vector<VkViewport>& viewports, VkFormat depth_format,
+    bool has_depth_attachment, bool has_frag_depth, bool early_fragment_tests,
+    bool shader_multiviewport, const char* what);
 
 // Apply the fragment-depth clamp/drop rule used by both backends.  Returns
-// false when a shader FragDepth outside [0,1] must be discarded (feature-off
-// legacy behavior when depth clamping is not active).  Feature-on clamps the
-// viewport depth range when depthClampEnable is active and then clamps [0,1].
+// false when a shader FragDepth outside [0,1] must be discarded (legacy
+// behavior when depth clamping is not active and no clamp override applies).
+// Feature-on clamps the active depth clamp range and then [0,1].
 bool clamp_frag_depth_value(const VkDevice_T* dev,
                             const GraphicsPipelineState& gs,
                             const VkViewport& vp, float* depth);

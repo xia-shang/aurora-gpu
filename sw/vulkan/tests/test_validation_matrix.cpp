@@ -10161,7 +10161,9 @@ bool test_depth_clamp_zero_one(Ctx& ctx) {
         VkCommandBuffer cb = VK_NULL_HANDLE;
     };
     auto make_dev = [&](bool enable_dczo, bool enable_unrestricted,
-                        bool enable_dclip, TempDev* out) -> VkResult {
+                        bool enable_dclip, TempDev* out,
+                        bool enable_dcc = false,
+                        bool enable_dcc_ext = false) -> VkResult {
         *out = TempDev{};
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
@@ -10179,13 +10181,28 @@ bool test_depth_clamp_zero_one(Ctx& ctx) {
         dce.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
         dce.depthClipEnable = enable_dclip ? VK_TRUE : VK_FALSE;
-        const void* pnext = nullptr;
+        VkPhysicalDeviceDepthClampControlFeaturesEXT dcc{};
+        dcc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT;
+        dcc.depthClampControl = enable_dcc ? VK_TRUE : VK_FALSE;
+        void* head = nullptr;
+        if (enable_dclip) {
+            dce.pNext = nullptr;
+            head = &dce;
+        }
         if (enable_dczo) {
-            dczo.pNext = enable_dclip ? static_cast<void*>(&dce) : nullptr;
-            f2.pNext = &dczo;
-            pnext = &f2;
-        } else if (enable_dclip) {
-            f2.pNext = &dce;
+            dczo.pNext = head;
+            head = &dczo;
+        }
+        if (enable_dcc) {
+            dcc.pNext = head;
+            head = &dcc;
+            f2.features.depthClamp = VK_TRUE;
+        }
+        if (enable_dcc_ext) f2.features.depthClamp = VK_TRUE;
+        void* pnext = nullptr;
+        if (head || f2.features.depthClamp) {
+            f2.pNext = head;
             pnext = &f2;
         }
         std::vector<const char*> exts;
@@ -10193,13 +10210,15 @@ bool test_depth_clamp_zero_one(Ctx& ctx) {
         if (enable_unrestricted)
             exts.push_back("VK_EXT_depth_range_unrestricted");
         if (enable_dclip) exts.push_back("VK_EXT_depth_clip_enable");
+        if (enable_dcc || enable_dcc_ext)
+            exts.push_back("VK_EXT_depth_clamp_control");
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
         dci.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
-        dci.pNext = const_cast<void*>(pnext);
+        dci.pNext = pnext;
         VkResult r = vkCreateDevice(ctx.phys, &dci, nullptr, &out->device);
         if (r != VK_SUCCESS) return r;
         vkGetDeviceQueue(out->device, 0, 0, &out->queue);
@@ -10274,7 +10293,11 @@ bool test_depth_clamp_zero_one(Ctx& ctx) {
     auto make_pipe = [&](VkDevice dev, VkFormat dfmt, bool depth_clamp,
                          bool depth_clip_state, bool depth_clip_enable,
                          bool bias_enable, VkViewport vp,
-                         VkResult* out_res) -> VkPipeline {
+                         VkResult* out_res,
+                         const VkPipelineViewportDepthClampControlCreateInfoEXT*
+                             dcc = nullptr,
+                         const std::vector<VkDynamicState>* dyn = nullptr)
+        -> VkPipeline {
         if (out_res) *out_res = VK_ERROR_INITIALIZATION_FAILED;
         const std::vector<uint8_t> vs_blob = read_file(
             std::string(AURORA_SPV_DIR) + "/depth_tri.vert.spv");
@@ -10333,10 +10356,17 @@ bool test_depth_clamp_zero_one(Ctx& ctx) {
         VkRect2D sc{{0, 0}, {8, 8}};
         VkPipelineViewportStateCreateInfo vps{};
         vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vps.pNext = dcc;
         vps.viewportCount = 1;
         vps.pViewports = &vp;
         vps.scissorCount = 1;
         vps.pScissors = &sc;
+        VkPipelineDynamicStateCreateInfo dsi{};
+        dsi.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        if (dyn && !dyn->empty()) {
+            dsi.dynamicStateCount = static_cast<uint32_t>(dyn->size());
+            dsi.pDynamicStates = dyn->data();
+        }
         VkPipelineRasterizationDepthClipStateCreateInfoEXT dcs{};
         dcs.sType =
             VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT;
@@ -10391,6 +10421,7 @@ bool test_depth_clamp_zero_one(Ctx& ctx) {
         ci.pMultisampleState = &ms;
         ci.pDepthStencilState = &ds;
         ci.pColorBlendState = &cbs;
+        ci.pDynamicState = (dyn && !dyn->empty()) ? &dsi : nullptr;
         ci.layout = layout;
         VkPipeline p = VK_NULL_HANDLE;
         VkResult r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci,
@@ -10408,7 +10439,12 @@ bool test_depth_clamp_zero_one(Ctx& ctx) {
     auto run_draw = [&](TempDev& d, VkFormat dfmt, bool depth_clamp,
                         bool depth_clip_state, bool depth_clip_enable,
                         bool bias_enable, VkViewport vp, bool expect_ok,
-                        float z, float expect_depth, const char* what) {
+                        float z, float expect_depth, const char* what,
+                        const VkPipelineViewportDepthClampControlCreateInfoEXT*
+                            dcc = nullptr,
+                        const std::vector<VkDynamicState>* dyn = nullptr,
+                        int dyn_cmd_mode = -1,
+                        const VkDepthClampRangeEXT* dyn_range = nullptr) {
         Target color{}, depth{};
         EXPECT(make_target(d.device, VK_FORMAT_R8G8B8A8_UNORM,
                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
@@ -10443,7 +10479,7 @@ bool test_depth_clamp_zero_one(Ctx& ctx) {
         VkResult pr = VK_SUCCESS;
         VkPipeline p = make_pipe(d.device, dfmt, depth_clamp,
                                  depth_clip_state, depth_clip_enable,
-                                 bias_enable, vp, &pr);
+                                 bias_enable, vp, &pr, dcc, dyn);
         EXPECT(pr == VK_SUCCESS && p != VK_NULL_HANDLE,
                (std::string("depth clamp zero one pipeline ") + what).c_str());
         if (p) {
@@ -10451,6 +10487,11 @@ bool test_depth_clamp_zero_one(Ctx& ctx) {
             VkCommandBufferBeginInfo bi{};
             bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
             VK_CHECK(vkBeginCommandBuffer(d.cb, &bi));
+            if (dyn_cmd_mode >= 0) {
+                vkCmdSetDepthClampRangeEXT(
+                    d.cb, static_cast<VkDepthClampModeEXT>(dyn_cmd_mode),
+                    dyn_range);
+            }
             VkRenderingAttachmentInfo ca{};
             ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
             ca.imageView = color.view;
@@ -10588,6 +10629,203 @@ bool test_depth_clamp_zero_one(Ctx& ctx) {
         run_draw(d, VK_FORMAT_D24_UNORM_S8_UINT, false, true, false, false,
                  vp_in, false, 0.5f, 0.0f,
                  "feature-on depth-clip-only rejected");
+        destroy_dev(&d);
+    }
+    // ---- VK_EXT_depth_clamp_control metadata/feature/pipeline validation ---
+    {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> exts(n);
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                             exts.data());
+        uint32_t count = 0, khr_count = 0;
+        bool spec1 = false;
+        for (const auto& e : exts) {
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_depth_clamp_control") == 0) {
+                ++count;
+                spec1 = e.specVersion == 1;
+            }
+            if (std::strcmp(e.extensionName,
+                            "VK_KHR_depth_clamp_control") == 0)
+                ++khr_count;
+        }
+        EXPECT(count == 1 && spec1 && khr_count == 0,
+               "VK_EXT_depth_clamp_control advertised once at spec version 1 "
+               "with no KHR alias");
+        VkPhysicalDeviceDepthClampControlFeaturesEXT q{};
+        q.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &q;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+        EXPECT(q.depthClampControl == VK_TRUE,
+               "depthClampControl feature queried true");
+    }
+    {
+        // Extension gating for the pipeline struct and dynamic state.
+        TempDev plain{};
+        VK_CHECK(make_dev(false, false, false, &plain));
+        const VkDepthClampRangeEXT urange{0.25f, 0.75f};
+        VkPipelineViewportDepthClampControlCreateInfoEXT user{};
+        user.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO_EXT;
+        user.depthClampMode = VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT;
+        user.pDepthClampRange = &urange;
+        VkPipelineViewportDepthClampControlCreateInfoEXT view{};
+        view.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO_EXT;
+        view.depthClampMode = VK_DEPTH_CLAMP_MODE_VIEWPORT_RANGE_EXT;
+        const std::vector<VkDynamicState> dyn = {
+            VK_DYNAMIC_STATE_DEPTH_CLAMP_RANGE_EXT};
+        VkResult rr = VK_SUCCESS;
+        VkPipeline p = make_pipe(plain.device, VK_FORMAT_D24_UNORM_S8_UINT,
+                                 true, false, true, false, vp_in, &rr,
+                                 &view);
+        EXPECT(rr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                   p == VK_NULL_HANDLE,
+               "depth clamp control pipeline struct requires extension");
+        p = make_pipe(plain.device, VK_FORMAT_D24_UNORM_S8_UINT, true, false,
+                      true, false, vp_in, &rr, nullptr, &dyn);
+        EXPECT(rr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                   p == VK_NULL_HANDLE,
+               "depth clamp range dynamic state requires extension");
+        destroy_dev(&plain);
+
+        TempDev ext_only{};
+        VK_CHECK(make_dev(false, false, false, &ext_only, false, true));
+        p = make_pipe(ext_only.device, VK_FORMAT_D24_UNORM_S8_UINT, true,
+                      false, true, false, vp_in, &rr, &view);
+        EXPECT(rr == VK_SUCCESS && p != VK_NULL_HANDLE,
+               "viewport-range mode accepted with extension and feature off");
+        if (p) vkDestroyPipeline(ext_only.device, p, nullptr);
+        p = make_pipe(ext_only.device, VK_FORMAT_D24_UNORM_S8_UINT, true,
+                      false, true, false, vp_in, &rr, &user);
+        EXPECT(rr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                   p == VK_NULL_HANDLE,
+               "user-defined mode requires depthClampControl feature");
+        p = make_pipe(ext_only.device, VK_FORMAT_D24_UNORM_S8_UINT, true,
+                      false, true, false, vp_in, &rr, nullptr, &dyn);
+        EXPECT(rr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                   p == VK_NULL_HANDLE,
+               "depth clamp range dynamic state requires feature");
+        destroy_dev(&ext_only);
+    }
+    {
+        TempDev d{};
+        VK_CHECK(make_dev(false, false, false, &d, true, false));
+        const VkViewport vp_in{0, 0, 8, 8, 0, 1};
+        VkResult rr = VK_SUCCESS;
+        auto try_pipe = [&](const VkDepthClampRangeEXT* range,
+                            VkDepthClampModeEXT mode,
+                            bool dyn_range,
+                            VkResult want, const char* what) {
+            VkPipelineViewportDepthClampControlCreateInfoEXT dcc{};
+            dcc.sType =
+                VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO_EXT;
+            dcc.depthClampMode = mode;
+            dcc.pDepthClampRange = range;
+            std::vector<VkDynamicState> dyn = {
+                VK_DYNAMIC_STATE_DEPTH_CLAMP_RANGE_EXT};
+            VkPipeline p = make_pipe(
+                d.device, VK_FORMAT_D24_UNORM_S8_UINT, true, false, true,
+                false, vp_in, &rr, &dcc, dyn_range ? &dyn : nullptr);
+            EXPECT(rr == want && ((rr == VK_SUCCESS) == (p != VK_NULL_HANDLE)),
+                   what);
+            if (p) vkDestroyPipeline(d.device, p, nullptr);
+        };
+        const VkDepthClampRangeEXT good{0.25f, 0.75f};
+        const VkDepthClampRangeEXT inv{0.8f, 0.2f};
+        const VkDepthClampRangeEXT below{-0.1f, 0.5f};
+        const VkDepthClampRangeEXT above{0.5f, 1.1f};
+        const VkDepthClampRangeEXT nanr{
+            std::numeric_limits<float>::quiet_NaN(), 0.5f};
+        try_pipe(nullptr, VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT, false,
+                 VK_ERROR_INITIALIZATION_FAILED,
+                 "user-defined static pipeline requires pDepthClampRange");
+        try_pipe(&inv, VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT, false,
+                 VK_ERROR_INITIALIZATION_FAILED,
+                 "inverted depth clamp range rejected (VUID 00999)");
+        try_pipe(&nanr, VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT, false,
+                 VK_ERROR_INITIALIZATION_FAILED,
+                 "NaN depth clamp range rejected");
+        try_pipe(&below, VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT, false,
+                 VK_ERROR_INITIALIZATION_FAILED,
+                 "out-of-range min rejected without unrestricted (VUID "
+                 "09648)");
+        try_pipe(&above, VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT, false,
+                 VK_ERROR_INITIALIZATION_FAILED,
+                 "out-of-range max rejected without unrestricted (VUID "
+                 "09649)");
+        try_pipe(&good, VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT, false,
+                 VK_SUCCESS, "valid static user-defined range accepted");
+        try_pipe(nullptr, VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT, true,
+                 VK_SUCCESS,
+                 "dynamic range pipeline accepts null static range");
+        try_pipe(&good, VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT, true,
+                 VK_SUCCESS,
+                 "dynamic range pipeline ignores static range");
+        try_pipe(&good, static_cast<VkDepthClampModeEXT>(99), false,
+                 VK_ERROR_INITIALIZATION_FAILED,
+                 "invalid depthClampMode rejected");
+
+        // Valid behavior on D24S8: static user, static viewport mode and
+        // dynamic state override; legacy no-struct behavior is unchanged.
+        VkPipelineViewportDepthClampControlCreateInfoEXT user{};
+        user.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO_EXT;
+        user.depthClampMode = VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT;
+        user.pDepthClampRange = &good;
+        VkPipelineViewportDepthClampControlCreateInfoEXT view{};
+        view.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO_EXT;
+        view.depthClampMode = VK_DEPTH_CLAMP_MODE_VIEWPORT_RANGE_EXT;
+        run_draw(d, VK_FORMAT_D24_UNORM_S8_UINT, true, false, true, false,
+                 vp_in, true, 1.5f, 0.75f, "dcc static user range clamps",
+                 &user);
+        run_draw(d, VK_FORMAT_D24_UNORM_S8_UINT, true, false, true, false,
+                 vp_in, true, 1.5f, 1.0f, "dcc static viewport range clamps",
+                 &view);
+        run_draw(d, VK_FORMAT_D24_UNORM_S8_UINT, true, false, true, false,
+                 vp_in, true, 1.5f, 1.0f,
+                 "dcc feature device without struct preserves default");
+        const std::vector<VkDynamicState> dyn = {
+            VK_DYNAMIC_STATE_DEPTH_CLAMP_RANGE_EXT};
+        run_draw(d, VK_FORMAT_D24_UNORM_S8_UINT, true, false, true, false,
+                 vp_in, true, 1.5f, 0.75f,
+                 "dcc dynamic state overrides static struct", &user, &dyn,
+                 static_cast<int>(VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT),
+                 &good);
+        run_draw(d, VK_FORMAT_D24_UNORM_S8_UINT, true, false, true, false,
+                 vp_in, true, 1.5f, 1.0f,
+                 "dcc dynamic viewport mode clamps to viewport", &user, &dyn,
+                 static_cast<int>(VK_DEPTH_CLAMP_MODE_VIEWPORT_RANGE_EXT),
+                 nullptr);
+        // Unsupported bounded combinations fail loudly at draw.
+        const VkViewport vp_mid{0, 0, 8, 8, 0.2f, 0.8f};
+        const VkDepthClampRangeEXT wide{0.1f, 0.9f};
+        VkPipelineViewportDepthClampControlCreateInfoEXT wide_dcc = user;
+        wide_dcc.pDepthClampRange = &wide;
+        run_draw(d, VK_FORMAT_D24_UNORM_S8_UINT, true, false, true, false,
+                 vp_mid, false, 0.5f, 0.0f,
+                 "dcc range wider than viewport rejected loudly", &wide_dcc);
+        destroy_dev(&d);
+    }
+    {
+        TempDev d{};
+        VK_CHECK(make_dev(false, true, false, &d, true, false));
+        const VkViewport vp_in{0, 0, 8, 8, 0, 1};
+        const VkDepthClampRangeEXT unrestricted_range{-0.5f, 1.5f};
+        VkPipelineViewportDepthClampControlCreateInfoEXT dcc{};
+        dcc.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO_EXT;
+        dcc.depthClampMode = VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT;
+        dcc.pDepthClampRange = &unrestricted_range;
+        run_draw(d, VK_FORMAT_D24_UNORM_S8_UINT, true, false, true, false,
+                 vp_in, false, 0.5f, 0.0f,
+                 "dcc unrestricted out-of-[0,1] range rejected loudly",
+                 &dcc);
         destroy_dev(&d);
     }
     return g_failures == failures_before;

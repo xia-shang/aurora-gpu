@@ -838,15 +838,23 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                            (static_cast<double>(vp.max_depth) -
                             static_cast<double>(vp.min_depth)) *
                                ndc_z;
-                if (config.depth_clamp) {
+                if (config.depth_clamp || config.depth_clamp_user_range) {
                     // Vulkan depthClamp clamps to [min(minDepth,maxDepth),
                     // max(minDepth,maxDepth)] of the active viewport; this
                     // can lie outside [0,1] with
-                    // VK_EXT_depth_range_unrestricted.
-                    const double lo = std::min<double>(vp.min_depth,
-                                                       vp.max_depth);
-                    const double hi = std::max<double>(vp.min_depth,
-                                                       vp.max_depth);
+                    // VK_EXT_depth_range_unrestricted.  The depth-clamp-
+                    // control extension overrides that range with the single
+                    // user-defined clamp range.
+                    double lo, hi;
+                    if (config.depth_clamp_user_range) {
+                        lo = std::min<double>(config.depth_clamp_min,
+                                              config.depth_clamp_max);
+                        hi = std::max<double>(config.depth_clamp_min,
+                                              config.depth_clamp_max);
+                    } else {
+                        lo = std::min<double>(vp.min_depth, vp.max_depth);
+                        hi = std::max<double>(vp.min_depth, vp.max_depth);
+                    }
                     if (d < lo) d = lo;
                     if (d > hi) d = hi;
                 }
@@ -1224,15 +1232,23 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                                ndc_z;
                 // Vulkan depthClampEnable clamps the viewport depth instead
                 // of clipping against the depth planes.
-                if (config.depth_clamp) {
+                if (config.depth_clamp || config.depth_clamp_user_range) {
                     // Vulkan depthClamp clamps to [min(minDepth,maxDepth),
                     // max(minDepth,maxDepth)] of the active viewport; this
                     // can lie outside [0,1] with
-                    // VK_EXT_depth_range_unrestricted.
-                    const double lo = std::min<double>(vp.min_depth,
-                                                       vp.max_depth);
-                    const double hi = std::max<double>(vp.min_depth,
-                                                       vp.max_depth);
+                    // VK_EXT_depth_range_unrestricted.  The depth-clamp-
+                    // control extension overrides that range with the single
+                    // user-defined clamp range.
+                    double lo, hi;
+                    if (config.depth_clamp_user_range) {
+                        lo = std::min<double>(config.depth_clamp_min,
+                                              config.depth_clamp_max);
+                        hi = std::max<double>(config.depth_clamp_min,
+                                              config.depth_clamp_max);
+                    } else {
+                        lo = std::min<double>(vp.min_depth, vp.max_depth);
+                        hi = std::max<double>(vp.min_depth, vp.max_depth);
+                    }
                     if (d < lo) d = lo;
                     if (d > hi) d = hi;
                 }

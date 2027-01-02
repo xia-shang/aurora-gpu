@@ -121,6 +121,12 @@ struct RasterConfig {
     // (which can lie outside [0,1] with VK_EXT_depth_range_unrestricted)
     // instead of clipping primitives against the near/far depth planes.
     bool depth_clamp = false;
+    // VK_EXT_depth_clamp_control USER_DEFINED_RANGE_EXT: when depth clamping
+    // is enabled, clamp to [depth_clamp_min, depth_clamp_max] instead of the
+    // viewport depth range.
+    bool depth_clamp_user_range = false;
+    float depth_clamp_min = 0.0f;
+    float depth_clamp_max = 1.0f;
     // VK_EXT_depth_clip_control negativeOneToOne: clip-space z spans
     // [-w, w] and NDC z [-1, 1] maps to viewport [0, 1] (z_f = 0.5*z_ndc +
     // 0.5) before the minDepth/maxDepth viewport transform.

@@ -16,6 +16,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -116,7 +117,8 @@ struct Ctx {
     VkCommandBuffer cb = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
 
-    bool init(bool enable_depth_clamp_zero_one = false) {
+    bool init(bool enable_depth_clamp_zero_one = false,
+              bool enable_depth_clamp_control = false) {
         EXPECT(aurora_icd_live_objects() == 0, "ICD starts with live objects");
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -142,16 +144,34 @@ struct Ctx {
         VkPhysicalDeviceDepthClampZeroOneFeaturesEXT dczo{};
         dczo.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_ZERO_ONE_FEATURES_EXT;
-        dczo.depthClampZeroOne = VK_TRUE;
+        dczo.depthClampZeroOne =
+            enable_depth_clamp_zero_one ? VK_TRUE : VK_FALSE;
+        VkPhysicalDeviceDepthClampControlFeaturesEXT dcc{};
+        dcc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT;
+        dcc.depthClampControl =
+            enable_depth_clamp_control ? VK_TRUE : VK_FALSE;
         VkPhysicalDeviceFeatures2 feat2{};
         feat2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         feat2.features.depthClamp = VK_TRUE;
-        feat2.pNext = &dczo;
-        const char* enabled[] = {"VK_EXT_shader_stencil_export",
-                                 "VK_EXT_depth_clamp_zero_one"};
-        dci.enabledExtensionCount = 2;
+        void* feature_head = nullptr;
+        if (enable_depth_clamp_control) feature_head = &dcc;
+        if (enable_depth_clamp_zero_one) {
+            dczo.pNext = feature_head;
+            feature_head = &dczo;
+        }
+        feat2.pNext = feature_head;
+        const char* enabled[3] = {"VK_EXT_shader_stencil_export",
+                                  "VK_EXT_depth_clamp_zero_one", ""};
+        uint32_t enabled_count = 2;
+        if (enable_depth_clamp_control) {
+            enabled[2] = "VK_EXT_depth_clamp_control";
+            enabled_count = 3;
+        }
+        dci.enabledExtensionCount = enabled_count;
         dci.ppEnabledExtensionNames = enabled;
-        if (enable_depth_clamp_zero_one) dci.pNext = &feat2;
+        if (enable_depth_clamp_zero_one || enable_depth_clamp_control)
+            dci.pNext = &feat2;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
         VkCommandPoolCreateInfo pci{};
@@ -379,7 +399,10 @@ bool make_pipeline(Ctx& ctx, VkRenderPass rp,
                    const VkStencilOpState& stencil, VkPipeline* out,
                    const std::vector<uint8_t>* inline_frag = nullptr,
                    bool depth_clamp = false,
-                   const VkViewport* override_vp = nullptr) {
+                   const VkViewport* override_vp = nullptr,
+                   const VkPipelineViewportDepthClampControlCreateInfoEXT* dcc =
+                       nullptr,
+                   const std::vector<VkDynamicState>* dyn_states = nullptr) {
     *out = VK_NULL_HANDLE;
     VkShaderModule vs = make_module(ctx, vert);
     VkShaderModule fs = inline_frag ? make_module_blob(ctx, *inline_frag)
@@ -418,10 +441,18 @@ bool make_pipeline(Ctx& ctx, VkRenderPass rp,
     VkRect2D sc{{0, 0}, {kW, kH}};
     VkPipelineViewportStateCreateInfo vps{};
     vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.pNext = dcc;
     vps.viewportCount = 1;
     vps.pViewports = &vp;
     vps.scissorCount = 1;
     vps.pScissors = &sc;
+    VkPipelineDynamicStateCreateInfo dsi{};
+    dsi.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    if (dyn_states && !dyn_states->empty()) {
+        dsi.dynamicStateCount =
+            static_cast<uint32_t>(dyn_states->size());
+        dsi.pDynamicStates = dyn_states->data();
+    }
     VkPipelineRasterizationStateCreateInfo rs{};
     rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     rs.polygonMode = VK_POLYGON_MODE_FILL;
@@ -468,6 +499,8 @@ bool make_pipeline(Ctx& ctx, VkRenderPass rp,
     gpi.pMultisampleState = &ms;
     gpi.pDepthStencilState = &ds;
     gpi.pColorBlendState = cba.empty() ? nullptr : &cbs;
+    gpi.pDynamicState =
+        (dyn_states && !dyn_states->empty()) ? &dsi : nullptr;
     gpi.layout = ctx.layout;
     gpi.renderPass = rp;
     gpi.subpass = 0;
@@ -2116,6 +2149,540 @@ bool case_depth_clamp_zero_one() {
     return ok;
 }
 
+// VK_EXT_depth_clamp_control: static/dynamic user-defined ranges, the
+// viewport-range default, FragDepth composition with depthClampEnable and
+// depth_clamp_zero_one, and the ignored-when-disabled rule.
+bool case_depth_clamp_control() {
+    bool ok = true;
+    const uint32_t red = rgba8_word(1, 0, 0, 1);
+    const uint32_t green = rgba8_word(0, 1, 0, 1);
+    VkStencilOpState keep =
+        stencil_state(VK_COMPARE_OP_ALWAYS, 0, 0xFF, 0xFF, VK_STENCIL_OP_KEEP,
+                      VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP);
+
+    struct Scene {
+        Image color;
+        Image depth;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+    };
+    auto make_scene = [&](Ctx& ctx, Scene* s) -> bool {
+        *s = Scene{};
+        return create_image(ctx, &s->color, VK_FORMAT_R8G8B8A8_UNORM, 1) &&
+               create_image(ctx, &s->depth,
+                            VK_FORMAT_D24_UNORM_S8_UINT, 1) &&
+               create_rp(ctx, VK_FORMAT_R8G8B8A8_UNORM,
+                         VK_FORMAT_D24_UNORM_S8_UINT,
+                         VK_ATTACHMENT_LOAD_OP_CLEAR,
+                         VK_ATTACHMENT_STORE_OP_STORE,
+                         VK_ATTACHMENT_LOAD_OP_CLEAR,
+                         VK_ATTACHMENT_STORE_OP_STORE,
+                         VK_ATTACHMENT_LOAD_OP_CLEAR,
+                         VK_ATTACHMENT_STORE_OP_STORE, &s->rp) &&
+               make_framebuffer(ctx, s->rp, s->color.view, s->depth.view,
+                                &s->fb);
+    };
+    auto destroy_scene = [&](Ctx& ctx, Scene* s) {
+        if (s->fb) vkDestroyFramebuffer(ctx.device, s->fb, nullptr);
+        if (s->rp) vkDestroyRenderPass(ctx.device, s->rp, nullptr);
+        destroy_image(ctx, &s->color);
+        destroy_image(ctx, &s->depth);
+        *s = Scene{};
+    };
+    auto expect_color = [&](const std::vector<uint8_t>& bytes, uint32_t word,
+                            const char* tag) {
+        bool cok = bytes.size() == static_cast<size_t>(kW) * kH * 4;
+        for (size_t i = 0; i < kW * kH && cok; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, bytes.data() + i * 4, 4);
+            if (w != word) cok = false;
+        }
+        EXPECT(cok, tag);
+    };
+    auto expect_depth = [&](const std::vector<uint8_t>& bytes, float value,
+                            uint8_t stencil, const char* tag) {
+        const uint32_t want = depth24_from_float(value);
+        bool dok = bytes.size() == static_cast<size_t>(kW) * kH * 4;
+        for (size_t i = 0; i < kW * kH && dok; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, bytes.data() + i * 4, 4);
+            const int delta = static_cast<int>(w & 0xFFFFFFu) -
+                              static_cast<int>(want);
+            if (delta < -1 || delta > 1 || (w >> 24) != stencil) dok = false;
+        }
+        EXPECT(dok, tag);
+    };
+    auto dump = [&](const std::string& base, const std::vector<uint8_t>& c,
+                    const std::vector<uint8_t>& d) {
+        write_dump(base + "_color.bin", c);
+        write_dump(base + "_depth.bin", d);
+    };
+    auto render_with =
+        [&](Ctx& ctx, Scene& s, VkPipeline pipe, VkBuffer vb,
+            const std::function<void(VkCommandBuffer)>& pre) -> bool {
+        return submit(ctx, [&](VkCommandBuffer cb) {
+            if (pre) pre(cb);
+            VkClearValue clears[2]{};
+            clears[0].color.float32[0] = 1.0f;
+            clears[0].color.float32[3] = 1.0f;
+            clears[1].depthStencil.depth = 0.5f;
+            clears[1].depthStencil.stencil = 0x5A;
+            VkRenderPassBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            bi.renderPass = s.rp;
+            bi.framebuffer = s.fb;
+            bi.renderArea = {{0, 0}, {kW, kH}};
+            bi.clearValueCount = 2;
+            bi.pClearValues = clears;
+            vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            VkDeviceSize off = 0;
+            vkCmdBindVertexBuffers(cb, 0, 1, &vb, &off);
+            vkCmdDraw(cb, 6, 1, 0, 0);
+            vkCmdEndRenderPass(cb);
+        });
+    };
+
+    // 1. Static USER_DEFINED_RANGE_EXT vs VIEWPORT_RANGE_EXT rasterized depth.
+    {
+        Ctx ctx;
+        if (!ctx.init(false, true)) return false;
+        Scene s;
+        if (!make_scene(ctx, &s)) return false;
+        const VkViewport vp{0, 0, static_cast<float>(kW),
+                            static_cast<float>(kH), 0.0f, 1.0f};
+        const VkDepthClampRangeEXT urange{0.25f, 0.75f};
+        VkPipelineViewportDepthClampControlCreateInfoEXT dcc_user{};
+        dcc_user.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO_EXT;
+        dcc_user.depthClampMode =
+            VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT;
+        dcc_user.pDepthClampRange = &urange;
+        VkPipelineViewportDepthClampControlCreateInfoEXT dcc_view{};
+        dcc_view.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO_EXT;
+        dcc_view.depthClampMode = VK_DEPTH_CLAMP_MODE_VIEWPORT_RANGE_EXT;
+        VkPipeline p_user = VK_NULL_HANDLE, p_view = VK_NULL_HANDLE;
+        if (!make_pipeline(ctx, s.rp, {VK_FORMAT_R8G8B8A8_UNORM},
+                           VK_FORMAT_D24_UNORM_S8_UINT,
+                           VK_FORMAT_UNDEFINED, 1, "depth_tri.vert.spv",
+                           "depth_tri.frag.spv", false, true, true,
+                           VK_COMPARE_OP_ALWAYS, false, keep, &p_user,
+                           nullptr, true, &vp, &dcc_user) ||
+            !make_pipeline(ctx, s.rp, {VK_FORMAT_R8G8B8A8_UNORM},
+                           VK_FORMAT_D24_UNORM_S8_UINT,
+                           VK_FORMAT_UNDEFINED, 1, "depth_tri.vert.spv",
+                           "depth_tri.frag.spv", false, true, true,
+                           VK_COMPARE_OP_ALWAYS, false, keep, &p_view,
+                           nullptr, true, &vp, &dcc_view)) {
+            ok = false;
+        }
+        const float zs[2] = {1.5f, -1.5f};
+        const char* tags[2] = {"p", "n"};
+        for (int zi = 0; zi < 2 && ok; ++zi) {
+            Buffer vb{};
+            auto verts = depth_vertices(zs[zi], 0.0f, 1.0f, 0.0f);
+            if (!create_buffer(ctx, verts.data(),
+                               verts.size() * sizeof(Vertex3), &vb))
+                return false;
+            if (!render_with(ctx, s, p_user, vb.buffer, nullptr)) {
+                ok = false;
+            } else {
+                auto c = read_image(ctx, s.color);
+                auto d = read_image(ctx, s.depth);
+                expect_color(c, green,
+                             (std::string("depth_clamp_control user "
+                                          "raster colour ") + tags[zi])
+                                 .c_str());
+                expect_depth(d, zi == 0 ? 0.75f : 0.25f, 0x5A,
+                             (std::string("depth_clamp_control user "
+                                          "raster depth ") + tags[zi])
+                                 .c_str());
+                dump(std::string("dcc_user_") + tags[zi], c, d);
+            }
+            if (!render_with(ctx, s, p_view, vb.buffer, nullptr)) {
+                ok = false;
+            } else {
+                auto c = read_image(ctx, s.color);
+                auto d = read_image(ctx, s.depth);
+                expect_color(c, green,
+                             (std::string("depth_clamp_control viewport "
+                                          "raster colour ") + tags[zi])
+                                 .c_str());
+                expect_depth(d, zi == 0 ? 1.0f : 0.0f, 0x5A,
+                             (std::string("depth_clamp_control viewport "
+                                          "raster depth ") + tags[zi])
+                                 .c_str());
+                dump(std::string("dcc_view_") + tags[zi], c, d);
+            }
+            destroy_buffer(ctx, &vb);
+        }
+        if (p_user) vkDestroyPipeline(ctx.device, p_user, nullptr);
+        if (p_view) vkDestroyPipeline(ctx.device, p_view, nullptr);
+        destroy_scene(ctx, &s);
+        ctx.destroy();
+    }
+
+    // 2. FragDepth user-defined clamp, plus ignored range when depthClampEnable
+    //    is false (feature-off legacy drop for out-of-[0,1] FragDepth).
+    {
+        Ctx ctx;
+        if (!ctx.init(false, true)) return false;
+        Scene s;
+        if (!make_scene(ctx, &s)) return false;
+        const VkDepthClampRangeEXT urange{0.25f, 0.75f};
+        VkPipelineViewportDepthClampControlCreateInfoEXT dcc_user{};
+        dcc_user.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO_EXT;
+        dcc_user.depthClampMode =
+            VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT;
+        dcc_user.pDepthClampRange = &urange;
+        VkPipeline p_clamp = VK_NULL_HANDLE, p_noclamp = VK_NULL_HANDLE;
+        if (!make_pipeline(ctx, s.rp, {VK_FORMAT_R8G8B8A8_UNORM},
+                           VK_FORMAT_D24_UNORM_S8_UINT,
+                           VK_FORMAT_UNDEFINED, 1, "fd_write.vert.spv",
+                           "fd_write.frag.spv", true, true, true,
+                           VK_COMPARE_OP_ALWAYS, false, keep, &p_clamp,
+                           nullptr, true, nullptr, &dcc_user) ||
+            !make_pipeline(ctx, s.rp, {VK_FORMAT_R8G8B8A8_UNORM},
+                           VK_FORMAT_D24_UNORM_S8_UINT,
+                           VK_FORMAT_UNDEFINED, 1, "fd_write.vert.spv",
+                           "fd_write.frag.spv", true, true, true,
+                           VK_COMPARE_OP_ALWAYS, false, keep, &p_noclamp,
+                           nullptr, false, nullptr, &dcc_user)) {
+            ok = false;
+        }
+        const float fd_vals[2] = {1.5f, -0.5f};
+        const char* fd_tags[2] = {"p", "n"};
+        for (int vi = 0; vi < 2 && ok; ++vi) {
+            Buffer vb{};
+            auto verts = fd_vertices(0.5f, fd_vals[vi], 0.0f, 1.0f, 0.0f);
+            if (!create_buffer(ctx, verts.data(),
+                               verts.size() * sizeof(VertexFd), &vb))
+                return false;
+            if (!render_with(ctx, s, p_clamp, vb.buffer, nullptr)) {
+                ok = false;
+            } else {
+                auto c = read_image(ctx, s.color);
+                auto d = read_image(ctx, s.depth);
+                expect_color(c, green,
+                             (std::string("depth_clamp_control fd clamp "
+                                          "colour ") + fd_tags[vi])
+                                 .c_str());
+                expect_depth(d, vi == 0 ? 0.75f : 0.25f, 0x5A,
+                             (std::string("depth_clamp_control fd clamp "
+                                          "depth ") + fd_tags[vi])
+                                 .c_str());
+                dump(std::string("dcc_fd_") + fd_tags[vi], c, d);
+            }
+            destroy_buffer(ctx, &vb);
+        }
+        // depthClampEnable=false ignores the user range: FragDepth 0.5 is in
+        // [0,1] and survives unmodified; FragDepth 1.5 is legacy-dropped.
+        {
+            Buffer vb{};
+            auto verts = fd_vertices(0.5f, 0.5f, 0.0f, 1.0f, 0.0f);
+            if (!create_buffer(ctx, verts.data(),
+                               verts.size() * sizeof(VertexFd), &vb))
+                return false;
+            if (!render_with(ctx, s, p_noclamp, vb.buffer, nullptr)) {
+                ok = false;
+            } else {
+                auto c = read_image(ctx, s.color);
+                auto d = read_image(ctx, s.depth);
+                expect_color(c, green, "depth_clamp_control no-clamp fd 0.5 "
+                                       "draws");
+                expect_depth(d, 0.5f, 0x5A,
+                             "depth_clamp_control no-clamp fd 0.5 depth");
+                dump("dcc_noclamp_in", c, d);
+            }
+            destroy_buffer(ctx, &vb);
+        }
+        {
+            Buffer vb{};
+            auto verts = fd_vertices(0.5f, 1.5f, 0.0f, 1.0f, 0.0f);
+            if (!create_buffer(ctx, verts.data(),
+                               verts.size() * sizeof(VertexFd), &vb))
+                return false;
+            if (!render_with(ctx, s, p_noclamp, vb.buffer, nullptr)) {
+                ok = false;
+            } else {
+                auto c = read_image(ctx, s.color);
+                auto d = read_image(ctx, s.depth);
+                expect_color(c, red,
+                             "depth_clamp_control no-clamp fd 1.5 dropped");
+                expect_depth(d, 0.5f, 0x5A,
+                             "depth_clamp_control no-clamp fd 1.5 keeps "
+                             "clear depth");
+                dump("dcc_noclamp_out", c, d);
+            }
+            destroy_buffer(ctx, &vb);
+        }
+        if (p_clamp) vkDestroyPipeline(ctx.device, p_clamp, nullptr);
+        if (p_noclamp) vkDestroyPipeline(ctx.device, p_noclamp, nullptr);
+        destroy_scene(ctx, &s);
+        ctx.destroy();
+    }
+
+    // 3. Composition with depth_clamp_zero_one: user clamp first then [0,1],
+    //    and range ignored when depthClampEnable is false.
+    {
+        Ctx ctx;
+        if (!ctx.init(true, true)) return false;
+        Scene s;
+        if (!make_scene(ctx, &s)) return false;
+        const VkDepthClampRangeEXT urange{0.2f, 0.8f};
+        VkPipelineViewportDepthClampControlCreateInfoEXT dcc_user{};
+        dcc_user.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO_EXT;
+        dcc_user.depthClampMode =
+            VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT;
+        dcc_user.pDepthClampRange = &urange;
+        VkPipeline p_clamp = VK_NULL_HANDLE, p_noclamp = VK_NULL_HANDLE;
+        if (!make_pipeline(ctx, s.rp, {VK_FORMAT_R8G8B8A8_UNORM},
+                           VK_FORMAT_D24_UNORM_S8_UINT,
+                           VK_FORMAT_UNDEFINED, 1, "fd_write.vert.spv",
+                           "fd_write.frag.spv", true, true, true,
+                           VK_COMPARE_OP_ALWAYS, false, keep, &p_clamp,
+                           nullptr, true, nullptr, &dcc_user) ||
+            !make_pipeline(ctx, s.rp, {VK_FORMAT_R8G8B8A8_UNORM},
+                           VK_FORMAT_D24_UNORM_S8_UINT,
+                           VK_FORMAT_UNDEFINED, 1, "fd_write.vert.spv",
+                           "fd_write.frag.spv", true, true, true,
+                           VK_COMPARE_OP_ALWAYS, false, keep, &p_noclamp,
+                           nullptr, false, nullptr, &dcc_user)) {
+            ok = false;
+        }
+        const float fd_vals[2] = {1.5f, -0.5f};
+        const char* fd_tags[2] = {"p", "n"};
+        for (int vi = 0; vi < 2 && ok; ++vi) {
+            Buffer vb{};
+            auto verts = fd_vertices(0.5f, fd_vals[vi], 0.0f, 1.0f, 0.0f);
+            if (!create_buffer(ctx, verts.data(),
+                               verts.size() * sizeof(VertexFd), &vb))
+                return false;
+            if (!render_with(ctx, s, p_clamp, vb.buffer, nullptr)) {
+                ok = false;
+            } else {
+                auto c = read_image(ctx, s.color);
+                auto d = read_image(ctx, s.depth);
+                expect_color(c, green,
+                             (std::string("depth_clamp_control dczo clamp "
+                                          "colour ") + fd_tags[vi])
+                                 .c_str());
+                expect_depth(d, vi == 0 ? 0.8f : 0.2f, 0x5A,
+                             (std::string("depth_clamp_control dczo clamp "
+                                          "depth ") + fd_tags[vi])
+                                 .c_str());
+                dump(std::string("dcc_dczo_") + fd_tags[vi], c, d);
+            }
+            if (!render_with(ctx, s, p_noclamp, vb.buffer, nullptr)) {
+                ok = false;
+            } else {
+                auto c = read_image(ctx, s.color);
+                auto d = read_image(ctx, s.depth);
+                expect_color(c, green,
+                             (std::string("depth_clamp_control dczo "
+                                          "no-clamp colour ") + fd_tags[vi])
+                                 .c_str());
+                expect_depth(d, vi == 0 ? 1.0f : 0.0f, 0x5A,
+                             (std::string("depth_clamp_control dczo "
+                                          "no-clamp depth ") + fd_tags[vi])
+                                 .c_str());
+                dump(std::string("dcc_dczo_nc_") + fd_tags[vi], c, d);
+            }
+            destroy_buffer(ctx, &vb);
+        }
+        if (p_clamp) vkDestroyPipeline(ctx.device, p_clamp, nullptr);
+        if (p_noclamp) vkDestroyPipeline(ctx.device, p_noclamp, nullptr);
+        destroy_scene(ctx, &s);
+        ctx.destroy();
+    }
+
+    // 4. Dynamic state: vkCmdSetDepthClampRangeEXT overrides the ignored
+    //    static struct, VUID-vkCmdDraw-None-09650 rejects an unset state,
+    //    invalid commands are atomic, and VIEWPORT_RANGE restores viewport
+    //    clamping.
+    {
+        Ctx ctx;
+        if (!ctx.init(false, true)) return false;
+        Scene s;
+        if (!make_scene(ctx, &s)) return false;
+        const VkDepthClampRangeEXT static_range{0.4f, 0.6f};
+        VkPipelineViewportDepthClampControlCreateInfoEXT dcc_static{};
+        dcc_static.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO_EXT;
+        dcc_static.depthClampMode =
+            VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT;
+        dcc_static.pDepthClampRange = &static_range;
+        const std::vector<VkDynamicState> dyn = {
+            VK_DYNAMIC_STATE_DEPTH_CLAMP_RANGE_EXT};
+        VkPipeline p_dyn = VK_NULL_HANDLE;
+        if (!make_pipeline(ctx, s.rp, {VK_FORMAT_R8G8B8A8_UNORM},
+                           VK_FORMAT_D24_UNORM_S8_UINT,
+                           VK_FORMAT_UNDEFINED, 1, "depth_tri.vert.spv",
+                           "depth_tri.frag.spv", false, true, true,
+                           VK_COMPARE_OP_ALWAYS, false, keep, &p_dyn,
+                           nullptr, true, nullptr, &dcc_static, &dyn)) {
+            ok = false;
+        }
+        Buffer vb_pos{}, vb_neg{};
+        auto vpos = depth_vertices(1.5f, 0.0f, 1.0f, 0.0f);
+        auto vneg = depth_vertices(-1.5f, 0.0f, 1.0f, 0.0f);
+        if (ok && (!create_buffer(ctx, vpos.data(),
+                                  vpos.size() * sizeof(Vertex3), &vb_pos) ||
+                   !create_buffer(ctx, vneg.data(),
+                                  vneg.size() * sizeof(Vertex3), &vb_neg)))
+            ok = false;
+        // Missing dynamic state: draw is rejected at record time and leaves
+        // the clear values untouched.
+        if (ok) {
+            if (!render_with(ctx, s, p_dyn, vb_pos.buffer, nullptr)) {
+                ok = false;
+            } else {
+                auto c = read_image(ctx, s.color);
+                auto d = read_image(ctx, s.depth);
+                expect_color(c, red,
+                             "depth_clamp_control dynamic unset draw "
+                             "rejected");
+                expect_depth(d, 0.5f, 0x5A,
+                             "depth_clamp_control dynamic unset keeps clear");
+                dump("dcc_dyn_unset", c, d);
+            }
+        }
+        // Valid USER_DEFINED command.
+        const VkDepthClampRangeEXT good{0.25f, 0.75f};
+        if (ok) {
+            if (!render_with(ctx, s, p_dyn, vb_pos.buffer,
+                             [&](VkCommandBuffer cb) {
+                                 vkCmdSetDepthClampRangeEXT(
+                                     cb,
+                                     VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT,
+                                     &good);
+                             })) {
+                ok = false;
+            } else {
+                auto c = read_image(ctx, s.color);
+                auto d = read_image(ctx, s.depth);
+                expect_color(c, green,
+                             "depth_clamp_control dynamic user positive "
+                             "draws");
+                expect_depth(d, 0.75f, 0x5A,
+                             "depth_clamp_control dynamic user positive "
+                             "depth");
+                dump("dcc_dyn_pos", c, d);
+            }
+        }
+        // Invalid commands after a valid set must not mutate the state.
+        if (ok) {
+            if (!render_with(ctx, s, p_dyn, vb_pos.buffer,
+                             [&](VkCommandBuffer cb) {
+                                 vkCmdSetDepthClampRangeEXT(
+                                     cb,
+                                     VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT,
+                                     &good);
+                                 const VkDepthClampRangeEXT inv{0.8f, 0.2f};
+                                 const VkDepthClampRangeEXT below{-0.1f,
+                                                                 0.5f};
+                                 const VkDepthClampRangeEXT above{0.5f,
+                                                                 1.1f};
+                                 const VkDepthClampRangeEXT nan_range{
+                                     std::numeric_limits<float>::quiet_NaN(),
+                                     0.5f};
+                                 vkCmdSetDepthClampRangeEXT(
+                                     cb,
+                                     static_cast<VkDepthClampModeEXT>(99),
+                                     &good);
+                                 vkCmdSetDepthClampRangeEXT(
+                                     cb,
+                                     VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT,
+                                     nullptr);
+                                 vkCmdSetDepthClampRangeEXT(
+                                     cb,
+                                     VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT,
+                                     &inv);
+                                 vkCmdSetDepthClampRangeEXT(
+                                     cb,
+                                     VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT,
+                                     &below);
+                                 vkCmdSetDepthClampRangeEXT(
+                                     cb,
+                                     VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT,
+                                     &above);
+                                 vkCmdSetDepthClampRangeEXT(
+                                     cb,
+                                     VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT,
+                                     &nan_range);
+                             })) {
+                ok = false;
+            } else {
+                auto c = read_image(ctx, s.color);
+                auto d = read_image(ctx, s.depth);
+                expect_color(c, green,
+                             "depth_clamp_control invalid dynamic commands "
+                             "preserve state colour");
+                expect_depth(d, 0.75f, 0x5A,
+                             "depth_clamp_control invalid dynamic commands "
+                             "preserve state depth");
+                dump("dcc_dyn_atomic", c, d);
+            }
+        }
+        // VIEWPORT_RANGE dynamic command restores viewport clamping.
+        if (ok) {
+            if (!render_with(ctx, s, p_dyn, vb_pos.buffer,
+                             [&](VkCommandBuffer cb) {
+                                 vkCmdSetDepthClampRangeEXT(
+                                     cb,
+                                     VK_DEPTH_CLAMP_MODE_VIEWPORT_RANGE_EXT,
+                                     nullptr);
+                             })) {
+                ok = false;
+            } else {
+                auto c = read_image(ctx, s.color);
+                auto d = read_image(ctx, s.depth);
+                expect_color(c, green,
+                             "depth_clamp_control dynamic viewport mode "
+                             "draws");
+                expect_depth(d, 1.0f, 0x5A,
+                             "depth_clamp_control dynamic viewport mode "
+                             "depth");
+                dump("dcc_dyn_view", c, d);
+            }
+        }
+        // USER_DEFINED dynamic command with negative clip z clamps low.
+        if (ok) {
+            if (!render_with(ctx, s, p_dyn, vb_neg.buffer,
+                             [&](VkCommandBuffer cb) {
+                                 vkCmdSetDepthClampRangeEXT(
+                                     cb,
+                                     VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT,
+                                     &good);
+                             })) {
+                ok = false;
+            } else {
+                auto c = read_image(ctx, s.color);
+                auto d = read_image(ctx, s.depth);
+                expect_color(c, green,
+                             "depth_clamp_control dynamic user negative "
+                             "draws");
+                expect_depth(d, 0.25f, 0x5A,
+                             "depth_clamp_control dynamic user negative "
+                             "depth");
+                dump("dcc_dyn_neg", c, d);
+            }
+        }
+        destroy_buffer(ctx, &vb_pos);
+        destroy_buffer(ctx, &vb_neg);
+        if (p_dyn) vkDestroyPipeline(ctx.device, p_dyn, nullptr);
+        destroy_scene(ctx, &s);
+        ctx.destroy();
+    }
+
+    if (ok) EXPECT(aurora_icd_live_objects() == 0,
+                   "depth_clamp_control ICD live objects zero");
+    return ok;
+}
+
 // ----------------------------------------------------------- loud negatives
 bool case_negatives(Ctx& ctx) {
     auto try_pipe = [&](const std::vector<VkFormat>& colors, VkFormat df,
@@ -2254,6 +2821,8 @@ int main() {
     ctx.destroy();
     if (ok && want("depth_clamp_zero_one"))
         ok = case_depth_clamp_zero_one();
+    if (ok && want("depth_clamp_control"))
+        ok = case_depth_clamp_control();
     if (ok) EXPECT(aurora_icd_live_objects() == 0, "ICD live objects zero");
     if (!ok || g_failures) {
         std::fprintf(stderr, "fragdepth_attachments: %d failure(s)\n",

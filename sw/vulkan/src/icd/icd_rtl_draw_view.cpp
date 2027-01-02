@@ -1018,11 +1018,12 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
         *error = "vkCmdDraw: pipeline stage metadata is missing";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (!depth_clamp_zero_one_draw_supported(
-            device, p->graphics, depth_fmt, depth_image != nullptr,
-            fi.has_frag_depth, fi.early_fragment_tests,
-            vi.has_viewport_index && effective_viewports(cmd).size() > 1,
-            "vkCmdDraw"))
+    const std::vector<VkViewport> draw_viewports = effective_viewports(cmd);
+    if (!depth_clamp_draw_supported(
+            device, p->graphics, draw_viewports, depth_fmt,
+            depth_image != nullptr, fi.has_frag_depth,
+            fi.early_fragment_tests,
+            vi.has_viewport_index && draw_viewports.size() > 1, "vkCmdDraw"))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (!validate_16bit_varyings(vi, fi, error))
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -1354,6 +1355,12 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                                   ? 2u
                                   : 0u);
     cfg.depth_clamp = p->graphics.depth_clamp_enable;
+    if (depth_clamp_range_user_defined(device, p->graphics) &&
+        p->graphics.depth_clamp_requested) {
+        cfg.depth_clamp_user_range = true;
+        cfg.depth_clamp_min = p->graphics.depth_clamp_range.minDepthClamp;
+        cfg.depth_clamp_max = p->graphics.depth_clamp_range.maxDepthClamp;
+    }
     cfg.negative_one_to_one = p->graphics.negative_one_to_one;
     if (vi.has_clip_distance || vi.has_cull_distance) {
         const uint32_t nc = vi.has_clip_distance ? vi.clip_distance_count : 0;

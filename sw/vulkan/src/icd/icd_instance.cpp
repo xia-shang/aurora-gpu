@@ -1206,6 +1206,20 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->depthClampZeroOne = available ? VK_TRUE : VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceDepthClampControlFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT;
+                // Shared bounded RefBackend/RTL user-defined clamp range with
+                // the viewport-range default preserved.
+                const bool available =
+                    find_device_extension("VK_EXT_depth_clamp_control") !=
+                    nullptr;
+                f->depthClampControl = available ? VK_TRUE : VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT: {
                 auto* f = reinterpret_cast<
                     VkPhysicalDeviceDepthBiasControlFeaturesEXT*>(s);

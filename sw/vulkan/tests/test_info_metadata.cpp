@@ -982,6 +982,7 @@ void test_default_api13() {
              "VK_KHR_map_memory2",
              "VK_EXT_depth_clip_control",
              "VK_EXT_depth_range_unrestricted",
+             "VK_EXT_depth_clamp_control",
              "VK_EXT_depth_clamp_zero_one",
              "VK_KHR_depth_clamp_zero_one",
              "VK_EXT_primitive_topology_list_restart",
@@ -1033,6 +1034,15 @@ void test_default_api13() {
                    &depth_range_ver) &&
                depth_range_ver == 1,
            "VK_EXT_depth_range_unrestricted advertised at spec version 1");
+    uint32_t dcc_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_depth_clamp_control", &dcc_ver) &&
+               dcc_ver == 1 &&
+               VK_EXT_DEPTH_CLAMP_CONTROL_SPEC_VERSION == 1 &&
+               std::strcmp(VK_EXT_DEPTH_CLAMP_CONTROL_EXTENSION_NAME,
+                           "VK_EXT_depth_clamp_control") == 0 &&
+               !has_ext(dexts, "VK_KHR_depth_clamp_control"),
+           "VK_EXT_depth_clamp_control advertised once at spec version 1 with "
+           "no promoted KHR alias");
     EXPECT(!has_ext(dexts, "VK_EXT_map_memory_placed"),
            "VK_EXT_map_memory_placed not advertised");
     uint32_t tba_ver = 0;
@@ -1508,6 +1518,18 @@ void test_default_api13() {
                "EXT/KHR aliased structure");
     }
     {
+        VkPhysicalDeviceDepthClampControlFeaturesEXT dcc{};
+        dcc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT;
+        dcc.depthClampControl = VK_FALSE;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &dcc;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(dcc.depthClampControl == VK_TRUE,
+               "depthClampControl feature queried true on 1.3");
+    }
+    {
         VkPhysicalDeviceASTCDecodeFeaturesEXT ad{};
         ad.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ASTC_DECODE_FEATURES_EXT;
@@ -1980,6 +2002,74 @@ void test_default_api13() {
                 if (dnoext) vkDestroyDevice(dnoext, nullptr);
                 vkDestroyInstance(i10p, nullptr);
             }
+        }
+    }
+    // VK_EXT_depth_clamp_control dependency: properties2 or Vulkan 1.1,
+    // direct/nested feature gating, extension-only acceptance and command
+    // entry point resolution.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(p10, {"VK_EXT_depth_clamp_control"}, nullptr,
+                              &dmiss),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "1.0 depth-clamp-control extension requires properties2 or "
+                "Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10p));
+        if (i10p) {
+            VkPhysicalDevice p10 = get_single_phys(i10p);
+            VkDevice dextonly = VK_NULL_HANDLE;
+            VK_CHECK(create_device(p10, {"VK_EXT_depth_clamp_control"},
+                                   nullptr, &dextonly));
+            if (dextonly) {
+                EXPECT(vkGetDeviceProcAddr(
+                           dextonly, "vkCmdSetDepthClampRangeEXT") != nullptr,
+                       "1.0 properties2 depth-clamp-control command resolves "
+                       "with extension");
+                vkDestroyDevice(dextonly, nullptr);
+            }
+            for (bool nested : {false, true}) {
+                VkPhysicalDeviceDepthClampControlFeaturesEXT f{};
+                f.sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT;
+                f.depthClampControl = VK_TRUE;
+                VkPhysicalDeviceFeatures2 f2{};
+                f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                f2.pNext = &f;
+                VkPhysicalDeviceFeatures2 query{};
+                query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                query.pNext = &f;
+                vkGetPhysicalDeviceFeatures2(p10, &query);
+                EXPECT(f.depthClampControl == VK_TRUE,
+                       "1.0 properties2 reports depthClampControl true");
+                const void* pnext =
+                    nested ? static_cast<const void*>(&f2)
+                           : static_cast<const void*>(&f);
+                VkDevice dfull = VK_NULL_HANDLE;
+                VK_CHECK(create_device(p10, {"VK_EXT_depth_clamp_control"},
+                                       pnext, &dfull));
+                if (dfull) vkDestroyDevice(dfull, nullptr);
+                VkDevice dnoext = VK_NULL_HANDLE;
+                EXPECT_RESULT(create_device(p10, {}, pnext, &dnoext),
+                              VK_ERROR_FEATURE_NOT_PRESENT,
+                              nested
+                                  ? "nested depthClampControl feature "
+                                    "requires the extension"
+                                  : "direct depthClampControl feature "
+                                    "requires the extension");
+                if (dnoext) vkDestroyDevice(dnoext, nullptr);
+            }
+            vkDestroyInstance(i10p, nullptr);
         }
     }
     // VK_EXT_image_robustness dependency: properties2 or Vulkan 1.1 is
@@ -3524,6 +3614,22 @@ void test_profile11() {
         EXPECT(dczo11.depthClampZeroOne == VK_TRUE,
                "1.1 profile reports depthClampZeroOne true");
     }
+    uint32_t dcc_11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_depth_clamp_control", &dcc_11_ver) &&
+               dcc_11_ver == 1,
+           "1.1 profile advertises VK_EXT_depth_clamp_control at spec "
+           "version 1");
+    {
+        VkPhysicalDeviceDepthClampControlFeaturesEXT dcc11{};
+        dcc11.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &dcc11;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(dcc11.depthClampControl == VK_TRUE,
+               "1.1 profile reports depthClampControl true");
+    }
     EXPECT(!has_ext(dexts, "VK_EXT_map_memory_placed"),
            "1.1 profile does not advertise VK_EXT_map_memory_placed");
     EXPECT(!has_ext(dexts, "VK_EXT_pageable_device_local_memory"),
@@ -3567,6 +3673,7 @@ void test_profile11() {
                has_ext(dexts, "VK_EXT_image_2d_view_of_3d") &&
                has_ext(dexts, "VK_EXT_mutable_descriptor_type") &&
                has_ext(dexts, "VK_EXT_depth_range_unrestricted") &&
+               has_ext(dexts, "VK_EXT_depth_clamp_control") &&
                has_ext(dexts, "VK_EXT_depth_clamp_zero_one") &&
                has_ext(dexts, "VK_KHR_depth_clamp_zero_one") &&
                has_ext(dexts, "VK_EXT_astc_decode_mode") &&

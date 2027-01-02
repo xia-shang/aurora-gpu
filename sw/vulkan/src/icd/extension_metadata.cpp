@@ -51,6 +51,9 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_conditional_rendering", 2},
     {"VK_EXT_depth_bias_control", 1},
     {"VK_EXT_depth_range_unrestricted", 1},
+    // VK_EXT_depth_clamp_control (registry 583, spec 1); no promoted KHR
+    // alias exists in the current Khronos registry.
+    {"VK_EXT_depth_clamp_control", 1},
     // VK_EXT_depth_clamp_zero_one (registry 422) and its promoted
     // VK_KHR_depth_clamp_zero_one alias (registry 605) share the same
     // VkPhysicalDeviceDepthClampZeroOneFeaturesKHR/EXT structure and rules.
@@ -552,6 +555,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_EXT_memory_budget", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_depth_clip_control", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_depth_clip_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_EXT_depth_clamp_control", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_depth_clamp_zero_one", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_depth_clamp_zero_one", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_descriptor_indexing", 4, 2},  // (VK_KHR_get_physical_device_properties2 & VK_KHR_maintenance3) OR (VK_VERSION_1_1)
@@ -869,6 +873,9 @@ const char* const kOwners_317[] = {"VK_EXT_vertex_input_dynamic_state"};
 const bool kOwnerIsInstance_317[] = {false};
 const char* const kOwners_318[] = {"VK_EXT_depth_bias_control"};
 const bool kOwnerIsInstance_318[] = {false};
+const char* const kOwners_depth_clamp_control[] = {
+    "VK_EXT_depth_clamp_control"};
+const bool kOwnerIsInstance_depth_clamp_control[] = {false};
 const char* const kOwners_319[] = {"VK_EXT_shader_module_identifier"};
 const bool kOwnerIsInstance_319[] = {false};
 const char* const kOwners_320[] = {"VK_EXT_shader_module_identifier"};
@@ -991,6 +998,8 @@ const CommandEntry kCommands[] = {
     {"vkCmdSetDepthBoundsTestEnable", 0x00403000u, nullptr, nullptr, 0},
     {"vkCmdSetDepthBoundsTestEnableEXT", 0u, kOwners_92, kOwnerIsInstance_92, 2},
     {"vkCmdSetDepthClampEnableEXT", 0u, kOwners_93, kOwnerIsInstance_93, 2},
+    {"vkCmdSetDepthClampRangeEXT", 0u, kOwners_depth_clamp_control,
+     kOwnerIsInstance_depth_clamp_control, 1},
     {"vkCmdSetDepthClipEnableEXT", 0u, kOwners_94, kOwnerIsInstance_94, 2},
     {"vkCmdSetDepthClipNegativeOneToOneEXT", 0u, kOwners_95, kOwnerIsInstance_95, 2},
     {"vkCmdSetDepthCompareOp", 0x00403000u, nullptr, nullptr, 0},

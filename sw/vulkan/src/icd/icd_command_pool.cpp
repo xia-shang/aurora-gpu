@@ -782,6 +782,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->dyn_scissor_set.clear();
     cb->dyn_has_rasterizer_discard = false;
     cb->dyn_has_depth_clamp = false;
+    cb->dyn_has_depth_clamp_range = false;
+    cb->dyn_depth_clamp_mode = VK_DEPTH_CLAMP_MODE_VIEWPORT_RANGE_EXT;
+    cb->dyn_depth_clamp_range = VkDepthClampRangeEXT{0.0f, 1.0f};
     cb->dyn_has_depth_clip_enable = false;
     cb->dyn_depth_clip_enable = false;
     cb->dyn_has_depth_clip_negative_one_to_one = false;
@@ -984,6 +987,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->dyn_scissor_set.clear();
     cb->dyn_has_rasterizer_discard = false;
     cb->dyn_has_depth_clamp = false;
+    cb->dyn_has_depth_clamp_range = false;
+    cb->dyn_depth_clamp_mode = VK_DEPTH_CLAMP_MODE_VIEWPORT_RANGE_EXT;
+    cb->dyn_depth_clamp_range = VkDepthClampRangeEXT{0.0f, 1.0f};
     cb->dyn_has_depth_clip_enable = false;
     cb->dyn_depth_clip_enable = false;
     cb->dyn_has_depth_clip_negative_one_to_one = false;

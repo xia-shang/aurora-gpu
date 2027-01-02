@@ -453,6 +453,7 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdWriteTimestamp2KHR),
     AURORA_FN(vkCmdSetRasterizerDiscardEnable),
     AURORA_FN(vkCmdSetDepthClampEnableEXT),
+    AURORA_FN(vkCmdSetDepthClampRangeEXT),
     AURORA_FN(vkCmdSetPolygonModeEXT),
     AURORA_FN(vkCmdSetLogicOpEXT),
     AURORA_FN(vkCmdSetLogicOpEnableEXT),

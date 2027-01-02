@@ -2043,6 +2043,53 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthClampEnableEXT(
     cb->dyn_has_depth_clamp = true;
 }
 
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthClampRangeEXT(
+    VkCommandBuffer commandBuffer, VkDepthClampModeEXT depthClampMode,
+    const VkDepthClampRangeEXT* pDepthClampRange) {
+    if (!check_recording(commandBuffer, "vkCmdSetDepthClampRangeEXT"))
+        return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!cb->device ||
+        !cb->device->enabled_extensions.count("VK_EXT_depth_clamp_control")) {
+        ICD_ERROR("vkCmdSetDepthClampRangeEXT: requires the "
+                  "VK_EXT_depth_clamp_control extension to be enabled");
+        return;
+    }
+    if (!cb->device->depth_clamp_control) {
+        ICD_ERROR("vkCmdSetDepthClampRangeEXT: requires the "
+                  "depthClampControl feature to be enabled");
+        return;
+    }
+    if (depthClampMode != VK_DEPTH_CLAMP_MODE_VIEWPORT_RANGE_EXT &&
+        depthClampMode != VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT) {
+        ICD_ERROR("vkCmdSetDepthClampRangeEXT: invalid depthClampMode %d",
+                  static_cast<int>(depthClampMode));
+        return;
+    }
+    VkDepthClampRangeEXT range{0.0f, 1.0f};
+    if (depthClampMode == VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT) {
+        if (!pDepthClampRange) {
+            // VUID-vkCmdSetDepthClampRangeEXT-pDepthClampRange-09647.
+            ICD_ERROR("vkCmdSetDepthClampRangeEXT: USER_DEFINED_RANGE_EXT "
+                      "requires a non-null pDepthClampRange");
+            return;
+        }
+        range = *pDepthClampRange;
+        if (!validate_depth_clamp_range(cb->device, range,
+                                        "vkCmdSetDepthClampRangeEXT"))
+            return;
+    } else if (pDepthClampRange) {
+        // The implicit parameter VUID still requires a valid range struct
+        // when a non-null pointer is supplied with the viewport-range mode.
+        if (!validate_depth_clamp_range(cb->device, *pDepthClampRange,
+                                        "vkCmdSetDepthClampRangeEXT"))
+            return;
+    }
+    cb->dyn_depth_clamp_mode = depthClampMode;
+    cb->dyn_depth_clamp_range = range;
+    cb->dyn_has_depth_clamp_range = true;
+}
+
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthClipEnableEXT(
     VkCommandBuffer commandBuffer, VkBool32 depthClipEnable) {
     if (!check_recording(commandBuffer, "vkCmdSetDepthClipEnableEXT")) return;

@@ -62,50 +62,138 @@ float depth_from_32(uint32_t depth) {
     return static_cast<float>(static_cast<double>(depth) / 4294967295.0);
 }
 
-bool depth_clamp_zero_one_draw_supported(
+bool validate_depth_clamp_range(const VkDevice_T* dev,
+                                const VkDepthClampRangeEXT& range,
+                                const char* what) {
+    if (!std::isfinite(range.minDepthClamp) ||
+        !std::isfinite(range.maxDepthClamp)) {
+        ICD_ERROR("%s: depth clamp range endpoints must be finite", what);
+        return false;
+    }
+    if (!(range.minDepthClamp <= range.maxDepthClamp)) {
+        // VUID-VkDepthClampRangeEXT-pDepthClampRange-00999.
+        ICD_ERROR("%s: minDepthClamp %g must be <= maxDepthClamp %g", what,
+                  static_cast<double>(range.minDepthClamp),
+                  static_cast<double>(range.maxDepthClamp));
+        return false;
+    }
+    if (!depth_range_unrestricted_enabled(dev)) {
+        if (range.minDepthClamp < 0.0f) {
+            // VUID-VkDepthClampRangeEXT-pDepthClampRange-09648.
+            ICD_ERROR("%s: minDepthClamp %g is below 0.0 without "
+                      "VK_EXT_depth_range_unrestricted", what,
+                      static_cast<double>(range.minDepthClamp));
+            return false;
+        }
+        if (range.maxDepthClamp > 1.0f) {
+            // VUID-VkDepthClampRangeEXT-pDepthClampRange-09649.
+            ICD_ERROR("%s: maxDepthClamp %g is above 1.0 without "
+                      "VK_EXT_depth_range_unrestricted", what,
+                      static_cast<double>(range.maxDepthClamp));
+            return false;
+        }
+    }
+    return true;
+}
+
+bool depth_clamp_range_user_defined(const VkDevice_T* dev,
+                                    const GraphicsPipelineState& gs) {
+    return depth_clamp_control_enabled(dev) &&
+           gs.depth_clamp_mode ==
+               VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT;
+}
+
+bool depth_clamp_draw_supported(
     const VkDevice_T* dev, const GraphicsPipelineState& gs,
-    VkFormat depth_format, bool has_depth_attachment, bool has_frag_depth,
-    bool early_fragment_tests, bool shader_multiviewport, const char* what) {
-    if (!depth_clamp_zero_one_enabled(dev)) return true;
+    const std::vector<VkViewport>& viewports, VkFormat depth_format,
+    bool has_depth_attachment, bool has_frag_depth, bool early_fragment_tests,
+    bool shader_multiviewport, const char* what) {
+    const bool zero_one = depth_clamp_zero_one_enabled(dev);
+    const bool user_defined = depth_clamp_range_user_defined(dev, gs);
+    if (!zero_one && !user_defined) return true;
     if (!has_depth_attachment || !format_has_depth_aspect(depth_format))
         return true;
     const aurora::depthfmt::DepthFormatInfo* di =
         aurora::depthfmt::info(depth_format);
     if (!di || !di->has_depth) return true;
     const bool unrestricted = depth_range_unrestricted_enabled(dev);
-    if (unrestricted && di->depth_is_float) {
-        ICD_ERROR("%s: VK_EXT_depth_clamp_zero_one with floating-point depth "
-                  "format %d and VK_EXT_depth_range_unrestricted would leave "
-                  "out-of-[0,1] zf unchanged, which the bounded 24-bit depth "
-                  "pipeline cannot represent", what,
-                  static_cast<int>(depth_format));
-        return false;
+    if (user_defined && gs.depth_clamp_requested) {
+        const VkDepthClampRangeEXT& r = gs.depth_clamp_range;
+        if (!validate_depth_clamp_range(dev, r, what)) return false;
+        if (r.minDepthClamp < 0.0f || r.maxDepthClamp > 1.0f) {
+            ICD_ERROR("%s: VK_EXT_depth_clamp_control user clamp range "
+                      "[%g, %g] lies outside the bounded [0,1] depth storage "
+                      "domain", what,
+                      static_cast<double>(r.minDepthClamp),
+                      static_cast<double>(r.maxDepthClamp));
+            return false;
+        }
+        // The RTL rasterizer still clamps to the viewport depth range before
+        // the host staging pass applies the user clamp range.  A user range
+        // narrower than (or equal to) every effective viewport clamp range is
+        // preserved exactly; a wider range cannot widen already-clamped
+        // fragments without a new RTL clamp-range register.
+        if (viewports.empty()) {
+            ICD_ERROR("%s: VK_EXT_depth_clamp_control needs at least one "
+                      "effective viewport", what);
+            return false;
+        }
+        for (size_t i = 0; i < viewports.size(); ++i) {
+            const float vlo = std::min(viewports[i].minDepth,
+                                       viewports[i].maxDepth);
+            const float vhi = std::max(viewports[i].minDepth,
+                                       viewports[i].maxDepth);
+            if (vlo > r.minDepthClamp || vhi < r.maxDepthClamp) {
+                ICD_ERROR("%s: VK_EXT_depth_clamp_control user clamp range "
+                          "[%g, %g] is not contained in viewport %zu depth "
+                          "range [%g, %g]; widening the clamp range beyond "
+                          "the viewport range is not supported by the "
+                          "bounded RTL staging path", what,
+                          static_cast<double>(r.minDepthClamp),
+                          static_cast<double>(r.maxDepthClamp), i,
+                          static_cast<double>(vlo),
+                          static_cast<double>(vhi));
+                return false;
+            }
+        }
     }
-    const bool bias_effective =
-        gs.depth_bias_enable &&
-        (gs.depth_bias_constant != 0.0f || gs.depth_bias_slope != 0.0f);
-    if (unrestricted && bias_effective) {
-        ICD_ERROR("%s: VK_EXT_depth_clamp_zero_one with "
-                  "VK_EXT_depth_range_unrestricted and active depth bias "
-                  "requires bias-before-clamp on potentially out-of-[0,1] "
-                  "fixed-point depth, which the bounded rasterizer cannot "
-                  "represent", what);
-        return false;
-    }
-    if (!gs.depth_clamp_requested && gs.depth_clamp_enable) {
-        ICD_ERROR("%s: VK_EXT_depth_clamp_zero_one with depth clipping "
-                  "disabled by depthClipEnable=false while depthClampEnable "
-                  "is false needs [0,1] clamping without viewport clamping; "
-                  "that depth-clip-only combination is not supported by the "
-                  "bounded path", what);
-        return false;
-    }
-    if (has_frag_depth && !early_fragment_tests &&
-        gs.depth_clamp_requested && shader_multiviewport) {
-        ICD_ERROR("%s: VK_EXT_depth_clamp_zero_one FragDepth viewport depth "
-                  "clamping with per-primitive ViewportIndex and multiple "
-                  "viewports is not supported by the bounded path", what);
-        return false;
+    if (zero_one) {
+        if (unrestricted && di->depth_is_float) {
+            ICD_ERROR("%s: VK_EXT_depth_clamp_zero_one with floating-point "
+                      "depth format %d and VK_EXT_depth_range_unrestricted "
+                      "would leave out-of-[0,1] zf unchanged, which the "
+                      "bounded 24-bit depth pipeline cannot represent", what,
+                      static_cast<int>(depth_format));
+            return false;
+        }
+        const bool bias_effective =
+            gs.depth_bias_enable &&
+            (gs.depth_bias_constant != 0.0f || gs.depth_bias_slope != 0.0f);
+        if (unrestricted && bias_effective) {
+            ICD_ERROR("%s: VK_EXT_depth_clamp_zero_one with "
+                      "VK_EXT_depth_range_unrestricted and active depth bias "
+                      "requires bias-before-clamp on potentially out-of-[0,1] "
+                      "fixed-point depth, which the bounded rasterizer cannot "
+                      "represent", what);
+            return false;
+        }
+        if (!gs.depth_clamp_requested && gs.depth_clamp_enable) {
+            ICD_ERROR("%s: VK_EXT_depth_clamp_zero_one with depth clipping "
+                      "disabled by depthClipEnable=false while depthClamp"
+                      "Enable is false needs [0,1] clamping without viewport "
+                      "clamping; that depth-clip-only combination is not "
+                      "supported by the bounded path", what);
+            return false;
+        }
+        if (has_frag_depth && !early_fragment_tests &&
+            gs.depth_clamp_requested && shader_multiviewport &&
+            !user_defined) {
+            ICD_ERROR("%s: VK_EXT_depth_clamp_zero_one FragDepth viewport "
+                      "depth clamping with per-primitive ViewportIndex and "
+                      "multiple viewports is not supported by the bounded "
+                      "path", what);
+            return false;
+        }
     }
     return true;
 }
@@ -113,7 +201,9 @@ bool depth_clamp_zero_one_draw_supported(
 bool clamp_frag_depth_value(const VkDevice_T* dev,
                             const GraphicsPipelineState& gs,
                             const VkViewport& vp, float* depth) {
-    if (!depth_clamp_zero_one_enabled(dev)) {
+    const bool zero_one = depth_clamp_zero_one_enabled(dev);
+    const bool user_defined = depth_clamp_range_user_defined(dev, gs);
+    if (!zero_one && !user_defined) {
         // Legacy contract preserved exactly when the feature is disabled.
         if (gs.depth_clamp_enable) {
             if (*depth < 0.0f) *depth = 0.0f;
@@ -122,6 +212,38 @@ bool clamp_frag_depth_value(const VkDevice_T* dev,
         }
         return !(*depth < 0.0f || *depth > 1.0f);
     }
+    if (user_defined) {
+        if (gs.depth_clamp_requested) {
+            if (*depth < gs.depth_clamp_range.minDepthClamp)
+                *depth = gs.depth_clamp_range.minDepthClamp;
+            if (*depth > gs.depth_clamp_range.maxDepthClamp)
+                *depth = gs.depth_clamp_range.maxDepthClamp;
+            if (zero_one) {
+                if (*depth < 0.0f) *depth = 0.0f;
+                if (*depth > 1.0f) *depth = 1.0f;
+            } else {
+                // The bounded draw validation keeps the range in [0,1]; the
+                // storage saturate below is a defensive bounded fallback for
+                // direct callers.
+                if (*depth < 0.0f) *depth = 0.0f;
+                if (*depth > 1.0f) *depth = 1.0f;
+            }
+            return true;
+        }
+        // depthClampEnable is false: the clamp range is ignored.
+        if (zero_one) {
+            if (*depth < 0.0f) *depth = 0.0f;
+            if (*depth > 1.0f) *depth = 1.0f;
+            return true;
+        }
+        if (gs.depth_clamp_enable) {
+            if (*depth < 0.0f) *depth = 0.0f;
+            if (*depth > 1.0f) *depth = 1.0f;
+            return true;
+        }
+        return !(*depth < 0.0f || *depth > 1.0f);
+    }
+    // depthClampZeroOne enabled, viewport-range mode.
     if (gs.depth_clamp_requested) {
         const float lo = std::min(vp.minDepth, vp.maxDepth);
         const float hi = std::max(vp.minDepth, vp.maxDepth);

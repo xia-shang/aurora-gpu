@@ -1964,6 +1964,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         bool dyn_viewport_count = false, dyn_scissor_count = false;
         bool dyn_rasterizer_discard = false;
         bool dyn_depth_clamp = false;
+        bool dyn_depth_clamp_range = false;
         bool dyn_polygon_mode = false;
         bool dyn_logic_op = false;
         bool dyn_logic_op_enable = false;
@@ -1984,6 +1985,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         bool pipeline_negative_one_to_one = false;
         bool pipeline_depth_clip_present = false;
         bool pipeline_depth_clip_enable = true;
+        VkDepthClampModeEXT pipeline_depth_clamp_mode =
+            VK_DEPTH_CLAMP_MODE_VIEWPORT_RANGE_EXT;
+        VkDepthClampRangeEXT pipeline_depth_clamp_range{0.0f, 1.0f};
         VkDepthBiasRepresentationEXT pipeline_depth_bias_representation =
             VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
         bool pipeline_depth_bias_exact = false;
@@ -2193,6 +2197,31 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                         }
                         dyn_depth_clamp = true;
                         flag = &dyn_depth_clamp; break;
+                    case VK_DYNAMIC_STATE_DEPTH_CLAMP_RANGE_EXT:
+                        if (dyn_depth_clamp_range) {
+                            dyn_ok = false; break;
+                        }
+                        if (!d ||
+                            !d->enabled_extensions.count(
+                                "VK_EXT_depth_clamp_control")) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "VK_DYNAMIC_STATE_DEPTH_CLAMP_RANGE_EXT"
+                                      " requires the "
+                                      "VK_EXT_depth_clamp_control extension "
+                                      "to be enabled");
+                            dyn_ok = false;
+                            break;
+                        }
+                        if (!d->depth_clamp_control) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "VK_DYNAMIC_STATE_DEPTH_CLAMP_RANGE_EXT"
+                                      " requires the depthClampControl "
+                                      "feature to be enabled");
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_depth_clamp_range = true;
+                        flag = &dyn_depth_clamp_range; break;
                     case VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT:
                         if (dyn_depth_clip_enable) {
                             dyn_ok = false; break;
@@ -3175,22 +3204,75 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         const VkPipelineViewportStateCreateInfo vps_default{};
         const VkPipelineViewportStateCreateInfo& vps =
             viewport_state_ci ? *viewport_state_ci : vps_default;
-        // Viewport-state pNext chain: the only supported extension structure
-        // is VkPipelineViewportDepthClipControlCreateInfoEXT
-        // (VK_EXT_depth_clip_control).  Duplicate/unknown structures and the
-        // feature-less negativeOneToOne form reject loudly.
+        // Viewport-state pNext chain: VkPipelineViewportDepthClipControl
+        // CreateInfoEXT (VK_EXT_depth_clip_control) and
+        // VkPipelineViewportDepthClampControlCreateInfoEXT
+        // (VK_EXT_depth_clamp_control).  Duplicate/unknown structures and
+        // disabled extension/feature forms reject loudly.
         bool viewport_pnext_ok = true;
         VkResult viewport_pnext_result = VK_ERROR_INITIALIZATION_FAILED;
         if (viewport_state_ci &&
             viewport_state_ci->sType ==
                 VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO) {
             bool depth_clip_seen = false;
+            bool depth_clamp_seen = false;
             for (const VkBaseInStructure* s =
                      reinterpret_cast<const VkBaseInStructure*>(
                          viewport_state_ci->pNext);
                  s; s = s->pNext) {
-                if (s->sType !=
+                if (s->sType ==
                     VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT) {
+                    const auto* dc = reinterpret_cast<
+                        const VkPipelineViewportDepthClipControlCreateInfoEXT*>(
+                        s);
+                    if (depth_clip_seen) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
+                                  "VkPipelineViewportDepthClipControlCreate"
+                                  "InfoEXT in pNext");
+                        viewport_pnext_ok = false;
+                        viewport_pnext_result =
+                            VK_ERROR_INITIALIZATION_FAILED;
+                        break;
+                    }
+                    if (dc->negativeOneToOne != VK_FALSE &&
+                        dc->negativeOneToOne != VK_TRUE) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "negativeOneToOne must be a boolean value");
+                        viewport_pnext_ok = false;
+                        viewport_pnext_result =
+                            VK_ERROR_INITIALIZATION_FAILED;
+                        break;
+                    }
+                    if (!d || d->enabled_extensions.count(
+                                  "VK_EXT_depth_clip_control") == 0) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "VkPipelineViewportDepthClipControlCreate"
+                                  "InfoEXT requires the "
+                                  "VK_EXT_depth_clip_control extension to be "
+                                  "enabled");
+                        viewport_pnext_ok = false;
+                        viewport_pnext_result =
+                            VK_ERROR_FEATURE_NOT_PRESENT;
+                        break;
+                    }
+                    if (dc->negativeOneToOne) {
+                        if (!d->depth_clip_control) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "negativeOneToOne requires the "
+                                      "depthClipControl feature to be "
+                                      "enabled");
+                            viewport_pnext_ok = false;
+                            viewport_pnext_result =
+                                VK_ERROR_FEATURE_NOT_PRESENT;
+                            break;
+                        }
+                        pipeline_negative_one_to_one = true;
+                    }
+                    depth_clip_seen = true;
+                    continue;
+                }
+                if (s->sType !=
+                    VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO_EXT) {
                     ICD_ERROR("vkCreateGraphicsPipelines: unsupported "
                               "viewport state pNext structure sType %u",
                               static_cast<unsigned>(s->sType));
@@ -3198,46 +3280,79 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     viewport_pnext_result = VK_ERROR_FEATURE_NOT_PRESENT;
                     break;
                 }
-                const auto* dc = reinterpret_cast<
-                    const VkPipelineViewportDepthClipControlCreateInfoEXT*>(s);
-                if (depth_clip_seen) {
+                const auto* dcc = reinterpret_cast<
+                    const VkPipelineViewportDepthClampControlCreateInfoEXT*>(
+                    s);
+                if (depth_clamp_seen) {
                     ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
-                              "VkPipelineViewportDepthClipControlCreateInfo"
+                              "VkPipelineViewportDepthClampControlCreateInfo"
                               "EXT in pNext");
                     viewport_pnext_ok = false;
                     viewport_pnext_result = VK_ERROR_INITIALIZATION_FAILED;
                     break;
                 }
-                if (dc->negativeOneToOne != VK_FALSE &&
-                    dc->negativeOneToOne != VK_TRUE) {
-                    ICD_ERROR("vkCreateGraphicsPipelines: negativeOneToOne "
-                              "must be a boolean value");
-                    viewport_pnext_ok = false;
-                    viewport_pnext_result = VK_ERROR_INITIALIZATION_FAILED;
-                    break;
-                }
                 if (!d || d->enabled_extensions.count(
-                              "VK_EXT_depth_clip_control") == 0) {
+                              "VK_EXT_depth_clamp_control") == 0) {
                     ICD_ERROR("vkCreateGraphicsPipelines: "
-                              "VkPipelineViewportDepthClipControlCreateInfo"
-                              "EXT requires the VK_EXT_depth_clip_control "
+                              "VkPipelineViewportDepthClampControlCreateInfo"
+                              "EXT requires the VK_EXT_depth_clamp_control "
                               "extension to be enabled");
                     viewport_pnext_ok = false;
                     viewport_pnext_result = VK_ERROR_FEATURE_NOT_PRESENT;
                     break;
                 }
-                if (dc->negativeOneToOne) {
-                    if (!d->depth_clip_control) {
-                        ICD_ERROR("vkCreateGraphicsPipelines: "
-                                  "negativeOneToOne requires the "
-                                  "depthClipControl feature to be enabled");
+                if (dcc->depthClampMode !=
+                        VK_DEPTH_CLAMP_MODE_VIEWPORT_RANGE_EXT &&
+                    dcc->depthClampMode !=
+                        VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: invalid "
+                              "depthClampMode %d",
+                              static_cast<int>(dcc->depthClampMode));
+                    viewport_pnext_ok = false;
+                    viewport_pnext_result = VK_ERROR_INITIALIZATION_FAILED;
+                    break;
+                }
+                if (dcc->depthClampMode ==
+                        VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT &&
+                    !d->depth_clamp_control) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: "
+                              "VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT "
+                              "requires the depthClampControl feature to be "
+                              "enabled");
+                    viewport_pnext_ok = false;
+                    viewport_pnext_result = VK_ERROR_FEATURE_NOT_PRESENT;
+                    break;
+                }
+                if (dcc->pDepthClampRange) {
+                    if (!validate_depth_clamp_range(
+                            d, *dcc->pDepthClampRange,
+                            "vkCreateGraphicsPipelines")) {
                         viewport_pnext_ok = false;
-                        viewport_pnext_result = VK_ERROR_FEATURE_NOT_PRESENT;
+                        viewport_pnext_result =
+                            VK_ERROR_INITIALIZATION_FAILED;
                         break;
                     }
-                    pipeline_negative_one_to_one = true;
+                } else if (!dyn_depth_clamp_range &&
+                           dcc->depthClampMode ==
+                               VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT) {
+                    // VUID-VkPipelineViewportDepthClampControlCreateInfoEXT-
+                    // pDepthClampRange-09646.
+                    ICD_ERROR("vkCreateGraphicsPipelines: "
+                              "VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT "
+                              "requires pDepthClampRange unless "
+                              "VK_DYNAMIC_STATE_DEPTH_CLAMP_RANGE_EXT is "
+                              "enabled");
+                    viewport_pnext_ok = false;
+                    viewport_pnext_result = VK_ERROR_INITIALIZATION_FAILED;
+                    break;
                 }
-                depth_clip_seen = true;
+                pipeline_depth_clamp_mode = dcc->depthClampMode;
+                if (dcc->depthClampMode ==
+                        VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT &&
+                    dcc->pDepthClampRange) {
+                    pipeline_depth_clamp_range = *dcc->pDepthClampRange;
+                }
+                depth_clamp_seen = true;
             }
         }
         if (!viewport_pnext_ok ||
@@ -4456,6 +4571,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->graphics.depth_clamp_enable =
             !dyn_depth_clamp && rs.depthClampEnable != VK_FALSE;
         p->graphics.depth_clamp_requested = p->graphics.depth_clamp_enable;
+        p->graphics.depth_clamp_mode =
+            dyn_depth_clamp_range
+                ? VK_DEPTH_CLAMP_MODE_VIEWPORT_RANGE_EXT
+                : pipeline_depth_clamp_mode;
+        p->graphics.depth_clamp_range =
+            dyn_depth_clamp_range ? VkDepthClampRangeEXT{0.0f, 1.0f}
+                                  : pipeline_depth_clamp_range;
         p->graphics.depth_clip_state_present = pipeline_depth_clip_present;
         p->graphics.depth_clip_enable = pipeline_depth_clip_enable;
         p->graphics.negative_one_to_one =
@@ -4516,6 +4638,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->graphics.dyn_scissor_count = dyn_scissor_count;
         p->graphics.dyn_rasterizer_discard = dyn_rasterizer_discard;
         p->graphics.dyn_depth_clamp = dyn_depth_clamp;
+        p->graphics.dyn_depth_clamp_range = dyn_depth_clamp_range;
         p->graphics.dyn_polygon_mode = dyn_polygon_mode;
         p->graphics.dyn_logic_op = dyn_logic_op;
         p->graphics.dyn_logic_op_enable = dyn_logic_op_enable;
@@ -4926,6 +5049,9 @@ void hash_graphics_state(Sha256& sha,
     hash_float(sha, gs.depth_bounds_min);
     hash_float(sha, gs.depth_bounds_max);
     hash_bool(sha, gs.depth_clamp_enable);
+    hash_u32(sha, static_cast<uint32_t>(gs.depth_clamp_mode));
+    hash_float(sha, gs.depth_clamp_range.minDepthClamp);
+    hash_float(sha, gs.depth_clamp_range.maxDepthClamp);
     hash_bool(sha, gs.negative_one_to_one);
     hash_bool(sha, gs.depth_clip_state_present);
     hash_bool(sha, gs.depth_clip_enable);
@@ -4975,6 +5101,7 @@ void hash_graphics_state(Sha256& sha,
     hash_bool(sha, gs.dyn_scissor_count);
     hash_bool(sha, gs.dyn_rasterizer_discard);
     hash_bool(sha, gs.dyn_depth_clamp);
+    hash_bool(sha, gs.dyn_depth_clamp_range);
     hash_bool(sha, gs.dyn_polygon_mode);
     hash_bool(sha, gs.dyn_logic_op);
     hash_bool(sha, gs.dyn_logic_op_enable);
