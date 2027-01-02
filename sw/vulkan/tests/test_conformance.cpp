@@ -170,6 +170,11 @@ struct Ctx {
         line_feat_create.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR;
         line_feat_create.rectangularLines = VK_TRUE;
+        VkPhysicalDeviceSubgroupSizeControlFeatures subgroup_size_control{};
+        subgroup_size_control.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+        subgroup_size_control.subgroupSizeControl = VK_TRUE;
+        subgroup_size_control.computeFullSubgroups = VK_TRUE;
         di.pNext = &m4;
         m4.pNext = &pd;
         pd.pNext = &pccc;
@@ -187,6 +192,7 @@ struct Ctx {
         smf.pNext = &minlod_create;
         minlod_create.pNext = &line_feat_create;
         line_feat_create.pNext = &pp_create;
+        pp_create.pNext = &subgroup_size_control;
         f2.pNext = &di;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -305,6 +311,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_global_priority",
         "VK_KHR_buffer_device_address",
         "VK_KHR_shader_subgroup_extended_types",
+        "VK_EXT_subgroup_size_control",
         "VK_KHR_shader_subgroup_rotate",
         "VK_KHR_shader_subgroup_uniform_control_flow",
         "VK_KHR_shader_maximal_reconvergence",
@@ -328,7 +335,6 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         dump_word(dump, found ? 1u : 0u);
     }
     const char* absent[] = {
-        "VK_EXT_subgroup_size_control",
         "VK_EXT_transform_feedback",
         "VK_KHR_shader_subgroup_clustered",
         "VK_KHR_cooperative_matrix",
@@ -5646,6 +5652,233 @@ bool test_pipeline_properties(Ctx& ctx) {
     return true;
 }
 
+bool test_subgroup_size_control(Ctx& ctx) {
+    const int failures_before = g_failures;
+    // VK_EXT_subgroup_size_control / Vulkan 1.3 subgroup size control
+    // contract shared by RefBackend and RTL: spec version 2 advertisement,
+    // feature/property truthfulness (fixed wave32 compute), Vulkan 1.3
+    // aggregate consistency, required subgroup size structure and stage flag
+    // pipeline contract, and dispatch identical to the baseline wave32 path.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    uint32_t matches = 0;
+    bool spec2 = false;
+    for (const VkExtensionProperties& e : exts) {
+        if (std::strcmp(e.extensionName,
+                        "VK_EXT_subgroup_size_control") == 0) {
+            ++matches;
+            spec2 = e.specVersion == 2;
+        }
+    }
+    EXPECT(matches == 1 && spec2,
+           "VK_EXT_subgroup_size_control advertised once at spec version 2");
+
+    VkPhysicalDeviceSubgroupSizeControlFeatures feat{};
+    feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &feat;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+    EXPECT(feat.subgroupSizeControl == VK_TRUE &&
+               feat.computeFullSubgroups == VK_TRUE,
+           "subgroupSizeControl and computeFullSubgroups queried true");
+
+    VkPhysicalDeviceSubgroupSizeControlProperties props{};
+    props.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+    VkPhysicalDeviceVulkan13Properties v13p{};
+    v13p.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
+    props.pNext = &v13p;
+    VkPhysicalDeviceProperties2 p2{};
+    p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    p2.pNext = &props;
+    vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
+    EXPECT(props.minSubgroupSize == 32 && props.maxSubgroupSize == 32 &&
+               props.maxComputeWorkgroupSubgroups == 4 &&
+               props.requiredSubgroupSizeStages ==
+                   VK_SHADER_STAGE_COMPUTE_BIT,
+           "subgroup size control properties are wave32 compute (32..32, "
+           "4 subgroups)");
+    EXPECT(v13p.minSubgroupSize == props.minSubgroupSize &&
+               v13p.maxSubgroupSize == props.maxSubgroupSize &&
+               v13p.maxComputeWorkgroupSubgroups ==
+                   props.maxComputeWorkgroupSubgroups &&
+               v13p.requiredSubgroupSizeStages ==
+                   props.requiredSubgroupSizeStages,
+           "Vulkan13Properties mirrors subgroup size control properties");
+
+    VkPhysicalDeviceVulkan13Features v13f{};
+    v13f.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    VkPhysicalDeviceFeatures2 v13q{};
+    v13q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    v13q.pNext = &v13f;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &v13q);
+    EXPECT(v13f.subgroupSizeControl == feat.subgroupSizeControl &&
+               v13f.computeFullSubgroups == feat.computeFullSubgroups,
+           "Vulkan13Features mirrors subgroup size control feature bits");
+
+    auto make_spirv = [](uint32_t local_x) {
+        std::vector<uint32_t> w;
+        auto ins = [&](uint16_t op, std::initializer_list<uint32_t> args) {
+            w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+            w.insert(w.end(), args.begin(), args.end());
+        };
+        w = {0x07230203u, 0x00010000u, 0u, 9u, 0u};
+        ins(17, {1});                 // OpCapability Shader
+        ins(14, {0, 1});              // OpMemoryModel Logical GLSL450
+        ins(15, {5, 4, 0x6e69616du}); // OpEntryPoint GLCompute %main
+        ins(16, {4, 17, local_x, 1u, 1u});  // OpExecutionMode LocalSize
+        ins(19, {1});                 // OpTypeVoid
+        ins(33, {2, 1});              // OpTypeFunction
+        ins(54, {1, 4, 0, 2});        // OpFunction %void %main
+        ins(248, {5});                // OpLabel
+        ins(253, {});                 // OpReturn
+        ins(56, {});                  // OpFunctionEnd
+        return w;
+    };
+    auto make_module = [&](uint32_t local_x) {
+        const std::vector<uint32_t> spv = make_spirv(local_x);
+        VkShaderModuleCreateInfo smi{};
+        smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        smi.codeSize = spv.size() * sizeof(uint32_t);
+        smi.pCode = spv.data();
+        VkShaderModule mod = VK_NULL_HANDLE;
+        const VkResult r =
+            vkCreateShaderModule(ctx.device, &smi, nullptr, &mod);
+        EXPECT(r == VK_SUCCESS && mod != VK_NULL_HANDLE,
+               "subgroup size control shader module created");
+        return mod;
+    };
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+    VkShaderModule mod32 = make_module(32);
+    VkShaderModule mod48 = make_module(48);
+
+    auto try_pipeline = [&](VkShaderModule mod,
+                            VkPipelineShaderStageCreateFlags flags,
+                            const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo*
+                                req,
+                            VkPipeline* out) {
+        *out = VK_NULL_HANDLE;
+        VkComputePipelineCreateInfo cpi{};
+        cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpi.stage.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpi.stage.module = mod;
+        cpi.stage.pName = "main";
+        cpi.stage.flags = flags;
+        cpi.stage.pNext = const_cast<VkPipelineShaderStageRequiredSubgroupSizeCreateInfo*>(req);
+        cpi.layout = layout;
+        return vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &cpi,
+                                        nullptr, out);
+    };
+
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo req32{};
+    req32.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+    req32.requiredSubgroupSize = 32;
+    const VkPipelineShaderStageCreateFlags varying =
+        VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT;
+    const VkPipelineShaderStageCreateFlags full =
+        VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+
+    VkPipeline base = VK_NULL_HANDLE;
+    EXPECT(try_pipeline(mod32, 0, nullptr, &base) == VK_SUCCESS &&
+               base != VK_NULL_HANDLE,
+           "baseline wave32 compute pipeline created");
+    VkPipeline required = VK_NULL_HANDLE;
+    EXPECT(try_pipeline(mod32, 0, &req32, &required) == VK_SUCCESS &&
+               required != VK_NULL_HANDLE,
+           "required subgroup size 32 pipeline created");
+    VkPipeline varying_pipe = VK_NULL_HANDLE;
+    EXPECT(try_pipeline(mod32, varying, nullptr, &varying_pipe) ==
+                   VK_SUCCESS &&
+               varying_pipe != VK_NULL_HANDLE,
+           "allow-varying-subgroup-size pipeline created");
+    VkPipeline full_pipe = VK_NULL_HANDLE;
+    EXPECT(try_pipeline(mod32, full, nullptr, &full_pipe) == VK_SUCCESS &&
+               full_pipe != VK_NULL_HANDLE,
+           "require-full-subgroups pipeline created");
+    VkPipeline varying_full = VK_NULL_HANDLE;
+    EXPECT(try_pipeline(mod32, varying | full, nullptr, &varying_full) ==
+                   VK_SUCCESS &&
+               varying_full != VK_NULL_HANDLE,
+           "varying + full subgroups pipeline created");
+    VkPipeline required_full = VK_NULL_HANDLE;
+    EXPECT(try_pipeline(mod32, full, &req32, &required_full) == VK_SUCCESS &&
+               required_full != VK_NULL_HANDLE,
+           "required subgroup size + full subgroups pipeline created");
+
+    VkPipeline bad = VK_NULL_HANDLE;
+    EXPECT(try_pipeline(mod32, varying, &req32, &bad) != VK_SUCCESS &&
+               bad == VK_NULL_HANDLE,
+           "required subgroup size with ALLOW_VARYING rejected");
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo bad_req = req32;
+    bad_req.requiredSubgroupSize = 0;
+    EXPECT(try_pipeline(mod32, 0, &bad_req, &bad) != VK_SUCCESS &&
+               bad == VK_NULL_HANDLE,
+           "required subgroup size 0 rejected");
+    bad_req.requiredSubgroupSize = 16;
+    EXPECT(try_pipeline(mod32, 0, &bad_req, &bad) != VK_SUCCESS &&
+               bad == VK_NULL_HANDLE,
+           "required subgroup size 16 rejected");
+    bad_req.requiredSubgroupSize = 64;
+    EXPECT(try_pipeline(mod32, 0, &bad_req, &bad) != VK_SUCCESS &&
+               bad == VK_NULL_HANDLE,
+           "required subgroup size 64 rejected");
+    EXPECT(try_pipeline(mod48, full, nullptr, &bad) != VK_SUCCESS &&
+               bad == VK_NULL_HANDLE,
+           "require-full-subgroups with non-multiple local_size_x rejected");
+    // Required size without the full-subgroup flag remains valid for a
+    // non-multiple local_size_x (the shader must still honor wave32).
+    {
+        VkPipeline partial = VK_NULL_HANDLE;
+        EXPECT(try_pipeline(mod48, 0, &req32, &partial) == VK_SUCCESS &&
+                   partial != VK_NULL_HANDLE,
+               "required subgroup size 32 accepts local_size_x 48");
+        if (partial) vkDestroyPipeline(ctx.device, partial, nullptr);
+    }
+
+    // Dispatch the required-size pipeline; execution is identical to the
+    // baseline wave32 path (no subgroup metadata change in AISA output).
+    {
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, required);
+        vkCmdDispatch(ctx.cb, 1, 1, 1);
+        VK_CHECK(vkEndCommandBuffer(ctx.cb));
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &ctx.cb;
+        VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+        VK_CHECK(vkQueueWaitIdle(ctx.queue));
+    }
+
+    if (required_full) vkDestroyPipeline(ctx.device, required_full, nullptr);
+    if (varying_full)
+        vkDestroyPipeline(ctx.device, varying_full, nullptr);
+    if (full_pipe) vkDestroyPipeline(ctx.device, full_pipe, nullptr);
+    if (varying_pipe)
+        vkDestroyPipeline(ctx.device, varying_pipe, nullptr);
+    if (required) vkDestroyPipeline(ctx.device, required, nullptr);
+    if (base) vkDestroyPipeline(ctx.device, base, nullptr);
+    if (mod48) vkDestroyShaderModule(ctx.device, mod48, nullptr);
+    if (mod32) vkDestroyShaderModule(ctx.device, mod32, nullptr);
+    if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    std::printf("conformance: VK_EXT_subgroup_size_control contract verified\n");
+    return g_failures == failures_before;
+}
+
 bool test_subpass_merge_feedback(Ctx& ctx, std::vector<uint32_t>* dump) {
     // VK_EXT_subpass_merge_feedback shared RefBackend/RTL contract: spec
     // version 2 advertisement and feature query, truthful unmerged feedback
@@ -7359,6 +7592,7 @@ int main() {
     if (!query_matrix(ctx, &dump)) ++g_failures;
     if (!test_shader_module_identifier(ctx)) ++g_failures;
     if (!test_pipeline_properties(ctx)) ++g_failures;
+    if (!test_subgroup_size_control(ctx)) ++g_failures;
     if (!test_subpass_merge_feedback(ctx, &dump)) ++g_failures;
     if (!test_line_rasterization(ctx, &dump)) ++g_failures;
     if (!test_global_priority(ctx, &dump)) ++g_failures;

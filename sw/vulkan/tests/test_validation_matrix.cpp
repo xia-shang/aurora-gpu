@@ -4786,6 +4786,569 @@ bool test_pipeline_properties(Ctx& ctx) {
     return g_failures == failures_before;
 }
 
+bool test_subgroup_size_control(Ctx& ctx) {
+    // VK_EXT_subgroup_size_control / Vulkan 1.3 subgroup size control
+    // validation matrix: metadata/feature/property truthfulness, direct and
+    // nested device feature gating, extension-only and core-1.3 devices,
+    // required-subgroup-size pNext validation (sType, duplicate, unknown,
+    // values, stage restrictions, flag conflict) and full-subgroup local
+    // workgroup multiple rules on RefBackend and RTL.
+    const int failures_before = g_failures;
+    uint32_t n = 0;
+    EXPECT_RESULT(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr,
+                                                      &n, nullptr),
+                  VK_SUCCESS, "subgroup extension enumeration count");
+    std::vector<VkExtensionProperties> exts(n);
+    EXPECT_RESULT(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr,
+                                                      &n, exts.data()),
+                  VK_SUCCESS, "subgroup extension enumeration");
+    uint32_t matches = 0;
+    bool spec2 = false;
+    for (const VkExtensionProperties& e : exts) {
+        if (std::strcmp(e.extensionName,
+                        "VK_EXT_subgroup_size_control") == 0) {
+            ++matches;
+            spec2 = e.specVersion == 2;
+        }
+    }
+    EXPECT(matches == 1 && spec2,
+           "VK_EXT_subgroup_size_control advertised once at spec version 2");
+
+    {
+        VkPhysicalDeviceSubgroupSizeControlFeatures qf{};
+        qf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+        VkPhysicalDeviceFeatures2 qf2{};
+        qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        qf2.pNext = &qf;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &qf2);
+        EXPECT(qf.subgroupSizeControl == VK_TRUE &&
+                   qf.computeFullSubgroups == VK_TRUE,
+               "subgroupSizeControl/computeFullSubgroups queried true");
+        VkPhysicalDeviceSubgroupSizeControlProperties qp{};
+        qp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+        VkPhysicalDeviceProperties2 qp2{};
+        qp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        qp2.pNext = &qp;
+        vkGetPhysicalDeviceProperties2(ctx.phys, &qp2);
+        EXPECT(qp.minSubgroupSize == 32 && qp.maxSubgroupSize == 32 &&
+                   qp.maxComputeWorkgroupSubgroups == 4 &&
+                   qp.requiredSubgroupSizeStages ==
+                       VK_SHADER_STAGE_COMPUTE_BIT,
+               "subgroup size control properties are truthful wave32 compute");
+    }
+
+    auto make_dev = [&](const char* ext,
+                        const VkPhysicalDeviceSubgroupSizeControlFeatures* feat,
+                        bool nested, VkDevice* out) -> VkResult {
+        *out = VK_NULL_HANDLE;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = ext ? 1u : 0u;
+        dci.ppEnabledExtensionNames = ext ? &ext : nullptr;
+        VkPhysicalDeviceFeatures2 wrap{};
+        if (feat && nested) {
+            wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            wrap.pNext = const_cast<VkPhysicalDeviceSubgroupSizeControlFeatures*>(feat);
+            dci.pNext = &wrap;
+        } else if (feat) {
+            dci.pNext = const_cast<VkPhysicalDeviceSubgroupSizeControlFeatures*>(feat);
+        }
+        return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+    };
+
+    VkPhysicalDeviceSubgroupSizeControlFeatures feat_both{};
+    feat_both.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+    feat_both.subgroupSizeControl = VK_TRUE;
+    feat_both.computeFullSubgroups = VK_TRUE;
+    VkPhysicalDeviceSubgroupSizeControlFeatures feat_varying = feat_both;
+    feat_varying.computeFullSubgroups = VK_FALSE;
+    VkPhysicalDeviceSubgroupSizeControlFeatures feat_full_only = feat_both;
+    feat_full_only.subgroupSizeControl = VK_FALSE;
+
+    for (bool nested : {false, true}) {
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT_RESULT(make_dev("VK_EXT_subgroup_size_control", &feat_both,
+                               nested, &d),
+                      VK_SUCCESS,
+                      nested ? "nested extension+features device created"
+                             : "direct extension+features device created");
+        if (d) vkDestroyDevice(d, nullptr);
+        d = VK_NULL_HANDLE;
+        EXPECT_RESULT(make_dev(nullptr, &feat_both, nested, &d), VK_SUCCESS,
+                      nested ? "nested core 1.3 features device created"
+                             : "direct core 1.3 features device created");
+        if (d) vkDestroyDevice(d, nullptr);
+        VkPhysicalDeviceSubgroupSizeControlFeatures bad = feat_both;
+        bad.computeFullSubgroups = static_cast<VkBool32>(2);
+        VkDevice bad_dev = VK_NULL_HANDLE;
+        EXPECT_RESULT(make_dev("VK_EXT_subgroup_size_control", &bad, nested,
+                               &bad_dev),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      nested ? "nested non-boolean computeFullSubgroups "
+                               "rejected"
+                             : "direct non-boolean computeFullSubgroups "
+                               "rejected");
+        if (bad_dev) vkDestroyDevice(bad_dev, nullptr);
+        bad = feat_both;
+        bad.subgroupSizeControl = static_cast<VkBool32>(2);
+        bad_dev = VK_NULL_HANDLE;
+        EXPECT_RESULT(make_dev("VK_EXT_subgroup_size_control", &bad, nested,
+                               &bad_dev),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      nested ? "nested non-boolean subgroupSizeControl "
+                               "rejected"
+                             : "direct non-boolean subgroupSizeControl "
+                               "rejected");
+        if (bad_dev) vkDestroyDevice(bad_dev, nullptr);
+    }
+
+    VkDevice dev_ext_only = VK_NULL_HANDLE;
+    VkDevice dev_varying = VK_NULL_HANDLE;
+    VkDevice dev_full_only = VK_NULL_HANDLE;
+    VkDevice dev_full = VK_NULL_HANDLE;
+    EXPECT_RESULT(
+        make_dev("VK_EXT_subgroup_size_control", nullptr, false,
+                 &dev_ext_only),
+        VK_SUCCESS, "extension-only subgroup device created");
+    EXPECT_RESULT(
+        make_dev("VK_EXT_subgroup_size_control", &feat_varying, false,
+                 &dev_varying),
+        VK_SUCCESS, "subgroupSizeControl-only device created");
+    EXPECT_RESULT(
+        make_dev("VK_EXT_subgroup_size_control", &feat_full_only, false,
+                 &dev_full_only),
+        VK_SUCCESS, "computeFullSubgroups-only device created");
+    EXPECT_RESULT(
+        make_dev("VK_EXT_subgroup_size_control", &feat_both, false,
+                 &dev_full),
+        VK_SUCCESS, "full subgroup feature device created");
+
+    auto make_spirv = [](uint32_t local_x) {
+        std::vector<uint32_t> w;
+        auto ins = [&](uint16_t op, std::initializer_list<uint32_t> args) {
+            w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+            w.insert(w.end(), args.begin(), args.end());
+        };
+        w = {0x07230203u, 0x00010000u, 0u, 9u, 0u};
+        ins(17, {1});
+        ins(14, {0, 1});
+        ins(15, {5, 4, 0x6e69616du});
+        ins(16, {4, 17, local_x, 1u, 1u});
+        ins(19, {1});
+        ins(33, {2, 1});
+        ins(54, {1, 4, 0, 2});
+        ins(248, {5});
+        ins(253, {});
+        ins(56, {});
+        return w;
+    };
+    struct DevPipelines {
+        VkDevice dev = VK_NULL_HANDLE;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkShaderModule mod32 = VK_NULL_HANDLE;
+        VkShaderModule mod48 = VK_NULL_HANDLE;
+        VkShaderModule mod128 = VK_NULL_HANDLE;
+    };
+    auto setup_dev = [&](VkDevice dev, DevPipelines* out) -> bool {
+        out->dev = dev;
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        if (vkCreatePipelineLayout(dev, &pli, nullptr, &out->layout) !=
+            VK_SUCCESS)
+            return false;
+        auto make_module = [&](uint32_t local_x) -> VkShaderModule {
+            const std::vector<uint32_t> spv = make_spirv(local_x);
+            VkShaderModuleCreateInfo smi{};
+            smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            smi.codeSize = spv.size() * sizeof(uint32_t);
+            smi.pCode = spv.data();
+            VkShaderModule mod = VK_NULL_HANDLE;
+            if (vkCreateShaderModule(dev, &smi, nullptr, &mod) != VK_SUCCESS)
+                return VK_NULL_HANDLE;
+            return mod;
+        };
+        out->mod32 = make_module(32);
+        out->mod48 = make_module(48);
+        out->mod128 = make_module(128);
+        return out->mod32 && out->mod48 && out->mod128;
+    };
+    auto destroy_dev = [&](DevPipelines* d) {
+        if (d->mod128) vkDestroyShaderModule(d->dev, d->mod128, nullptr);
+        if (d->mod48) vkDestroyShaderModule(d->dev, d->mod48, nullptr);
+        if (d->mod32) vkDestroyShaderModule(d->dev, d->mod32, nullptr);
+        if (d->layout) vkDestroyPipelineLayout(d->dev, d->layout, nullptr);
+        if (d->dev) vkDestroyDevice(d->dev, nullptr);
+        *d = DevPipelines{};
+    };
+    DevPipelines p_ext, p_varying, p_fullonly, p_full;
+    EXPECT(setup_dev(dev_ext_only, &p_ext) &&
+               setup_dev(dev_varying, &p_varying) &&
+               setup_dev(dev_full_only, &p_fullonly) &&
+               setup_dev(dev_full, &p_full),
+           "subgroup validation device pipelines setup");
+
+    auto make_compute = [&](const DevPipelines& d, VkShaderModule mod,
+                            VkPipelineShaderStageCreateFlags flags,
+                            const void* stage_pnext,
+                            VkPipeline* out) -> VkResult {
+        *out = VK_NULL_HANDLE;
+        VkComputePipelineCreateInfo cpi{};
+        cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpi.stage.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpi.stage.module = mod;
+        cpi.stage.pName = "main";
+        cpi.stage.flags = flags;
+        cpi.stage.pNext = const_cast<void*>(stage_pnext);
+        cpi.layout = d.layout;
+        return vkCreateComputePipelines(d.dev, VK_NULL_HANDLE, 1, &cpi,
+                                        nullptr, out);
+    };
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo req{};
+    req.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+    req.requiredSubgroupSize = 32;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT req_ext{};
+    req_ext.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT;
+    req_ext.requiredSubgroupSize = 32;
+    const VkPipelineShaderStageCreateFlags varying =
+        VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT;
+    const VkPipelineShaderStageCreateFlags varying_ext =
+        VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT_EXT;
+    const VkPipelineShaderStageCreateFlags full =
+        VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+    const VkPipelineShaderStageCreateFlags full_ext =
+        VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
+
+    // Positive compute contract on the full-feature device.
+    {
+        struct Case {
+            VkShaderModule mod;
+            VkPipelineShaderStageCreateFlags flags;
+            const void* pnext;
+            const char* label;
+        };
+        const Case ok_cases[] = {
+            {p_full.mod32, 0, nullptr, "baseline"},
+            {p_full.mod32, 0, &req, "required size 32"},
+            {p_full.mod32, 0, &req_ext, "required size 32 EXT alias"},
+            {p_full.mod32, varying, nullptr, "varying flag"},
+            {p_full.mod32, varying_ext, nullptr, "varying EXT flag"},
+            {p_full.mod32, full, nullptr, "full flag"},
+            {p_full.mod32, full_ext, nullptr, "full EXT flag"},
+            {p_full.mod32, varying | full, nullptr, "varying + full"},
+            {p_full.mod32, full, &req, "required + full"},
+            {p_full.mod32, 0, &req, "required without full local_x 32"},
+            {p_full.mod48, varying, nullptr, "varying local_x 48"},
+            {p_full.mod128, full, &req, "required + full local_x 128"},
+        };
+        for (const Case& c : ok_cases) {
+            VkPipeline p = VK_NULL_HANDLE;
+            const VkResult r =
+                make_compute(p_full, c.mod, c.flags, c.pnext, &p);
+            EXPECT(r == VK_SUCCESS && p != VK_NULL_HANDLE, c.label);
+            if (p) vkDestroyPipeline(p_full.dev, p, nullptr);
+        }
+    }
+
+    // Negative compute matrix on feature-enabled device.
+    {
+        VkPipeline p = VK_NULL_HANDLE;
+        EXPECT_RESULT(make_compute(p_full, p_full.mod32, varying, &req, &p),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "required size + ALLOW_VARYING rejected (VUID 02754)");
+        EXPECT(p == VK_NULL_HANDLE, "failed pipeline leaves null object");
+        EXPECT_RESULT(make_compute(p_full, p_full.mod48, full, nullptr, &p),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "full subgroup local_x 48 rejected");
+        EXPECT_RESULT(
+            make_compute(p_full, p_full.mod48, varying | full, nullptr, &p),
+            VK_ERROR_INITIALIZATION_FAILED,
+            "varying + full subgroup local_x 48 rejected");
+        EXPECT_RESULT(
+            make_compute(p_full, p_full.mod48, full, &req, &p),
+            VK_ERROR_INITIALIZATION_FAILED,
+            "required + full subgroup local_x 48 rejected");
+        EXPECT_RESULT(
+            make_compute(p_full, p_full.mod32, 0x4u, nullptr, &p),
+            VK_ERROR_FEATURE_NOT_PRESENT,
+            "unknown shader stage flag bit rejected");
+        const uint32_t bad_sizes[] = {0u, 1u, 2u, 3u, 16u, 31u, 33u,
+                                      64u, 128u};
+        for (uint32_t bad : bad_sizes) {
+            VkPipelineShaderStageRequiredSubgroupSizeCreateInfo br = req;
+            br.requiredSubgroupSize = bad;
+            EXPECT_RESULT(make_compute(p_full, p_full.mod32, 0, &br, &p),
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "invalid requiredSubgroupSize rejected");
+            EXPECT(p == VK_NULL_HANDLE,
+                   "invalid required size leaves null pipeline");
+        }
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wrong_stype = req;
+        wrong_stype.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        EXPECT_RESULT(
+            make_compute(p_full, p_full.mod32, 0, &wrong_stype, &p),
+            VK_ERROR_FEATURE_NOT_PRESENT,
+            "required size structure with wrong sType rejected");
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo duplicate = req;
+        VkBaseInStructure unknown{};
+        unknown.sType = static_cast<VkStructureType>(0x7fff0011);
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo with_unknown = req;
+        with_unknown.pNext = &unknown;
+        EXPECT_RESULT(
+            make_compute(p_full, p_full.mod32, 0, &with_unknown, &p),
+            VK_ERROR_FEATURE_NOT_PRESENT,
+            "unknown structure chained from required subgroup size rejected");
+        req.pNext = &duplicate;
+        EXPECT_RESULT(make_compute(p_full, p_full.mod32, 0, &req, &p),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "duplicate required subgroup size structures rejected");
+        req.pNext = nullptr;
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo* cycle =
+            &req;
+        req.pNext = &req;
+        EXPECT_RESULT(make_compute(p_full, p_full.mod32, 0, &req, &p),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "cyclic required subgroup pNext chain rejected");
+        req.pNext = nullptr;
+        (void)cycle;
+    }
+
+    // Feature/extension gating per device configuration.
+    {
+        // Use each device's own modules/layout through helper wrappers.
+        auto expect_req = [&](DevPipelines& d, VkResult want,
+                              const char* label) {
+            VkPipeline out = VK_NULL_HANDLE;
+            EXPECT_RESULT(make_compute(d, d.mod32, 0, &req, &out), want,
+                          label);
+            if (out) vkDestroyPipeline(d.dev, out, nullptr);
+        };
+        auto expect_flags = [&](DevPipelines& d,
+                                VkPipelineShaderStageCreateFlags flags,
+                                VkResult want, const char* label) {
+            VkPipeline out = VK_NULL_HANDLE;
+            EXPECT_RESULT(make_compute(d, d.mod32, flags, nullptr, &out),
+                          want, label);
+            if (out) vkDestroyPipeline(d.dev, out, nullptr);
+        };
+        expect_req(p_ext, VK_ERROR_FEATURE_NOT_PRESENT,
+                   "extension-only device rejects required subgroup size");
+        expect_flags(p_ext, varying, VK_ERROR_FEATURE_NOT_PRESENT,
+                     "extension-only device rejects varying flag");
+        expect_flags(p_ext, full, VK_ERROR_FEATURE_NOT_PRESENT,
+                     "extension-only device rejects full flag");
+        expect_req(p_varying, VK_SUCCESS,
+                   "subgroupSizeControl-only device accepts required size");
+        expect_flags(p_varying, varying, VK_SUCCESS,
+                     "subgroupSizeControl-only device accepts varying flag");
+        expect_flags(p_varying, full, VK_ERROR_FEATURE_NOT_PRESENT,
+                     "subgroupSizeControl-only device rejects full flag");
+        expect_flags(p_fullonly, full, VK_SUCCESS,
+                     "computeFullSubgroups-only device accepts full flag");
+        expect_flags(p_fullonly, varying, VK_ERROR_FEATURE_NOT_PRESENT,
+                     "computeFullSubgroups-only device rejects varying flag");
+        expect_req(p_fullonly, VK_ERROR_FEATURE_NOT_PRESENT,
+                   "computeFullSubgroups-only device rejects required size");
+        // Shader stage gating uses the context device without features.
+        {
+            VkShaderModule mod = VK_NULL_HANDLE;
+            const std::vector<uint32_t> spv = make_spirv(32);
+            VkShaderModuleCreateInfo smi{};
+            smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            smi.codeSize = spv.size() * sizeof(uint32_t);
+            smi.pCode = spv.data();
+            EXPECT_RESULT(vkCreateShaderModule(ctx.device, &smi, nullptr,
+                                               &mod),
+                          VK_SUCCESS, "context subgroup shader module");
+            VkPipelineLayoutCreateInfo pli2{};
+            pli2.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+            VkPipelineLayout layout = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &pli2, nullptr,
+                                                 &layout),
+                          VK_SUCCESS, "context subgroup layout");
+            DevPipelines ctxdev;
+            ctxdev.dev = ctx.device;
+            ctxdev.layout = layout;
+            ctxdev.mod32 = mod;
+            VkPipeline out = VK_NULL_HANDLE;
+            EXPECT_RESULT(make_compute(ctxdev, mod, 0, &req, &out),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "device without subgroup feature rejects required "
+                          "size");
+            EXPECT_RESULT(make_compute(ctxdev, mod, varying, nullptr, &out),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "device without subgroup feature rejects varying "
+                          "flag");
+            EXPECT_RESULT(make_compute(ctxdev, mod, full, nullptr, &out),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "device without full subgroup feature rejects full "
+                          "flag");
+            EXPECT_RESULT(make_compute(ctxdev, mod, 0, nullptr, &out),
+                          VK_SUCCESS,
+                          "context baseline compute still accepted");
+            if (out) vkDestroyPipeline(ctx.device, out, nullptr);
+            vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+            vkDestroyShaderModule(ctx.device, mod, nullptr);
+        }
+    }
+
+    // Graphics stages: required subgroup size is compute-only
+    // (requiredSubgroupSizeStages), REQUIRE_FULL_SUBGROUPS is compute-only,
+    // while ALLOW_VARYING_SUBGROUP_SIZE is accepted on graphics stages with
+    // subgroupSizeControl enabled.
+    if (p_full.dev) {
+        VkPipelineLayoutCreateInfo gpli{};
+        gpli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        VkPipelineLayout glayout = VK_NULL_HANDLE;
+        EXPECT_RESULT(
+            vkCreatePipelineLayout(p_full.dev, &gpli, nullptr, &glayout),
+            VK_SUCCESS, "subgroup graphics layout created");
+        VkVertexInputBindingDescription vbind{0, 24,
+                                              VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription vattr[2] = {
+            {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+            {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12}};
+        VkPipelineVertexInputStateCreateInfo vis{};
+        vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        vis.vertexBindingDescriptionCount = 1;
+        vis.pVertexBindingDescriptions = &vbind;
+        vis.vertexAttributeDescriptionCount = 2;
+        vis.pVertexAttributeDescriptions = vattr;
+        VkPipelineInputAssemblyStateCreateInfo ias{};
+        ias.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkViewport vp{0, 0, 8, 4, 0, 1};
+        VkRect2D sc{{0, 0}, {8, 4}};
+        VkPipelineViewportStateCreateInfo vps{};
+        vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vps.viewportCount = 1;
+        vps.pViewports = &vp;
+        vps.scissorCount = 1;
+        vps.pScissors = &sc;
+        VkPipelineRasterizationStateCreateInfo rs{};
+        rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{};
+        ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState cba{};
+        cba.colorWriteMask = 0xF;
+        VkPipelineColorBlendStateCreateInfo cbs{};
+        cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cbs.attachmentCount = 1;
+        cbs.pAttachments = &cba;
+        VkFormat color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+        VkPipelineRenderingCreateInfo pri{};
+        pri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        pri.colorAttachmentCount = 1;
+        pri.pColorAttachmentFormats = &color_fmt;
+        auto try_gfx = [&](VkShaderModule vs, VkShaderModule fs,
+                           VkPipelineShaderStageCreateFlags vflags,
+                           const void* vpnext,
+                           VkPipeline* out) -> VkResult {
+            *out = VK_NULL_HANDLE;
+            VkPipelineShaderStageCreateInfo st[2]{};
+            st[0].sType =
+                VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+            st[0].module = vs;
+            st[0].pName = "main";
+            st[0].flags = vflags;
+            st[0].pNext = const_cast<void*>(vpnext);
+            st[1].sType =
+                VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+            st[1].module = fs;
+            st[1].pName = "main";
+            VkGraphicsPipelineCreateInfo gpi{};
+            gpi.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+            gpi.pNext = &pri;
+            gpi.stageCount = 2;
+            gpi.pStages = st;
+            gpi.pVertexInputState = &vis;
+            gpi.pInputAssemblyState = &ias;
+            gpi.pViewportState = &vps;
+            gpi.pRasterizationState = &rs;
+            gpi.pMultisampleState = &ms;
+            gpi.pColorBlendState = &cbs;
+            gpi.layout = glayout;
+            return vkCreateGraphicsPipelines(p_full.dev, VK_NULL_HANDLE, 1,
+                                             &gpi, nullptr, out);
+        };
+        VkShaderModule vs_mod = VK_NULL_HANDLE;
+        VkShaderModule fs_mod = VK_NULL_HANDLE;
+        // Load depth_tri SPIR-V onto the feature device.
+        {
+            const std::vector<uint8_t> vb =
+                read_file(std::string(AURORA_SPV_DIR) +
+                          "/depth_tri.vert.spv");
+            const std::vector<uint8_t> fb =
+                read_file(std::string(AURORA_SPV_DIR) +
+                          "/depth_tri.frag.spv");
+            VkShaderModuleCreateInfo smi{};
+            smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            smi.pCode = reinterpret_cast<const uint32_t*>(vb.data());
+            smi.codeSize = vb.size();
+            if (!vb.empty())
+                vkCreateShaderModule(p_full.dev, &smi, nullptr, &vs_mod);
+            smi.pCode = reinterpret_cast<const uint32_t*>(fb.data());
+            smi.codeSize = fb.size();
+            if (!fb.empty())
+                vkCreateShaderModule(p_full.dev, &smi, nullptr, &fs_mod);
+        }
+        if (vs_mod && fs_mod) {
+            VkPipeline gp = VK_NULL_HANDLE;
+            EXPECT_RESULT(try_gfx(vs_mod, fs_mod, 0, nullptr, &gp),
+                          VK_SUCCESS, "graphics baseline pipeline created");
+            if (gp) vkDestroyPipeline(p_full.dev, gp, nullptr);
+            gp = VK_NULL_HANDLE;
+            EXPECT_RESULT(try_gfx(vs_mod, fs_mod, varying, nullptr, &gp),
+                          VK_SUCCESS,
+                          "graphics ALLOW_VARYING flag accepted with "
+                          "subgroupSizeControl");
+            if (gp) vkDestroyPipeline(p_full.dev, gp, nullptr);
+            gp = VK_NULL_HANDLE;
+            EXPECT_RESULT(try_gfx(vs_mod, fs_mod, full, nullptr, &gp),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "graphics REQUIRE_FULL_SUBGROUPS flag rejected "
+                          "(compute only)");
+            gp = VK_NULL_HANDLE;
+            EXPECT_RESULT(try_gfx(vs_mod, fs_mod, 0, &req, &gp),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "graphics vertex required subgroup size rejected "
+                          "(compute-only requiredSubgroupSizeStages)");
+        }
+        if (vs_mod) vkDestroyShaderModule(p_full.dev, vs_mod, nullptr);
+        if (fs_mod) vkDestroyShaderModule(p_full.dev, fs_mod, nullptr);
+        if (glayout)
+            vkDestroyPipelineLayout(p_full.dev, glayout, nullptr);
+    }
+
+    destroy_dev(&p_full);
+    destroy_dev(&p_fullonly);
+    destroy_dev(&p_varying);
+    destroy_dev(&p_ext);
+    return g_failures == failures_before;
+}
+
 }  // namespace
 
 int main() {
@@ -4798,6 +5361,7 @@ int main() {
     ok = test_layout_descriptors(ctx) && ok;
     ok = test_pipelines(ctx) && ok;
     ok = test_pipeline_properties(ctx) && ok;
+    ok = test_subgroup_size_control(ctx) && ok;
     ok = test_compute_specialization(ctx) && ok;
     ok = test_bgra8_alias_rendering_and_transfers(ctx) && ok;
     ok = test_clear_raw_and_d16_aspects(ctx) && ok;

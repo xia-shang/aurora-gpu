@@ -240,6 +240,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     VkPhysicalDevicePipelinePropertiesFeaturesEXT pp_feat{};
     pp_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROPERTIES_FEATURES_EXT;
+    VkPhysicalDeviceSubgroupSizeControlFeatures ssc_feat{};
+    ssc_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
 
     VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maxreconv{};
     maxreconv.sType =
@@ -253,6 +256,7 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     maxreconv.pNext = &minlod;
     minlod.pNext = &line_feat;
     line_feat.pNext = &pp_feat;
+    pp_feat.pNext = &ssc_feat;
     v11.pNext = &s16;
     s16.pNext = &mv;
     mv.pNext = &vp;
@@ -347,6 +351,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
            "profile");
     EXPECT(pp_feat.pipelinePropertiesIdentifier == VK_TRUE,
            "VK_EXT_pipeline_properties feature reports true in this profile");
+    EXPECT(ssc_feat.subgroupSizeControl == VK_TRUE &&
+               ssc_feat.computeFullSubgroups == VK_TRUE,
+           "subgroup size control feature bits report true in this profile");
     EXPECT(expect_assume.shaderExpectAssume == VK_TRUE,
            "VK_KHR_shader_expect_assume feature reports true in this "
            "profile");
@@ -417,6 +424,11 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
                        di.descriptorBindingVariableDescriptorCount &&
                    v12.runtimeDescriptorArray == di.runtimeDescriptorArray,
                "Vulkan12 descriptor-indexing fields agree with standalone");
+        EXPECT(v13.subgroupSizeControl == ssc_feat.subgroupSizeControl &&
+                   v13.computeFullSubgroups ==
+                       ssc_feat.computeFullSubgroups,
+               "Vulkan13 subgroup size control feature fields agree with "
+               "standalone structure");
         EXPECT(v13.synchronization2 == sync2.synchronization2 &&
                    v13.shaderIntegerDotProduct == dot.shaderIntegerDotProduct &&
                    v13.dynamicRendering == dr.dynamicRendering &&
@@ -731,6 +743,39 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
                "deterministic in this profile");
     }
 
+    // VK_EXT_subgroup_size_control / Vulkan 1.3 subgroup size control
+    // properties: fixed wave32 compute and mirroring in the 1.3 aggregate.
+    {
+        VkPhysicalDeviceSubgroupSizeControlProperties sscp{};
+        sscp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+        VkPhysicalDeviceVulkan13Properties v13p{};
+        v13p.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
+        if (check_12_13) sscp.pNext = &v13p;
+        VkPhysicalDeviceProperties2 sp2{};
+        sp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        sp2.pNext = &sscp;
+        vkGetPhysicalDeviceProperties2(phys, &sp2);
+        EXPECT(sscp.minSubgroupSize == 32 &&
+                   sscp.maxSubgroupSize == 32 &&
+                   sscp.maxComputeWorkgroupSubgroups == 4 &&
+                   sscp.requiredSubgroupSizeStages ==
+                       VK_SHADER_STAGE_COMPUTE_BIT,
+               "subgroup size control properties are wave32 compute in this "
+               "profile");
+        if (check_12_13) {
+            EXPECT(v13p.minSubgroupSize == sscp.minSubgroupSize &&
+                       v13p.maxSubgroupSize == sscp.maxSubgroupSize &&
+                       v13p.maxComputeWorkgroupSubgroups ==
+                           sscp.maxComputeWorkgroupSubgroups &&
+                       v13p.requiredSubgroupSizeStages ==
+                           sscp.requiredSubgroupSizeStages,
+                   "Vulkan13Properties subgroup size control fields mirror "
+                   "standalone structure");
+        }
+    }
+
     // Sparse image properties core and 2 queries agree (count 0: no sparse).
     VkPhysicalDeviceSparseImageFormatInfo2 sfi{};
     sfi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SPARSE_IMAGE_FORMAT_INFO_2;
@@ -827,6 +872,7 @@ void test_default_api13() {
              "VK_EXT_image_robustness",
              "VK_EXT_shader_module_identifier",
              "VK_EXT_pipeline_properties",
+             "VK_EXT_subgroup_size_control",
              "VK_EXT_subpass_merge_feedback",
              "VK_KHR_shader_expect_assume",
              "VK_KHR_workgroup_memory_explicit_layout",
@@ -898,6 +944,11 @@ void test_default_api13() {
                    &pipeline_properties_ver) &&
                pipeline_properties_ver == 1,
            "VK_EXT_pipeline_properties advertised at spec version 1");
+    uint32_t subgroup_size_control_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_subgroup_size_control",
+                   &subgroup_size_control_ver) &&
+               subgroup_size_control_ver == 2,
+           "VK_EXT_subgroup_size_control advertised at spec version 2");
     uint32_t subpass_feedback_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_subpass_merge_feedback",
                    &subpass_feedback_ver) &&
@@ -1884,6 +1935,51 @@ void test_default_api13() {
             vkDestroyInstance(i10p, nullptr);
         }
     }
+    // VK_EXT_subgroup_size_control dependency: VK_VERSION_1_1 only.
+    // A Vulkan 1.0 instance rejects the extension even with properties2
+    // because the registry dependency is core Vulkan 1.1 (properties2 alone
+    // is not sufficient); the standalone feature is also hidden below 1.1.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(
+                    p10, {"VK_EXT_subgroup_size_control"}, nullptr, &dmiss),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "1.0 subgroup-size-control extension requires Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            VkPhysicalDeviceSubgroupSizeControlFeatures f{};
+            f.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+            f.subgroupSizeControl = VK_TRUE;
+            VkDevice dnoext = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(p10, {}, &f, &dnoext),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 subgroupSizeControl feature rejected without "
+                          "extension/core 1.3");
+            if (dnoext) vkDestroyDevice(dnoext, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10p));
+        if (i10p) {
+            VkPhysicalDevice p10 = get_single_phys(i10p);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(
+                    p10, {"VK_EXT_subgroup_size_control"}, nullptr, &dmiss),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "1.0 subgroup-size-control dependency is Vulkan 1.1, not "
+                "properties2");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10p, nullptr);
+        }
+    }
     // VK_EXT_subpass_merge_feedback dependency:
     // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1).
     // A 1.0 instance without properties2 rejects the extension; with
@@ -2767,6 +2863,79 @@ void test_profile11() {
                pp11_ver == 1,
            "1.1 profile advertises VK_EXT_pipeline_properties at spec "
            "version 1");
+    uint32_t ssc11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_subgroup_size_control", &ssc11_ver) &&
+               ssc11_ver == 2,
+           "1.1 profile advertises VK_EXT_subgroup_size_control at spec "
+           "version 2");
+    {
+        VkPhysicalDeviceSubgroupSizeControlFeatures ssc{};
+        ssc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+        VkPhysicalDeviceFeatures2 sf2{};
+        sf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        sf2.pNext = &ssc;
+        vkGetPhysicalDeviceFeatures2(phys, &sf2);
+        EXPECT(ssc.subgroupSizeControl == VK_TRUE &&
+                   ssc.computeFullSubgroups == VK_TRUE,
+               "1.1 profile reports subgroup size control features true");
+        VkPhysicalDeviceSubgroupSizeControlProperties sscp{};
+        sscp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+        VkPhysicalDeviceProperties2 sp2{};
+        sp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        sp2.pNext = &sscp;
+        vkGetPhysicalDeviceProperties2(phys, &sp2);
+        EXPECT(sscp.minSubgroupSize == 32 && sscp.maxSubgroupSize == 32 &&
+                   sscp.maxComputeWorkgroupSubgroups == 4 &&
+                   sscp.requiredSubgroupSizeStages ==
+                       VK_SHADER_STAGE_COMPUTE_BIT,
+               "1.1 profile subgroup size control properties are wave32 "
+               "compute");
+        VkDevice dextonly = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_EXT_subgroup_size_control"}, nullptr, &dextonly));
+        if (dextonly) vkDestroyDevice(dextonly, nullptr);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 wrap{};
+            wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            wrap.pNext = &ssc;
+            const void* pnext =
+                nested ? static_cast<const void*>(&wrap)
+                       : static_cast<const void*>(&ssc);
+            ssc.subgroupSizeControl = VK_TRUE;
+            ssc.computeFullSubgroups = VK_TRUE;
+            VkDevice dfull = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                phys, {"VK_EXT_subgroup_size_control"}, pnext, &dfull));
+            if (dfull) vkDestroyDevice(dfull, nullptr);
+            VkDevice dnoext = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(phys, {}, pnext, &dnoext),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          nested ? "1.1 nested subgroup features require the "
+                                   "extension or core 1.3"
+                                 : "1.1 direct subgroup features require "
+                                   "the extension or core 1.3");
+            if (dnoext) vkDestroyDevice(dnoext, nullptr);
+        }
+        ssc.subgroupSizeControl = static_cast<VkBool32>(2);
+        VkDevice dbad = VK_NULL_HANDLE;
+        EXPECT_RESULT(
+            create_device(phys, {"VK_EXT_subgroup_size_control"}, &ssc,
+                          &dbad),
+            VK_ERROR_FEATURE_NOT_PRESENT,
+            "1.1 non-boolean subgroupSizeControl rejected");
+        if (dbad) vkDestroyDevice(dbad, nullptr);
+        ssc.subgroupSizeControl = VK_TRUE;
+        ssc.computeFullSubgroups = static_cast<VkBool32>(2);
+        dbad = VK_NULL_HANDLE;
+        EXPECT_RESULT(
+            create_device(phys, {"VK_EXT_subgroup_size_control"}, &ssc,
+                          &dbad),
+            VK_ERROR_FEATURE_NOT_PRESENT,
+            "1.1 non-boolean computeFullSubgroups rejected");
+        if (dbad) vkDestroyDevice(dbad, nullptr);
+    }
     {
         VkPhysicalDevicePipelinePropertiesFeaturesEXT pp{};
         pp.sType =

@@ -683,6 +683,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
         !find_device_extension("VK_KHR_global_priority") &&
         !find_device_extension("VK_EXT_global_priority_query");
     const bool core13_unavailable = effective_api_version() < VK_API_VERSION_1_3;
+    // VK_EXT_subgroup_size_control is promoted to Vulkan 1.3; the extension
+    // itself is advertised from Vulkan 1.1 onward (its registry dependency is
+    // VK_VERSION_1_1).
+    const bool subgroup_size_control_available =
+        find_device_extension("VK_EXT_subgroup_size_control") != nullptr ||
+        effective_api_version() >= VK_API_VERSION_1_3;
     for (VkBaseOutStructure* s = reinterpret_cast<VkBaseOutStructure*>(
              pFeatures->pNext);
          s;) {
@@ -807,6 +813,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                     terminate_hidden ? VK_FALSE : VK_TRUE;
                 f->shaderZeroInitializeWorkgroupMemory =
                     zero_init_hidden ? VK_FALSE : VK_TRUE;
+                // VK_EXT_subgroup_size_control promoted feature bits: fixed
+                // wave32 compute supports both the varying/required-size
+                // controls and full-subgroup launches.
+                f->subgroupSizeControl =
+                    subgroup_size_control_available ? VK_TRUE : VK_FALSE;
+                f->computeFullSubgroups =
+                    subgroup_size_control_available ? VK_TRUE : VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: {
@@ -1518,6 +1531,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceSubgroupSizeControlFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+                // The extension is visible on the 1.1/1.2/1.3 profiles and
+                // the promoted core 1.3 feature is available on 1.3; both
+                // bits are genuinely implemented for wave32 compute.
+                f->subgroupSizeControl =
+                    subgroup_size_control_available ? VK_TRUE : VK_FALSE;
+                f->computeFullSubgroups =
+                    subgroup_size_control_available ? VK_TRUE : VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES: {
@@ -1626,6 +1646,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
     VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2* pProperties) {
     if (!pProperties) return;
     pProperties->properties = g_physical.props;
+    const bool subgroup_size_control_available =
+        find_device_extension("VK_EXT_subgroup_size_control") != nullptr ||
+        effective_api_version() >= VK_API_VERSION_1_3;
     for (VkBaseOutStructure* s = reinterpret_cast<VkBaseOutStructure*>(
              pProperties->pNext);
          s;) {
@@ -1862,6 +1885,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 p->maxDescriptorSetUpdateAfterBindInlineUniformBlocks =
                     kMaxDescriptorSetInlineUniformBlocks;
                 p->maxInlineUniformTotalSize = kMaxInlineUniformTotalSize;
+                // Mirror VkPhysicalDeviceSubgroupSizeControlProperties.
+                if (subgroup_size_control_available) {
+                    p->minSubgroupSize = kMinSubgroupSize;
+                    p->maxSubgroupSize = kMaxSubgroupSize;
+                    p->maxComputeWorkgroupSubgroups =
+                        kMaxComputeWorkgroupSubgroups;
+                    p->requiredSubgroupSizeStages =
+                        kRequiredSubgroupSizeStages;
+                }
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: {
@@ -2078,6 +2110,14 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                     VkPhysicalDeviceSubgroupSizeControlProperties*>(s);
                 std::memset(p, 0, sizeof *p);
                 p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+                if (subgroup_size_control_available) {
+                    p->minSubgroupSize = kMinSubgroupSize;
+                    p->maxSubgroupSize = kMaxSubgroupSize;
+                    p->maxComputeWorkgroupSubgroups =
+                        kMaxComputeWorkgroupSubgroups;
+                    p->requiredSubgroupSizeStages =
+                        kRequiredSubgroupSizeStages;
+                }
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES: {

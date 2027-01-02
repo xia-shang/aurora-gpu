@@ -1293,6 +1293,13 @@ struct VkPipeline_T {
     // combined-image-sampler pipelines, preserving their encodings).
     std::vector<aurora::SampledImagePair> sampled_image_pairs;
     uint32_t local_size[3] = {1, 1, 1};
+    // VK_EXT_subgroup_size_control metadata captured at pipeline creation.
+    // required_subgroup_size is 0 when no required-size structure was
+    // supplied; otherwise it is the validated wave32 size (32).  The stage
+    // flag bits record the requested varying/full-subgroup contract.
+    uint32_t required_subgroup_size = 0;
+    bool allow_varying_subgroup_size = false;
+    bool require_full_subgroups = false;
     // Compiled with DISPATCH_BASE base-group offsets in the kernel.
     bool dispatch_base = false;
     // VK_EXT_pipeline_protected_access binding restrictions captured at
@@ -2307,6 +2314,12 @@ struct VkDevice_T {
     // VK_EXT_pipeline_properties feature enabled at device creation.  Gates
     // vkGetPipelinePropertiesEXT in addition to the enabled extension.
     bool pipeline_properties_identifier = false;
+    // VK_EXT_subgroup_size_control / Vulkan 1.3 subgroup size control
+    // features enabled at device creation.  subgroup_size_control gates the
+    // varying-size stage flag and required-size structure; compute_full_subgroups
+    // gates the require-full-subgroups stage flag.
+    bool subgroup_size_control = false;
+    bool compute_full_subgroups = false;
     // VK_EXT_subpass_merge_feedback: extension enabled and the
     // subpassMergeFeedback feature enabled at device creation.  Gate for
     // VkRenderPassCreationControlEXT and the render-pass/subpass feedback

@@ -109,6 +109,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_pipeline_protected_access", 1},
     {"VK_EXT_pipeline_properties", 1},
     {"VK_EXT_primitive_topology_list_restart", 1},
+    {"VK_EXT_subgroup_size_control", 2},
     {"VK_EXT_shader_atomic_float", 1},
     {"VK_EXT_shader_atomic_float2", 1},
     {"VK_EXT_shader_viewport_index_layer", 1},
@@ -489,6 +490,7 @@ const DepTerm kDepTerms[] = {
     {161, 1},  // VK_VERSION_1_1
     {162, 2},  // VK_EXT_global_priority AND VK_KHR_get_physical_device_properties2
     {164, 2},  // VK_EXT_global_priority AND VK_VERSION_1_1
+    {82, 1},  // VK_EXT_subgroup_size_control: VK_VERSION_1_1
 };
 const DepExtension kDepExtensions[] = {
     {"VK_EXT_color_write_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
@@ -568,6 +570,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_EXT_image_2d_view_of_3d", 128, 2},  // (VK_KHR_maintenance1 & VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_shader_subgroup_uniform_control_flow", 130, 1},  // (VK_VERSION_1_1)
     {"VK_EXT_shader_module_identifier", 131, 3},  // ((VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)) AND (VK_EXT_pipeline_creation_cache_control) OR (VK_VERSION_1_3)
+    {"VK_EXT_subgroup_size_control", 145, 1},  // VK_VERSION_1_1
     {"VK_KHR_shader_maximal_reconvergence", 134, 1},  // (VK_VERSION_1_1)
     {"VK_EXT_subpass_merge_feedback", 135, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_shader_expect_assume", 137, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
@@ -1212,7 +1215,8 @@ bool extension_hidden_for_api_profile(const char* name, uint32_t api_version) {
          std::strcmp(name,
                      "VK_KHR_shader_subgroup_uniform_control_flow") == 0 ||
          std::strcmp(name,
-                     "VK_KHR_shader_maximal_reconvergence") == 0))
+                     "VK_KHR_shader_maximal_reconvergence") == 0 ||
+         std::strcmp(name, "VK_EXT_subgroup_size_control") == 0))
         return true;  // requires the Vulkan 1.1 / SPIR-V 1.3 environment
     if (api_version == 0 || api_version >= VK_API_VERSION_1_2) return false;
     for (const char* hidden : kHiddenBelow12)

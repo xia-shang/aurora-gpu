@@ -666,9 +666,11 @@ namespace {
 
 bool stage_pnext_has_module_identifier(
     const VkPipelineShaderStageCreateInfo& stage) {
+    uint32_t chain_length = 0;
     for (const VkBaseInStructure* b =
              reinterpret_cast<const VkBaseInStructure*>(stage.pNext);
          b; b = b->pNext) {
+        if (++chain_length > 64) return false;
         if (b->sType ==
             VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT)
             return true;
@@ -677,28 +679,28 @@ bool stage_pnext_has_module_identifier(
 }
 
 // Validate a VkPipelineShaderStageCreateInfo pNext chain for
-// VK_EXT_shader_module_identifier.  The bounded ICD has no serialized
-// pipeline-cache blobs and cannot compile without SPIR-V, so a specified
-// identifier only validates the stage contract and lets the caller report
-// VK_PIPELINE_COMPILE_REQUIRED (the spec allows implementations to fail
-// compilation with that result for identifier-only stages when
-// VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT is set).
+// VK_EXT_shader_module_identifier and
+// VK_EXT_subgroup_size_control/Vulkan 1.3 required subgroup sizes.  The
+// bounded ICD has no serialized pipeline-cache blobs and cannot compile
+// without SPIR-V, so a specified identifier only validates the stage contract
+// and lets the caller report VK_PIPELINE_COMPILE_REQUIRED (the spec allows
+// implementations to fail compilation with that result for identifier-only
+// stages when VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT is
+// set).  *required_subgroup_size is 0 when no required-size structure is
+// present, otherwise the validated requested size.
 VkResult validate_stage_module_identifier_pnext(
     const VkDevice_T* d, const VkPipelineShaderStageCreateInfo& stage,
     VkPipelineCreateFlags pipeline_flags, bool is_graphics,
     bool check_stage_fields, const char* api,
-    bool* identifier_struct_present, bool* identifier_specified) {
+    bool* identifier_struct_present, bool* identifier_specified,
+    uint32_t* required_subgroup_size) {
     *identifier_struct_present = false;
     *identifier_specified = false;
+    if (required_subgroup_size) *required_subgroup_size = 0;
     if (check_stage_fields) {
         if (stage.sType !=
             VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO) {
             ICD_ERROR("%s: invalid shader stage sType", api);
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        if (stage.flags != 0) {
-            ICD_ERROR("%s: shader stage flags 0x%x are not supported", api,
-                      static_cast<unsigned>(stage.flags));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (is_graphics) {
@@ -715,10 +717,17 @@ VkResult validate_stage_module_identifier_pnext(
         }
     }
     const VkPipelineShaderStageModuleIdentifierCreateInfoEXT* id = nullptr;
+    const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo* req = nullptr;
     bool has_shader_module_create_info = false;
+    uint32_t chain_length = 0;
     for (const VkBaseInStructure* b =
              reinterpret_cast<const VkBaseInStructure*>(stage.pNext);
          b; b = b->pNext) {
+        if (++chain_length > 64) {
+            ICD_ERROR("%s: shader stage pNext chain is cyclic or too long",
+                      api);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         if (b->sType ==
             VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT) {
             if (id) {
@@ -729,6 +738,16 @@ VkResult validate_stage_module_identifier_pnext(
             }
             id = reinterpret_cast<
                 const VkPipelineShaderStageModuleIdentifierCreateInfoEXT*>(b);
+        } else if (b->sType ==
+                   VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO) {
+            if (req) {
+                ICD_ERROR("%s: duplicate "
+                          "VkPipelineShaderStageRequiredSubgroupSizeCreateInfo "
+                          "in shader stage pNext", api);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            req = reinterpret_cast<
+                const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo*>(b);
         } else if (b->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
             has_shader_module_create_info = true;
         } else {
@@ -736,6 +755,44 @@ VkResult validate_stage_module_identifier_pnext(
                       api, static_cast<unsigned>(b->sType));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
+    }
+    if (req) {
+        // VUID-VkPipelineShaderStageCreateInfo-pNext-02755: required size
+        // requires subgroupSizeControl and a stage advertised in
+        // requiredSubgroupSizeStages (compute only in this slice).
+        if ((stage.stage & kRequiredSubgroupSizeStages) == 0) {
+            ICD_ERROR("%s: VkPipelineShaderStageRequiredSubgroupSizeCreateInfo "
+                      "is not supported for stage 0x%x "
+                      "(requiredSubgroupSizeStages is compute only)",
+                      api, static_cast<unsigned>(stage.stage));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (!d->subgroup_size_control) {
+            ICD_ERROR("%s: VkPipelineShaderStageRequiredSubgroupSizeCreateInfo "
+                      "requires the subgroupSizeControl feature to be enabled",
+                      api);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if ((stage.flags &
+             VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT) != 0) {
+            // VUID-VkPipelineShaderStageCreateInfo-pNext-02754
+            ICD_ERROR("%s: a required subgroup size must not be combined with "
+                      "VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_"
+                      "SIZE_BIT", api);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const uint32_t size = req->requiredSubgroupSize;
+        const bool power_of_two = size != 0 && (size & (size - 1)) == 0;
+        if (!power_of_two || size < kMinSubgroupSize ||
+            size > kMaxSubgroupSize) {
+            // VUID-VkPipelineShaderStageRequiredSubgroupSizeCreateInfo-
+            // requiredSubgroupSize-02760/02761/02762
+            ICD_ERROR("%s: requiredSubgroupSize %u must be a power of two in "
+                      "[%u, %u]", api, size, kMinSubgroupSize,
+                      kMaxSubgroupSize);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (required_subgroup_size) *required_subgroup_size = size;
     }
     if (!id) {
         if (has_shader_module_create_info) {
@@ -806,6 +863,86 @@ VkResult validate_stage_module_identifier_pnext(
     return VK_SUCCESS;
 }
 
+// Validate VkPipelineShaderStageCreateInfo::flags for subgroup size control.
+VkResult validate_stage_subgroup_flags(
+    const VkDevice_T* d, const VkPipelineShaderStageCreateInfo& stage,
+    const char* api) {
+    const VkPipelineShaderStageCreateFlags mask =
+        VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT |
+        VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+    if ((stage.flags & ~mask) != 0) {
+        ICD_ERROR("%s: shader stage flags 0x%x are not supported", api,
+                  static_cast<unsigned>(stage.flags));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if ((stage.flags &
+         VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT) != 0 &&
+        !d->subgroup_size_control) {
+        // VUID-VkPipelineShaderStageCreateInfo-flags-02784
+        ICD_ERROR("%s: ALLOW_VARYING_SUBGROUP_SIZE requires the "
+                  "subgroupSizeControl feature", api);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if ((stage.flags &
+         VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT) != 0) {
+        if (!d->compute_full_subgroups) {
+            // VUID-VkPipelineShaderStageCreateInfo-flags-02785
+            ICD_ERROR("%s: REQUIRE_FULL_SUBGROUPS requires the "
+                      "computeFullSubgroups feature", api);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (stage.stage != VK_SHADER_STAGE_COMPUTE_BIT) {
+            // VUID-VkPipelineShaderStageCreateInfo-flags-08988
+            ICD_ERROR("%s: REQUIRE_FULL_SUBGROUPS is only supported for "
+                      "compute stages (got 0x%x)", api,
+                      static_cast<unsigned>(stage.stage));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
+    return VK_SUCCESS;
+}
+
+// Validate compute shader local workgroup constraints for required subgroup
+// sizes and full-subgroup launches (VUIDs 02756/02757/02758/02759).
+VkResult validate_compute_subgroup_local_size(
+    const VkPipelineShaderStageCreateInfo& stage,
+    const aurora::CompileResult& cr, uint32_t required_subgroup_size,
+    const char* api, const char* entry_point) {
+    const uint64_t local_invocations =
+        static_cast<uint64_t>(cr.local_size[0]) * cr.local_size[1] *
+        cr.local_size[2];
+    if (required_subgroup_size != 0 &&
+        local_invocations >
+            static_cast<uint64_t>(required_subgroup_size) *
+                kMaxComputeWorkgroupSubgroups) {
+        ICD_ERROR("%s: pipeline '%s' local workgroup size %llu exceeds "
+                  "requiredSubgroupSize %u * maxComputeWorkgroupSubgroups %u",
+                  api, entry_point ? entry_point : "",
+                  static_cast<unsigned long long>(local_invocations),
+                  required_subgroup_size, kMaxComputeWorkgroupSubgroups);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if ((stage.flags &
+         VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT) != 0) {
+        uint32_t required_multiple = kSubgroupSize;
+        if (required_subgroup_size != 0) {
+            required_multiple = required_subgroup_size;
+        } else if ((stage.flags &
+                    VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT) !=
+                   0) {
+            required_multiple = kMaxSubgroupSize;
+        }
+        if (cr.local_size[0] % required_multiple != 0) {
+            ICD_ERROR("%s: pipeline '%s' local workgroup X size %u is not a "
+                      "multiple of required/full subgroup size %u",
+                      api, entry_point ? entry_point : "", cr.local_size[0],
+                      required_multiple);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    return VK_SUCCESS;
+}
+
 }  // namespace
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
@@ -858,13 +995,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             overall = flag_error;
             continue;
         }
+        uint32_t required_subgroup_size = 0;
         if (stage_pnext_has_module_identifier(stage)) {
             bool identifier_present = false;
             bool identifier_specified = false;
             VkResult id_result = validate_stage_module_identifier_pnext(
                 d, stage, ci.flags, false, true,
                 "vkCreateComputePipelines", &identifier_present,
-                &identifier_specified);
+                &identifier_specified, &required_subgroup_size);
             if (id_result != VK_SUCCESS) {
                 overall = id_result;
                 continue;
@@ -962,23 +1100,24 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             VkResult id_result = validate_stage_module_identifier_pnext(
                 d, stage, ci.flags, false, false,
                 "vkCreateComputePipelines", &identifier_present,
-                &identifier_specified);
+                &identifier_specified, &required_subgroup_size);
             if (id_result != VK_SUCCESS) {
                 overall = id_result;
                 continue;
             }
         }
-        if (stage.flags != 0) {
-            ICD_ERROR("vkCreateComputePipelines: shader stage flags 0x%x are "
-                      "not supported",
-                      static_cast<unsigned>(stage.flags));
-            overall = VK_ERROR_FEATURE_NOT_PRESENT;
-            continue;
-        }
         if (stage.stage != VK_SHADER_STAGE_COMPUTE_BIT) {
             ICD_ERROR("vkCreateComputePipelines: stage is not a compute shader");
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
+        }
+        {
+            VkResult flag_result = validate_stage_subgroup_flags(
+                d, stage, "vkCreateComputePipelines");
+            if (flag_result != VK_SUCCESS) {
+                overall = flag_result;
+                continue;
+            }
         }
         VkShaderModule_T* module =
             reinterpret_cast<VkShaderModule_T*>(stage.module);
@@ -1131,6 +1270,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
+        {
+            VkResult sub_result = validate_compute_subgroup_local_size(
+                stage, cr, required_subgroup_size,
+                "vkCreateComputePipelines", stage.pName);
+            if (sub_result != VK_SUCCESS) {
+                overall = sub_result;
+                continue;
+            }
+        }
         std::string binding_error;
         if (!validate_used_binding_kinds(layout, cr.bindings,
                                          &binding_error) ||
@@ -1164,6 +1312,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         p->local_size[0] = cr.local_size[0];
         p->local_size[1] = cr.local_size[1];
         p->local_size[2] = cr.local_size[2];
+        p->required_subgroup_size = required_subgroup_size;
+        p->allow_varying_subgroup_size =
+            (stage.flags &
+             VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT) !=
+            0;
+        p->require_full_subgroups =
+            (stage.flags &
+             VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT) != 0;
         p->dispatch_base =
             (ci.flags & VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0;
         p->no_protected_access =
@@ -1234,10 +1390,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 if (!stage_pnext_has_module_identifier(st)) continue;
                 bool identifier_present = false;
                 bool identifier_specified = false;
+                uint32_t required_subgroup_size = 0;
                 VkResult id_result = validate_stage_module_identifier_pnext(
                     d, st, ci.flags, true, true,
                     "vkCreateGraphicsPipelines", &identifier_present,
-                    &identifier_specified);
+                    &identifier_specified, &required_subgroup_size);
                 if (id_result != VK_SUCCESS) {
                     overall = id_result;
                     identifier_error = true;
@@ -1596,6 +1753,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         uint32_t vs_stage_index = 0;
         uint32_t fs_stage_index = 0;
         bool bad_stage = false;
+        bool graphics_allow_varying_subgroup_size = false;
         VkResult bad_stage_result = VK_ERROR_FEATURE_NOT_PRESENT;
         for (uint32_t s = 0; s < ci.stageCount; ++s) {
             const VkPipelineShaderStageCreateInfo& st = ci.pStages[s];
@@ -1606,25 +1764,32 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 bad_stage = true;
                 break;
             }
+            uint32_t required_subgroup_size = 0;
             if (st.pNext) {
                 bool identifier_present = false;
                 bool identifier_specified = false;
                 VkResult id_result = validate_stage_module_identifier_pnext(
                     d, st, ci.flags, true, false,
                     "vkCreateGraphicsPipelines", &identifier_present,
-                    &identifier_specified);
+                    &identifier_specified, &required_subgroup_size);
                 if (id_result != VK_SUCCESS) {
                     bad_stage = true;
                     bad_stage_result = id_result;
                     break;
                 }
             }
-            if (st.flags != 0) {
-                ICD_ERROR("vkCreateGraphicsPipelines: shader stage flags 0x%x "
-                          "are not supported",
-                          static_cast<unsigned>(st.flags));
-                bad_stage = true;
-                break;
+            {
+                VkResult flag_result = validate_stage_subgroup_flags(
+                    d, st, "vkCreateGraphicsPipelines");
+                if (flag_result != VK_SUCCESS) {
+                    bad_stage = true;
+                    bad_stage_result = flag_result;
+                    break;
+                }
+                if ((st.flags &
+                     VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT) !=
+                    0)
+                    graphics_allow_varying_subgroup_size = true;
             }
 
             if (st.stage == VK_SHADER_STAGE_VERTEX_BIT) {
@@ -4135,6 +4300,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->kind = PipelineKind::Graphics;
         p->device = d;
         p->layout = layout;
+        p->allow_varying_subgroup_size =
+            graphics_allow_varying_subgroup_size;
         p->no_protected_access =
             (ci.flags & VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT) != 0;
         p->protected_access_only =

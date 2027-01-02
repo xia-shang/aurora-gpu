@@ -275,6 +275,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool pipeline_robustness_requested = false;
     bool shader_module_identifier_requested = false;
     bool pipeline_properties_identifier_requested = false;
+    bool subgroup_size_control_requested = false;
+    bool compute_full_subgroups_requested = false;
     bool subpass_merge_feedback_requested = false;
     bool robust_image_access_requested = false;
     bool robust_image_access2_requested = false;
@@ -506,6 +508,95 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                   VK_API_VERSION_MINOR(core_version),
                   extension ? extension : "(none)");
         return false;
+    };
+    auto capture_subgroup_size_control =
+        [&](const VkPhysicalDeviceSubgroupSizeControlFeatures* f)
+        -> VkResult {
+        if ((f->subgroupSizeControl != VK_FALSE &&
+             f->subgroupSizeControl != VK_TRUE) ||
+            (f->computeFullSubgroups != VK_FALSE &&
+             f->computeFullSubgroups != VK_TRUE)) {
+            ICD_ERROR("vkCreateDevice: subgroupSizeControl and "
+                      "computeFullSubgroups must be boolean values");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (!feature_gating_ok(
+                f->subgroupSizeControl || f->computeFullSubgroups,
+                "VK_EXT_subgroup_size_control", VK_API_VERSION_1_3,
+                "subgroupSizeControl/computeFullSubgroups"))
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (f->subgroupSizeControl) subgroup_size_control_requested = true;
+        if (f->computeFullSubgroups)
+            compute_full_subgroups_requested = true;
+        return VK_SUCCESS;
+    };
+    auto capture_vulkan13_features =
+        [&](const VkPhysicalDeviceVulkan13Features* f) -> VkResult {
+        if (instance_api_version < VK_API_VERSION_1_3) {
+            ICD_ERROR("vkCreateDevice: VkPhysicalDeviceVulkan13Features "
+                      "requires a Vulkan 1.3 instance");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        VkPhysicalDeviceVulkan13Features allowed{};
+        allowed.synchronization2 = VK_TRUE;
+        if (f->synchronization2) sync2_requested = true;
+        allowed.shaderIntegerDotProduct = VK_TRUE;
+        allowed.textureCompressionASTC_HDR = VK_TRUE;
+        allowed.dynamicRendering = VK_TRUE;
+        if (f->robustImageAccess != VK_FALSE &&
+            f->robustImageAccess != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: robustImageAccess must be a boolean "
+                      "value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        allowed.robustImageAccess = VK_TRUE;
+        allowed.inlineUniformBlock = VK_TRUE;
+        allowed.descriptorBindingInlineUniformBlockUpdateAfterBind = VK_TRUE;
+        if (f->robustImageAccess) robust_image_access_requested = true;
+        allowed.maintenance4 = VK_TRUE;
+        if (f->maintenance4) maintenance4_requested = true;
+        allowed.privateData = VK_TRUE;
+        if (f->privateData) private_data_requested = true;
+        allowed.pipelineCreationCacheControl = VK_TRUE;
+        if (f->pipelineCreationCacheControl)
+            pipeline_cache_control_requested = true;
+        if (f->inlineUniformBlock) inline_uniform_block_requested = true;
+        if (f->descriptorBindingInlineUniformBlockUpdateAfterBind)
+            inline_block_uab_requested = true;
+        allowed.shaderDemoteToHelperInvocation = VK_TRUE;
+        allowed.shaderTerminateInvocation = VK_TRUE;
+        allowed.shaderZeroInitializeWorkgroupMemory = VK_TRUE;
+        if (f->shaderDemoteToHelperInvocation) shader_demote_enabled = true;
+        if (f->shaderTerminateInvocation) shader_terminate_enabled = true;
+        if (f->shaderZeroInitializeWorkgroupMemory)
+            shader_zero_initialize_enabled = true;
+        if ((f->subgroupSizeControl != VK_FALSE &&
+             f->subgroupSizeControl != VK_TRUE) ||
+            (f->computeFullSubgroups != VK_FALSE &&
+             f->computeFullSubgroups != VK_TRUE)) {
+            ICD_ERROR("vkCreateDevice: subgroupSizeControl and "
+                      "computeFullSubgroups must be boolean values");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        allowed.subgroupSizeControl = VK_TRUE;
+        allowed.computeFullSubgroups = VK_TRUE;
+        if (f->subgroupSizeControl) subgroup_size_control_requested = true;
+        if (f->computeFullSubgroups)
+            compute_full_subgroups_requested = true;
+        const auto* want =
+            reinterpret_cast<const VkBool32*>(&f->robustImageAccess);
+        const auto* ok =
+            reinterpret_cast<const VkBool32*>(&allowed.robustImageAccess);
+        const size_t n = sizeof(*f) -
+                         offsetof(VkPhysicalDeviceVulkan13Features,
+                                  robustImageAccess);
+        for (size_t i = 0; i < n / 4; ++i)
+            if (want[i] && !ok[i]) {
+                ICD_ERROR("vkCreateDevice: a Vulkan 1.3 feature in the "
+                          "chain is not supported");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        return VK_SUCCESS;
     };
     auto capture_primitive_topology_list_restart =
         [&](const VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT* f)
@@ -1182,6 +1273,18 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES) {
+                        VkResult rr = capture_subgroup_size_control(
+                            reinterpret_cast<const VkPhysicalDeviceSubgroupSizeControlFeatures*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
+                        VkResult rr = capture_vulkan13_features(
+                            reinterpret_cast<const VkPhysicalDeviceVulkan13Features*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT) {
                         VkResult rr = capture_subpass_merge_feedback(
                             reinterpret_cast<const VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT*>(
@@ -1386,64 +1489,10 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
-                if (instance_api_version < VK_API_VERSION_1_3) {
-                    ICD_ERROR("vkCreateDevice: VkPhysicalDeviceVulkan13Features "
-                              "requires a Vulkan 1.3 instance");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceVulkan13Features*>(s);
-                VkPhysicalDeviceVulkan13Features allowed{};
-                allowed.synchronization2 = VK_TRUE;
-                if (f->synchronization2) sync2_requested = true;
-                allowed.shaderIntegerDotProduct = VK_TRUE;
-                allowed.textureCompressionASTC_HDR = VK_TRUE;
-                allowed.dynamicRendering = VK_TRUE;
-                if (f->robustImageAccess != VK_FALSE &&
-                    f->robustImageAccess != VK_TRUE) {
-                    ICD_ERROR("vkCreateDevice: robustImageAccess must be a "
-                              "boolean value");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
-                allowed.robustImageAccess = VK_TRUE;
-                allowed.inlineUniformBlock = VK_TRUE;
-                allowed.descriptorBindingInlineUniformBlockUpdateAfterBind =
-                    VK_TRUE;
-                if (f->robustImageAccess)
-                    robust_image_access_requested = true;
-                allowed.maintenance4 = VK_TRUE;
-                if (f->maintenance4) maintenance4_requested = true;
-                allowed.privateData = VK_TRUE;
-                if (f->privateData) private_data_requested = true;
-                allowed.pipelineCreationCacheControl = VK_TRUE;
-                if (f->pipelineCreationCacheControl)
-                    pipeline_cache_control_requested = true;
-                if (f->inlineUniformBlock)
-                    inline_uniform_block_requested = true;
-                if (f->descriptorBindingInlineUniformBlockUpdateAfterBind)
-                    inline_block_uab_requested = true;
-                allowed.shaderDemoteToHelperInvocation = VK_TRUE;
-                allowed.shaderTerminateInvocation = VK_TRUE;
-                allowed.shaderZeroInitializeWorkgroupMemory = VK_TRUE;
-                if (f->shaderDemoteToHelperInvocation)
-                    shader_demote_enabled = true;
-                if (f->shaderTerminateInvocation)
-                    shader_terminate_enabled = true;
-                if (f->shaderZeroInitializeWorkgroupMemory)
-                    shader_zero_initialize_enabled = true;
-                const auto* want = reinterpret_cast<const VkBool32*>(
-                    &f->robustImageAccess);
-                const auto* ok = reinterpret_cast<const VkBool32*>(
-                    &allowed.robustImageAccess);
-                const size_t n = sizeof(*f) -
-                                 offsetof(VkPhysicalDeviceVulkan13Features,
-                                          robustImageAccess);
-                for (size_t i = 0; i < n / 4; ++i)
-                    if (want[i] && !ok[i]) {
-                        ICD_ERROR("vkCreateDevice: a Vulkan 1.3 feature in the "
-                                  "chain is not supported");
-                        return VK_ERROR_FEATURE_NOT_PRESENT;
-                    }
+                VkResult rr = capture_vulkan13_features(f);
+                if (rr != VK_SUCCESS) return rr;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: {
@@ -2200,11 +2249,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceSubgroupSizeControlFeatures*>(s);
-                if (nonzero(&f->subgroupSizeControl,
-                            sizeof(*f) - offsetof(VkPhysicalDeviceSubgroupSizeControlFeatures, subgroupSizeControl))) {
-                    ICD_ERROR("vkCreateDevice: subgroup size control is not supported");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
+                VkResult rr = capture_subgroup_size_control(f);
+                if (rr != VK_SUCCESS) return rr;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES: {
@@ -2805,6 +2851,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->shader_module_identifier = shader_module_identifier_requested;
     dev->pipeline_properties_identifier =
         pipeline_properties_identifier_requested;
+    dev->subgroup_size_control = subgroup_size_control_requested;
+    dev->compute_full_subgroups = compute_full_subgroups_requested;
     dev->subpass_merge_feedback = subpass_merge_feedback_requested;
     dev->private_data_reserved_slots =
         static_cast<uint32_t>(private_data_reserved);

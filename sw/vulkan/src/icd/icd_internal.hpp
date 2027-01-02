@@ -1066,6 +1066,17 @@ constexpr VkSubgroupFeatureFlags kSubgroupOperations =
     VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR;
 
 // moved from icd.cpp: constexpr VkShaderStageFlags kSubgroupStages = VK_SHADER_STAGE_COMPUTE_BIT;
+// VK_EXT_subgroup_size_control / Vulkan 1.3 subgroup size control is a fixed
+// wave32 compute slice.  The simulator/RefBackend execute one 32-lane wave
+// per subgroup and allow up to kAisaMaxWorkgroupInvocations (128) threads per
+// workgroup, so a workgroup can contain at most 128 / 32 = 4 subgroups.
+constexpr uint32_t kSubgroupSize = 32;
+constexpr uint32_t kMinSubgroupSize = kSubgroupSize;
+constexpr uint32_t kMaxSubgroupSize = kSubgroupSize;
+constexpr uint32_t kMaxComputeWorkgroupSubgroups =
+    aurora::kAisaMaxWorkgroupInvocations / kSubgroupSize;
+constexpr VkShaderStageFlags kRequiredSubgroupSizeStages =
+    VK_SHADER_STAGE_COMPUTE_BIT;
 constexpr VkShaderStageFlags kSubgroupStages = VK_SHADER_STAGE_COMPUTE_BIT;
 
 // moved from icd.cpp: struct ResolvedDescriptor {
