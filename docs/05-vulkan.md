@@ -2121,6 +2121,24 @@ remains required NULL. The accepted priority is stored as a scheduling hint
 only: this single-UMA-queue implementation does not change scheduling or claim
 higher-priority QoS. No RTL/ISA/TMU/MMIO/ABI change is added.
 
+**Pipeline properties identifier.** `VK_EXT_pipeline_properties` (spec version
+1; dependency metadata `(VK_KHR_get_physical_device_properties2) OR
+(VK_VERSION_1_1)`) is advertised (`docs/06` §141) with standalone
+`pipelinePropertiesIdentifier = TRUE` query and direct/nested feature gating.
+`vkGetPipelinePropertiesEXT` is registered in dispatch/function tables and
+metadata so it resolves through the loader; it validates feature/extension
+gating, `VkPipelineInfoEXT` sType, null pNext and valid device-owned pipeline,
+non-null `pPipelineProperties` (there is no validation-only null mode per
+VUID-06739), and output `VkPipelinePropertiesIdentifierEXT` sType with null
+pNext, writing the output only on success. The identifier is the first 16
+bytes of a domain-separated SHA-256 over the pipeline's monotonic object ID,
+kind/flags, layout binding declarations, compiled kernel code/metadata and
+captured fixed-function state; it is stable for the pipeline lifetime and
+distinct per pipeline object, including pipelines created from identical
+create infos. It is deliberately process/object-sequence scoped rather than
+cross-process stable, and no serialized pipeline cache or offline identifier
+matching is claimed. No RTL/ISA/TMU/MMIO/ABI change is added.
+
 **8-bit stage interface gating.** Vulkan `VUID-RuntimeSpirv-None-10980`
 unconditionally forbids 8-bit integer (and floating-point) elements in SPIR-V
 `Input`/`Output` storage classes; declaring the `Int8` capability or enabling
@@ -2221,7 +2239,7 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_global_priority`/`VK_EXT_global_priority`/`VK_EXT_global_priority_query`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_global_priority`/`VK_EXT_global_priority`/`VK_EXT_global_priority_query`, `VK_EXT_pipeline_properties`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
 `VK_EXT_mesh_shader`,
