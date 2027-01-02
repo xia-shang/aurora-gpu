@@ -175,6 +175,14 @@ inline bool ycbcr_2plane444_formats_usable(const VkDevice_T* dev) {
                0;
 }
 
+// VK_EXT_ycbcr_image_arrays ycbcrImageArrays feature enabled at device
+// creation.  Multi-layer YCbCr images and 2D_ARRAY conversion views are
+// refused unless both the extension and the feature were enabled.
+inline bool ycbcr_image_arrays_enabled(const VkDevice_T* dev) {
+    return dev && dev->ycbcr_image_arrays &&
+           dev->enabled_extensions.count("VK_EXT_ycbcr_image_arrays") != 0;
+}
+
 // VK_EXT_4444_formats packed 4-bit UNORM formats.  The extension feature
 // struct was not promoted to Vulkan 1.3, so device use always requires the
 // extension to be enabled and the corresponding per-format feature bit.
@@ -1378,6 +1386,9 @@ struct YcbcrCopySide {
     uint64_t base = 0;       // plane byte offset within image storage
     uint64_t pitch = 0;      // bytes per row
     uint32_t element_stride = 1;  // bytes between adjacent plane elements
+    uint32_t base_layer = 0;      // selected first array layer
+    uint32_t layer_count = 1;     // selected layer count
+    uint64_t layer_stride = 0;    // bytes between adjacent image layers
 };
 
 // moved from icd.cpp: struct ImageRectSpan {

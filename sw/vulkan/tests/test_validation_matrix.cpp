@@ -9404,6 +9404,194 @@ bool test_image_compression_control(Ctx& ctx) {
         destroy_img(ctx.device, &img);
     }
 
+    // ---- VK_EXT_ycbcr_image_arrays validation matrix --------------------
+    {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> exts(n);
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                             exts.data());
+        uint32_t matches = 0;
+        bool spec1 = false;
+        for (const VkExtensionProperties& e : exts)
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_ycbcr_image_arrays") == 0) {
+                ++matches;
+                spec1 = e.specVersion == 1;
+            }
+        EXPECT(matches == 1 && spec1,
+               "VK_EXT_ycbcr_image_arrays advertised once at spec version 1");
+        VkPhysicalDeviceYcbcrImageArraysFeaturesEXT yia_feat{};
+        yia_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_ARRAYS_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 qf2{};
+        qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        qf2.pNext = &yia_feat;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &qf2);
+        EXPECT(yia_feat.ycbcrImageArrays == VK_TRUE,
+               "ycbcrImageArrays feature queried true");
+        VkImageFormatProperties yifp{};
+        EXPECT_RESULT(
+            vkGetPhysicalDeviceImageFormatProperties(
+                ctx.phys, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+                VK_IMAGE_USAGE_SAMPLED_BIT, 0, &yifp),
+            VK_SUCCESS, "arrayed YCbCr image format query accepted");
+        EXPECT(yifp.maxArrayLayers == 256 && yifp.maxMipLevels == 1,
+               "arrayed YCbCr image format query advertises 256 layers");
+
+        auto make_yia_dev = [&](bool ext, bool feature, bool nested,
+                                VkDevice* out) -> VkResult {
+            *out = VK_NULL_HANDLE;
+            float prio = 1.0f;
+            VkDeviceQueueCreateInfo qci{};
+            qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            qci.queueFamilyIndex = 0;
+            qci.queueCount = 1;
+            qci.pQueuePriorities = &prio;
+            VkPhysicalDeviceYcbcrImageArraysFeaturesEXT f = yia_feat;
+            f.ycbcrImageArrays = feature ? VK_TRUE : VK_FALSE;
+            f.pNext = nullptr;
+            VkPhysicalDeviceFeatures2 wrap{};
+            wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            wrap.pNext = &f;
+            VkPhysicalDeviceVulkan11Features v11{};
+            v11.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+            v11.samplerYcbcrConversion = VK_TRUE;
+            v11.pNext = &f;
+            const char* names[] = {"VK_EXT_ycbcr_image_arrays"};
+            VkDeviceCreateInfo dci{};
+            dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            dci.queueCreateInfoCount = 1;
+            dci.pQueueCreateInfos = &qci;
+            dci.enabledExtensionCount = ext ? 1u : 0u;
+            dci.ppEnabledExtensionNames = ext ? names : nullptr;
+            dci.pNext = nested ? static_cast<void*>(&wrap)
+                               : static_cast<void*>(&v11);
+            return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+        };
+        for (bool nested : {false, true}) {
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT_RESULT(make_yia_dev(false, true, nested, &bad),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "ycbcrImageArrays requires extension");
+            EXPECT(bad == VK_NULL_HANDLE,
+                   "failed ycbcrImageArrays device stays null");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        // Feature-off ctx.device rejects multi-layer YCbCr images loudly.
+        {
+            VkImageCreateInfo arr = base_create_info(
+                VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, 1, 2, nullptr);
+            VkImage im = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateImage(ctx.device, &arr, nullptr, &im),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "feature-off device rejects multi-layer YCbCr");
+            EXPECT(im == VK_NULL_HANDLE,
+                   "rejected multi-layer YCbCr image handle stays null");
+        }
+        VkDevice dev = VK_NULL_HANDLE;
+        VK_CHECK(make_yia_dev(true, true, false, &dev));
+        if (dev) {
+            VkImageCreateInfo arr = base_create_info(
+                VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, 1, 3, nullptr);
+            VkImage im = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateImage(dev, &arr, nullptr, &im), VK_SUCCESS,
+                          "feature-on device creates 3-layer YCbCr image");
+            if (im) {
+                VkMemoryRequirements mr{};
+                vkGetImageMemoryRequirements(dev, im, &mr);
+                EXPECT(mr.size == 3 * 128 && mr.alignment == 64,
+                       "arrayed YCbCr memory size uses aligned layer pitch");
+                VkMemoryAllocateInfo mai{};
+                mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                mai.allocationSize = mr.size;
+                mai.memoryTypeIndex = 0;
+                VkDeviceMemory mem = VK_NULL_HANDLE;
+                VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &mem));
+                VK_CHECK(vkBindImageMemory(dev, im, mem, 0));
+                VkImageSubresource sr{};
+                sr.aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT;
+                sr.arrayLayer = 2;
+                VkSubresourceLayout lay{};
+                vkGetImageSubresourceLayout(dev, im, &sr, &lay);
+                EXPECT(lay.offset == 2 * 128 + 64 && lay.arrayPitch == 128 &&
+                           lay.size == 8,
+                       "arrayed YCbCr layer2 plane1 layout");
+                VkSamplerYcbcrConversionCreateInfo kci{};
+                kci.sType =
+                    VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO;
+                kci.format = arr.format;
+                kci.ycbcrModel =
+                    VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601;
+                kci.ycbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
+                kci.xChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
+                kci.yChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
+                kci.chromaFilter = VK_FILTER_NEAREST;
+                VkSamplerYcbcrConversion conv = VK_NULL_HANDLE;
+                VK_CHECK(vkCreateSamplerYcbcrConversion(dev, &kci, nullptr,
+                                                        &conv));
+                VkSamplerYcbcrConversionInfo yi{};
+                yi.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO;
+                yi.conversion = conv;
+                auto make_view = [&](VkImageViewType vt,
+                                     VkImageAspectFlags aspect,
+                                     VkFormat fmt, const void* pnext,
+                                     uint32_t base, uint32_t count,
+                                     VkImageView* out) {
+                    *out = VK_NULL_HANDLE;
+                    VkImageViewCreateInfo vi{};
+                    vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                    vi.pNext = pnext;
+                    vi.image = im;
+                    vi.viewType = vt;
+                    vi.format = fmt;
+                    vi.subresourceRange = {aspect, 0, 1, base, count};
+                    return vkCreateImageView(dev, &vi, nullptr, out);
+                };
+                VkImageView view = VK_NULL_HANDLE;
+                EXPECT_RESULT(make_view(VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                        VK_IMAGE_ASPECT_COLOR_BIT, arr.format,
+                                        &yi, 0, 3, &view),
+                              VK_SUCCESS,
+                              "3-layer 2D_ARRAY YCbCr conversion view");
+                if (view) vkDestroyImageView(dev, view, nullptr);
+                view = VK_NULL_HANDLE;
+                EXPECT_RESULT(make_view(VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                        VK_IMAGE_ASPECT_COLOR_BIT, arr.format,
+                                        &yi, 2, 2, &view),
+                              VK_ERROR_FEATURE_NOT_PRESENT,
+                              "2D_ARRAY YCbCr view layer overrun rejected");
+                EXPECT(view == VK_NULL_HANDLE,
+                       "overrun YCbCr view handle stays null");
+                view = VK_NULL_HANDLE;
+                EXPECT_RESULT(make_view(VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                        VK_IMAGE_ASPECT_PLANE_0_BIT,
+                                        VK_FORMAT_R8_UNORM, nullptr, 0, 3,
+                                        &view),
+                              VK_ERROR_FORMAT_NOT_SUPPORTED,
+                              "2D_ARRAY YCbCr plane view rejected");
+                EXPECT(view == VK_NULL_HANDLE,
+                       "rejected plane array view handle stays null");
+                VkImage cube = VK_NULL_HANDLE;
+                VkImageCreateInfo cubec = arr;
+                cubec.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+                cubec.arrayLayers = 6;
+                EXPECT_RESULT(vkCreateImage(dev, &cubec, nullptr, &cube),
+                              VK_ERROR_FEATURE_NOT_PRESENT,
+                              "cube-compatible YCbCr image rejected");
+                EXPECT(cube == VK_NULL_HANDLE,
+                       "rejected cube YCbCr image handle stays null");
+                if (conv)
+                    vkDestroySamplerYcbcrConversion(dev, conv, nullptr);
+                vkFreeMemory(dev, mem, nullptr);
+                vkDestroyImage(dev, im, nullptr);
+            }
+            vkDestroyDevice(dev, nullptr);
+        }
+    }
+
     return g_failures == failures_before;
 }
 

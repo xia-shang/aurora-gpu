@@ -1180,26 +1180,35 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             swz_g <= ycbcr::TEXTURE_SWIZZLE_A &&
             swz_b <= ycbcr::TEXTURE_SWIZZLE_A &&
             swz_a <= ycbcr::TEXTURE_SWIZZLE_A;
+        const bool ycbcr_arrayed =
+            (flags & abi::TEXTURE_FLAG_ARRAYED) != 0;
+        const bool ycbcr_layers_ok =
+            ycbcr_arrayed
+                ? (layer_count_raw >= 1 &&
+                   layer_count_raw <= abi::TEXTURE_MAX_LAYERS)
+                : layer_count_raw == 0;
         if (width == 0 || height == 0 || width > 4096 || height > 4096 ||
             (ycbcr_xsub && (width & 1u) != 0) ||
             (ycbcr_ysub && (height & 1u) != 0) ||
             row_pitch != ycbcr::texture_ycbcr_luma_row_pitch(format, width) ||
             wrap_u > 0 || wrap_v > 0 ||
-            flags != 0 || mip_count_word != 1u ||
+            (flags & ~abi::TEXTURE_FLAG_ARRAYED) != 0 ||
+            (mip_count_word & 0xffffu) != 1u || !ycbcr_layers_ok ||
             (mip_stride & ~ycbcr::TEXTURE_YCBCR_CONFIG_VALID) != 0 ||
             !model_ok || !swizzle_ok || (base & 63u) != 0) {
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "YCbCr TEX descriptor is invalid (2D extent with "
                          "subsampling-aligned dimensions, rowPitch==width*"
-                         "bytes_per_sample, CLAMP, no flags/mips/layers, "
-                         "valid model/range/offset/filter/swizzle config, "
-                         "64-byte aligned base)");
+                         "bytes_per_sample, CLAMP, no flags except ARRAYED, "
+                         "one mip, valid layer count, valid "
+                         "model/range/offset/filter/swizzle config, 64-byte "
+                         "aligned base)");
         }
-        const uint64_t plane1_base = base + ycbcr::texture_ycbcr_plane1_offset(
-            width, height, row_pitch);
-        const uint64_t plane2_base =
-            base + ycbcr::texture_ycbcr_plane2_offset(format, width, height,
-                                                      row_pitch);
+        const uint64_t ycbcr_layer_stride =
+            (ycbcr::texture_ycbcr_image_bytes(format, width, height,
+                                              row_pitch) +
+             63ull) &
+            ~63ull;
         const uint32_t chroma_w = ycbcr::texture_ycbcr_chroma_width(format, width);
         const uint32_t chroma_h =
             ycbcr::texture_ycbcr_chroma_height(format, height);
@@ -1256,6 +1265,24 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         const uint32_t rd = i.rd;
         for (uint32_t lane = 0; lane < w.lanes; ++lane) {
             if (!(mask & (1ull << lane))) continue;
+            uint32_t layer = 0;
+            if (ycbcr_arrayed) {
+                const uint32_t layer_bits = w.r[(i.ra + 7) & 31][lane];
+                if (!abi::texture_layer_from_f32(layer_bits, layer_count_raw,
+                                                 &layer)) {
+                    return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                 "YCbCr array layer coordinate outside "
+                                 "range");
+                }
+            }
+            const uint64_t ybase =
+                base + static_cast<uint64_t>(layer) * ycbcr_layer_stride;
+            const uint64_t plane1_base =
+                ybase + ycbcr::texture_ycbcr_plane1_offset(width, height,
+                                                            row_pitch);
+            const uint64_t plane2_base =
+                ybase + ycbcr::texture_ycbcr_plane2_offset(format, width,
+                                                           height, row_pitch);
             const uint32_t qu = q16_clamp(w.r[i.ra][lane]);
             const uint32_t qv = q16_clamp(w.r[(i.ra + 1) & 31][lane]);
             const uint64_t luma_u = static_cast<uint64_t>(qu) * width;
@@ -1267,11 +1294,11 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                     const uint32_t word_off =
                         ycbcr::texture_ycbcr_packed422_y_word_offset(
                             format, x & 1u);
-                    addr = base + static_cast<uint64_t>(y) * row_pitch +
+                    addr = ybase + static_cast<uint64_t>(y) * row_pitch +
                            static_cast<uint64_t>(x >> 1) * packed_block_bytes +
                            static_cast<uint64_t>(word_off) * ybps;
                 } else {
-                    addr = base + static_cast<uint64_t>(y) * row_pitch +
+                    addr = ybase + static_cast<uint64_t>(y) * row_pitch +
                            static_cast<uint64_t>(x) * ybps;
                 }
                 uint8_t buf[2] = {0, 0};
@@ -1333,7 +1360,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             auto read_chroma = [&](uint32_t x, uint32_t y, uint32_t* cb,
                                    uint32_t* cr) -> bool {
                 if (ycbcr_packed) {
-                    const uint64_t addr = base +
+                    const uint64_t addr = ybase +
                         static_cast<uint64_t>(y) * chroma_pitch +
                         static_cast<uint64_t>(x) * packed_block_bytes;
                     uint8_t blk[8] = {0, 0, 0, 0, 0, 0, 0, 0};

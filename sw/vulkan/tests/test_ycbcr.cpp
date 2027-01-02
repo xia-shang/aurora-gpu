@@ -18,6 +18,8 @@
 #include <string>
 #include <vector>
 
+#include "spirv13_modules.hpp"
+
 extern "C" int aurora_icd_live_objects(void);
 
 namespace {
@@ -48,6 +50,121 @@ std::vector<uint8_t> read_file(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)),
                                 std::istreambuf_iterator<char>());
+}
+
+// Inline SPIR-V compute probe for arrayed YCbCr sampling: 64 invocations
+// sample a sampler2DArray at the same 8x8 normalized coordinate grid as
+// ycbcr_sample.comp, always selecting the requested constant F32 layer
+// coordinate, and store the vec4 result to the binding-1 storage buffer.
+std::vector<uint8_t> make_ycbcr_array_sample_module(float layer) {
+    using aurora_spirv13_test::Module;
+    Module m(aurora_spirv13_test::kVersion13);
+    uint32_t id = 1;
+    auto nid = [&]() { return id++; };
+    const uint32_t void_t = nid();
+    const uint32_t fn_t = nid();
+    const uint32_t uint_t = nid();
+    const uint32_t float_t = nid();
+    const uint32_t v3uint_t = nid();
+    const uint32_t v3float_t = nid();
+    const uint32_t v4float_t = nid();
+    const uint32_t arr_t = nid();
+    const uint32_t block_t = nid();
+    const uint32_t ptr_block_t = nid();
+    const uint32_t ptr_v4_t = nid();
+    const uint32_t img_t = nid();
+    const uint32_t samp_t = nid();
+    const uint32_t ptr_samp_t = nid();
+    const uint32_t ptr_gid_t = nid();
+    const uint32_t tex_var = nid();
+    const uint32_t out_var = nid();
+    const uint32_t gid_var = nid();
+    const uint32_t c0u = nid();
+    const uint32_t c3u = nid();
+    const uint32_t c7u = nid();
+    const uint32_t c_zero = nid();
+    const uint32_t c_half = nid();
+    const uint32_t c_quarter = nid();
+    const uint32_t c_layer = nid();
+    const uint32_t mainf = nid();
+    const uint32_t label = nid();
+    uint32_t layer_bits = 0;
+    std::memcpy(&layer_bits, &layer, 4);
+    const uint32_t gid_val = nid();
+    const uint32_t idx = nid();
+    const uint32_t x = nid();
+    const uint32_t sh = nid();
+    const uint32_t y = nid();
+    const uint32_t fx = nid();
+    const uint32_t fy = nid();
+    const uint32_t dx = nid();
+    const uint32_t dy = nid();
+    const uint32_t u = nid();
+    const uint32_t v = nid();
+    const uint32_t coord = nid();
+    const uint32_t sampv = nid();
+    const uint32_t res = nid();
+    const uint32_t ptr = nid();
+
+    m.ins(17, {1});  // OpCapability Shader
+    m.ins(14, {0, 1});
+    m.entry_point_vec(5, mainf, "main", {tex_var, out_var, gid_var});
+    m.ins(16, {mainf, 17, 64, 1, 1});  // LocalSize 64 1 1
+    m.ins(71, {block_t, 2});           // Block
+    m.ins(72, {block_t, 0, 35, 0});    // member 0 Offset 0
+    m.ins(71, {arr_t, 6, 16});         // ArrayStride 16
+    m.ins(71, {tex_var, 34, 0});       // DescriptorSet 0
+    m.ins(71, {tex_var, 33, 0});       // Binding 0
+    m.ins(71, {out_var, 34, 0});       // DescriptorSet 0
+    m.ins(71, {out_var, 33, 1});       // Binding 1
+    m.ins(71, {gid_var, 11, 28});      // BuiltIn GlobalInvocationId
+    m.ins(19, {void_t});
+    m.ins(33, {fn_t, void_t});
+    m.ins(21, {uint_t, 32, 0});
+    m.ins(22, {float_t, 32});
+    m.ins(23, {v3uint_t, uint_t, 3});
+    m.ins(23, {v3float_t, float_t, 3});
+    m.ins(23, {v4float_t, float_t, 4});
+    m.ins(29, {arr_t, v4float_t});     // OpTypeRuntimeArray v4float
+    m.ins(30, {block_t, arr_t});
+    m.ins(25, {img_t, float_t, 1u, 0u, 1u, 0u, 1u, 0u});
+    m.ins(27, {samp_t, img_t});
+    m.ins(32, {ptr_samp_t, 0, samp_t});
+    m.ins(32, {ptr_block_t, 12, block_t});
+    m.ins(32, {ptr_v4_t, 12, v4float_t});
+    m.ins(32, {ptr_gid_t, 1, v3uint_t});
+    m.ins(43, {uint_t, c0u, 0});
+    m.ins(43, {uint_t, c3u, 3});
+    m.ins(43, {uint_t, c7u, 7});
+    m.ins(43, {float_t, c_zero, 0u});
+    m.ins(43, {float_t, c_half, 0x3f000000u});
+    m.ins(43, {float_t, c_quarter, 0x3e800000u});
+    m.ins(43, {float_t, c_layer, layer_bits});
+    m.ins(59, {ptr_samp_t, tex_var, 0});
+    m.ins(59, {ptr_block_t, out_var, 12});
+    m.ins(59, {ptr_gid_t, gid_var, 1});
+    m.ins(54, {void_t, mainf, 0, fn_t});
+    m.ins(248, {label});
+    m.ins(61, {v3uint_t, gid_val, gid_var});
+    m.ins(81, {uint_t, idx, gid_val, 0});
+    m.ins(199, {uint_t, x, idx, c7u});
+    m.ins(194, {uint_t, sh, idx, c3u});
+    m.ins(199, {uint_t, y, sh, c7u});
+    m.ins(112, {float_t, fx, x});
+    m.ins(112, {float_t, fy, y});
+    m.ins(131, {float_t, dx, fx, c_half});   // OpFSub
+    m.ins(131, {float_t, dy, fy, c_half});
+    m.ins(133, {float_t, u, dx, c_quarter});  // OpFMul
+    m.ins(133, {float_t, v, dy, c_quarter});
+    m.ins(80, {v3float_t, coord, u, v, c_layer});  // OpCompositeConstruct
+    m.ins(61, {samp_t, sampv, tex_var});
+    m.ins(88, {v4float_t, res, sampv, coord, 0x2u, c_zero});
+    m.ins(65, {ptr_v4_t, ptr, out_var, c0u, idx});
+    m.ins(62, {ptr, res});
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(id);
+    return m.bytes();
 }
 
 uint32_t f32_bits(float f) {
@@ -261,13 +378,19 @@ struct Ctx {
         VkPhysicalDeviceVulkan11Features v11{};
         v11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
         v11.samplerYcbcrConversion = VK_TRUE;
-        const char* ext = "VK_KHR_sampler_ycbcr_conversion";
+        VkPhysicalDeviceYcbcrImageArraysFeaturesEXT yia{};
+        yia.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_ARRAYS_FEATURES_EXT;
+        yia.ycbcrImageArrays = VK_TRUE;
+        v11.pNext = &yia;
+        const char* exts[] = {"VK_KHR_sampler_ycbcr_conversion",
+                              "VK_EXT_ycbcr_image_arrays"};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 1;
-        dci.ppEnabledExtensionNames = &ext;
+        dci.enabledExtensionCount = 2;
+        dci.ppEnabledExtensionNames = exts;
         dci.pNext = &v11;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -337,14 +460,15 @@ struct Image {
 };
 
 bool create_ycbcr_image(Ctx& ctx, VkFormat fmt, uint32_t w, uint32_t h,
-                        VkImageUsageFlags usage, Image* out) {
+                        VkImageUsageFlags usage, Image* out,
+                        uint32_t array_layers = 1) {
     VkImageCreateInfo ii{};
     ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = fmt;
     ii.extent = {w, h, 1};
     ii.mipLevels = 1;
-    ii.arrayLayers = 1;
+    ii.arrayLayers = array_layers;
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.tiling = VK_IMAGE_TILING_LINEAR;
     ii.usage = usage;
@@ -455,7 +579,8 @@ bool create_ycbcr_view(
                              VK_COMPONENT_SWIZZLE_IDENTITY,
                              VK_COMPONENT_SWIZZLE_IDENTITY,
                              VK_COMPONENT_SWIZZLE_IDENTITY},
-    bool include_conv = true) {
+    bool include_conv = true, uint32_t base_layer = 0,
+    uint32_t layer_count = 1) {
     VkSamplerYcbcrConversionInfo yi{};
     yi.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO;
     yi.conversion = conv;
@@ -466,7 +591,7 @@ bool create_ycbcr_view(
     vi.viewType = vt;
     vi.format = fmt;
     vi.components = cm;
-    vi.subresourceRange = {aspect, 0, 1, 0, 1};
+    vi.subresourceRange = {aspect, 0, 1, base_layer, layer_count};
     img.view = VK_NULL_HANDLE;
     return vkCreateImageView(ctx.device, &vi, nullptr, &img.view) ==
            VK_SUCCESS;
@@ -507,7 +632,7 @@ bool submit_cb(Ctx& ctx) {
 
 bool upload_plane(Ctx& ctx, Image& img, VkFormat fmt, uint32_t plane,
                   uint32_t w, uint32_t h, const std::vector<uint8_t>& bytes,
-                  bool use_copy2 = false) {
+                  bool use_copy2 = false, uint32_t base_layer = 0) {
     const bool packed = fmt_packed(fmt);
     const uint32_t pw = packed ? w : plane_w(fmt, plane, w);
     const uint32_t ph = packed ? h : plane_h(fmt, plane, h);
@@ -535,7 +660,7 @@ bool upload_plane(Ctx& ctx, Image& img, VkFormat fmt, uint32_t plane,
     r.bufferImageHeight = ph;
     r.imageSubresource.aspectMask = aspect;
     r.imageSubresource.mipLevel = 0;
-    r.imageSubresource.baseArrayLayer = 0;
+    r.imageSubresource.baseArrayLayer = base_layer;
     r.imageSubresource.layerCount = 1;
     r.imageOffset = {0, 0, 0};
     r.imageExtent = {pw, ph, 1};
@@ -581,7 +706,7 @@ bool upload_plane(Ctx& ctx, Image& img, VkFormat fmt, uint32_t plane,
 
 bool download_plane(Ctx& ctx, Image& img, VkFormat fmt, uint32_t plane,
                     uint32_t w, uint32_t h, std::vector<uint8_t>* out,
-                    bool use_copy2 = false) {
+                    bool use_copy2 = false, uint32_t base_layer = 0) {
     const bool packed = fmt_packed(fmt);
     const uint32_t pw = packed ? w : plane_w(fmt, plane, w);
     const uint32_t ph = packed ? h : plane_h(fmt, plane, h);
@@ -606,7 +731,7 @@ bool download_plane(Ctx& ctx, Image& img, VkFormat fmt, uint32_t plane,
                     : (plane == 1 ? VK_IMAGE_ASPECT_PLANE_1_BIT
                                   : VK_IMAGE_ASPECT_PLANE_2_BIT));
     r.imageSubresource.mipLevel = 0;
-    r.imageSubresource.baseArrayLayer = 0;
+    r.imageSubresource.baseArrayLayer = base_layer;
     r.imageSubresource.layerCount = 1;
     r.imageOffset = {0, 0, 0};
     r.imageExtent = {pw, ph, 1};
@@ -1014,7 +1139,8 @@ struct Pipeline {
     VkPipeline pipeline = VK_NULL_HANDLE;
 };
 
-bool create_pipeline(Ctx& ctx, Pipeline* p) {
+bool create_pipeline(Ctx& ctx, Pipeline* p,
+                     const std::vector<uint8_t>* spv_override = nullptr) {
     VkDescriptorSetLayoutBinding binds[2]{};
     binds[0].binding = 0;
     binds[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -1052,8 +1178,12 @@ bool create_pipeline(Ctx& ctx, Pipeline* p) {
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &p->set_layout;
     VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &p->set));
-    const std::vector<uint8_t> blob =
-        read_file(std::string(AURORA_SPV_DIR) + "/ycbcr_sample.spv");
+    const std::vector<uint8_t> file_blob =
+        spv_override ? std::vector<uint8_t>{}
+                     : read_file(std::string(AURORA_SPV_DIR) +
+                                 "/ycbcr_sample.spv");
+    const std::vector<uint8_t>& blob =
+        spv_override ? *spv_override : file_blob;
     if (blob.empty()) return false;
     VkShaderModuleCreateInfo smi{};
     smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -1130,6 +1260,247 @@ bool dispatch(Ctx& ctx, Pipeline& p, VkResult* res = nullptr) {
 }
 
 // ---------------------------------------------------------------------------
+// VK_EXT_ycbcr_image_arrays creation/view/transfer validation.
+// ---------------------------------------------------------------------------
+bool test_ycbcr_image_arrays(Ctx& ctx) {
+    const int failures_before = g_failures;
+    const VkFormat kFmt = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+    const VkComponentMapping ident = {
+        VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+        VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
+    const VkImageUsageFlags usage =
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const uint64_t raw_layer = total_bytes(kFmt, 8, 8);
+    const uint64_t layer_stride = (raw_layer + 63ull) & ~63ull;
+    EXPECT(layer_stride == 128, "2-plane 420 8x8 aligned layer stride");
+
+    Image img;
+    if (!create_ycbcr_image(ctx, kFmt, 8, 8, usage, &img, 3)) return false;
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(ctx.device, img.image, &req);
+    EXPECT(req.size == layer_stride * 3 && req.alignment == 64,
+           "arrayed YCbCr memory size/alignment uses aligned layer pitch");
+    {
+        VkSubresourceLayout lay{};
+        VkImageSubresource sr{};
+        sr.aspectMask = VK_IMAGE_ASPECT_PLANE_0_BIT;
+        sr.mipLevel = 0;
+        sr.arrayLayer = 2;
+        vkGetImageSubresourceLayout(ctx.device, img.image, &sr, &lay);
+        EXPECT(lay.offset == 2 * layer_stride && lay.rowPitch == 8 &&
+                   lay.size == 64 && lay.arrayPitch == layer_stride,
+               "arrayed YCbCr plane0 layer2 subresource layout");
+        sr.aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT;
+        vkGetImageSubresourceLayout(ctx.device, img.image, &sr, &lay);
+        EXPECT(lay.offset == 2 * layer_stride + plane1_offset(8, 8) &&
+                   lay.rowPitch == 8 && lay.size == 32 &&
+                   lay.arrayPitch == layer_stride,
+               "arrayed YCbCr plane1 layer2 subresource layout");
+        sr.arrayLayer = 3;
+        VkSubresourceLayout bad{};
+        vkGetImageSubresourceLayout(ctx.device, img.image, &sr, &bad);
+        EXPECT(bad.size == 0, "arrayed YCbCr layout rejects layer 3");
+    }
+
+    // Per-layer transfer upload/download and image-to-image copy across
+    // layers 1..2.
+    std::vector<uint8_t> luma[3], chroma[3];
+    for (uint32_t l = 0; l < 3; ++l) {
+        luma[l].resize(64);
+        chroma[l].resize(32);
+        for (size_t i = 0; i < luma[l].size(); ++i)
+            luma[l][i] = uint8_t((l * 61u + i * 7u + 19u) & 0xFFu);
+        for (size_t i = 0; i < chroma[l].size(); ++i)
+            chroma[l][i] = uint8_t((l * 29u + i * 13u + 5u) & 0xFFu);
+    }
+    bool ok = upload_plane(ctx, img, kFmt, 0, 8, 8, luma[0], false, 0) &&
+              upload_plane(ctx, img, kFmt, 1, 8, 8, chroma[0], false, 0) &&
+              upload_plane(ctx, img, kFmt, 0, 8, 8, luma[1], true, 1) &&
+              upload_plane(ctx, img, kFmt, 1, 8, 8, chroma[1], true, 1) &&
+              upload_plane(ctx, img, kFmt, 0, 8, 8, luma[2], false, 2) &&
+              upload_plane(ctx, img, kFmt, 1, 8, 8, chroma[2], false, 2);
+    for (uint32_t l = 0; l < 3 && ok; ++l) {
+        std::vector<uint8_t> g0, g1;
+        ok = download_plane(ctx, img, kFmt, 0, 8, 8, &g0, l == 1, l) &&
+             download_plane(ctx, img, kFmt, 1, 8, 8, &g1, l == 2, l) &&
+             g0 == luma[l] && g1 == chroma[l];
+    }
+    EXPECT(ok, "arrayed YCbCr per-layer upload/download byte-exact");
+    {
+        Image dst;
+        bool cok = create_ycbcr_image(ctx, kFmt, 8, 8, usage, &dst, 3);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VkImageCopy regions[2]{};
+        for (int pl = 0; pl < 2; ++pl) {
+            regions[pl].srcSubresource.aspectMask =
+                pl == 0 ? VK_IMAGE_ASPECT_PLANE_0_BIT
+                        : VK_IMAGE_ASPECT_PLANE_1_BIT;
+            regions[pl].dstSubresource = regions[pl].srcSubresource;
+            regions[pl].srcSubresource.layerCount = 2;
+            regions[pl].dstSubresource.layerCount = 2;
+            regions[pl].srcSubresource.baseArrayLayer = 1;
+            regions[pl].dstSubresource.baseArrayLayer = 1;
+            regions[pl].extent = {pl == 0 ? 8u : 4u, pl == 0 ? 8u : 4u, 1};
+        }
+        cok = cok && vkBeginCommandBuffer(ctx.cb, &bi) == VK_SUCCESS;
+        vkCmdCopyImage(ctx.cb, img.image,
+                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2, regions);
+        cok = cok && vkEndCommandBuffer(ctx.cb) == VK_SUCCESS &&
+              submit_cb(ctx);
+        for (uint32_t l = 1; l < 3 && cok; ++l) {
+            std::vector<uint8_t> g0, g1;
+            cok = download_plane(ctx, dst, kFmt, 0, 8, 8, &g0, false, l) &&
+                  download_plane(ctx, dst, kFmt, 1, 8, 8, &g1, false, l) &&
+                  g0 == luma[l] && g1 == chroma[l];
+        }
+        EXPECT(cok, "arrayed YCbCr image-to-image copy preserves layers 1..2");
+        destroy_image(ctx, &dst);
+    }
+
+    // View validation on the 3-layer image.
+    VkSamplerYcbcrConversion conv = create_conversion(
+        ctx, kFmt, VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
+        VK_SAMPLER_YCBCR_RANGE_ITU_FULL, VK_CHROMA_LOCATION_COSITED_EVEN,
+        VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_NEAREST);
+    EXPECT(conv != VK_NULL_HANDLE, "array conversion created");
+    if (conv) {
+        auto try_view = [&](const char* msg, VkImageViewType vt,
+                            VkImageAspectFlags aspect, VkFormat fmt,
+                            VkSamplerYcbcrConversion cv, bool expect_ok,
+                            uint32_t base, uint32_t count) {
+            Image v = img;
+            v.view = VK_NULL_HANDLE;
+            const bool r = create_ycbcr_view(ctx, v, fmt, cv, vt, aspect,
+                                             ident, cv != VK_NULL_HANDLE,
+                                             base, count);
+            EXPECT(r == expect_ok, msg);
+            if (v.view) vkDestroyImageView(ctx.device, v.view, nullptr);
+        };
+        try_view("YCbCr 2D_ARRAY full 3-layer view positive",
+                 VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_ASPECT_COLOR_BIT, kFmt,
+                 conv, true, 0, 3);
+        try_view("YCbCr 2D_ARRAY subset 1..2 view positive",
+                 VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_ASPECT_COLOR_BIT, kFmt,
+                 conv, true, 1, 2);
+        try_view("YCbCr 2D view baseArrayLayer=1 positive",
+                 VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, kFmt, conv,
+                 true, 1, 1);
+        try_view("YCbCr plane 2D baseArrayLayer=1 positive",
+                 VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_PLANE_0_BIT,
+                 VK_FORMAT_R8_UNORM, VK_NULL_HANDLE, true, 1, 1);
+        try_view("YCbCr 2D_ARRAY plane aspect rejected",
+                 VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_ASPECT_PLANE_0_BIT,
+                 VK_FORMAT_R8_UNORM, VK_NULL_HANDLE, false, 0, 3);
+        try_view("YCbCr 2D_ARRAY layer range overrun rejected",
+                 VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_ASPECT_COLOR_BIT, kFmt,
+                 conv, false, 2, 2);
+        try_view("YCbCr 2D_ARRAY base layer out of range rejected",
+                 VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_ASPECT_COLOR_BIT, kFmt,
+                 conv, false, 3, 1);
+        try_view("YCbCr 2D_ARRAY zero layer count rejected",
+                 VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_ASPECT_COLOR_BIT, kFmt,
+                 conv, false, 0, 0);
+        try_view("YCbCr CUBE view rejected",
+                 VK_IMAGE_VIEW_TYPE_CUBE, VK_IMAGE_ASPECT_COLOR_BIT, kFmt,
+                 conv, false, 0, 1);
+        // 2D_ARRAY view on a 1-layer image is legal once the feature is on.
+        Image one;
+        if (create_ycbcr_image(ctx, kFmt, 8, 8, usage, &one, 1)) {
+            Image v = one;
+            v.view = VK_NULL_HANDLE;
+            EXPECT(create_ycbcr_view(ctx, v, kFmt, conv,
+                                     VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                     VK_IMAGE_ASPECT_COLOR_BIT, ident, true,
+                                     0, 1),
+                   "YCbCr 2D_ARRAY 1-layer view positive with feature");
+            if (v.view) {
+                vkDestroyImageView(ctx.device, v.view, nullptr);
+                v.view = VK_NULL_HANDLE;
+            }
+            {
+                Image v2 = one;
+                v2.view = VK_NULL_HANDLE;
+                EXPECT(!create_ycbcr_view(ctx, v2, kFmt, conv,
+                                          VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                          VK_IMAGE_ASPECT_COLOR_BIT, ident,
+                                          true, 0, 2),
+                       "YCbCr 2D_ARRAY view layerCount overrun on 1-layer "
+                       "image rejected");
+                if (v2.view)
+                    vkDestroyImageView(ctx.device, v2.view, nullptr);
+            }
+            destroy_image(ctx, &one);
+        }
+        vkDestroySamplerYcbcrConversion(ctx.device, conv, nullptr);
+    }
+
+    // Malformed/unsupported creation negatives with the feature enabled.
+    auto bad_create = [&](const char* msg, VkFormat fmt, VkImageType type,
+                          uint32_t w, uint32_t h, uint32_t mips,
+                          uint32_t layers, VkSampleCountFlagBits samples,
+                          VkImageCreateFlags flags,
+                          VkImageUsageFlags u) {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = type;
+        ii.format = fmt;
+        ii.extent = {w, h, 1};
+        ii.mipLevels = mips;
+        ii.arrayLayers = layers;
+        ii.samples = samples;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = u;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ii.flags = flags;
+        VkImage im = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &im) != VK_SUCCESS &&
+                   im == VK_NULL_HANDLE,
+               msg);
+    };
+    bad_create("arrayed YCbCr cube-compatible image rejected", kFmt,
+               VK_IMAGE_TYPE_2D, 8, 8, 1, 6, VK_SAMPLE_COUNT_1_BIT,
+               VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, usage);
+    bad_create("arrayed YCbCr mips>1 rejected", kFmt, VK_IMAGE_TYPE_2D, 8, 8,
+               2, 2, VK_SAMPLE_COUNT_1_BIT, 0, usage);
+    bad_create("arrayed YCbCr 4x rejected", kFmt, VK_IMAGE_TYPE_2D, 8, 8, 1,
+               2, VK_SAMPLE_COUNT_4_BIT, 0, usage);
+    bad_create("arrayed YCbCr disjoint rejected", kFmt, VK_IMAGE_TYPE_2D, 8, 8,
+               1, 2, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_CREATE_DISJOINT_BIT,
+               usage);
+    bad_create("arrayed YCbCr 3D rejected", kFmt, VK_IMAGE_TYPE_3D, 8, 8, 1, 1,
+               VK_SAMPLE_COUNT_1_BIT, 0, usage);
+    bad_create("arrayed YCbCr arrayLayers 257 rejected", kFmt,
+               VK_IMAGE_TYPE_2D, 8, 8, 1, 257, VK_SAMPLE_COUNT_1_BIT, 0,
+               usage);
+    bad_create("arrayed YCbCr storage usage rejected", kFmt,
+               VK_IMAGE_TYPE_2D, 8, 8, 1, 2, VK_SAMPLE_COUNT_1_BIT, 0,
+               VK_IMAGE_USAGE_STORAGE_BIT);
+    bad_create("arrayed packed 422 cube flag rejected",
+               VK_FORMAT_G8B8G8R8_422_UNORM, VK_IMAGE_TYPE_2D, 8, 8, 1, 6,
+               VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+               usage);
+    {
+        Image packed{};
+        bool pok = create_ycbcr_image(
+            ctx, VK_FORMAT_G8B8G8R8_422_UNORM, 8, 8, usage, &packed, 2);
+        VkMemoryRequirements preq{};
+        if (pok)
+            vkGetImageMemoryRequirements(ctx.device, packed.image, &preq);
+        EXPECT(pok && preq.size == 2 * 128 && preq.alignment == 64,
+               "arrayed packed 422 image memory layout");
+        if (pok) destroy_image(ctx, &packed);
+    }
+    destroy_image(ctx, &img);
+    if (g_failures == failures_before)
+        std::printf("ok   ycbcr image arrays validation\n");
+    return g_failures == failures_before;
+}
+
+// ---------------------------------------------------------------------------
 // Feature/extension/format/conversion gating.
 // ---------------------------------------------------------------------------
 bool test_features_and_conversion(Ctx& ctx) {
@@ -1160,6 +1531,22 @@ bool test_features_and_conversion(Ctx& ctx) {
     }
     EXPECT(found_2plane444,
            "VK_EXT_ycbcr_2plane_444_formats enumerated");
+    bool found_image_arrays = false;
+    uint32_t image_arrays_count = 0;
+    for (const auto& e : exts) {
+        if (std::strcmp(e.extensionName,
+                        "VK_EXT_ycbcr_image_arrays") == 0) {
+            found_image_arrays = true;
+            ++image_arrays_count;
+            EXPECT(e.specVersion == 1,
+                   "VK_EXT_ycbcr_image_arrays spec version 1");
+        }
+    }
+    EXPECT(found_image_arrays && image_arrays_count == 1 &&
+               VK_EXT_YCBCR_IMAGE_ARRAYS_SPEC_VERSION == 1 &&
+               std::strcmp(VK_EXT_YCBCR_IMAGE_ARRAYS_EXTENSION_NAME,
+                           "VK_EXT_ycbcr_image_arrays") == 0,
+           "VK_EXT_ycbcr_image_arrays enumerated once at spec version 1");
 
     VkPhysicalDeviceVulkan11Features v11{};
     v11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
@@ -1169,8 +1556,12 @@ bool test_features_and_conversion(Ctx& ctx) {
     VkPhysicalDeviceYcbcr2Plane444FormatsFeaturesEXT y444{};
     y444.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_2_PLANE_444_FORMATS_FEATURES_EXT;
+    VkPhysicalDeviceYcbcrImageArraysFeaturesEXT yia{};
+    yia.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_ARRAYS_FEATURES_EXT;
     v11.pNext = &yc;
     yc.pNext = &y444;
+    y444.pNext = &yia;
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext = &v11;
@@ -1181,6 +1572,8 @@ bool test_features_and_conversion(Ctx& ctx) {
            "SamplerYcbcrConversionFeatures advertised");
     EXPECT(y444.ycbcr2plane444Formats == VK_TRUE,
            "Ycbcr2Plane444FormatsFeaturesEXT advertised");
+    EXPECT(yia.ycbcrImageArrays == VK_TRUE,
+           "YcbcrImageArraysFeaturesEXT ycbcrImageArrays advertised");
 
     const std::vector<VkFormat> kSupported = {
         VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
@@ -1257,10 +1650,11 @@ bool test_features_and_conversion(Ctx& ctx) {
         EXPECT(ifp.imageFormatProperties.maxExtent.width == 4096 &&
                    ifp.imageFormatProperties.maxExtent.height == 4096 &&
                    ifp.imageFormatProperties.maxMipLevels == 1 &&
-                   ifp.imageFormatProperties.maxArrayLayers == 1 &&
+                   ifp.imageFormatProperties.maxArrayLayers == 256 &&
                    ifp.imageFormatProperties.sampleCounts ==
                        VK_SAMPLE_COUNT_1_BIT,
-               "YCbCr bounded image format properties");
+               "YCbCr bounded image format properties (256 array layers with "
+               "ycbcrImageArrays)");
         EXPECT(yifp.combinedImageSamplerDescriptorCount == 1,
                "combinedImageSamplerDescriptorCount == 1");
         ifi.type = VK_IMAGE_TYPE_1D;
@@ -1347,6 +1741,100 @@ bool test_features_and_conversion(Ctx& ctx) {
         EXPECT(create_device_with(ctx, true, false, false, true, true, &d),
                "extension + conversion feature struct succeeds");
         if (d) vkDestroyDevice(d, nullptr);
+    }
+
+    // VK_EXT_ycbcr_image_arrays feature gating: direct/nested feature
+    // requests require the extension, non-boolean values are refused, and
+    // extension-only devices are accepted but leave ycbcrImageArrays off.
+    {
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        auto make_dev = [&](bool enable_ext, const void* pnext,
+                            VkDevice* out) -> VkResult {
+            *out = VK_NULL_HANDLE;
+            const char* names[] = {"VK_EXT_ycbcr_image_arrays"};
+            VkDeviceCreateInfo dci{};
+            dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            dci.queueCreateInfoCount = 1;
+            dci.pQueueCreateInfos = &qci;
+            dci.enabledExtensionCount = enable_ext ? 1u : 0u;
+            dci.ppEnabledExtensionNames = enable_ext ? names : nullptr;
+            dci.pNext = const_cast<void*>(pnext);
+            return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+        };
+        VkPhysicalDeviceYcbcrImageArraysFeaturesEXT yia_feat{};
+        yia_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_ARRAYS_FEATURES_EXT;
+        yia_feat.ycbcrImageArrays = VK_TRUE;
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 wrap{};
+            wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            wrap.pNext = &yia_feat;
+            const void* chain =
+                nested ? static_cast<void*>(&wrap)
+                       : static_cast<void*>(&yia_feat);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(make_dev(false, chain, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested ycbcrImageArrays requires the extension"
+                          : "direct ycbcrImageArrays requires the extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            VkDevice okay = VK_NULL_HANDLE;
+            EXPECT(make_dev(true, chain, &okay) == VK_SUCCESS &&
+                       okay != VK_NULL_HANDLE,
+                   nested ? "nested ycbcrImageArrays extension+feature "
+                            "device created"
+                          : "direct ycbcrImageArrays extension+feature "
+                            "device created");
+            if (okay) vkDestroyDevice(okay, nullptr);
+        }
+        yia_feat.ycbcrImageArrays = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 wrap{};
+            wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            wrap.pNext = &yia_feat;
+            const void* chain =
+                nested ? static_cast<void*>(&wrap)
+                       : static_cast<void*>(&yia_feat);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(make_dev(true, chain, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean ycbcrImageArrays refused"
+                          : "direct non-boolean ycbcrImageArrays refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        VkDevice ext_only = VK_NULL_HANDLE;
+        EXPECT(make_dev(true, nullptr, &ext_only) == VK_SUCCESS &&
+                   ext_only != VK_NULL_HANDLE,
+               "VK_EXT_ycbcr_image_arrays extension-only device created");
+        if (ext_only) {
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = VK_IMAGE_TYPE_2D;
+            ii.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+            ii.extent = {8, 8, 1};
+            ii.mipLevels = 1;
+            ii.arrayLayers = 2;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage im = VK_NULL_HANDLE;
+            EXPECT(vkCreateImage(ext_only, &ii, nullptr, &im) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       im == VK_NULL_HANDLE,
+                   "extension-only device rejects multi-layer YCbCr image");
+            if (im) vkDestroyImage(ext_only, im, nullptr);
+            vkDestroyDevice(ext_only, nullptr);
+        }
     }
 
     // Conversion create positives: all five models/ranges and the valid
@@ -1849,14 +2337,76 @@ bool test_image_view_sampler_copies(Ctx& ctx) {
     };
     const VkImageUsageFlags st =
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    // Feature-off gating on a dedicated device that enables core Vulkan 1.1
+    // samplerYcbcrConversion but neither VK_EXT_ycbcr_image_arrays nor its
+    // feature: multi-layer images and 2D_ARRAY YCbCr views must reject
+    // loudly, while the legacy single-layer 2D view remains valid.
+    {
+        VkDevice noarr = VK_NULL_HANDLE;
+        EXPECT(create_device_with(ctx, false, false, false, true, true,
+                                  &noarr),
+               "feature-off ycbcr device created");
+        if (noarr) {
+            Ctx off = ctx;
+            off.device = noarr;
+            off.queue = VK_NULL_HANDLE;
+            off.pool = VK_NULL_HANDLE;
+            off.cb = VK_NULL_HANDLE;
+            VkImageCreateInfo li{};
+            li.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            li.imageType = VK_IMAGE_TYPE_2D;
+            li.format = kFmt;
+            li.extent = {8, 8, 1};
+            li.mipLevels = 1;
+            li.arrayLayers = 2;
+            li.samples = VK_SAMPLE_COUNT_1_BIT;
+            li.tiling = VK_IMAGE_TILING_LINEAR;
+            li.usage = st;
+            li.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            li.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage arr_img = VK_NULL_HANDLE;
+            EXPECT(vkCreateImage(noarr, &li, nullptr, &arr_img) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       arr_img == VK_NULL_HANDLE,
+                   "feature-off device rejects multi-layer YCbCr image");
+            if (arr_img) vkDestroyImage(noarr, arr_img, nullptr);
+            Image off_img;
+            bool ok_off = create_ycbcr_image(
+                off, kFmt, 8, 8, st, &off_img);
+            if (ok_off) {
+                VkSamplerYcbcrConversion off_conv = create_conversion(
+                    off, kFmt,
+                    VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
+                    VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
+                    VK_CHROMA_LOCATION_COSITED_EVEN,
+                    VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_NEAREST);
+                Image ov = off_img;
+                ov.view = VK_NULL_HANDLE;
+                EXPECT(!create_ycbcr_view(off, ov, kFmt, off_conv,
+                                          VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                          VK_IMAGE_ASPECT_COLOR_BIT),
+                       "feature-off device rejects YCbCr 2D_ARRAY view");
+                if (ov.view) vkDestroyImageView(noarr, ov.view, nullptr);
+                ov.view = VK_NULL_HANDLE;
+                EXPECT(create_ycbcr_view(off, ov, kFmt, off_conv,
+                                         VK_IMAGE_VIEW_TYPE_2D,
+                                         VK_IMAGE_ASPECT_COLOR_BIT),
+                       "feature-off device keeps YCbCr 2D view positive");
+                if (ov.view) vkDestroyImageView(noarr, ov.view, nullptr);
+                if (off_conv)
+                    vkDestroySamplerYcbcrConversion(noarr, off_conv,
+                                                    nullptr);
+                destroy_image(off, &off_img);
+            }
+            vkDestroyDevice(noarr, nullptr);
+        }
+    }
     bad_image("YCbCr odd width rejected", kFmt, VK_IMAGE_TYPE_2D, 7, 8, 1,
               1, VK_SAMPLE_COUNT_1_BIT, 0, st);
     bad_image("420 odd height rejected", kFmt, VK_IMAGE_TYPE_2D, 8, 7, 1, 1,
               VK_SAMPLE_COUNT_1_BIT, 0, st);
     bad_image("YCbCr mips>1 rejected", kFmt, VK_IMAGE_TYPE_2D, 8, 8, 2, 1,
               VK_SAMPLE_COUNT_1_BIT, 0, st);
-    bad_image("YCbCr arrayLayers>1 rejected", kFmt, VK_IMAGE_TYPE_2D, 8, 8, 1,
-              2, VK_SAMPLE_COUNT_1_BIT, 0, st);
     bad_image("YCbCr 4x samples rejected", kFmt, VK_IMAGE_TYPE_2D, 8, 8, 1, 1,
               VK_SAMPLE_COUNT_4_BIT, 0, st);
     bad_image("YCbCr disjoint flag rejected", kFmt, VK_IMAGE_TYPE_2D, 8, 8, 1,
@@ -1915,14 +2465,6 @@ bool test_image_view_sampler_copies(Ctx& ctx) {
                "YCbCr view explicit R/G/B/A identity mapping positive");
         if (av.view) vkDestroyImageView(ctx.device, av.view, nullptr);
     }
-    EXPECT(!create_ycbcr_view(ctx, vimg, kFmt, conv,
-                              VK_IMAGE_VIEW_TYPE_2D_ARRAY,
-                              VK_IMAGE_ASPECT_COLOR_BIT),
-           "YCbCr 2D_ARRAY view rejected");
-    EXPECT(!create_ycbcr_view(ctx, vimg, kFmt, conv,
-                              VK_IMAGE_VIEW_TYPE_2D,
-                              VK_IMAGE_ASPECT_PLANE_0_BIT),
-           "single-plane YCbCr view rejected");
     EXPECT(create_ycbcr_view(ctx, img, kFmt, conv), "YCbCr view positive");
     {
         Image pv = img;
@@ -2748,7 +3290,7 @@ bool test_image_view_sampler_copies(Ctx& ctx) {
                        ifp.imageFormatProperties.maxExtent.width == 4096 &&
                        ifp.imageFormatProperties.maxExtent.height == 4096 &&
                        ifp.imageFormatProperties.maxMipLevels == 1 &&
-                       ifp.imageFormatProperties.maxArrayLayers == 1 &&
+                       ifp.imageFormatProperties.maxArrayLayers == 256 &&
                        ifp.imageFormatProperties.sampleCounts ==
                            VK_SAMPLE_COUNT_1_BIT &&
                        yifp.combinedImageSamplerDescriptorCount == 1,
@@ -2798,9 +3340,9 @@ bool test_image_view_sampler_copies(Ctx& ctx) {
             bad_image("packed 422 mips>1 rejected", pf,
                       VK_IMAGE_TYPE_2D, 8, 8, 2, 1, VK_SAMPLE_COUNT_1_BIT, 0,
                       st);
-            bad_image("packed 422 array>1 rejected", pf,
-                      VK_IMAGE_TYPE_2D, 8, 8, 1, 2, VK_SAMPLE_COUNT_1_BIT, 0,
-                      st);
+            bad_image("packed 422 arrayLayers 257 rejected", pf,
+                      VK_IMAGE_TYPE_2D, 8, 8, 1, 257, VK_SAMPLE_COUNT_1_BIT,
+                      0, st);
             bad_image("packed 422 MSAA rejected", pf,
                       VK_IMAGE_TYPE_2D, 8, 8, 1, 1,
                       VK_SAMPLE_COUNT_4_BIT, 0, st);
@@ -3062,11 +3604,12 @@ bool test_image_view_sampler_copies(Ctx& ctx) {
                 if (pv.view)
                     vkDestroyImageView(ctx.device, pv.view, nullptr);
                 pv.view = VK_NULL_HANDLE;
-                EXPECT(!create_ycbcr_view(ctx, pv, pf, pconv,
-                                          VK_IMAGE_VIEW_TYPE_2D_ARRAY,
-                                          VK_IMAGE_ASPECT_COLOR_BIT, ident,
-                                          true),
-                       "packed 422 2D_ARRAY view rejected");
+                EXPECT(create_ycbcr_view(ctx, pv, pf, pconv,
+                                         VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                         VK_IMAGE_ASPECT_COLOR_BIT, ident,
+                                         true),
+                       "packed 422 2D_ARRAY view positive with "
+                       "ycbcrImageArrays");
                 if (pv.view)
                     vkDestroyImageView(ctx.device, pv.view, nullptr);
                 pv.view = VK_NULL_HANDLE;
@@ -3702,6 +4245,152 @@ bool test_sampling(Ctx& ctx, const char* out_path) {
         ok = pok && ok;
     }
 
+    // Arrayed YCbCr sampling differential: 3-layer 2-plane 4:2:0 image
+    // sampled through a full 2D_ARRAY view (layer 1), a subset view starting
+    // at layer 1 (relative layer 1 -> underlying layer 2), and a 2D view
+    // selecting baseArrayLayer 1 through the existing 2D shader.
+    {
+        const VkFormat afmt = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+        const uint32_t w = 8, h = 8, cw = 4, ch = 4;
+        constexpr uint32_t layers = 3;
+        const RefCase ac = {
+            "arrayed_2d_420_601_nearest", afmt,
+            VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
+            VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
+            VK_CHROMA_LOCATION_COSITED_EVEN,
+            VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_NEAREST, ident};
+        std::vector<uint16_t> aluma[layers];
+        std::vector<std::array<uint16_t, 2>> achroma[layers];
+        std::vector<uint8_t> alb[layers], acb[layers];
+        for (uint32_t l = 0; l < layers; ++l) {
+            aluma[l].resize(w * h);
+            achroma[l].resize(cw * ch);
+            alb[l].resize(w * h);
+            acb[l].resize(cw * ch * 2);
+            for (uint32_t y = 0; y < h; ++y)
+                for (uint32_t x = 0; x < w; ++x) {
+                    const uint32_t raw =
+                        (x * 37u + y * 53u + 17u + l * 23u) & 0xffu;
+                    aluma[l][y * w + x] = uint16_t(raw);
+                    alb[l][y * w + x] = uint8_t(raw);
+                }
+            for (uint32_t y = 0; y < ch; ++y)
+                for (uint32_t x = 0; x < cw; ++x) {
+                    const uint32_t cb =
+                        (x * 61u + y * 29u + 91u + l * 17u) & 0xffu;
+                    const uint32_t cr =
+                        (x * 23u + y * 71u + 141u + l * 31u) & 0xffu;
+                    achroma[l][y * cw + x] = {uint16_t(cb), uint16_t(cr)};
+                    acb[l][(y * cw + x) * 2] = uint8_t(cb);
+                    acb[l][(y * cw + x) * 2 + 1] = uint8_t(cr);
+                }
+        }
+        Image aimg;
+        const VkImageUsageFlags ausage =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        bool aok = create_ycbcr_image(ctx, afmt, w, h, ausage, &aimg, layers);
+        for (uint32_t l = 0; l < layers && aok; ++l)
+            aok = upload_plane(ctx, aimg, afmt, 0, w, h, alb[l], l == 1, l) &&
+                  upload_plane(ctx, aimg, afmt, 1, w, h, acb[l], l == 2, l);
+        VkSamplerYcbcrConversion aconv = create_conversion(
+            ctx, afmt, ac.model, ac.range, ac.xloc, ac.yloc, ac.filter,
+            ac.comps);
+        VkSampler asmp = create_ycbcr_sampler(ctx, aconv, ac.filter);
+        Image vfull = aimg, vsub = aimg, v2d = aimg;
+        vfull.view = vsub.view = v2d.view = VK_NULL_HANDLE;
+        aok = aok && aconv && asmp &&
+              create_ycbcr_view(ctx, vfull, afmt, aconv,
+                                VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                VK_IMAGE_ASPECT_COLOR_BIT, ident, true, 0,
+                                layers) &&
+              create_ycbcr_view(ctx, vsub, afmt, aconv,
+                                VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                VK_IMAGE_ASPECT_COLOR_BIT, ident, true, 1,
+                                2) &&
+              create_ycbcr_view(ctx, v2d, afmt, aconv,
+                                VK_IMAGE_VIEW_TYPE_2D,
+                                VK_IMAGE_ASPECT_COLOR_BIT, ident, true, 1,
+                                1);
+        std::vector<uint8_t> arr_spv =
+            make_ycbcr_array_sample_module(1.0f);
+        Pipeline arr_pipe{};
+        bool arr_pipe_ok = aok && create_pipeline(ctx, &arr_pipe, &arr_spv);
+        auto run_array_probe = [&](const char* name, uint32_t index,
+                                   Pipeline& p, VkImageView view,
+                                   uint32_t expected_layer) -> bool {
+            if (!view || !p.pipeline) return false;
+            void* mapped = nullptr;
+            if (vkMapMemory(ctx.device, out_mem, 0, VK_WHOLE_SIZE, 0,
+                            &mapped) == VK_SUCCESS) {
+                std::memset(mapped, 0, kOutBytes);
+                vkUnmapMemory(ctx.device, out_mem);
+            }
+            update_desc(ctx, p, view, asmp, out_buf, kOutBytes);
+            VkResult r = VK_SUCCESS;
+            bool pok = dispatch(ctx, p, &r) && r == VK_SUCCESS;
+            std::vector<uint8_t> want(kOutBytes, 0);
+            for (uint32_t i = 0; i < kLanes; ++i) {
+                const int x = int(i & 7u), y = int((i >> 3) & 7u);
+                const float u = (float(x) - 0.5f) * 0.25f;
+                const float v = (float(y) - 0.5f) * 0.25f;
+                const auto px = sample_ycbcr_ref(
+                    aluma[expected_layer], achroma[expected_layer], w, h, ac,
+                    f32_bits(u), f32_bits(v));
+                for (int c = 0; c < 4; ++c) {
+                    const uint32_t bits = px[c];
+                    std::memcpy(want.data() + i * 16 + c * 4, &bits, 4);
+                }
+            }
+            std::vector<uint8_t> got(kOutBytes, 0);
+            if (pok &&
+                vkMapMemory(ctx.device, out_mem, 0, VK_WHOLE_SIZE, 0,
+                            &mapped) == VK_SUCCESS) {
+                std::memcpy(got.data(), mapped, kOutBytes);
+                vkUnmapMemory(ctx.device, out_mem);
+            }
+            if (pok && got != want) {
+                size_t first = 0;
+                while (first < got.size() && got[first] == want[first])
+                    ++first;
+                std::fprintf(stderr,
+                             "FAIL: ycbcr array %u (%s) mismatch at byte %zu "
+                             "got=%02x want=%02x\n",
+                             index, name, first, got[first], want[first]);
+                ++g_failures;
+                pok = false;
+            }
+            if (pok) {
+                dump.insert(dump.end(), got.begin(), got.end());
+                std::printf("ok   ycbcr array %u %s\n", index, name);
+            }
+            return pok;
+        };
+        if (arr_pipe_ok) {
+            aok = run_array_probe("two_layer_2d_array_layer1", 0, arr_pipe,
+                                  vfull.view, 1) &&
+                  run_array_probe("subset_2d_array_layer2", 1, arr_pipe,
+                                  vsub.view, 2) &&
+                  run_array_probe("2d_view_base_layer1", 2, pipe, v2d.view,
+                                  1) &&
+                  aok;
+        } else {
+            EXPECT(false, "create arrayed YCbCr sample pipeline");
+            aok = false;
+        }
+        if (vfull.view)
+            vkDestroyImageView(ctx.device, vfull.view, nullptr);
+        if (vsub.view)
+            vkDestroyImageView(ctx.device, vsub.view, nullptr);
+        if (v2d.view) vkDestroyImageView(ctx.device, v2d.view, nullptr);
+        destroy_pipeline(ctx, &arr_pipe);
+        if (asmp) vkDestroySampler(ctx.device, asmp, nullptr);
+        if (aconv)
+            vkDestroySamplerYcbcrConversion(ctx.device, aconv, nullptr);
+        if (aimg.image) destroy_image(ctx, &aimg);
+        ok = aok && ok;
+    }
+
     if (f) {
         if (!dump.empty()) std::fwrite(dump.data(), 1, dump.size(), f);
         std::fclose(f);
@@ -3724,6 +4413,7 @@ int main() {
     test_features_and_conversion(ctx);
     test_api_version_gating();
     test_image_view_sampler_copies(ctx);
+    test_ycbcr_image_arrays(ctx);
     test_sampling(ctx, out_path);
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0,

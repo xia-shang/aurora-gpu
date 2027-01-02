@@ -307,6 +307,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool sampler_ycbcr_requested = false;
     bool v11_sampler_ycbcr = false;
     bool ycbcr_2plane444_requested = false;
+    bool ycbcr_image_arrays_requested = false;
     bool format_a4r4g4b4_requested = false;
     bool format_a4b4g4r4_requested = false;
     bool format_rgba10x6_requested = false;
@@ -770,6 +771,25 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
             depth_clamp_control_requested = true;
+        }
+        return VK_SUCCESS;
+    };
+    auto capture_ycbcr_image_arrays =
+        [&](const VkPhysicalDeviceYcbcrImageArraysFeaturesEXT* f)
+        -> VkResult {
+        if (f->ycbcrImageArrays != VK_FALSE &&
+            f->ycbcrImageArrays != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: ycbcrImageArrays must be a boolean "
+                      "value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->ycbcrImageArrays) {
+            if (enabled_ext_names.count("VK_EXT_ycbcr_image_arrays") == 0) {
+                ICD_ERROR("vkCreateDevice: ycbcrImageArrays requires the "
+                          "VK_EXT_ycbcr_image_arrays extension to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            ycbcr_image_arrays_requested = true;
         }
         return VK_SUCCESS;
     };
@@ -1388,6 +1408,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT) {
                         VkResult rr = capture_depth_clamp_control(
                             reinterpret_cast<const VkPhysicalDeviceDepthClampControlFeaturesEXT*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_ARRAYS_FEATURES_EXT) {
+                        VkResult rr = capture_ycbcr_image_arrays(
+                            reinterpret_cast<const VkPhysicalDeviceYcbcrImageArraysFeaturesEXT*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
@@ -2235,6 +2261,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     }
                     ycbcr_2plane444_requested = true;
                 }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_ARRAYS_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceYcbcrImageArraysFeaturesEXT*>(s);
+                VkResult rr = capture_ycbcr_image_arrays(f);
+                if (rr != VK_SUCCESS) return rr;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT: {
@@ -3255,6 +3288,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         sampler_mirror_clamp_requested || mirror_clamp_ext_enabled;
     dev->sampler_ycbcr_conversion = sampler_ycbcr_requested;
     dev->ycbcr_2plane_444_formats = ycbcr_2plane444_requested;
+    dev->ycbcr_image_arrays = ycbcr_image_arrays_requested;
     dev->format_a4r4g4b4 = format_a4r4g4b4_requested;
     dev->format_a4b4g4r4 = format_a4b4g4r4_requested;
     dev->format_rgba10x6 = format_rgba10x6_requested;

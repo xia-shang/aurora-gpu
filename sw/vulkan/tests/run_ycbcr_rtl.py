@@ -9,9 +9,10 @@ gating, image/view/sampler/memory/layout/copy validation and thirty-four
 the VK_EXT_ycbcr_2plane_444_formats 2-plane 4:4:4 tokens and all eight
 single-plane packed 4:2:2 formats,
 RGB/YCbCr-identity/601/709/2020 models, full/narrow range, cosited/midpoint
-chroma, nearest/linear filtering, R/B chroma and alpha swizzles, plus R8
-plane-view sampling) against a fixed-point CPU reference.
-The concatenated 37888-byte output dump must be byte-identical between the
+chroma, nearest/linear filtering, R/B chroma and alpha swizzles, R8
+plane-view sampling, and VK_EXT_ycbcr_image_arrays 2D_ARRAY/subset/2D-base
+layer sampling) against a fixed-point CPU reference.
+The concatenated 40960-byte output dump must be byte-identical between the
 two backends and the RTL run must dispatch the sampling kernels on the
 SimBackend.
 
@@ -25,13 +26,14 @@ import os
 import subprocess
 import sys
 
-CASES = 37
+CASES = 40
 CASE_BYTES = 64 * 16
 BYTES = CASES * CASE_BYTES
 TIMEOUT = 3600
 MARKERS = (
     "ycbcr extension/feature/format/conversion",
     "ycbcr image/view/sampler/copy validation",
+    "ycbcr image arrays validation",
     "ycbcr sample 0 rgb_identity_nearest",
     "ycbcr sample 1 bt601_full_cosited_nearest",
     "ycbcr sample 2 bt709_full_midpoint_nearest",
@@ -69,6 +71,9 @@ MARKERS = (
     "ycbcr plane_view 0 R8_plane_0",
     "ycbcr plane_view 1 R8_plane_1",
     "ycbcr plane_view 2 R8_plane_2",
+    "ycbcr array 0 two_layer_2d_array_layer1",
+    "ycbcr array 1 subset_2d_array_layer2",
+    "ycbcr array 2 2d_view_base_layer1",
 )
 
 

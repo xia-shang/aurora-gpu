@@ -2619,6 +2619,9 @@ struct VkDevice_T {
     // at device creation (pre-Vulkan-1.3 formats are gated on it; core 1.3
     // exposes the formats as optional core support).
     bool ycbcr_2plane_444_formats = false;
+    // VK_EXT_ycbcr_image_arrays ycbcrImageArrays feature enabled at device
+    // creation (gates multi-layer YCbCr images and 2D_ARRAY YCbCr views).
+    bool ycbcr_image_arrays = false;
     // VK_EXT_4444_formats per-format feature bits (the extension feature
     // struct was not promoted; each bit gates its packed 4-bit format).
     bool format_a4r4g4b4 = false;

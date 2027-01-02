@@ -936,12 +936,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val texYcbcrSwzG = RegInit(0.U(3.W))
   val texYcbcrSwzB = RegInit(0.U(3.W))
   val texYcbcrSwzA = RegInit(0.U(3.W))
-  val texYcbcrPlane1Base = RegInit(0.U(addrBits.W))
-  val texYcbcrPlane1Base64 =
-    if (c.textureMmu) Some(RegInit(0.U(64.W))) else None
-  val texYcbcrPlane2Base = RegInit(0.U(addrBits.W))
-  val texYcbcrPlane2Base64 =
-    if (c.textureMmu) Some(RegInit(0.U(64.W))) else None
+  // Arrayed YCbCr layers use the same 64-byte aligned layer stride as the
+  // ICD image layout; plane 1/2 offsets are relative to the selected layer.
+  val texYcbcrLayerBytes = RegInit(0.U(64.W))
+  val texYcbcrPlane1Off = RegInit(0.U(64.W))
+  val texYcbcrPlane2Off = RegInit(0.U(64.W))
   // High-bit multi-planar descriptor metadata (8/10/12/16-bit samples).
   val texYcbcrBps = RegInit(1.U(2.W))
   val texYcbcrBits = RegInit(8.U(5.W))
@@ -1881,8 +1880,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
   // descriptors always use layer 0.
   val packedLayerBytes = mipOffAll(texMips)
   val stridedLayerBytes = texMipStride.pad(64) * texMips.pad(64)
-  val layerStride = Mux(texLayerStrideMode, texMipStride.pad(64),
-    Mux(texMipStride =/= 0.U, stridedLayerBytes, packedLayerBytes))
+  // YCbCr MIP_STRIDE holds the conversion config, not a byte stride; arrayed
+  // YCbCr layers advance by the fixed 64-byte aligned image-layer size.
+  val layerStride = Mux(texYcbcr, texYcbcrLayerBytes,
+    Mux(texLayerStrideMode, texMipStride.pad(64),
+      Mux(texMipStride =/= 0.U, stridedLayerBytes, packedLayerBytes)))
   def mipLevelOffset(level: UInt): UInt = {
     val packed = mipOffV(level).pad(64)
     val strided = level.pad(64) * texMipStride.pad(64)
@@ -2595,17 +2597,16 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val curTapIsChroma = texYcbcr && (tapIdx >= 4.U)
   val curTapIsCr = texYcbcr && texYcbcr3Plane && (tapIdx >= 8.U)
   val curTapIsCb = texYcbcr && (tapIdx >= 4.U) && !curTapIsCr
+  val ycbcrTapPlaneOff = Mux(curTapIsChroma,
+    Mux(curTapIsCr, texYcbcrPlane2Off, texYcbcrPlane1Off), 0.U(64.W))
   val curTapBase = Mux(texCube, mipBaseFor(curLevel, curTapLayer),
-    Mux(texYcbcrPacked, curBase,
-      Mux(curTapIsChroma,
-        Mux(curTapIsCr, texYcbcrPlane2Base, texYcbcrPlane1Base), curBase)))
+    Mux(texYcbcr, (curBase.pad(64) + ycbcrTapPlaneOff)(addrBits - 1, 0),
+      curBase))
   val curTapBase64 =
     if (c.textureMmu)
       Some(Mux(texCube, mipBaseFor64(curLevel, curTapLayer),
-        Mux(texYcbcrPacked, curBase64.get,
-          Mux(curTapIsChroma,
-            Mux(curTapIsCr, texYcbcrPlane2Base64.get,
-              texYcbcrPlane1Base64.get), curBase64.get))))
+        Mux(texYcbcr, (curBase64.get + ycbcrTapPlaneOff)(63, 0),
+          curBase64.get)))
     else None
   val curTapBpp = Mux(texYcbcr,
     Mux(curTapIsChroma,
@@ -3352,8 +3353,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
         (ycbcrYSub && (height(0) =/= 0.U)) ||
         rowPitch =/= ycbcrExpectedPitch ||
         filterBad || wrapU =/= 0.U || wrapV =/= 0.U ||
-        flags =/= 0.U || layerStrideMode || mipCountRaw =/= 1.U ||
-        layerCountRaw =/= 0.U ||
+        // Only the ARRAYED flag (bit 7) is usable on YCbCr descriptors.
+        (flags & "hffffff7f".U(32.W)) =/= 0.U ||
+        layerStrideMode || mipCountRaw =/= 1.U ||
+        (layerCountRaw =/= 0.U && !arrayed) ||
         (mipStride & ~"h000fffff".U(32.W)) =/= 0.U ||
         !ycbcrModelOk || !ycbcrSwzOk ||
         (base(5, 0) =/= 0.U) || reqReg.tld || reqReg.cubeGrad ||
@@ -3583,9 +3586,6 @@ class TextureUnit(c: AuroraConfig) extends Module {
         12.U -> 4095.U(16.W), 16.U -> 65535.U(16.W)))
       val ycbcrLumaBytes = rowPitch.pad(64) * height.pad(64)
       val ycbcrPlane1Off = ((ycbcrLumaBytes + 63.U) >> 6) << 6
-      val ycbcrPlane1P1 = (base + ycbcrPlane1Off)(63, 0)
-      texYcbcrPlane1Base := Mux(ycbcrPacked, base(addrBits - 1, 0),
-        ycbcrPlane1P1(addrBits - 1, 0))
       val ycbcrChromaW = Mux(ycbcrXSub, (width >> 1).pad(64), width.pad(64))
       val ycbcrChromaH = Mux(ycbcrYSub, (height >> 1).pad(64),
         height.pad(64))
@@ -3596,13 +3596,17 @@ class TextureUnit(c: AuroraConfig) extends Module {
         (ycbcrChromaBytes << 1)(63, 0))
       val ycbcrPlane2Off =
         ((ycbcrPlane1Off + ycbcrPlane1Bytes + 63.U) >> 6) << 6
-      val ycbcrPlane2P1 = (base + ycbcrPlane2Off)(63, 0)
-      texYcbcrPlane2Base := Mux(ycbcrPacked, base(addrBits - 1, 0),
-        ycbcrPlane2P1(addrBits - 1, 0))
-      if (c.textureMmu) {
-        texYcbcrPlane1Base64.get := ycbcrPlane1P1
-        texYcbcrPlane2Base64.get := ycbcrPlane2P1
-      }
+      val ycbcrLayerRawBytes = Mux(ycbcrPacked,
+        ycbcrLumaBytes.pad(128),
+        Mux(ycbcr3Plane,
+          (ycbcrPlane2Off.pad(128) + ycbcrChromaBytes.pad(128))(127, 0),
+          (ycbcrPlane1Off.pad(128) + ycbcrPlane1Bytes.pad(128))(127, 0)))
+      texYcbcrLayerBytes :=
+        (((ycbcrLayerRawBytes + 63.U) >> 6) << 6)(63, 0)
+      texYcbcrPlane1Off := Mux(ycbcrPacked, 0.U(64.W),
+        ycbcrPlane1Off.pad(64)(63, 0))
+      texYcbcrPlane2Off := Mux(ycbcrPacked, 0.U(64.W),
+        ycbcrPlane2Off.pad(64)(63, 0))
       descBad := bad
       if (c.textureMmu) {
         texBase64.get := base
@@ -3740,8 +3744,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
           laneQv := yQv
           laneQw := 0.U(20.W)
           curLevel := 0.U
-          curBase := mipBaseFor(0.U, 0.U)
-          if (c.textureMmu) { curBase64.get := mipBaseFor64(0.U, 0.U) }
+          curBase := mipBaseFor(0.U, rawLayerSel)
+          if (c.textureMmu) {
+            curBase64.get := mipBaseFor64(0.U, rawLayerSel)
+          }
           curW := texWidth
           curH := texHeight
           curPitch := texRowPitch
@@ -3758,7 +3764,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
           laneEllipse := false.B
           laneCos := 65536.S(18.W)
           laneSin := 0.S(18.W)
-          laneLayer := 0.U(16.W)
+          laneLayer := rawLayerSel
           laneCubeFace := 0.U(3.W)
           laneCubeBase := 0.U(16.W)
         }.otherwise {

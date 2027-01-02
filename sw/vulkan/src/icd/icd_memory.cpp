@@ -1546,8 +1546,13 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         const bool ycbcr_initial_layout_ok =
             is_supported_color_layout(pCreateInfo->initialLayout) ||
             pCreateInfo->initialLayout == VK_IMAGE_LAYOUT_PREINITIALIZED;
+        const bool ycbcr_arrays_allowed = ycbcr_image_arrays_enabled(dev);
+        const bool ycbcr_layers_ok =
+            pCreateInfo->arrayLayers == 1 ||
+            (ycbcr_arrays_allowed &&
+             pCreateInfo->arrayLayers <= kMaxImageArrayLayers);
         if (pCreateInfo->imageType != VK_IMAGE_TYPE_2D ||
-            pCreateInfo->mipLevels != 1 || pCreateInfo->arrayLayers != 1 ||
+            pCreateInfo->mipLevels != 1 || !ycbcr_layers_ok ||
             pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT ||
             (pCreateInfo->flags &
              ~(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
@@ -1555,12 +1560,14 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             pCreateInfo->extent.depth != 1 ||
             chain_has_non_compression_struct || !ycbcr_initial_layout_ok) {
             ICD_ERROR("vkCreateImage: YCbCr format %d requires a 2D, "
-                      "mipLevels=1, arrayLayers=1, 1x, flags=MUTABLE_FORMAT "
-                      "or 0, pNext=null or compression-control only, "
-                      "supported-initial-layout image "
-                      "(got type %d/%u mips/"
+                      "mipLevels=1, arrayLayers=%s, 1x, "
+                      "flags=MUTABLE_FORMAT or 0, pNext=null or "
+                      "compression-control only, supported-initial-layout "
+                      "image (got type %d/%u mips/"
                       "%u layers/samples=%d/flags=0x%x/depth=%u/layout=%d)",
                       static_cast<int>(pCreateInfo->format),
+                      ycbcr_arrays_allowed ? "1..256 with ycbcrImageArrays"
+                                           : "1",
                       static_cast<int>(pCreateInfo->imageType),
                       pCreateInfo->mipLevels, pCreateInfo->arrayLayers,
                       static_cast<int>(pCreateInfo->samples),
@@ -2946,9 +2953,19 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     bool ycbcr_plane_view = false;
     uint32_t ycbcr_plane = 0;
     if (ycbcr_image) {
-        if (pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_2D) {
+        const bool ycbcr_arrays_allowed =
+            ycbcr_image_arrays_enabled(view_dev);
+        const bool ycbcr_view_type_ok =
+            pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_2D ||
+            (ycbcr_arrays_allowed &&
+             pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+        if (!ycbcr_view_type_ok) {
             ICD_ERROR("vkCreateImageView: YCbCr views are bounded to "
-                      "VK_IMAGE_VIEW_TYPE_2D");
+                      "VK_IMAGE_VIEW_TYPE_2D%s (got viewType %d)",
+                      ycbcr_arrays_allowed ? " or 2D_ARRAY with "
+                                             "ycbcrImageArrays"
+                                           : "",
+                      static_cast<int>(pCreateInfo->viewType));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (create_aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
@@ -2997,6 +3014,13 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
         } else if (ycbcr_plane_aspect) {
+            if (pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_2D) {
+                ICD_ERROR("vkCreateImageView: YCbCr plane views are bounded "
+                          "to single-layer VK_IMAGE_VIEW_TYPE_2D (got "
+                          "viewType %d)",
+                          static_cast<int>(pCreateInfo->viewType));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
             if (!ycbcr_plane_candidate) {
                 ICD_ERROR("vkCreateImageView: YCbCr plane %u view format %d "
                           "must be compatible with the plane format %d",
@@ -3078,13 +3102,15 @@ static bool compute_image_subresource_layout(
         const bool plane2_ok =
             is_ycbcr_3plane_format(img->info.format) &&
             pSubresource->aspectMask == VK_IMAGE_ASPECT_PLANE_2_BIT;
-        if (pSubresource->mipLevel != 0 || pSubresource->arrayLayer != 0 ||
+        if (pSubresource->mipLevel != 0 ||
+            pSubresource->arrayLayer >= layers ||
             (pSubresource->aspectMask != VK_IMAGE_ASPECT_PLANE_0_BIT &&
              pSubresource->aspectMask != VK_IMAGE_ASPECT_PLANE_1_BIT &&
              !plane2_ok)) {
             ICD_ERROR("%s: YCbCr images require "
                       "PLANE_0_BIT/PLANE_1_BIT (or PLANE_2_BIT for 3-plane) "
-                      "aspect and mip 0/layer 0", api);
+                      "aspect, mip 0 and a layer in 0..%u", api,
+                      layers - 1);
             return false;
         }
         const uint32_t plane =
@@ -3094,6 +3120,8 @@ static bool compute_image_subresource_layout(
         const uint32_t w = img->info.extent.width;
         const uint32_t h = img->info.extent.height;
         layout.offset =
+            static_cast<uint64_t>(pSubresource->arrayLayer) *
+                image_layer_size(img) +
             ycbcr_plane_internal_offset(img->info.format, w, h, plane);
         layout.rowPitch = ycbcr_plane_row_pitch(img->info.format, plane, w);
         layout.size = ycbcr_plane_size(img, plane);

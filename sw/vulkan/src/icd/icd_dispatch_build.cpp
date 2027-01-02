@@ -1044,14 +1044,34 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                              "conversions";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
-                if (img.view->view_type != VK_IMAGE_VIEW_TYPE_2D ||
-                    image->info.mipLevels != 1 ||
-                    image->info.arrayLayers != 1 ||
+                const bool ycbcr_arrays =
+                    ycbcr_image_arrays_enabled(device);
+                const bool ycbcr_view_2d =
+                    img.view->view_type == VK_IMAGE_VIEW_TYPE_2D;
+                const bool ycbcr_view_2d_array =
+                    img.view->view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+                const uint32_t image_layers = image_array_layers(image);
+                const bool ycbcr_layers_ok =
+                    img.view->layer_count != 0 &&
+                    img.view->layer_count <= kMaxImageArrayLayers &&
+                    img.view->base_array_layer < image_layers &&
+                    img.view->layer_count <=
+                        image_layers - img.view->base_array_layer &&
+                    (ycbcr_arrays ||
+                     (image->info.arrayLayers == 1 &&
+                      img.view->base_array_layer == 0 &&
+                      img.view->layer_count == 1));
+                if (image->info.mipLevels != 1 ||
                     image->info.samples != VK_SAMPLE_COUNT_1_BIT ||
-                    img.view->base_array_layer != 0 ||
-                    img.view->layer_count != 1) {
-                    *error = "YCbCr sampled images are bounded to a 2D "
-                             "single-layer single-mip view";
+                    !ycbcr_layers_ok ||
+                    !(ycbcr_view_2d ||
+                      (ycbcr_arrays && ycbcr_view_2d_array)) ||
+                    (ycbcr_view_2d && img.view->layer_count != 1)) {
+                    *error = "YCbCr sampled images are bounded to 2D "
+                             "(single-layer) or 2D_ARRAY views of a "
+                             "single-mip 1x image within its array layer "
+                             "range; 2D_ARRAY requires enabled "
+                             "ycbcrImageArrays";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 if (img.sampler->compare_enable ||
@@ -1090,7 +1110,11 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 }
                 uint8_t* d = constants->data() + tex;
                 std::memset(d, 0, aurora::abi::TEXTURE_DESCRIPTOR_BYTES);
-                const uint64_t base = image->device_address;
+                const uint64_t view_layer_stride = image_layer_size(image);
+                const uint64_t base =
+                    image->device_address +
+                    static_cast<uint64_t>(img.view->base_array_layer) *
+                        view_layer_stride;
                 const uint32_t fmt = ycbcr_internal_format(image->info.format);
                 const uint32_t filter = aurora::abi::texture_filter_encode(
                     img.sampler->min_filter == VK_FILTER_LINEAR,
@@ -1106,9 +1130,14 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     swz_code(img.view->components.a));
                 const uint32_t wrap_u_word =
                     wrap | (swz_word << aurora::abi::TEXTURE_SWIZZLE_SHIFT);
-                const uint32_t mip_word = 1u;
+                const uint32_t ycbcr_layers =
+                    ycbcr_view_2d_array ? img.view->layer_count : 0u;
+                const uint32_t mip_word = 1u | (ycbcr_layers << 16);
                 const uint32_t mip_stride = img.view->ycbcr.config_word;
-                const uint32_t flags = 0u;
+                const uint32_t flags =
+                    ycbcr_view_2d_array
+                        ? aurora::abi::TEXTURE_FLAG_ARRAYED
+                        : 0u;
                 std::memcpy(d + aurora::abi::TEXTURE_TEXEL_BASE, &base, 8);
                 const uint32_t luma_pitch =
                     ycbcr_luma_row_pitch(image->info.format, yw);
@@ -1406,6 +1435,8 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             uint32_t width = 0, height = 0, depth = 0, row_pitch = 0;
             if (plane_view) {
                 base = image->device_address +
+                       static_cast<uint64_t>(img.view->base_array_layer) *
+                           image_layer_size(image) +
                        ycbcr_plane_internal_offset(
                            image->info.format, image->info.extent.width,
                            image->info.extent.height, plane);

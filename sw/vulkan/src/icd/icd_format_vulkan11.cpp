@@ -241,9 +241,10 @@ uint64_t image_mip_offset(const VkImage_T* image, uint32_t mip) {
 // mip level packs its depth_i z-slices consecutively).
 uint64_t image_layer_size(const VkImage_T* image) {
     if (is_ycbcr_conversion_format(image->info.format)) {
-        return ycbcr_total_bytes(image->info.format,
-                                 image->info.extent.width,
-                                 image->info.extent.height);
+        return ycbcr_array_layer_bytes(image->info.format,
+                                       image->info.extent.width,
+                                       image->info.extent.height,
+                                       image->info.arrayLayers);
     }
     const uint32_t mips = image->info.mipLevels ? image->info.mipLevels : 1;
     return image_mip_offset(image, mips);

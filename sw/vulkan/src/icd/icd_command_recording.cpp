@@ -2097,10 +2097,8 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
                       i);
             return false;
         }
-        if (ycbcr_copy && (volume || r.imageSubresource.baseArrayLayer != 0 ||
-                           r.imageSubresource.layerCount != 1)) {
-            ICD_ERROR("%s: region %u YCbCr images are single-layer 2D "
-                      "(baseArrayLayer=0, layerCount=1)", what, i);
+        if (ycbcr_copy && volume) {
+            ICD_ERROR("%s: region %u YCbCr images are 2D only", what, i);
             return false;
         }
         if (volume) {
@@ -2415,12 +2413,14 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
             const YcbcrCopySide ds =
                 ycbcr_copy_side(dst, r.dst_subresource);
             if (!ss.ok || !ds.ok || ss.bpp != ds.bpp ||
+                ss.layer_count != ds.layer_count ||
                 r.extent.depth != 1) {
                 ICD_ERROR("%s: region %u multi-planar copy requires PLANE_0/"
                           "PLANE_1 aspects (or PLANE_2 for 3-plane, or "
                           "compatible R8/R8G8/R10X6/R10X6G10X6/R12X4/"
                           "R12X4G12X4/R16/R16G16 single-plane endpoints) with "
-                          "matching plane byte size and depth=1", what, i);
+                          "matching plane byte size, matching layerCount and "
+                          "depth=1", what, i);
                 return false;
             }
             if (r.src_offset.z != 0 || r.dst_offset.z != 0 ||
@@ -2442,8 +2442,12 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
             ImageRectSpan a{}, b{};
             a.plane = ss.plane;
             b.plane = ds.plane;
-            a.layer0 = 0; a.layer1 = 1; a.z0 = 0; a.z1 = 1;
-            b.layer0 = 0; b.layer1 = 1; b.z0 = 0; b.z1 = 1;
+            a.layer0 = ss.base_layer;
+            a.layer1 = ss.base_layer + ss.layer_count;
+            b.layer0 = ds.base_layer;
+            b.layer1 = ds.base_layer + ds.layer_count;
+            a.z0 = 0; a.z1 = 1;
+            b.z0 = 0; b.z1 = 1;
             a.x0 = r.src_offset.x; a.y0 = r.src_offset.y;
             a.x1 = a.x0 + r.extent.width; a.y1 = a.y0 + r.extent.height;
             b.x0 = r.dst_offset.x; b.y0 = r.dst_offset.y;

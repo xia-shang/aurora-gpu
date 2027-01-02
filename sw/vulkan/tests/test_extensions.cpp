@@ -299,6 +299,7 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_depth_clamp_control",
     "VK_EXT_depth_clamp_zero_one",
     "VK_KHR_depth_clamp_zero_one",
+    "VK_EXT_ycbcr_image_arrays",
     "VK_EXT_robustness2",
     "VK_EXT_image_robustness",
     "VK_EXT_shader_module_identifier",
@@ -995,6 +996,8 @@ int main(int argc, char** argv) {
         bool dccl_v1 = false;
         uint32_t dccl_count = 0;
         uint32_t dccl_khr_count = 0;
+        bool yia_ext_v1 = false;
+        uint32_t yia_ext_count = 0;
         for (const auto& e : exts) {
             if (std::strcmp(e.extensionName,
                             "VK_EXT_depth_bias_control") == 0)
@@ -1139,6 +1142,11 @@ int main(int argc, char** argv) {
                             "VK_KHR_depth_clamp_control") == 0) {
                 ++dccl_khr_count;
             }
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_ycbcr_image_arrays") == 0) {
+                yia_ext_v1 = e.specVersion == 1;
+                ++yia_ext_count;
+            }
         }
         EXPECT(dbc_v1,
                "VK_EXT_depth_bias_control advertised at spec version 1");
@@ -1243,6 +1251,11 @@ int main(int argc, char** argv) {
                                "VK_EXT_depth_clamp_control") == 0,
                "VK_EXT_depth_clamp_control advertised once at spec version 1 "
                "with no VK_KHR alias");
+        EXPECT(yia_ext_v1 && yia_ext_count == 1 &&
+                   VK_EXT_YCBCR_IMAGE_ARRAYS_SPEC_VERSION == 1 &&
+                   std::strcmp(VK_EXT_YCBCR_IMAGE_ARRAYS_EXTENSION_NAME,
+                               "VK_EXT_ycbcr_image_arrays") == 0,
+               "VK_EXT_ycbcr_image_arrays advertised once at spec version 1");
         EXPECT(n == exts.size(),
                "device extension count matches enumerated entries");
         EXPECT(!has_extension(exts, "VK_EXT_transform_feedback"),
@@ -1346,6 +1359,9 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceDepthClampControlFeaturesEXT dcc_feat{};
         dcc_feat.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT;
+        VkPhysicalDeviceYcbcrImageArraysFeaturesEXT yia_feat{};
+        yia_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_ARRAYS_FEATURES_EXT;
         f16i8.pNext = &s16;
         s16.pNext = &s8;
         s8.pNext = &dot;
@@ -1376,6 +1392,7 @@ int main(int argc, char** argv) {
         ssc_feat.pNext = &pie_feat;
         pie_feat.pNext = &dczo_feat;
         dczo_feat.pNext = &dcc_feat;
+        dcc_feat.pNext = &yia_feat;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &f16i8;
@@ -1501,6 +1518,8 @@ int main(int argc, char** argv) {
                "structure)");
         EXPECT(dcc_feat.depthClampControl == VK_TRUE,
                "depthClampControl feature advertised true");
+        EXPECT(yia_feat.ycbcrImageArrays == VK_TRUE,
+               "ycbcrImageArrays feature advertised true");
     }
     {
         VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{};
@@ -2476,6 +2495,10 @@ int main(int argc, char** argv) {
     dczo_create.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_ZERO_ONE_FEATURES_EXT;
     dczo_create.depthClampZeroOne = VK_TRUE;
+    VkPhysicalDeviceYcbcrImageArraysFeaturesEXT yia_create{};
+    yia_create.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_ARRAYS_FEATURES_EXT;
+    yia_create.ycbcrImageArrays = VK_TRUE;
     base.features.vertexPipelineStoresAndAtomics = VK_TRUE;
     base.pNext = &f16i8;
     f16i8.pNext = &s16;
@@ -2514,6 +2537,7 @@ int main(int argc, char** argv) {
     pp_create.pNext = &pie_create;
     pie_create.pNext = &memory_priority_create;
     memory_priority_create.pNext = &dczo_create;
+    dczo_create.pNext = &yia_create;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
@@ -2909,6 +2933,74 @@ int main(int argc, char** argv) {
             vkDestroyDevice(ext_only, nullptr);
         }
     }
+
+    // VK_EXT_ycbcr_image_arrays feature gating: direct/nested feature
+    // requests require the extension, non-boolean values are refused, and
+    // extension-only devices are accepted.
+    {
+        VkPhysicalDeviceYcbcrImageArraysFeaturesEXT f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_ARRAYS_FEATURES_EXT;
+        f.ycbcrImageArrays = VK_TRUE;
+        const char* yia_ext[] = {"VK_EXT_ycbcr_image_arrays"};
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested ycbcrImageArrays feature requires the "
+                            "extension"
+                          : "direct ycbcrImageArrays feature requires the "
+                            "extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = yia_ext;
+            VkDevice okay = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &okay) ==
+                           VK_SUCCESS &&
+                       okay != VK_NULL_HANDLE,
+                   nested ? "nested extension+ycbcrImageArrays device created"
+                          : "direct extension+ycbcrImageArrays device created");
+            if (okay) vkDestroyDevice(okay, nullptr);
+        }
+        f.ycbcrImageArrays = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = yia_ext;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean ycbcrImageArrays refused"
+                          : "direct non-boolean ycbcrImageArrays refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        VkDeviceCreateInfo probe = dci;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = yia_ext;
+        probe.pNext = nullptr;
+        VkDevice ext_only = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &ext_only) ==
+                       VK_SUCCESS &&
+                   ext_only != VK_NULL_HANDLE,
+               "VK_EXT_ycbcr_image_arrays extension-only device created");
+        if (ext_only) vkDestroyDevice(ext_only, nullptr);
+    }
+
     // VK_EXT_rgba10x6_formats extension/feature gating: the feature request
     // is accepted directly and nested inside VkPhysicalDeviceFeatures2 only
     // with the extension enabled, non-boolean values are refused, and an

@@ -7974,6 +7974,68 @@ int main(int argc, char **argv) {
     runYcbcrCase("ycbcr packed 16bit B 422 601 linear", 174, 8, 8,
                  yc_config(3, false, true, true, true), 1);
 
+    // Arrayed YCbCr (VK_EXT_ycbcr_image_arrays descriptor contract): layer
+    // stride is the 64-byte aligned image-layer size and the F32 layer
+    // coordinate selects the layer relative to the descriptor base.
+    {
+      Desc arr;
+      arr.base = ycBase + 0x1000;
+      arr.width = 8; arr.height = 8; arr.pitch = 8; arr.filter = 0;
+      arr.wrapU = 0; arr.wrapV = 0; arr.format = 96;
+      arr.mipCount = 1; arr.mipStride = yc_config(3, false, true, true, false);
+      arr.flags = 1u << 7; arr.layerCount = 2;
+      const uint64_t layerStride = 128;  // align64(64 luma + 32 chroma)
+      auto fillYc420 = [&](uint64_t base) {
+        for (uint32_t y = 0; y < 8; ++y)
+          for (uint32_t x = 0; x < 8; ++x)
+            mem[base + y * 8 + x] = static_cast<uint8_t>(
+                (x * 37u + y * 53u + 17u + (base == arr.base ? 0u : 41u)) &
+                0xffu);
+        const uint64_t p1 = base + 64;
+        for (uint32_t y = 0; y < 4; ++y)
+          for (uint32_t x = 0; x < 4; ++x) {
+            const uint32_t a = static_cast<uint32_t>(
+                p1 + y * 8 + x * 2);
+            mem[a] = static_cast<uint8_t>(
+                (x * 61u + y * 29u + 91u + (base == arr.base ? 0u : 23u)) &
+                0xffu);
+            mem[a + 1] = static_cast<uint8_t>(
+                (x * 23u + y * 71u + 141u + (base == arr.base ? 0u : 57u)) &
+                0xffu);
+          }
+      };
+      fillYc420(arr.base);
+      fillYc420(arr.base + layerStride);
+      writeDesc(0x900, arr);
+      pulseInvalidate();
+      uint32_t au[32]{}, av[32]{}, al[32]{};
+      for (int l = 0; l < 6; ++l) {
+        const float fu = 0.25f + 0.1f * l, fv = 0.15f + 0.13f * l;
+        std::memcpy(&au[l], &fu, 4);
+        std::memcpy(&av[l], &fv, 4);
+        al[l] = f2b(1.0f);
+      }
+      Sample ag = runTmu(false, 0x900, 0x3f, au, av, 200000, false, nullptr,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         al);
+      Desc layerDesc = arr;
+      layerDesc.base = arr.base + layerStride;
+      bool aok = !ag.fault;
+      for (int l = 0; l < 6 && aok; ++l) {
+        const auto want = modelYcbcr(layerDesc, au[l], av[l]);
+        if (ag.r[l] != want[0] || ag.g[l] != want[1] ||
+            ag.b[l] != want[2] || ag.a[l] != want[3])
+          aok = false;
+      }
+      check(aok, "ycbcr arrayed descriptor selects layer 1");
+      for (int l = 0; l < 6; ++l) al[l] = f2b(2.0f);
+      Sample ao = runTmu(false, 0x900, 0x1, au, av, 200000, false, nullptr,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         al);
+      check(ao.fault && ao.code == 3,
+            "ycbcr arrayed layer coordinate out of range faults code 3");
+    }
+
     // Loud descriptor rejects for high-bit YCbCr forms.
     Desc bad;
     bad.base = ycBase + 0x1000;
@@ -8065,10 +8127,11 @@ int main(int argc, char **argv) {
       check(s.fault && s.code == 1, "ycbcr packed unaligned base rejected");
     }
     {
-      Desc b = pk; b.flags = 1u << 7; b.layerCount = 2;
+      Desc b = pk; b.flags = 1u << 7; b.layerCount = 0;
       writeDesc(0x900, b); pulseInvalidate();
       Sample s = runTmu(false, 0x900, 0x1, zeroU, zeroV);
-      check(s.fault && s.code == 1, "ycbcr packed array flag rejected");
+      check(s.fault && s.code == 1,
+            "ycbcr packed array layer count 0 rejected");
     }
     {
       Desc b = pk; b.mipStride |= 1u << 20;

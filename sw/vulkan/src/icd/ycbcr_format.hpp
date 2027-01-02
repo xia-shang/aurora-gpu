@@ -367,6 +367,16 @@ inline uint64_t ycbcr_total_bytes(VkFormat format, uint32_t width,
     return ycbcr_plane_internal_offset(format, width, height, last) +
            ycbcr_plane_bytes(format, width, height, last);
 }
+// Arrayed YCbCr images pad each layer to a 64-byte boundary so every layer
+// starts aligned to the Texel/RefBackend base-alignment contract:
+//   layer_base = image_base + layer * ycbcr_array_layer_bytes(...)
+inline uint64_t ycbcr_array_layer_bytes(VkFormat format, uint32_t width,
+                                        uint32_t height,
+                                        uint32_t array_layers) {
+    uint64_t bytes = ycbcr_total_bytes(format, width, height);
+    if (array_layers > 1) bytes = (bytes + 63ull) & ~63ull;
+    return bytes;
+}
 inline VkFormat ycbcr_plane_compatible_format(VkFormat format,
                                                uint32_t plane) {
     if (!is_ycbcr_planar_format(format)) return VK_FORMAT_UNDEFINED;

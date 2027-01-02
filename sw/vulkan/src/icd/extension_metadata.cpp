@@ -96,6 +96,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_KHR_sampler_mirror_clamp_to_edge", 3},
     {"VK_KHR_sampler_ycbcr_conversion", 14},
     {"VK_EXT_ycbcr_2plane_444_formats", 1},
+    {"VK_EXT_ycbcr_image_arrays", 1},
     {"VK_EXT_4444_formats", 1},
     {"VK_EXT_rgba10x6_formats", 1},
     {"VK_EXT_index_type_uint8", 1},
@@ -620,6 +621,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_EXT_shader_atomic_float", 109, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_shader_atomic_float2", 111, 1},  // VK_EXT_shader_atomic_float
     {"VK_EXT_ycbcr_2plane_444_formats", 112, 2},  // (VK_KHR_sampler_ycbcr_conversion) OR (VK_VERSION_1_1)
+    {"VK_EXT_ycbcr_image_arrays", 112, 2},  // (VK_KHR_sampler_ycbcr_conversion) OR (VK_VERSION_1_1)
     {"VK_EXT_vertex_input_dynamic_state", 114, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_4444_formats", 116, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_rgba10x6_formats", 118, 2},  // (VK_KHR_sampler_ycbcr_conversion) OR (VK_VERSION_1_1)

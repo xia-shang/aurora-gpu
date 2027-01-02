@@ -2609,7 +2609,7 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
         }
         const uint32_t plane = aspect_plane;
         const uint32_t copy_bpp = ycbcr_plane_bytes_per_pixel(fmt, plane);
-        const uint64_t plane_base = ycbcr_plane_internal_offset(
+        const uint64_t plane_offset = ycbcr_plane_internal_offset(
             fmt, image->info.extent.width, image->info.extent.height, plane);
         const uint32_t element_step = copy_bpp;
         const uint64_t plane_pitch =
@@ -2624,45 +2624,53 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
             buffer_row_bytes *
             static_cast<uint64_t>(r.bufferImageHeight ? r.bufferImageHeight
                                                       : height);
-        if (r.imageSubresource.mipLevel != 0 ||
-            r.imageSubresource.baseArrayLayer != 0 ||
-            r.imageSubresource.layerCount != 1 ||
-            r.imageExtent.depth != 1 ||
-            r.imageOffset.z != 0) {
-            *error = "image copy: YCbCr copies are single-mip single-layer 2D";
+        if (mip != 0 || r.imageExtent.depth != 1 ||
+            r.imageOffset.z != 0 || layer_count == 0 ||
+            base_layer >= image_array_layers(image) ||
+            layer_count > image_array_layers(image) - base_layer) {
+            *error = "image copy: YCbCr copies are single-mip 2D with a "
+                     "valid layer range";
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         std::vector<uint8_t> row(static_cast<size_t>(row_bytes));
         const uint32_t x0 = static_cast<uint32_t>(r.imageOffset.x);
         const uint32_t y0 = static_cast<uint32_t>(r.imageOffset.y);
-        for (uint32_t y = 0; y < height; ++y) {
-            const uint64_t img_off =
-                plane_base +
-                static_cast<uint64_t>(y0 + y) * plane_pitch +
-                static_cast<uint64_t>(x0) * element_step;
-            const uint64_t buf_off = r.bufferOffset +
-                                     static_cast<uint64_t>(y) * buffer_row_bytes;
-            (void)slice_stride;
-            if (image_to_buffer) {
-                std::memcpy(row.data(), pixels + img_off,
-                            static_cast<size_t>(row_bytes));
-                if (!device->memory.write(buffer->device_address + buf_off,
-                                          row.data(),
-                                          static_cast<size_t>(row_bytes),
-                                          &err)) {
-                    *error = "image copy: " + err;
-                    return VK_ERROR_DEVICE_LOST;
+        const uint64_t layer_stride = image_layer_size(image);
+        for (uint32_t layer = 0; layer < layer_count; ++layer) {
+            const uint64_t layer_base =
+                static_cast<uint64_t>(base_layer + layer) * layer_stride +
+                plane_offset;
+            const uint64_t layer_buf = r.bufferOffset +
+                                       static_cast<uint64_t>(layer) *
+                                           slice_stride;
+            for (uint32_t y = 0; y < height; ++y) {
+                const uint64_t img_off =
+                    layer_base +
+                    static_cast<uint64_t>(y0 + y) * plane_pitch +
+                    static_cast<uint64_t>(x0) * element_step;
+                const uint64_t buf_off =
+                    layer_buf + static_cast<uint64_t>(y) * buffer_row_bytes;
+                if (image_to_buffer) {
+                    std::memcpy(row.data(), pixels + img_off,
+                                static_cast<size_t>(row_bytes));
+                    if (!device->memory.write(buffer->device_address + buf_off,
+                                              row.data(),
+                                              static_cast<size_t>(row_bytes),
+                                              &err)) {
+                        *error = "image copy: " + err;
+                        return VK_ERROR_DEVICE_LOST;
+                    }
+                } else {
+                    if (!device->memory.read(buffer->device_address + buf_off,
+                                             row.data(),
+                                             static_cast<size_t>(row_bytes),
+                                             &err)) {
+                        *error = "image copy: " + err;
+                        return VK_ERROR_DEVICE_LOST;
+                    }
+                    std::memcpy(pixels + img_off, row.data(),
+                                static_cast<size_t>(row_bytes));
                 }
-            } else {
-                if (!device->memory.read(buffer->device_address + buf_off,
-                                         row.data(),
-                                         static_cast<size_t>(row_bytes),
-                                         &err)) {
-                    *error = "image copy: " + err;
-                    return VK_ERROR_DEVICE_LOST;
-                }
-                std::memcpy(pixels + img_off, row.data(),
-                            static_cast<size_t>(row_bytes));
             }
         }
         return VK_SUCCESS;

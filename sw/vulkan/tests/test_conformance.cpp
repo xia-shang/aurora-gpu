@@ -6216,6 +6216,151 @@ bool test_device_validation(Ctx& ctx) {
         std::printf("conformance: VK_EXT_load_store_op_none metadata and "
                     "load/store gating verified\n");
     }
+    // VK_EXT_ycbcr_image_arrays: feature gating and arrayed image/view
+    // validation on a temporary device; feature-off devices reject arrays.
+    {
+        VkPhysicalDeviceYcbcrImageArraysFeaturesEXT yia{};
+        yia.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_ARRAYS_FEATURES_EXT;
+        yia.ycbcrImageArrays = VK_TRUE;
+        auto make_dev = [&](bool ext, bool feat, bool nested,
+                            VkDevice* out) -> VkResult {
+            *out = VK_NULL_HANDLE;
+            float prio = 1.0f;
+            VkDeviceQueueCreateInfo qci{};
+            qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            qci.queueFamilyIndex = 0;
+            qci.queueCount = 1;
+            qci.pQueuePriorities = &prio;
+            VkPhysicalDeviceVulkan11Features v11{};
+            v11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+            v11.samplerYcbcrConversion = VK_TRUE;
+            VkPhysicalDeviceYcbcrImageArraysFeaturesEXT f = yia;
+            f.ycbcrImageArrays = feat ? VK_TRUE : VK_FALSE;
+            VkPhysicalDeviceFeatures2 wrap{};
+            wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            wrap.pNext = &f;
+            const void* chain =
+                nested ? static_cast<void*>(&wrap)
+                       : static_cast<void*>(&f);
+            if (!nested) v11.pNext = &f;
+            const char* exts[] = {"VK_EXT_ycbcr_image_arrays"};
+            VkDeviceCreateInfo dci{};
+            dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            dci.queueCreateInfoCount = 1;
+            dci.pQueueCreateInfos = &qci;
+            dci.enabledExtensionCount = ext ? 1u : 0u;
+            dci.ppEnabledExtensionNames = ext ? exts : nullptr;
+            dci.pNext = nested ? chain : static_cast<void*>(&v11);
+            return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+        };
+        for (bool nested : {false, true}) {
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(make_dev(false, true, nested, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   "ycbcrImageArrays feature requires extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        VkDevice ext_only = VK_NULL_HANDLE;
+        EXPECT(make_dev(true, false, false, &ext_only) == VK_SUCCESS &&
+                   ext_only != VK_NULL_HANDLE,
+               "ycbcr image arrays extension-only device created");
+        if (ext_only) {
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = VK_IMAGE_TYPE_2D;
+            ii.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+            ii.extent = {8, 8, 1};
+            ii.mipLevels = 1;
+            ii.arrayLayers = 2;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage im = VK_NULL_HANDLE;
+            EXPECT(vkCreateImage(ext_only, &ii, nullptr, &im) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       im == VK_NULL_HANDLE,
+                   "feature-off device rejects multi-layer YCbCr image");
+            if (im) vkDestroyImage(ext_only, im, nullptr);
+            vkDestroyDevice(ext_only, nullptr);
+        }
+        VkDevice full = VK_NULL_HANDLE;
+        EXPECT(make_dev(true, true, false, &full) == VK_SUCCESS &&
+                   full != VK_NULL_HANDLE,
+               "ycbcrImageArrays extension+feature device created");
+        if (full) {
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = VK_IMAGE_TYPE_2D;
+            ii.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+            ii.extent = {8, 8, 1};
+            ii.mipLevels = 1;
+            ii.arrayLayers = 2;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage im = VK_NULL_HANDLE;
+            EXPECT(vkCreateImage(full, &ii, nullptr, &im) == VK_SUCCESS &&
+                       im != VK_NULL_HANDLE,
+                   "feature-on device creates multi-layer YCbCr image");
+            if (im) {
+                VkMemoryRequirements mr{};
+                vkGetImageMemoryRequirements(full, im, &mr);
+                VkMemoryAllocateInfo mai{};
+                mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                mai.allocationSize = mr.size;
+                mai.memoryTypeIndex = 0;
+                VkDeviceMemory mem = VK_NULL_HANDLE;
+                VK_CHECK(vkAllocateMemory(full, &mai, nullptr, &mem));
+                VK_CHECK(vkBindImageMemory(full, im, mem, 0));
+                VkSamplerYcbcrConversionCreateInfo kci{};
+                kci.sType =
+                    VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO;
+                kci.format = ii.format;
+                kci.ycbcrModel =
+                    VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601;
+                kci.ycbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
+                kci.xChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
+                kci.yChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
+                kci.chromaFilter = VK_FILTER_NEAREST;
+                VkSamplerYcbcrConversion conv = VK_NULL_HANDLE;
+                VK_CHECK(vkCreateSamplerYcbcrConversion(full, &kci, nullptr,
+                                                        &conv));
+                VkSamplerYcbcrConversionInfo yi{};
+                yi.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO;
+                yi.conversion = conv;
+                VkImageViewCreateInfo vi{};
+                vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                vi.pNext = &yi;
+                vi.image = im;
+                vi.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+                vi.format = ii.format;
+                vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                       2};
+                VkImageView view = VK_NULL_HANDLE;
+                EXPECT(vkCreateImageView(full, &vi, nullptr, &view) ==
+                           VK_SUCCESS &&
+                       view != VK_NULL_HANDLE,
+                       "feature-on device creates 2D_ARRAY YCbCr view");
+                if (view) vkDestroyImageView(full, view, nullptr);
+                if (conv)
+                    vkDestroySamplerYcbcrConversion(full, conv, nullptr);
+                vkFreeMemory(full, mem, nullptr);
+                vkDestroyImage(full, im, nullptr);
+            }
+            vkDestroyDevice(full, nullptr);
+        }
+        std::printf("conformance: VK_EXT_ycbcr_image_arrays metadata, "
+                    "feature gating and arrayed image/view validation "
+                    "verified\n");
+    }
     return true;
 }
 
@@ -6680,6 +6825,24 @@ bool test_limits_and_features(Ctx& ctx) {
     EXPECT(hf.textureCompressionASTC_HDR == VK_TRUE,
            "ASTC HDR extension feature advertised");
     {
+        VkPhysicalDeviceYcbcrImageArraysFeaturesEXT yia{};
+        yia.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_ARRAYS_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 yf2{};
+        yf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        yf2.pNext = &yia;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &yf2);
+        EXPECT(yia.ycbcrImageArrays == VK_TRUE,
+               "ycbcrImageArrays feature advertised");
+        VkImageFormatProperties yifp{};
+        EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+                   ctx.phys, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                   VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+                   VK_IMAGE_USAGE_SAMPLED_BIT, 0, &yifp) == VK_SUCCESS &&
+                   yifp.maxArrayLayers == 256 && yifp.maxMipLevels == 1,
+               "YCbCr image format query advertises 256 array layers");
+    }
+    {
         VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mf{};
         mf.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
@@ -6707,6 +6870,7 @@ bool test_limits_and_features(Ctx& ctx) {
         "VK_KHR_descriptor_update_template",
         "VK_EXT_mutable_descriptor_type",
         "VK_EXT_load_store_op_none",
+        "VK_EXT_ycbcr_image_arrays",
     };
     for (const char* want : must_have) {
         bool found = false;

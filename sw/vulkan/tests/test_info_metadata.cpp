@@ -985,6 +985,7 @@ void test_default_api13() {
              "VK_EXT_depth_clamp_control",
              "VK_EXT_depth_clamp_zero_one",
              "VK_KHR_depth_clamp_zero_one",
+             "VK_EXT_ycbcr_image_arrays",
              "VK_EXT_primitive_topology_list_restart",
              "VK_EXT_texel_buffer_alignment",
              "VK_EXT_image_sliced_view_of_3d",
@@ -1530,6 +1531,18 @@ void test_default_api13() {
                "depthClampControl feature queried true on 1.3");
     }
     {
+        VkPhysicalDeviceYcbcrImageArraysFeaturesEXT yia{};
+        yia.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_ARRAYS_FEATURES_EXT;
+        yia.ycbcrImageArrays = VK_FALSE;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &yia;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(yia.ycbcrImageArrays == VK_TRUE,
+               "ycbcrImageArrays feature queried true on 1.3");
+    }
+    {
         VkPhysicalDeviceASTCDecodeFeaturesEXT ad{};
         ad.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ASTC_DECODE_FEATURES_EXT;
@@ -1911,6 +1924,59 @@ void test_default_api13() {
                           "VK_KHR_sampler_ycbcr_conversion or Vulkan 1.1");
             if (dmiss) vkDestroyDevice(dmiss, nullptr);
             vkDestroyInstance(i10, nullptr);
+        }
+    }
+    // VK_EXT_ycbcr_image_arrays dependency: (VK_KHR_sampler_ycbcr_conversion)
+    // OR Vulkan 1.1.  The 1.0 dependency closure (properties2, maintenance1,
+    // bind_memory2, get_memory_requirements2 and sampler_ycbcr_conversion)
+    // enables it, while the bare 1.0 instance rejects it loudly.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10, {"VK_EXT_ycbcr_image_arrays"}, nullptr,
+                              &dmiss),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 ycbcr image arrays extension requires "
+                          "VK_KHR_sampler_ycbcr_conversion or Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10k = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10k));
+        if (i10k) {
+            VkPhysicalDevice p10 = get_single_phys(i10k);
+            const std::vector<const char*> closure = {
+                "VK_KHR_maintenance1", "VK_KHR_bind_memory2",
+                "VK_KHR_get_memory_requirements2",
+                "VK_KHR_sampler_ycbcr_conversion",
+                "VK_EXT_ycbcr_image_arrays"};
+            VkDevice dextonly = VK_NULL_HANDLE;
+            VK_CHECK(create_device(p10, closure, nullptr, &dextonly));
+            if (dextonly) vkDestroyDevice(dextonly, nullptr);
+            VkPhysicalDeviceYcbcrImageArraysFeaturesEXT yia{};
+            yia.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_ARRAYS_FEATURES_EXT;
+            yia.ycbcrImageArrays = VK_TRUE;
+            VkDevice dfull = VK_NULL_HANDLE;
+            VK_CHECK(create_device(p10, closure, &yia, &dfull));
+            if (dfull) vkDestroyDevice(dfull, nullptr);
+            // Feature true without enabling its own extension is refused.
+            const std::vector<const char*> no_yia = {
+                "VK_KHR_maintenance1", "VK_KHR_bind_memory2",
+                "VK_KHR_get_memory_requirements2",
+                "VK_KHR_sampler_ycbcr_conversion"};
+            VkDevice dfeature = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(p10, no_yia, &yia, &dfeature),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "ycbcrImageArrays feature requires the extension");
+            if (dfeature) vkDestroyDevice(dfeature, nullptr);
+            vkDestroyInstance(i10k, nullptr);
         }
     }
     // VK_EXT_depth_clip_control dependency: properties2 or Vulkan 1.1 is
@@ -3603,16 +3669,27 @@ void test_profile11() {
                dczo_khr_11_ver == 1,
            "1.1 profile advertises VK_KHR_depth_clamp_zero_one alias at spec "
            "version 1");
+    uint32_t yia_11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_ycbcr_image_arrays", &yia_11_ver) &&
+               yia_11_ver == 1,
+           "1.1 profile advertises VK_EXT_ycbcr_image_arrays at spec "
+           "version 1");
     {
         VkPhysicalDeviceDepthClampZeroOneFeaturesEXT dczo11{};
         dczo11.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_ZERO_ONE_FEATURES_EXT;
+        VkPhysicalDeviceYcbcrImageArraysFeaturesEXT yia11{};
+        yia11.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_ARRAYS_FEATURES_EXT;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &dczo11;
+        dczo11.pNext = &yia11;
         vkGetPhysicalDeviceFeatures2(phys, &f2);
         EXPECT(dczo11.depthClampZeroOne == VK_TRUE,
                "1.1 profile reports depthClampZeroOne true");
+        EXPECT(yia11.ycbcrImageArrays == VK_TRUE,
+               "1.1 profile reports ycbcrImageArrays true");
     }
     uint32_t dcc_11_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_depth_clamp_control", &dcc_11_ver) &&
@@ -3676,6 +3753,7 @@ void test_profile11() {
                has_ext(dexts, "VK_EXT_depth_clamp_control") &&
                has_ext(dexts, "VK_EXT_depth_clamp_zero_one") &&
                has_ext(dexts, "VK_KHR_depth_clamp_zero_one") &&
+               has_ext(dexts, "VK_EXT_ycbcr_image_arrays") &&
                has_ext(dexts, "VK_EXT_astc_decode_mode") &&
                has_ext(dexts, "VK_EXT_image_compression_control") &&
                has_ext(dexts, "VK_EXT_load_store_op_none"),

@@ -968,12 +968,27 @@ bool SimBackendImpl::relocate_constant_addresses(
                 compressed ? (h + bh - 1) / bh : h;
             layer_bytes += static_cast<uint64_t>(row_pitch) * rows * d;
         }
+        const uint64_t ycbcr_raw_bytes =
+            ycbcr_fmt ? ycbcr::texture_ycbcr_image_bytes(format, width, height,
+                                                         pitch)
+                      : 0ull;
         if (ycbcr_fmt) {
-            layer_bytes =
-                ycbcr::texture_ycbcr_image_bytes(format, width, height, pitch);
+            layer_bytes = ycbcr_raw_bytes;
         }
         uint64_t range;
-        if (layer_stride_mode && mip_stride_word != 0 &&
+        if (ycbcr_fmt) {
+            if (arrayed) {
+                // Arrayed YCbCr image layers are padded to 64-byte alignment
+                // in the ICD image layout; a single-layer view uses the raw
+                // layer size from its shifted base.
+                const uint64_t aligned = (ycbcr_raw_bytes + 63ull) & ~63ull;
+                const uint64_t span_layers =
+                    layers ? static_cast<uint64_t>(layers - 1) : 0ull;
+                range = span_layers * aligned + ycbcr_raw_bytes;
+            } else {
+                range = ycbcr_raw_bytes;
+            }
+        } else if (layer_stride_mode && mip_stride_word != 0 &&
             (arrayed || cube) && !volume) {
             // Layer-stride mode: the view base points at its base mip inside
             // the first view layer; layers are `mip_stride_word` bytes apart

@@ -11,10 +11,15 @@ YcbcrCopySide ycbcr_copy_side(const VkImage_T* img,
                               const VkImageSubresourceLayers& sub) {
     YcbcrCopySide s;
     if (!img || !is_obj(&img->h, ObjType::Image)) return s;
+    const uint32_t layers = image_array_layers(img);
     if (img->info.imageType != VK_IMAGE_TYPE_2D || img->info.mipLevels != 1 ||
-        img->info.arrayLayers != 1 || sub.mipLevel != 0 ||
-        sub.baseArrayLayer != 0 || sub.layerCount != 1)
+        sub.mipLevel != 0 || sub.layerCount == 0 ||
+        sub.baseArrayLayer >= layers ||
+        sub.layerCount > layers - sub.baseArrayLayer)
         return s;
+    s.base_layer = sub.baseArrayLayer;
+    s.layer_count = sub.layerCount;
+    s.layer_stride = image_layer_size(img);
     if (is_ycbcr_planar_format(img->info.format)) {
         const bool aspect_ok =
             sub.aspectMask == VK_IMAGE_ASPECT_PLANE_0_BIT ||
@@ -92,28 +97,37 @@ VkResult execute_copy_image_region2(VkDevice_T* device, VkImage_T* src,
         is_ycbcr_planar_format(dst->info.format)) {
         const YcbcrCopySide ss = ycbcr_copy_side(src, r.src_subresource);
         const YcbcrCopySide ds = ycbcr_copy_side(dst, r.dst_subresource);
-        if (!ss.ok || !ds.ok || ss.bpp != ds.bpp) {
+        if (!ss.ok || !ds.ok || ss.bpp != ds.bpp ||
+            ss.layer_count != ds.layer_count) {
             *error = "image copy: invalid multi-planar copy side";
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         const uint64_t row_bytes = static_cast<uint64_t>(r.extent.width) *
                                    ss.bpp;
-        for (uint32_t y = 0; y < r.extent.height; ++y) {
-            const uint64_t so = ss.base +
-                static_cast<uint64_t>(r.src_offset.y + y) * ss.pitch +
-                static_cast<uint64_t>(r.src_offset.x) * ss.element_stride;
-            const uint64_t doff = ds.base +
-                static_cast<uint64_t>(r.dst_offset.y + y) * ds.pitch +
-                static_cast<uint64_t>(r.dst_offset.x) * ds.element_stride;
-            if (ss.element_stride != ss.bpp ||
-                ds.element_stride != ds.bpp) {
-                for (uint32_t x = 0; x < r.extent.width; ++x)
-                    std::memmove(dp + doff + x * ds.element_stride,
-                                 sp + so + x * ss.element_stride,
-                                 ss.bpp);
-            } else {
-                std::memmove(dp + doff, sp + so,
-                             static_cast<size_t>(row_bytes));
+        for (uint32_t layer = 0; layer < ss.layer_count; ++layer) {
+            const uint64_t src_layer = ss.base +
+                static_cast<uint64_t>(ss.base_layer + layer) *
+                    ss.layer_stride;
+            const uint64_t dst_layer = ds.base +
+                static_cast<uint64_t>(ds.base_layer + layer) *
+                    ds.layer_stride;
+            for (uint32_t y = 0; y < r.extent.height; ++y) {
+                const uint64_t so = src_layer +
+                    static_cast<uint64_t>(r.src_offset.y + y) * ss.pitch +
+                    static_cast<uint64_t>(r.src_offset.x) * ss.element_stride;
+                const uint64_t doff = dst_layer +
+                    static_cast<uint64_t>(r.dst_offset.y + y) * ds.pitch +
+                    static_cast<uint64_t>(r.dst_offset.x) * ds.element_stride;
+                if (ss.element_stride != ss.bpp ||
+                    ds.element_stride != ds.bpp) {
+                    for (uint32_t x = 0; x < r.extent.width; ++x)
+                        std::memmove(dp + doff + x * ds.element_stride,
+                                     sp + so + x * ss.element_stride,
+                                     ss.bpp);
+                } else {
+                    std::memmove(dp + doff, sp + so,
+                                 static_cast<size_t>(row_bytes));
+                }
             }
         }
         return VK_SUCCESS;

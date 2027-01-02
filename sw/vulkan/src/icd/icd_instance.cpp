@@ -443,7 +443,7 @@ static VkResult query_image_format_properties_impl(
         }
         out.maxExtent = {4096, 4096, 1};
         out.maxMipLevels = 1;
-        out.maxArrayLayers = 1;
+        out.maxArrayLayers = kMaxImageArrayLayers;
         out.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
         out.maxResourceSize = kMaxImageResourceSize;
         *pImageFormatProperties = out;
@@ -1508,6 +1508,18 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->ycbcr2plane444Formats =
                     find_device_extension(
                         "VK_EXT_ycbcr_2plane_444_formats")
+                        ? VK_TRUE
+                        : VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_ARRAYS_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceYcbcrImageArraysFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_ARRAYS_FEATURES_EXT;
+                f->ycbcrImageArrays =
+                    find_device_extension("VK_EXT_ycbcr_image_arrays")
                         ? VK_TRUE
                         : VK_FALSE;
                 break;
