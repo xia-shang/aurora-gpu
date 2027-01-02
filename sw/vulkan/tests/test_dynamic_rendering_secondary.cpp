@@ -93,8 +93,14 @@ struct GfxContext {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
         cond.conditionalRendering = VK_TRUE;
         cond.inheritedConditionalRendering = VK_TRUE;
+        VkPhysicalDeviceMaintenance7FeaturesKHR m7{};
+        m7.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR;
+        m7.maintenance7 = VK_TRUE;
+        cond.pNext = &m7;
         const char* exts[] = {VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME,
-                              VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME};
+                              VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME,
+                              VK_KHR_MAINTENANCE_7_EXTENSION_NAME};
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -106,7 +112,7 @@ struct GfxContext {
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.pEnabledFeatures = &feat;
-        dci.enabledExtensionCount = 2;
+        dci.enabledExtensionCount = 3;
         dci.ppEnabledExtensionNames = exts;
         dci.pNext = &cond;
         VkResult r = vkCreateDevice(phys, &dci, nullptr, out_device);
@@ -2291,6 +2297,125 @@ bool test_load_store_none_dynamic(GfxContext& ctx) {
     return g_failures == 0;
 }
 
+bool test_maintenance7_mixed_dynamic(GfxContext& ctx) {
+    VertexBuffer vb;
+    if (!create_vertex_buffer(ctx.device, &vb)) return false;
+    const VkViewport full_vp{0.0f, 0.0f, static_cast<float>(kW),
+                             static_cast<float>(kH), 0.0f, 1.0f};
+    const VkRect2D full_sc{{0, 0}, {kW, kH}};
+    Image color, depth;
+    if (!create_image(ctx.device, &color, VK_FORMAT_R8G8B8A8_UNORM, 1,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+        !create_image(ctx.device, &depth, VK_FORMAT_D32_SFLOAT, 1,
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+        return false;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (create_graphics_pipeline(
+            ctx.device, VK_NULL_HANDLE, true, {VK_FORMAT_R8G8B8A8_UNORM}, 1,
+            VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED, "depth_tri.frag.spv",
+            full_vp, full_sc, false, &pipe) != VK_SUCCESS)
+        return false;
+    VkClearValue cclear{};
+    cclear.color.float32[0] = kClearR;
+    cclear.color.float32[1] = kClearG;
+    cclear.color.float32[2] = kClearB;
+    cclear.color.float32[3] = 1.0f;
+    VkRenderingAttachmentInfo ca = make_color_attachment(color, cclear);
+    VkRenderingAttachmentInfo da = make_depth_attachment(depth);
+
+    // Valid secondary whose inheritance flags match a primary carrying
+    // VK_RENDERING_CONTENTS_INLINE_BIT_KHR | SECONDARY bit (inheritance flags
+    // equal the primary flags with the secondary-contents bit excluded).
+    VkCommandBuffer sec = allocate_secondary(ctx.device, ctx.pool);
+    if (!sec) return false;
+    if (begin_dynamic_secondary(
+            sec, {VK_FORMAT_R8G8B8A8_UNORM}, VK_FORMAT_D32_SFLOAT,
+            VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT,
+            VK_RENDERING_CONTENTS_INLINE_BIT_KHR) != VK_SUCCESS)
+        return false;
+    VkDeviceSize near_off = sizeof(kFullFar);
+    vkCmdBindPipeline(sec, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdBindVertexBuffers(sec, 0, 1, &vb.buffer, &near_off);
+    vkCmdDraw(sec, kQuadVerts, 1, 0, 0);
+    if (vkEndCommandBuffer(sec) != VK_SUCCESS) return false;
+
+    // Primary: inline far draw + executed near secondary in one dynamic
+    // rendering instance.
+    if (!begin_primary(ctx)) return false;
+    begin_rendering(ctx.cb,
+                    VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
+                        VK_RENDERING_CONTENTS_INLINE_BIT_KHR,
+                    {ca}, &da, nullptr);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    VkDeviceSize far_off = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &far_off);
+    vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+    vkCmdExecuteCommands(ctx.cb, 1, &sec);
+    vkCmdEndRendering(ctx.cb);
+    if (!submit_primary(ctx)) return false;
+    std::vector<uint8_t> mixed_color, mixed_depth;
+    if (!read_image(ctx.device, color, &mixed_color) ||
+        !read_image(ctx.device, depth, &mixed_depth))
+        return false;
+    EXPECT(check_1x_scene(mixed_color, mixed_depth),
+           "maintenance7 dynamic mixed inline+secondary produces expected "
+           "colour and depth");
+
+    // Flags=INLINE only: inline draw executes, ExecuteCommands is rejected.
+    if (!begin_primary(ctx)) return false;
+    begin_rendering(ctx.cb, VK_RENDERING_CONTENTS_INLINE_BIT_KHR, {ca}, &da,
+                    nullptr);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    far_off = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &far_off);
+    vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+    vkCmdExecuteCommands(ctx.cb, 1, &sec);
+    vkCmdEndRendering(ctx.cb);
+    if (!submit_primary(ctx)) return false;
+    std::vector<uint8_t> inline_only_color;
+    if (!read_image(ctx.device, color, &inline_only_color)) return false;
+    EXPECT(inline_only_color[0] == 255 && inline_only_color[2] == 0,
+           "maintenance7 dynamic INLINE-only allows inline draw and rejects "
+           "ExecuteCommands");
+
+    // Inheritance-flag mismatch (secondary lacks the INLINE bit) is rejected
+    // at record time, leaving only the inline draw.
+    VkCommandBuffer sec_mismatch = allocate_secondary(ctx.device, ctx.pool);
+    if (!sec_mismatch) return false;
+    if (begin_dynamic_secondary(
+            sec_mismatch, {VK_FORMAT_R8G8B8A8_UNORM}, VK_FORMAT_D32_SFLOAT,
+            VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT, 0) != VK_SUCCESS)
+        return false;
+    vkCmdBindPipeline(sec_mismatch, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    near_off = sizeof(kFullFar);
+    vkCmdBindVertexBuffers(sec_mismatch, 0, 1, &vb.buffer, &near_off);
+    vkCmdDraw(sec_mismatch, kQuadVerts, 1, 0, 0);
+    if (vkEndCommandBuffer(sec_mismatch) != VK_SUCCESS) return false;
+    if (!begin_primary(ctx)) return false;
+    begin_rendering(ctx.cb,
+                    VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
+                        VK_RENDERING_CONTENTS_INLINE_BIT_KHR,
+                    {ca}, &da, nullptr);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    far_off = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &far_off);
+    vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+    vkCmdExecuteCommands(ctx.cb, 1, &sec_mismatch);
+    vkCmdEndRendering(ctx.cb);
+    if (!submit_primary(ctx)) return false;
+    std::vector<uint8_t> mismatch_color;
+    if (!read_image(ctx.device, color, &mismatch_color)) return false;
+    EXPECT(mismatch_color[0] == 255 && mismatch_color[2] == 0,
+           "maintenance7 dynamic secondary inheritance flags mismatch "
+           "rejected without executing secondary");
+
+    vkDestroyPipeline(ctx.device, pipe, nullptr);
+    destroy_vertex_buffer(ctx.device, &vb);
+    destroy_image(ctx.device, &color);
+    destroy_image(ctx.device, &depth);
+    return true;
+}
+
 int main() {
     const char* out = std::getenv("AURORA_VK_DYNAMIC_SECONDARY_OUT");
     if (out && out[0]) g_outdir = out;
@@ -2300,6 +2425,7 @@ int main() {
     if (ok) ok = test_conditional_secondary(ctx);
     if (ok) ok = test_inherited_state_and_render_area(ctx);
     if (ok) ok = test_load_store_none_dynamic(ctx);
+    if (ok) ok = test_maintenance7_mixed_dynamic(ctx);
     if (ok) ok = test_validation_matrix(ctx);
     if (!ok || g_failures != 0) {
         std::fprintf(stderr,

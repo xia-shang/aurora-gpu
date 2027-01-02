@@ -234,15 +234,19 @@ bool reject_sync_secondary_command(VkCommandBuffer cb, const char* what) {
     return false;
 }
 
-// A render pass begun with SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS accepts
-// only vkCmdExecuteCommands until vkCmdEndRenderPass (apart from state binds
-// which record nothing).
+// A render pass/dynamic rendering begun with secondary-only contents
+// (VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS or dynamic rendering with
+// only VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) accepts only
+// vkCmdExecuteCommands until the render pass instance ends (apart from state
+// binds which record nothing).  VK_KHR_maintenance7's mixed inline/secondary
+// modes set active_inline_allowed true so inline draws are accepted alongside
+// executed secondary command buffers.
 bool reject_inline_in_secondary_contents(const VkCommandBuffer_T* cb,
                                           const char* what) {
-    if (cb->active_secondary_contents) {
+    if (!cb->active_inline_allowed) {
         ICD_ERROR("%s: the active render pass or dynamic rendering was begun "
-                  "with secondary command buffer contents; record the draw "
-                  "in a secondary command buffer and execute it with "
+                  "with secondary-only command buffer contents; record the "
+                  "draw in a secondary command buffer and execute it with "
                   "vkCmdExecuteCommands", what);
         return true;
     }

@@ -102,6 +102,28 @@ constexpr uint32_t kMaxInlineUniformTotalSize =
 // are snapshotted into the command buffer at record time and use the same
 // constant-bank descriptor table as ordinary descriptor sets.
 constexpr uint32_t kMaxPushDescriptors = 32;
+// VK_KHR_maintenance7 dynamic uniform/storage-buffer total limits.  The
+// implementation supports the same bounded dynamic counts as the core
+// maxDescriptorSetUniformBuffersDynamic (16) and
+// maxDescriptorSetStorageBuffersDynamic (64) limits; the maintenance7 total
+// properties report the exact spec-minimum combined capacity and
+// vkCreatePipelineLayout enforces these counts.
+constexpr uint32_t kMaxDescriptorSetUniformBuffersDynamic = 16;
+constexpr uint32_t kMaxDescriptorSetStorageBuffersDynamic = 64;
+constexpr uint32_t kMaxDescriptorSetTotalUniformBuffersDynamic =
+    kMaxDescriptorSetUniformBuffersDynamic;
+constexpr uint32_t kMaxDescriptorSetTotalStorageBuffersDynamic =
+    kMaxDescriptorSetStorageBuffersDynamic;
+constexpr uint32_t kMaxDescriptorSetTotalBuffersDynamic =
+    kMaxDescriptorSetTotalUniformBuffersDynamic +
+    kMaxDescriptorSetTotalStorageBuffersDynamic;
+constexpr uint32_t kMaxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic =
+    kMaxDescriptorSetUniformBuffersDynamic;
+constexpr uint32_t kMaxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic =
+    kMaxDescriptorSetStorageBuffersDynamic;
+constexpr uint32_t kMaxDescriptorSetUpdateAfterBindTotalBuffersDynamic =
+    kMaxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic +
+    kMaxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic;
 // VK_KHR_maintenance6 maxCombinedImageSamplerDescriptorCount.  Every supported
 // YCbCr combined-image-sampler format uses one descriptor in this ICD (mirrored
 // by VkSamplerYcbcrConversionImageFormatProperties::
@@ -1631,6 +1653,9 @@ struct Cmd {
     // render-pass/framebuffer pair and are validated against the same backend
     // subset.  has_depth also covers a pipeline-created depth attachment.
     bool dynamic_rendering = false;
+    // VkRenderingInfo::flags captured for dynamic-rendering ExecuteCommands
+    // execution-time secondary inheritance validation.
+    VkRenderingFlags rendering_flags = 0;
     bool render_pass_drew = false;  // any draw executed in the active pass
     // G6.9.2: subpass this draw/transition belongs to within render_pass.
     uint32_t subpass = 0;
@@ -1851,7 +1876,12 @@ struct VkCommandBuffer_T {
     bool active_fb_views_valid = false;
     uint32_t active_subpass = 0;
     bool active_render_pass_drew = false;
+    // Active render-pass/dynamic-rendering contents mode: secondary command
+    // buffers are allowed when active_secondary_contents is true; inline
+    // draws are allowed unless active_inline_allowed is false (secondary-only
+    // contents).
     bool active_secondary_contents = false;
+    bool active_inline_allowed = true;
     bool active_dynamic_rendering = false;
     VkRenderingFlags active_rendering_flags = 0;
     // Dynamic-rendering multiview state (VkRenderingInfo::viewMask/layerCount).
@@ -2404,6 +2434,10 @@ struct VkDevice_T {
     // VK_KHR_maintenance6 feature enabled at device creation.  Gates index
     // buffer VK_NULL_HANDLE binding and VkBindMemoryStatusKHR reporting.
     bool maintenance6 = false;
+    // VK_KHR_maintenance7 feature enabled at device creation.  Gates mixed
+    // inline/secondary render-pass contents and the maintenance7 dynamic
+    // descriptor total limit rules.
+    bool maintenance7 = false;
     // VK_EXT_memory_priority feature enabled at device creation.  Gates
     // VkMemoryPriorityAllocateInfoEXT on VkMemoryAllocateInfo pNext chains.
     // VK_EXT_pageable_device_local_memory is intentionally not advertised:

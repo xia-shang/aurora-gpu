@@ -89,6 +89,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(
         cb->active_subpass = 0;
         cb->active_render_pass_drew = false;
         cb->active_secondary_contents = false;
+        cb->active_inline_allowed = true;
         cb->active_dynamic_rendering = false;
         cb->active_rendering_flags = 0;
         cb->inherited_render_pass = nullptr;
@@ -530,13 +531,33 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
                 // the inherited predicate.
                 inherited_non_rendering = true;
             } else {
-            if (iri->flags != 0) {
-                ICD_ERROR("vkBeginCommandBuffer: unsupported dynamic "
-                          "rendering inheritance flags 0x%x (suspend/resume, "
-                          "inline/legacy dithering and contents flags are "
-                          "outside the subset)",
-                          static_cast<unsigned>(iri->flags));
-                return VK_ERROR_FEATURE_NOT_PRESENT;
+            {
+                const VkRenderingFlags allowed_inherited =
+                    maintenance7_feature_enabled(cb->device)
+                        ? VK_RENDERING_CONTENTS_INLINE_BIT_KHR
+                        : 0;
+                if (iri->flags & ~allowed_inherited) {
+                    if ((iri->flags & VK_RENDERING_CONTENTS_INLINE_BIT_KHR) &&
+                        !maintenance7_feature_enabled(cb->device) &&
+                        !(iri->flags &
+                          ~VK_RENDERING_CONTENTS_INLINE_BIT_KHR)) {
+                        ICD_ERROR("vkBeginCommandBuffer: dynamic rendering "
+                                  "inheritance flags 0x%x include "
+                                  "VK_RENDERING_CONTENTS_INLINE_BIT_KHR which "
+                                  "requires the VK_KHR_maintenance7 extension "
+                                  "and maintenance7 feature",
+                                  static_cast<unsigned>(iri->flags));
+                    } else {
+                        ICD_ERROR("vkBeginCommandBuffer: unsupported dynamic "
+                                  "rendering inheritance flags 0x%x "
+                                  "(suspend/resume, legacy dithering and "
+                                  "secondary contents flags are outside the "
+                                  "subset)",
+                                  static_cast<unsigned>(iri->flags));
+                    }
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                inherited_render_flags = iri->flags;
             }
             if (iri->viewMask != 0) {
                 if ((iri->viewMask & ~kMaxViewMask) != 0) {
@@ -669,6 +690,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->active_subpass = 0;
     cb->active_render_pass_drew = false;
     cb->active_secondary_contents = false;
+    cb->active_inline_allowed = true;
     cb->active_dynamic_rendering = false;
     cb->active_rendering_flags = 0;
     cb->active_render_area_valid = false;
@@ -883,6 +905,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->active_subpass = 0;
     cb->active_render_pass_drew = false;
     cb->active_secondary_contents = false;
+    cb->active_inline_allowed = true;
     cb->active_dynamic_rendering = false;
     cb->active_rendering_flags = 0;
     cb->active_render_area_valid = false;

@@ -262,6 +262,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     VkPhysicalDeviceMaintenance6FeaturesKHR m6_feat{};
     m6_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR;
+    VkPhysicalDeviceMaintenance7FeaturesKHR m7_feat{};
+    m7_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR;
     VkPhysicalDeviceMemoryPriorityFeaturesEXT memory_priority_feat{};
     memory_priority_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
@@ -295,7 +298,8 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     pp_feat.pNext = &ssc_feat;
     ssc_feat.pNext = &pipeline_exec_feat;
     pipeline_exec_feat.pNext = &m6_feat;
-    m6_feat.pNext = &image_compression_feat;
+    m6_feat.pNext = &m7_feat;
+    m7_feat.pNext = &image_compression_feat;
     v11.pNext = &s16;
     s16.pNext = &mv;
     mv.pNext = &vp;
@@ -398,6 +402,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
            "this profile");
     EXPECT(m6_feat.maintenance6 == VK_TRUE,
            "VK_KHR_maintenance6 maintenance6 feature reports true in this "
+           "profile");
+    EXPECT(m7_feat.maintenance7 == VK_TRUE,
+           "VK_KHR_maintenance7 maintenance7 feature reports true in this "
            "profile");
     EXPECT(image_compression_feat.imageCompressionControl == VK_TRUE,
            "VK_EXT_image_compression_control imageCompressionControl feature "
@@ -874,6 +881,65 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
                "fragment-shading-rate clamping in this profile");
     }
 
+    // VK_KHR_maintenance7 properties are truthful and stable in every
+    // supported API profile, and the layered-API list reports zero layers
+    // for this non-layered implementation without writing pLayeredApis.
+    {
+        VkPhysicalDeviceMaintenance7PropertiesKHR m7p{};
+        m7p.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_PROPERTIES_KHR;
+        VkPhysicalDeviceLayeredApiPropertiesListKHR ll{};
+        ll.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_PROPERTIES_LIST_KHR;
+        VkPhysicalDeviceLayeredApiPropertiesKHR entry{};
+        entry.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_PROPERTIES_KHR;
+        VkPhysicalDeviceLayeredApiVulkanPropertiesKHR vkprops{};
+        vkprops.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_VULKAN_PROPERTIES_KHR;
+        vkprops.properties.properties.apiVersion = 0xDEADBEEFu;
+        entry.pNext = &vkprops;
+        entry.vendorID = 0x12345678u;
+        entry.deviceID = 0x9ABCDEF0u;
+        entry.layeredAPI = VK_PHYSICAL_DEVICE_LAYERED_API_VULKAN_KHR;
+        std::snprintf(entry.deviceName, sizeof entry.deviceName, "sentinel");
+        const auto entry_before = entry;
+        const auto vkprops_before = vkprops;
+        ll.layeredApiCount = 1;
+        ll.pLayeredApis = &entry;
+        m7p.pNext = &ll;
+        VkPhysicalDeviceProperties2 mp2{};
+        mp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        mp2.pNext = &m7p;
+        vkGetPhysicalDeviceProperties2(phys, &mp2);
+        EXPECT(m7p.sType ==
+                   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_PROPERTIES_KHR &&
+                   m7p.robustFragmentShadingRateAttachmentAccess == VK_FALSE &&
+                   m7p.separateDepthStencilAttachmentAccess == VK_FALSE &&
+                   m7p.maxDescriptorSetTotalUniformBuffersDynamic == 16 &&
+                   m7p.maxDescriptorSetTotalStorageBuffersDynamic == 64 &&
+                   m7p.maxDescriptorSetTotalBuffersDynamic == 80 &&
+                   m7p.maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic ==
+                       16 &&
+                   m7p.maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic ==
+                       64 &&
+                   m7p.maxDescriptorSetUpdateAfterBindTotalBuffersDynamic == 80,
+               "maintenance7 properties truthful in this profile");
+        EXPECT(ll.sType ==
+                   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_PROPERTIES_LIST_KHR &&
+                   ll.layeredApiCount == 0 &&
+                   std::memcmp(&entry, &entry_before, sizeof entry) == 0 &&
+                   std::memcmp(&vkprops, &vkprops_before, sizeof vkprops) ==
+                       0,
+               "non-layered implementation reports zero layered APIs and "
+               "does not write entries or forward Vulkan layered properties");
+        ll.pLayeredApis = nullptr;
+        ll.layeredApiCount = 42;
+        vkGetPhysicalDeviceProperties2(phys, &mp2);
+        EXPECT(ll.layeredApiCount == 0,
+               "null pLayeredApis query returns zero layered API count");
+    }
+
     // Sparse image properties core and 2 queries agree (count 0: no sparse).
     VkPhysicalDeviceSparseImageFormatInfo2 sfi{};
     sfi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SPARSE_IMAGE_FORMAT_INFO_2;
@@ -962,6 +1028,7 @@ void test_default_api13() {
              "VK_KHR_8bit_storage", "VK_KHR_timeline_semaphore",
              "VK_KHR_synchronization2", "VK_KHR_copy_commands2",
              "VK_KHR_maintenance4", "VK_KHR_maintenance6",
+             "VK_KHR_maintenance7",
              "VK_KHR_separate_depth_stencil_layouts",
              "VK_EXT_inline_uniform_block", "VK_EXT_private_data",
              "VK_KHR_buffer_device_address",
@@ -1107,6 +1174,10 @@ void test_default_api13() {
     EXPECT(has_ext(dexts, "VK_KHR_maintenance6", &maintenance6_ver) &&
                maintenance6_ver == 1,
            "VK_KHR_maintenance6 advertised at spec version 1");
+    uint32_t maintenance7_ver = 0;
+    EXPECT(has_ext(dexts, "VK_KHR_maintenance7", &maintenance7_ver) &&
+               maintenance7_ver == 1,
+           "VK_KHR_maintenance7 advertised at spec version 1");
     uint32_t subpass_feedback_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_subpass_merge_feedback",
                    &subpass_feedback_ver) &&
@@ -1359,6 +1430,77 @@ void test_default_api13() {
                                     &dbad),
                       VK_ERROR_FEATURE_NOT_PRESENT,
                       "1.1 non-boolean maintenance6 rejected");
+        if (dbad) vkDestroyDevice(dbad, nullptr);
+    }
+    {
+        uint32_t m7v = 0;
+        EXPECT(has_ext(dexts, "VK_KHR_maintenance7", &m7v) && m7v == 1,
+               "1.1 profile advertises VK_KHR_maintenance7 at spec version 1");
+        VkPhysicalDeviceMaintenance7FeaturesKHR m7{};
+        m7.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 mf2{};
+        mf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        mf2.pNext = &m7;
+        vkGetPhysicalDeviceFeatures2(phys, &mf2);
+        EXPECT(m7.maintenance7 == VK_TRUE,
+               "1.1 profile reports maintenance7 feature true");
+        VkPhysicalDeviceMaintenance7PropertiesKHR m7p{};
+        m7p.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_PROPERTIES_KHR;
+        VkPhysicalDeviceLayeredApiPropertiesListKHR ll{};
+        ll.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_PROPERTIES_LIST_KHR;
+        ll.pLayeredApis = nullptr;
+        m7p.pNext = &ll;
+        VkPhysicalDeviceProperties2 mp2{};
+        mp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        mp2.pNext = &m7p;
+        vkGetPhysicalDeviceProperties2(phys, &mp2);
+        EXPECT(m7p.robustFragmentShadingRateAttachmentAccess == VK_FALSE &&
+                   m7p.separateDepthStencilAttachmentAccess == VK_FALSE &&
+                   m7p.maxDescriptorSetTotalUniformBuffersDynamic == 16 &&
+                   m7p.maxDescriptorSetTotalStorageBuffersDynamic == 64 &&
+                   m7p.maxDescriptorSetTotalBuffersDynamic == 80 &&
+                   m7p.maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic ==
+                       16 &&
+                   m7p.maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic ==
+                       64 &&
+                   m7p.maxDescriptorSetUpdateAfterBindTotalBuffersDynamic == 80 &&
+                   ll.layeredApiCount == 0,
+               "1.1 profile maintenance7 properties and layered count match "
+               "default profile");
+        VkDevice m7_ext_only = VK_NULL_HANDLE;
+        VK_CHECK(create_device(phys, {"VK_KHR_maintenance7"}, nullptr,
+                               &m7_ext_only));
+        if (m7_ext_only) vkDestroyDevice(m7_ext_only, nullptr);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 wrap{};
+            wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            wrap.pNext = &m7;
+            const void* pnext =
+                nested ? static_cast<const void*>(&wrap)
+                       : static_cast<const void*>(&m7);
+            m7.maintenance7 = VK_TRUE;
+            VkDevice dfull = VK_NULL_HANDLE;
+            VK_CHECK(create_device(phys, {"VK_KHR_maintenance7"}, pnext,
+                                   &dfull));
+            if (dfull) vkDestroyDevice(dfull, nullptr);
+            VkDevice dnoext = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(phys, {}, pnext, &dnoext),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          nested ? "1.1 nested maintenance7 feature requires "
+                                   "the extension"
+                                 : "1.1 direct maintenance7 feature requires "
+                                   "the extension");
+            if (dnoext) vkDestroyDevice(dnoext, nullptr);
+        }
+        m7.maintenance7 = static_cast<VkBool32>(2);
+        VkDevice dbad = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {"VK_KHR_maintenance7"}, &m7,
+                                    &dbad),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "1.1 non-boolean maintenance7 rejected");
         if (dbad) vkDestroyDevice(dbad, nullptr);
     }
     {
@@ -2785,6 +2927,49 @@ void test_default_api13() {
             vkDestroyInstance(i10p, nullptr);
         }
     }
+    // VK_KHR_maintenance7 dependency: VK_VERSION_1_1 only.  A Vulkan 1.0
+    // instance rejects the extension even with properties2; the feature and
+    // extension are hidden below 1.1.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(
+                    p10, {"VK_KHR_maintenance7"}, nullptr, &dmiss),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "1.0 maintenance7 extension requires Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            VkPhysicalDeviceMaintenance7FeaturesKHR m7{};
+            m7.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR;
+            m7.maintenance7 = VK_TRUE;
+            VkDevice dnoext = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(p10, {}, &m7, &dnoext),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 maintenance7 feature rejected without "
+                          "extension");
+            if (dnoext) vkDestroyDevice(dnoext, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10p));
+        if (i10p) {
+            VkPhysicalDevice p10 = get_single_phys(i10p);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(
+                    p10, {"VK_KHR_maintenance7"}, nullptr, &dmiss),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "1.0 maintenance7 dependency is Vulkan 1.1, not properties2");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10p, nullptr);
+        }
+    }
     // VK_EXT_subpass_merge_feedback dependency:
     // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1).
     // A 1.0 instance without properties2 rejects the extension; with
@@ -3817,6 +4002,7 @@ void test_profile11() {
                has_ext(dexts, "VK_EXT_shader_stencil_export") &&
                has_ext(dexts, "VK_KHR_shader_float_controls2") &&
                has_ext(dexts, "VK_KHR_maintenance6") &&
+               has_ext(dexts, "VK_KHR_maintenance7") &&
                has_ext(dexts, "VK_KHR_workgroup_memory_explicit_layout") &&
                has_ext(dexts, "VK_KHR_line_rasterization") &&
                has_ext(dexts, "VK_EXT_line_rasterization") &&

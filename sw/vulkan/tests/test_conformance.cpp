@@ -200,11 +200,16 @@ struct Ctx {
         maintenance6.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR;
         maintenance6.maintenance6 = VK_TRUE;
+        VkPhysicalDeviceMaintenance7FeaturesKHR maintenance7{};
+        maintenance7.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR;
+        maintenance7.maintenance7 = VK_TRUE;
         VkPhysicalDeviceMemoryPriorityFeaturesEXT memory_priority{};
         memory_priority.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
         memory_priority.memoryPriority = VK_TRUE;
-        maintenance6.pNext = &memory_priority;
+        maintenance6.pNext = &maintenance7;
+        maintenance7.pNext = &memory_priority;
         VkPhysicalDeviceImageCompressionControlFeaturesEXT
             image_compression_control{};
         image_compression_control.sType =
@@ -234,7 +239,8 @@ struct Ctx {
         pp_create.pNext = &subgroup_size_control;
         subgroup_size_control.pNext = &pipeline_exec_create;
         pipeline_exec_create.pNext = &maintenance6;
-        maintenance6.pNext = &memory_priority;
+        maintenance6.pNext = &maintenance7;
+        maintenance7.pNext = &memory_priority;
         f2.pNext = &di;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -268,10 +274,11 @@ struct Ctx {
                               "VK_KHR_pipeline_executable_properties",
                               "VK_EXT_astc_decode_mode",
                               "VK_KHR_maintenance6",
+                              "VK_KHR_maintenance7",
                               "VK_EXT_image_compression_control",
                               "VK_KHR_push_descriptor",
                               "VK_EXT_discard_rectangles"};
-        dci.enabledExtensionCount = 30;
+        dci.enabledExtensionCount = 31;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -393,6 +400,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_pipeline_creation_feedback",
         "VK_EXT_astc_decode_mode",
         "VK_KHR_maintenance6",
+        "VK_KHR_maintenance7",
         "VK_EXT_image_compression_control",
         "VK_EXT_depth_range_unrestricted",
         "VK_EXT_discard_rectangles",
@@ -8424,6 +8432,162 @@ bool test_maintenance6(Ctx& ctx, std::vector<uint32_t>* dump) {
     return g_failures == failures_before;
 }
 
+bool test_maintenance7(Ctx& ctx, std::vector<uint32_t>* dump) {
+    const int failures_before = g_failures;
+    // VK_KHR_maintenance7 shared RefBackend/RTL contract: spec 1 metadata,
+    // feature/property truthfulness, non-layered API query semantics,
+    // dynamic descriptor total limits and 32-bit query result parity.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    uint32_t m7_count = 0;
+    uint32_t m7_version = 0;
+    for (const VkExtensionProperties& e : exts) {
+        if (std::strcmp(e.extensionName, "VK_KHR_maintenance7") == 0) {
+            ++m7_count;
+            m7_version = e.specVersion;
+        }
+    }
+    EXPECT(m7_count == 1 && m7_version == 1,
+           "VK_KHR_maintenance7 advertised once at spec version 1");
+    dump_word(dump, m7_count);
+    dump_word(dump, m7_version);
+
+    VkPhysicalDeviceMaintenance7FeaturesKHR feat{};
+    feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &feat;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+    EXPECT(feat.maintenance7 == VK_TRUE,
+           "maintenance7 feature queried true");
+    dump_word(dump, feat.maintenance7);
+
+    VkPhysicalDeviceMaintenance7PropertiesKHR props{};
+    props.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_PROPERTIES_KHR;
+    VkPhysicalDeviceLayeredApiPropertiesListKHR layered{};
+    layered.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_PROPERTIES_LIST_KHR;
+    layered.pLayeredApis = nullptr;
+    props.pNext = &layered;
+    VkPhysicalDeviceProperties2 p2{};
+    p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    p2.pNext = &props;
+    vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
+    EXPECT(props.robustFragmentShadingRateAttachmentAccess == VK_FALSE &&
+               props.separateDepthStencilAttachmentAccess == VK_FALSE &&
+               props.maxDescriptorSetTotalUniformBuffersDynamic == 16 &&
+               props.maxDescriptorSetTotalStorageBuffersDynamic == 64 &&
+               props.maxDescriptorSetTotalBuffersDynamic == 80 &&
+               props.maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic ==
+                   16 &&
+               props.maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic ==
+                   64 &&
+               props.maxDescriptorSetUpdateAfterBindTotalBuffersDynamic == 80 &&
+               layered.layeredApiCount == 0,
+           "maintenance7 properties truthful and layered count zero for "
+           "non-layered implementation");
+    dump_word(dump, props.robustFragmentShadingRateAttachmentAccess);
+    dump_word(dump, props.separateDepthStencilAttachmentAccess);
+    dump_word(dump, props.maxDescriptorSetTotalUniformBuffersDynamic);
+    dump_word(dump, props.maxDescriptorSetTotalStorageBuffersDynamic);
+    dump_word(dump, props.maxDescriptorSetTotalBuffersDynamic);
+    dump_word(dump, props.maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic);
+    dump_word(dump, props.maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic);
+    dump_word(dump, props.maxDescriptorSetUpdateAfterBindTotalBuffersDynamic);
+    dump_word(dump, layered.layeredApiCount);
+
+    // Dynamic descriptor total limit: 16 dynamic uniform accepted, 17 rejected.
+    {
+        VkDescriptorSetLayoutBinding b[2]{};
+        for (int i = 0; i < 2; ++i) {
+            b[i].binding = i;
+            b[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+            b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo sli{};
+        sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        sli.pBindings = b;
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        VkPipelineLayout pl = VK_NULL_HANDLE;
+        b[0].descriptorCount = 16;
+        sli.bindingCount = 1;
+        VkDescriptorSetLayout dsl16 = VK_NULL_HANDLE;
+        EXPECT(vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr, &dsl16) ==
+                   VK_SUCCESS,
+               "maintenance7 16 dynamic uniform layout created");
+        pli.setLayoutCount = 1;
+        pli.pSetLayouts = &dsl16;
+        const VkResult r16 =
+            vkCreatePipelineLayout(ctx.device, &pli, nullptr, &pl);
+        EXPECT(r16 == VK_SUCCESS,
+               "maintenance7 16 dynamic uniform pipeline layout accepted");
+        dump_word(dump, r16 == VK_SUCCESS ? 1u : 0u);
+        if (pl) vkDestroyPipelineLayout(ctx.device, pl, nullptr);
+        if (dsl16) vkDestroyDescriptorSetLayout(ctx.device, dsl16, nullptr);
+        pl = VK_NULL_HANDLE;
+        b[0].descriptorCount = 17;
+        VkDescriptorSetLayout dsl17 = VK_NULL_HANDLE;
+        EXPECT(vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr, &dsl17) ==
+                   VK_SUCCESS,
+               "maintenance7 17 dynamic uniform layout created");
+        pli.pSetLayouts = &dsl17;
+        const VkResult r17 =
+            vkCreatePipelineLayout(ctx.device, &pli, nullptr, &pl);
+        EXPECT(r17 != VK_SUCCESS && pl == VK_NULL_HANDLE,
+               "maintenance7 17 dynamic uniform pipeline layout rejected");
+        dump_word(dump, r17 != VK_SUCCESS ? 1u : 0u);
+        if (pl) vkDestroyPipelineLayout(ctx.device, pl, nullptr);
+        if (dsl17) vkDestroyDescriptorSetLayout(ctx.device, dsl17, nullptr);
+    }
+
+    // 32-bit query result parity with the 64-bit result for a timestamp query.
+    {
+        VkQueryPoolCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qci.queryCount = 1;
+        VkQueryPool qp = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateQueryPool(ctx.device, &qci, nullptr, &qp));
+        vkResetCommandBuffer(ctx.cb, 0);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        vkCmdResetQueryPool(ctx.cb, qp, 0, 1);
+        vkCmdWriteTimestamp(ctx.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
+        VK_CHECK(vkEndCommandBuffer(ctx.cb));
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &ctx.cb;
+        VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+        VK_CHECK(vkQueueWaitIdle(ctx.queue));
+        uint64_t v64 = 0;
+        uint32_t v32 = 0;
+        VkResult rr64 = vkGetQueryPoolResults(
+            ctx.device, qp, 0, 1, sizeof v64, &v64, sizeof v64,
+            VK_QUERY_RESULT_64_BIT);
+        VkResult rr32 = vkGetQueryPoolResults(
+            ctx.device, qp, 0, 1, sizeof v32, &v32, sizeof v32, 0);
+        EXPECT(rr64 == VK_SUCCESS && rr32 == VK_SUCCESS &&
+                   v32 == static_cast<uint32_t>(v64),
+               "maintenance7 32-bit timestamp result equals low 32 bits of "
+               "64-bit result");
+        dump_word(dump, rr64 == VK_SUCCESS ? 1u : 0u);
+        dump_word(dump, rr32 == VK_SUCCESS ? 1u : 0u);
+        dump_word(dump, v32 == static_cast<uint32_t>(v64) ? 1u : 0u);
+        vkDestroyQueryPool(ctx.device, qp, nullptr);
+    }
+    std::printf("conformance: VK_KHR_maintenance7 contract verified\n");
+    return g_failures == failures_before;
+}
+
 bool test_subgroup_size_control(Ctx& ctx) {
     const int failures_before = g_failures;
     // VK_EXT_subgroup_size_control / Vulkan 1.3 subgroup size control
@@ -11306,6 +11470,7 @@ int main() {
     if (!test_subgroup_size_control(ctx)) ++g_failures;
     if (!test_pipeline_executable_properties(ctx)) ++g_failures;
     if (!test_maintenance6(ctx, &dump)) ++g_failures;
+    if (!test_maintenance7(ctx, &dump)) ++g_failures;
     if (!test_image_compression_control(ctx, &dump)) ++g_failures;
     if (!test_subpass_merge_feedback(ctx, &dump)) ++g_failures;
     if (!test_astc_decode_mode(ctx, &dump)) ++g_failures;

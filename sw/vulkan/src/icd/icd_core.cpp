@@ -55,9 +55,11 @@ VkPhysicalDevice_T* physical_device() {
         l.maxPerStageResources = 128;
         l.maxDescriptorSetSamplers = 64;
         l.maxDescriptorSetUniformBuffers = 64;
-        l.maxDescriptorSetUniformBuffersDynamic = 16;
+        l.maxDescriptorSetUniformBuffersDynamic =
+            kMaxDescriptorSetUniformBuffersDynamic;
         l.maxDescriptorSetStorageBuffers = 64;
-        l.maxDescriptorSetStorageBuffersDynamic = 64;
+        l.maxDescriptorSetStorageBuffersDynamic =
+            kMaxDescriptorSetStorageBuffersDynamic;
         l.maxDescriptorSetSampledImages = 64;
         l.maxDescriptorSetStorageImages = 32;
         l.maxDescriptorSetInputAttachments = 4;

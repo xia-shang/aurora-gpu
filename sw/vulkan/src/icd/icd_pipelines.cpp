@@ -87,6 +87,115 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineLayout(
         }
         l->set_layouts.push_back(sl);
     }
+    // VK_KHR_maintenance7 / descriptor-indexing dynamic buffer limits:
+    // count dynamic uniform/storage descriptors across all set layouts,
+    // separating layouts created without UPDATE_AFTER_BIND_POOL_BIT (which
+    // count against the non-update-after-bind total limits) from all layouts
+    // (which count against the max(core/uab, maintenance7 total) limits).
+    // With maintenance7 enabled the total limits replace the legacy core
+    // per-type limits; both are reported truthfully as the same bounded
+    // capacity in this implementation, so the validation is exact in either
+    // feature state.
+    {
+        uint64_t all_uniform_dyn = 0, all_storage_dyn = 0;
+        uint64_t non_uab_uniform_dyn = 0, non_uab_storage_dyn = 0;
+        for (const VkDescriptorSetLayout_T* sl : l->set_layouts) {
+            const bool uab_pool =
+                (sl->flags &
+                 VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) !=
+                0;
+            for (const LayoutBinding& lb : sl->bindings) {
+                if (lb.count == 0) continue;
+                if (lb.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+                    all_uniform_dyn += lb.count;
+                    if (!uab_pool) non_uab_uniform_dyn += lb.count;
+                } else if (lb.type ==
+                           VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
+                    all_storage_dyn += lb.count;
+                    if (!uab_pool) non_uab_storage_dyn += lb.count;
+                }
+            }
+        }
+        const uint64_t non_uab_uniform_limit =
+            maintenance7_feature_enabled(dev)
+                ? kMaxDescriptorSetTotalUniformBuffersDynamic
+                : kMaxDescriptorSetUniformBuffersDynamic;
+        const uint64_t non_uab_storage_limit =
+            maintenance7_feature_enabled(dev)
+                ? kMaxDescriptorSetTotalStorageBuffersDynamic
+                : kMaxDescriptorSetStorageBuffersDynamic;
+        const uint64_t all_uniform_limit = std::max(
+            uint64_t{kMaxDescriptorSetTotalUniformBuffersDynamic},
+            uint64_t{kMaxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic});
+        const uint64_t all_storage_limit = std::max(
+            uint64_t{kMaxDescriptorSetTotalStorageBuffersDynamic},
+            uint64_t{kMaxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic});
+        const uint64_t total_limit = std::max(
+            uint64_t{kMaxDescriptorSetTotalBuffersDynamic},
+            uint64_t{kMaxDescriptorSetUpdateAfterBindTotalBuffersDynamic});
+        if (non_uab_uniform_dyn > non_uab_uniform_limit) {
+            ICD_ERROR("vkCreatePipelineLayout: %llu non-UPDATE_AFTER_BIND "
+                      "dynamic uniform buffer descriptor(s) exceed the limit "
+                      "%llu (VUID-VkPipelineLayoutCreateInfo-maintenance7-"
+                      "10003 / descriptorType-03030)",
+                      static_cast<unsigned long long>(non_uab_uniform_dyn),
+                      static_cast<unsigned long long>(non_uab_uniform_limit));
+            free_obj(l);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (non_uab_storage_dyn > non_uab_storage_limit) {
+            ICD_ERROR("vkCreatePipelineLayout: %llu non-UPDATE_AFTER_BIND "
+                      "dynamic storage buffer descriptor(s) exceed the limit "
+                      "%llu (VUID-VkPipelineLayoutCreateInfo-maintenance7-"
+                      "10004 / descriptorType-03032)",
+                      static_cast<unsigned long long>(non_uab_storage_dyn),
+                      static_cast<unsigned long long>(non_uab_storage_limit));
+            free_obj(l);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (maintenance7_feature_enabled(dev) &&
+            non_uab_uniform_dyn + non_uab_storage_dyn > total_limit) {
+            ICD_ERROR("vkCreatePipelineLayout: %llu non-UPDATE_AFTER_BIND "
+                      "dynamic buffer descriptor(s) exceed the total limit "
+                      "%llu (VUID-VkPipelineLayoutCreateInfo-None-10005)",
+                      static_cast<unsigned long long>(
+                          non_uab_uniform_dyn + non_uab_storage_dyn),
+                      static_cast<unsigned long long>(total_limit));
+            free_obj(l);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (all_uniform_dyn > all_uniform_limit) {
+            ICD_ERROR("vkCreatePipelineLayout: %llu dynamic uniform buffer "
+                      "descriptor(s) exceed the limit %llu (VUID-"
+                      "VkPipelineLayoutCreateInfo-maintenance7-10007 / "
+                      "pSetLayouts-03038)",
+                      static_cast<unsigned long long>(all_uniform_dyn),
+                      static_cast<unsigned long long>(all_uniform_limit));
+            free_obj(l);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (all_storage_dyn > all_storage_limit) {
+            ICD_ERROR("vkCreatePipelineLayout: %llu dynamic storage buffer "
+                      "descriptor(s) exceed the limit %llu (VUID-"
+                      "VkPipelineLayoutCreateInfo-maintenance7-10008 / "
+                      "pSetLayouts-03040)",
+                      static_cast<unsigned long long>(all_storage_dyn),
+                      static_cast<unsigned long long>(all_storage_limit));
+            free_obj(l);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (maintenance7_feature_enabled(dev) &&
+            all_uniform_dyn + all_storage_dyn > total_limit) {
+            ICD_ERROR("vkCreatePipelineLayout: %llu dynamic buffer "
+                      "descriptor(s) exceed the total limit %llu (VUID-"
+                      "VkPipelineLayoutCreateInfo-pSetLayouts-10006)",
+                      static_cast<unsigned long long>(all_uniform_dyn +
+                                                      all_storage_dyn),
+                      static_cast<unsigned long long>(total_limit));
+            free_obj(l);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
     for (uint32_t i = 0; i < pCreateInfo->pushConstantRangeCount; ++i) {
         const VkPushConstantRange& r = pCreateInfo->pPushConstantRanges[i];
         const VkShaderStageFlags supported_stages =

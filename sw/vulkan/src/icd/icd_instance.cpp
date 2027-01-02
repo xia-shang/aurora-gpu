@@ -1720,6 +1720,19 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                         : VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceMaintenance7FeaturesKHR*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR;
+                // Requires Vulkan 1.1 (the extension is hidden below 1.1).
+                f->maintenance7 =
+                    find_device_extension("VK_KHR_maintenance7") != nullptr
+                        ? VK_TRUE
+                        : VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT: {
                 auto* f = reinterpret_cast<
                     VkPhysicalDeviceImageCompressionControlFeaturesEXT*>(s);
@@ -2314,6 +2327,50 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 p->maxCombinedImageSamplerDescriptorCount =
                     kMaxCombinedImageSamplerDescriptorCount;
                 p->fragmentShadingRateClampCombinerInputs = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_PROPERTIES_KHR: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceMaintenance7PropertiesKHR*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_PROPERTIES_KHR;
+                // Fragment shading rate attachments are not implemented
+                // (VK_KHR_fragment_shading_rate is not advertised and FSR
+                // pNext structures reject), so robust FSR attachment access
+                // is truthfully false.  Combined depth/stencil storage uses
+                // packed words whose single-aspect writes preserve/update the
+                // sibling aspect via read-modify-write, so separate
+                // depth/stencil attachment access is truthfully false.
+                p->robustFragmentShadingRateAttachmentAccess = VK_FALSE;
+                p->separateDepthStencilAttachmentAccess = VK_FALSE;
+                p->maxDescriptorSetTotalUniformBuffersDynamic =
+                    kMaxDescriptorSetTotalUniformBuffersDynamic;
+                p->maxDescriptorSetTotalStorageBuffersDynamic =
+                    kMaxDescriptorSetTotalStorageBuffersDynamic;
+                p->maxDescriptorSetTotalBuffersDynamic =
+                    kMaxDescriptorSetTotalBuffersDynamic;
+                p->maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic =
+                    kMaxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic;
+                p->maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic =
+                    kMaxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic;
+                p->maxDescriptorSetUpdateAfterBindTotalBuffersDynamic =
+                    kMaxDescriptorSetUpdateAfterBindTotalBuffersDynamic;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_PROPERTIES_LIST_KHR: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceLayeredApiPropertiesListKHR*>(s);
+                VkPhysicalDeviceLayeredApiPropertiesKHR* layered = p->pLayeredApis;
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_PROPERTIES_LIST_KHR;
+                // This ICD is not a layered implementation: report zero
+                // layered APIs and never write pLayeredApis entries (or
+                // forward nested VkPhysicalDeviceLayeredApiVulkanPropertiesKHR
+                // found in those untouched entries).
+                p->layeredApiCount = 0;
+                p->pLayeredApis = layered;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES: {

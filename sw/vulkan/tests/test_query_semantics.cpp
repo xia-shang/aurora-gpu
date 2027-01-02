@@ -69,7 +69,8 @@ struct DeviceCtx {
 
     bool init(uint32_t api_version, bool precise, bool stats, bool inherited,
               bool host_reset, bool multiview, bool enable_hqr_ext,
-              bool hqr_feature, bool check_live = true) {
+              bool hqr_feature, bool check_live = true,
+              bool enable_maintenance7 = false) {
         if (check_live)
             EXPECT(aurora_icd_live_objects() == 0,
                    "ICD starts with live objects");
@@ -95,11 +96,16 @@ struct DeviceCtx {
         VkPhysicalDeviceHostQueryResetFeatures hqr{};
         hqr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES;
         hqr.hostQueryReset = hqr_feature ? VK_TRUE : VK_FALSE;
+        VkPhysicalDeviceMaintenance7FeaturesKHR m7{};
+        m7.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR;
+        m7.maintenance7 = enable_maintenance7 ? VK_TRUE : VK_FALSE;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.features = features;
         f2.pNext = &mv;
         mv.pNext = &hqr;
+        hqr.pNext = enable_maintenance7 ? &m7 : nullptr;
 
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
@@ -112,10 +118,14 @@ struct DeviceCtx {
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.pNext = &f2;
-        const char* ext = "VK_EXT_host_query_reset";
-        if (enable_hqr_ext) {
-            dci.enabledExtensionCount = 1;
-            dci.ppEnabledExtensionNames = &ext;
+        const char* exts[2] = {"VK_EXT_host_query_reset",
+                               "VK_KHR_maintenance7"};
+        uint32_t ext_count = 0;
+        if (enable_hqr_ext) exts[ext_count++] = "VK_EXT_host_query_reset";
+        if (enable_maintenance7) exts[ext_count++] = "VK_KHR_maintenance7";
+        if (ext_count) {
+            dci.enabledExtensionCount = ext_count;
+            dci.ppEnabledExtensionNames = exts;
         }
         VkResult dr = vkCreateDevice(phys, &dci, nullptr, &device);
         if (dr != VK_SUCCESS) {
@@ -386,7 +396,7 @@ void destroy_buffer(DeviceCtx& ctx, HostBuffer* b) {
 bool test_timestamp_semantics() {
     DeviceCtx ctx;
     if (!ctx.init(VK_API_VERSION_1_3, true, true, true, true, false,
-                      true, true, false)) return false;
+                      true, true, false, true)) return false;
     VkQueryPool pool = VK_NULL_HANDLE;
     if (!make_pool(ctx, VK_QUERY_TYPE_TIMESTAMP, 4, 0, &pool)) return false;
     if (!begin_cb(ctx)) return false;
@@ -401,6 +411,51 @@ bool test_timestamp_semantics() {
     EXPECT(a0 != 0 && v0 != 0, "HOST-stage timestamp written and available");
     EXPECT(a1 != 0 && v1 != 0, "TOP_OF_PIPE timestamp written and available");
     EXPECT(v0 <= v1, "HOST-stage timestamp precedes later submission command");
+
+    // VK_KHR_maintenance7: a 32-bit unsigned query result is the 32 least
+    // significant bits of the equivalent 64-bit result (wrap on overflow).
+    // Read the same timestamp with and without VK_QUERY_RESULT_64_BIT and
+    // verify the low word matches, with and without availability, and via
+    // vkCmdCopyQueryPoolResults.
+    {
+        struct {
+            uint32_t value;
+            uint32_t available;
+        } r32{0xDEADBEEFu, 0xFEEDFACEu};
+        const VkResult res32 = vkGetQueryPoolResults(
+            ctx.device, pool, 0, 1, sizeof r32, &r32, sizeof r32,
+            VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        EXPECT(res32 == VK_SUCCESS && r32.available == 1 &&
+                   r32.value == static_cast<uint32_t>(v0),
+               "maintenance7 32-bit timestamp result equals low 32 bits of "
+               "64-bit result (with availability)");
+        struct {
+            uint64_t value;
+            uint64_t available;
+        } r64{0, 0};
+        EXPECT(vkGetQueryPoolResults(
+                   ctx.device, pool, 0, 1, sizeof r64, &r64, sizeof r64,
+                   VK_QUERY_RESULT_64_BIT |
+                       VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) == VK_SUCCESS &&
+                   r64.value == v0 && r64.available == 1 &&
+                   static_cast<uint32_t>(r64.value) == r32.value,
+               "maintenance7 32-bit/64-bit timestamp results agree on the low "
+               "word");
+        HostBuffer copy32;
+        if (!make_buffer(ctx, 32, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &copy32))
+            return false;
+        std::memset(copy32.mapped, 0, 32);
+        if (!begin_cb(ctx)) return false;
+        vkCmdCopyQueryPoolResults(ctx.cb, pool, 0, 1, copy32.buffer, 0, 8,
+                                  0);
+        if (!submit_cb(ctx)) return false;
+        uint32_t copied32 = 0;
+        std::memcpy(&copied32, copy32.mapped, 4);
+        EXPECT(copied32 == static_cast<uint32_t>(v0),
+               "maintenance7 vkCmdCopyQueryPoolResults 32-bit result equals "
+               "low 32 bits of 64-bit result");
+        destroy_buffer(ctx, &copy32);
+    }
 
     // Timestamp pools reject PARTIAL_BIT for both get and copy.
     struct Pair {

@@ -495,6 +495,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool host_query_reset_requested = false;
     bool maintenance4_requested = false;
     bool maintenance6_requested = false;
+    bool maintenance7_requested = false;
     bool memory_priority_requested = false;
     bool image_compression_control_requested = false;
     bool private_data_requested = false;
@@ -553,6 +554,23 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     VK_MAKE_API_VERSION(0, 1, 4, 0), "maintenance6"))
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             maintenance6_requested = true;
+        }
+        return VK_SUCCESS;
+    };
+    auto capture_maintenance7 =
+        [&](const VkPhysicalDeviceMaintenance7FeaturesKHR* f) -> VkResult {
+        if (f->maintenance7 != VK_FALSE &&
+            f->maintenance7 != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: maintenance7 must be a boolean value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->maintenance7 == VK_TRUE) {
+            if (enabled_ext_names.count("VK_KHR_maintenance7") == 0) {
+                ICD_ERROR("vkCreateDevice: maintenance7 requires the "
+                          "VK_KHR_maintenance7 extension to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            maintenance7_requested = true;
         }
         return VK_SUCCESS;
     };
@@ -1561,6 +1579,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR) {
                         VkResult rr = capture_maintenance6(
                             reinterpret_cast<const VkPhysicalDeviceMaintenance6FeaturesKHR*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR) {
+                        VkResult rr = capture_maintenance7(
+                            reinterpret_cast<const VkPhysicalDeviceMaintenance7FeaturesKHR*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
@@ -2638,6 +2662,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 if (rr != VK_SUCCESS) return rr;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceMaintenance7FeaturesKHR*>(s);
+                VkResult rr = capture_maintenance7(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceImageCompressionControlFeaturesEXT*>(
@@ -3229,6 +3260,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->host_query_reset = host_query_reset_requested;
     dev->maintenance4 = maintenance4_requested;
     dev->maintenance6 = maintenance6_requested;
+    dev->maintenance7 = maintenance7_requested;
     dev->memory_priority = memory_priority_requested;
     dev->image_compression_control = image_compression_control_requested;
     dev->private_data = private_data_requested;

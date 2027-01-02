@@ -103,7 +103,13 @@ struct GfxContext {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
         cond.conditionalRendering = VK_TRUE;
         cond.inheritedConditionalRendering = VK_TRUE;
-        const char* exts[] = {VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME};
+        VkPhysicalDeviceMaintenance7FeaturesKHR m7{};
+        m7.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR;
+        m7.maintenance7 = VK_TRUE;
+        cond.pNext = &m7;
+        const char* exts[] = {VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME,
+                              VK_KHR_MAINTENANCE_7_EXTENSION_NAME};
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -115,7 +121,7 @@ struct GfxContext {
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.pEnabledFeatures = &feat;
-        dci.enabledExtensionCount = 1;
+        dci.enabledExtensionCount = 2;
         dci.ppEnabledExtensionNames = exts;
         dci.pNext = &cond;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
@@ -724,6 +730,59 @@ bool test_positive_and_dumps(GfxContext& ctx) {
                 "inline == secondary\n",
                 ms_color_sec.size(), ms_depth_sec.size(),
                 ms_resolve_sec.size());
+
+    // ---- VK_KHR_maintenance7 mixed inline and secondary records ----
+    // Both ordering combinations must produce byte-identical output to the
+    // fully-inline baseline without adding any dump files.
+    {
+        VkCommandBuffer mixed_near_fb = ctx.allocate_secondary();
+        VkCommandBuffer mixed_far_null_fb = ctx.allocate_secondary();
+        if (!mixed_near_fb || !mixed_far_null_fb) return false;
+        record_sample_secondary(ctx, mixed_near_fb, rp, fb, pipe, vb.buffer,
+                                sizeof(kFullFar));
+        record_sample_secondary(ctx, mixed_far_null_fb, rp, VK_NULL_HANDLE,
+                                pipe, vb.buffer, 0);
+
+        // Inline far pass followed by an executed near secondary.
+        if (!begin_primary(ctx)) return false;
+        begin_pass(ctx, rp, fb,
+                   VK_SUBPASS_CONTENTS_INLINE_AND_SECONDARY_COMMAND_BUFFERS_KHR);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+        vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+        vkCmdExecuteCommands(ctx.cb, 1, &mixed_near_fb);
+        vkCmdEndRenderPass(ctx.cb);
+        if (!submit_primary(ctx)) return false;
+        std::vector<uint8_t> mixed_color_inline_first, mixed_depth_inline_first;
+        if (!read_image(ctx, color, &mixed_color_inline_first) ||
+            !read_image(ctx, depth, &mixed_depth_inline_first))
+            return false;
+        EXPECT(mixed_color_inline_first == color_inline &&
+                   mixed_depth_inline_first == depth_inline,
+               "maintenance7 legacy mixed inline-then-secondary matches inline "
+               "baseline byte-for-byte");
+
+        // Executed far secondary followed by an inline near draw.
+        if (!begin_primary(ctx)) return false;
+        begin_pass(ctx, rp, fb,
+                   VK_SUBPASS_CONTENTS_INLINE_AND_SECONDARY_COMMAND_BUFFERS_KHR);
+        vkCmdExecuteCommands(ctx.cb, 1, &mixed_far_null_fb);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        off = sizeof(kFullFar);
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+        vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+        vkCmdEndRenderPass(ctx.cb);
+        if (!submit_primary(ctx)) return false;
+        std::vector<uint8_t> mixed_color_sec_first, mixed_depth_sec_first;
+        if (!read_image(ctx, color, &mixed_color_sec_first) ||
+            !read_image(ctx, depth, &mixed_depth_sec_first))
+            return false;
+        EXPECT(mixed_color_sec_first == color_inline &&
+                   mixed_depth_sec_first == depth_inline,
+               "maintenance7 legacy mixed secondary-then-inline matches inline "
+               "baseline byte-for-byte");
+    }
 
     // ---- validation matrix ----
     VkCommandBuffer sec = ctx.allocate_secondary();

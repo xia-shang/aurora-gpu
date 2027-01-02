@@ -44,6 +44,16 @@ inline bool maintenance6_feature_enabled(const VkDevice_T* dev) {
     return maintenance6_extension_enabled(dev) && dev->maintenance6;
 }
 
+// VK_KHR_maintenance7 availability.  The feature member gates the mixed
+// inline/secondary render-pass contents flags and the maintenance7 dynamic
+// descriptor total-limit validation rules.
+inline bool maintenance7_extension_enabled(const VkDevice_T* dev) {
+    return dev && dev->enabled_extensions.count("VK_KHR_maintenance7") != 0;
+}
+inline bool maintenance7_feature_enabled(const VkDevice_T* dev) {
+    return maintenance7_extension_enabled(dev) && dev->maintenance7;
+}
+
 // VK_EXT_memory_priority availability.  VkMemoryPriorityAllocateInfoEXT
 // requires both the enabled extension and its memoryPriority feature.
 inline bool memory_priority_extension_enabled(const VkDevice_T* dev) {

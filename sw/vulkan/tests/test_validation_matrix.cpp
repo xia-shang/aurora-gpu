@@ -8838,6 +8838,644 @@ bool test_maintenance6(Ctx& ctx) {
     return g_failures == failures_before;
 }
 
+bool test_maintenance7(Ctx& ctx) {
+    const int failures_before = g_failures;
+    // Metadata, feature query, maintenance7 properties and layered API list
+    // semantics for this non-layered implementation.
+    {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> exts(n);
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                             exts.data());
+        uint32_t count = 0;
+        bool spec1 = false;
+        for (const auto& e : exts)
+            if (std::strcmp(e.extensionName, "VK_KHR_maintenance7") == 0) {
+                ++count;
+                spec1 = e.specVersion == 1;
+            }
+        EXPECT(count == 1 && spec1 &&
+                   VK_KHR_MAINTENANCE_7_SPEC_VERSION == 1,
+               "VK_KHR_maintenance7 advertised once at spec version 1");
+        VkPhysicalDeviceMaintenance7FeaturesKHR f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &f;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+        EXPECT(f.maintenance7 == VK_TRUE,
+               "maintenance7 feature queried true on 1.3");
+        VkPhysicalDeviceMaintenance7PropertiesKHR p{};
+        p.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_PROPERTIES_KHR;
+        VkPhysicalDeviceLayeredApiPropertiesListKHR ll{};
+        ll.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_PROPERTIES_LIST_KHR;
+        ll.layeredApiCount = 9;
+        ll.pLayeredApis = nullptr;
+        p.pNext = &ll;
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &p;
+        vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
+        EXPECT(p.robustFragmentShadingRateAttachmentAccess == VK_FALSE &&
+                   p.separateDepthStencilAttachmentAccess == VK_FALSE &&
+                   p.maxDescriptorSetTotalUniformBuffersDynamic == 16 &&
+                   p.maxDescriptorSetTotalStorageBuffersDynamic == 64 &&
+                   p.maxDescriptorSetTotalBuffersDynamic == 80 &&
+                   p.maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic ==
+                       16 &&
+                   p.maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic ==
+                       64 &&
+                   p.maxDescriptorSetUpdateAfterBindTotalBuffersDynamic == 80,
+               "maintenance7 properties truthful");
+        EXPECT(ll.layeredApiCount == 0 && ll.pLayeredApis == nullptr &&
+                   p2.pNext == &p && p.pNext == &ll,
+               "non-layered implementation returns zero layered APIs with "
+               "null pLayeredApis and preserves the pNext chain");
+        VkPhysicalDeviceLayeredApiPropertiesKHR entry{};
+        entry.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_PROPERTIES_KHR;
+        entry.vendorID = 0x11112222u;
+        entry.deviceID = 0x33334444u;
+        entry.layeredAPI = VK_PHYSICAL_DEVICE_LAYERED_API_VULKAN_KHR;
+        std::snprintf(entry.deviceName, sizeof entry.deviceName, "sentinel");
+        VkPhysicalDeviceLayeredApiVulkanPropertiesKHR vkprops{};
+        vkprops.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_VULKAN_PROPERTIES_KHR;
+        vkprops.properties.properties.driverVersion = 0xA5A5A5A5u;
+        entry.pNext = &vkprops;
+        const auto entry_before = entry;
+        const auto vkprops_before = vkprops;
+        ll.layeredApiCount = 1;
+        ll.pLayeredApis = &entry;
+        vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
+        EXPECT(ll.layeredApiCount == 0 &&
+                   std::memcmp(&entry, &entry_before, sizeof entry) == 0 &&
+                   std::memcmp(&vkprops, &vkprops_before, sizeof vkprops) ==
+                       0,
+               "non-layered implementation overwrites layeredApiCount to 0 "
+               "and leaves pLayeredApis/Vulkan-prop forward untouched");
+        ll.layeredApiCount = 0;
+        vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
+        EXPECT(ll.layeredApiCount == 0 &&
+                   std::memcmp(&entry, &entry_before, sizeof entry) == 0,
+               "zero-count layered query leaves entry array untouched");
+    }
+
+    struct TempDev {
+        VkDevice device = VK_NULL_HANDLE;
+        VkQueue queue = VK_NULL_HANDLE;
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+    };
+    auto make_dev = [&](const std::vector<const char*>& exts,
+                        int m7_feature, bool nested,
+                        TempDev* out) -> VkResult {
+        *out = TempDev{};
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkPhysicalDeviceMaintenance7FeaturesKHR m7{};
+        m7.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR;
+        if (m7_feature >= 0)
+            m7.maintenance7 = static_cast<VkBool32>(m7_feature);
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = m7_feature >= 0 ? &m7 : nullptr;
+        const void* pnext = nullptr;
+        if (m7_feature >= 0)
+            pnext = nested ? static_cast<const void*>(&f2)
+                           : static_cast<const void*>(&m7);
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.pNext = const_cast<void*>(pnext);
+        dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+        dci.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
+        VkResult r = vkCreateDevice(ctx.phys, &dci, nullptr, &out->device);
+        if (r != VK_SUCCESS) return r;
+        vkGetDeviceQueue(out->device, 0, 0, &out->queue);
+        VkCommandPoolCreateInfo cpi{};
+        cpi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        cpi.queueFamilyIndex = 0;
+        if (vkCreateCommandPool(out->device, &cpi, nullptr, &out->pool) !=
+            VK_SUCCESS)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = out->pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(out->device, &ai, &out->cb) !=
+            VK_SUCCESS)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        return VK_SUCCESS;
+    };
+    auto destroy_dev = [&](TempDev* d) {
+        if (!d) return;
+        if (d->device) {
+            if (d->pool) vkDestroyCommandPool(d->device, d->pool, nullptr);
+            vkDestroyDevice(d->device, nullptr);
+        }
+        *d = TempDev{};
+    };
+
+    // Direct/nested feature gating, boolean validation and extension-only
+    // device support.
+    {
+        for (bool nested : {false, true}) {
+            TempDev bad{};
+            EXPECT_RESULT(make_dev({}, 1, nested, &bad),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          nested ? "nested maintenance7 feature requires the "
+                                   "extension"
+                                 : "direct maintenance7 feature requires the "
+                                   "extension");
+            destroy_dev(&bad);
+            TempDev ok{};
+            EXPECT_RESULT(make_dev({"VK_KHR_maintenance7"}, 1, nested, &ok),
+                          VK_SUCCESS,
+                          nested ? "nested maintenance7 extension+feature "
+                                   "device created"
+                                 : "direct maintenance7 extension+feature "
+                                   "device created");
+            destroy_dev(&ok);
+        }
+        for (bool nested : {false, true}) {
+            TempDev bad{};
+            EXPECT_RESULT(make_dev({"VK_KHR_maintenance7"}, 2, nested, &bad),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          nested ? "nested non-boolean maintenance7 rejected"
+                                 : "direct non-boolean maintenance7 rejected");
+            destroy_dev(&bad);
+        }
+        TempDev ext_only{};
+        EXPECT_RESULT(make_dev({"VK_KHR_maintenance7"}, -1, false, &ext_only),
+                      VK_SUCCESS,
+                      "maintenance7 extension-only device created");
+        destroy_dev(&ext_only);
+    }
+
+    TempDev plain{}, on{}, off{};
+    VK_CHECK(make_dev({}, -1, false, &plain));
+    VK_CHECK(make_dev({"VK_KHR_maintenance7"}, 1, false, &on));
+    VK_CHECK(make_dev({"VK_KHR_maintenance7"}, 0, false, &off));
+
+    // Dynamic descriptor total limits (maintenance7 enabled and feature-off).
+    {
+        auto make_dsl = [&](VkDevice dev, VkDescriptorSetLayoutCreateFlags flags,
+                            const std::vector<std::pair<VkDescriptorType,
+                                                        uint32_t>>& specs,
+                            VkDescriptorSetLayout* out) -> VkResult {
+            *out = VK_NULL_HANDLE;
+            std::vector<VkDescriptorSetLayoutBinding> bs;
+            uint32_t binding = 0;
+            for (const auto& sp : specs) {
+                VkDescriptorSetLayoutBinding b{};
+                b.binding = binding++;
+                b.descriptorType = sp.first;
+                b.descriptorCount = sp.second;
+                b.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+                bs.push_back(b);
+            }
+            VkDescriptorSetLayoutCreateInfo ci{};
+            ci.sType =
+                VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+            ci.flags = flags;
+            ci.bindingCount = static_cast<uint32_t>(bs.size());
+            ci.pBindings = bs.empty() ? nullptr : bs.data();
+            return vkCreateDescriptorSetLayout(dev, &ci, nullptr, out);
+        };
+        auto make_pl = [&](VkDevice dev,
+                           const std::vector<VkDescriptorSetLayout>& sls)
+            -> VkResult {
+            VkPipelineLayoutCreateInfo ci{};
+            ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+            ci.setLayoutCount = static_cast<uint32_t>(sls.size());
+            ci.pSetLayouts = sls.empty() ? nullptr : sls.data();
+            VkPipelineLayout pl = VK_NULL_HANDLE;
+            VkResult r = vkCreatePipelineLayout(dev, &ci, nullptr, &pl);
+            if (pl) vkDestroyPipelineLayout(dev, pl, nullptr);
+            return r;
+        };
+        const VkDescriptorType u =
+            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        const VkDescriptorType s =
+            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+        for (TempDev* d : {&on, &off}) {
+            const bool m7 = d == &on;
+            VkDescriptorSetLayout ok_u = VK_NULL_HANDLE;
+            EXPECT_RESULT(make_dsl(d->device, 0, {{u, 16}}, &ok_u),
+                          VK_SUCCESS,
+                          "16 dynamic uniform descriptor set layout created");
+            EXPECT_RESULT(make_pl(d->device, {ok_u}), VK_SUCCESS,
+                          m7 ? "maintenance7 16 dynamic uniform layout "
+                               "accepted"
+                             : "feature-off 16 dynamic uniform layout "
+                               "accepted");
+            if (ok_u)
+                vkDestroyDescriptorSetLayout(d->device, ok_u, nullptr);
+            VkDescriptorSetLayout bad_u = VK_NULL_HANDLE;
+            EXPECT_RESULT(make_dsl(d->device, 0, {{u, 17}}, &bad_u),
+                          VK_SUCCESS,
+                          "17 dynamic uniform descriptor set layout created");
+            EXPECT_RESULT(make_pl(d->device, {bad_u}),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          m7 ? "maintenance7 17 dynamic uniform rejected "
+                               "(10003/10007)"
+                             : "feature-off 17 dynamic uniform rejected "
+                               "(03030/03038)");
+            if (bad_u)
+                vkDestroyDescriptorSetLayout(d->device, bad_u, nullptr);
+            VkDescriptorSetLayout ok_s = VK_NULL_HANDLE;
+            EXPECT_RESULT(make_dsl(d->device, 0, {{s, 32}, {s, 32}}, &ok_s),
+                          VK_SUCCESS,
+                          "64 dynamic storage descriptor set layout created");
+            EXPECT_RESULT(make_pl(d->device, {ok_s}), VK_SUCCESS,
+                          m7 ? "maintenance7 64 dynamic storage layout "
+                               "accepted"
+                             : "feature-off 64 dynamic storage layout "
+                               "accepted");
+            if (ok_s)
+                vkDestroyDescriptorSetLayout(d->device, ok_s, nullptr);
+            VkDescriptorSetLayout bad_s = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                make_dsl(d->device, 0, {{s, 32}, {s, 32}, {s, 1}}, &bad_s),
+                VK_SUCCESS,
+                "65 dynamic storage descriptor set layout created");
+            EXPECT_RESULT(make_pl(d->device, {bad_s}),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          m7 ? "maintenance7 65 dynamic storage rejected "
+                               "(10004/10008)"
+                             : "feature-off 65 dynamic storage rejected "
+                               "(03032/03040)");
+            if (bad_s)
+                vkDestroyDescriptorSetLayout(d->device, bad_s, nullptr);
+            VkDescriptorSetLayout combo = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                make_dsl(d->device, 0, {{u, 16}, {s, 32}, {s, 32}}, &combo),
+                VK_SUCCESS,
+                "80 combined dynamic descriptor set layout created");
+            EXPECT_RESULT(make_pl(d->device, {combo}), VK_SUCCESS,
+                          "80 combined dynamic buffers layout accepted");
+            if (combo)
+                vkDestroyDescriptorSetLayout(d->device, combo, nullptr);
+        }
+        // UPDATE_AFTER_BIND_POOL layouts are excluded from the non-UAB total
+        // limits but still count toward the all-layout limits (10006-10008).
+        VkDescriptorSetLayout uab = VK_NULL_HANDLE;
+        EXPECT_RESULT(
+            make_dsl(on.device,
+                     VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+                     {{u, 16}}, &uab),
+            VK_SUCCESS,
+            "UAB-pool 16 dynamic uniform layout created");
+        VkDescriptorSetLayout normal_u = VK_NULL_HANDLE;
+        EXPECT_RESULT(make_dsl(on.device, 0, {{u, 1}}, &normal_u),
+                      VK_SUCCESS,
+                      "non-UAB 1 dynamic uniform layout created");
+        EXPECT_RESULT(make_pl(on.device, {uab}), VK_SUCCESS,
+                      "UAB-pool 16 dynamic uniform layout accepted");
+        EXPECT_RESULT(make_pl(on.device, {uab, normal_u}),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "UAB-pool + non-UAB 17 dynamic uniform total rejected");
+        if (uab) vkDestroyDescriptorSetLayout(on.device, uab, nullptr);
+        if (normal_u)
+            vkDestroyDescriptorSetLayout(on.device, normal_u, nullptr);
+    }
+
+    struct TestImg {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkDeviceSize size = 0;
+    };
+    auto make_img = [&](VkDevice dev, TestImg* out) -> bool {
+        *out = TestImg{};
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(dev, &ii, nullptr, &out->image) != VK_SUCCESS)
+            return false;
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(dev, out->image, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        if (vkAllocateMemory(dev, &mai, nullptr, &out->memory) !=
+                VK_SUCCESS ||
+            vkBindImageMemory(dev, out->image, out->memory, 0) != VK_SUCCESS)
+            return false;
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = out->image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(dev, &vi, nullptr, &out->view) != VK_SUCCESS)
+            return false;
+        out->size = req.size;
+        return true;
+    };
+    auto destroy_img = [&](VkDevice dev, TestImg* img) {
+        if (img->view) vkDestroyImageView(dev, img->view, nullptr);
+        if (img->image) vkDestroyImage(dev, img->image, nullptr);
+        if (img->memory) vkFreeMemory(dev, img->memory, nullptr);
+        *img = TestImg{};
+    };
+    auto seed_img = [&](VkDevice dev, TestImg& img, uint8_t v) {
+        void* p = nullptr;
+        if (vkMapMemory(dev, img.memory, 0, VK_WHOLE_SIZE, 0, &p) ==
+            VK_SUCCESS) {
+            std::memset(p, v, 8 * 8 * 4);
+            vkUnmapMemory(dev, img.memory);
+        }
+    };
+    auto read_rgb = [&](VkDevice dev, TestImg& img, uint8_t* rgb) {
+        void* p = nullptr;
+        if (vkMapMemory(dev, img.memory, 0, VK_WHOLE_SIZE, 0, &p) ==
+            VK_SUCCESS) {
+            std::memcpy(rgb, p, 3);
+            vkUnmapMemory(dev, img.memory);
+        }
+    };
+    auto submit_cb = [&](TempDev& d) -> bool {
+        if (vkEndCommandBuffer(d.cb) != VK_SUCCESS) return false;
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &d.cb;
+        if (vkQueueSubmit(d.queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS)
+            return false;
+        return vkQueueWaitIdle(d.queue) == VK_SUCCESS;
+    };
+    auto begin_cb = [&](TempDev& d) -> bool {
+        vkResetCommandBuffer(d.cb, 0);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        return vkBeginCommandBuffer(d.cb, &bi) == VK_SUCCESS;
+    };
+    auto make_fb = [&](VkDevice dev, VkRenderPass rp, VkImageView view,
+                       VkFramebuffer* out) -> bool {
+        VkFramebufferCreateInfo fi{};
+        fi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fi.renderPass = rp;
+        fi.attachmentCount = 1;
+        fi.pAttachments = &view;
+        fi.width = 8;
+        fi.height = 8;
+        fi.layers = 1;
+        return vkCreateFramebuffer(dev, &fi, nullptr, out) == VK_SUCCESS;
+    };
+    auto make_rp = [&](VkDevice dev, uint32_t subpasses,
+                       VkRenderPass* out) -> bool {
+        VkAttachmentDescription att{};
+        att.format = VK_FORMAT_R8G8B8A8_UNORM;
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        VkAttachmentReference ref{
+            0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &ref;
+        std::vector<VkSubpassDescription> subs(subpasses, sub);
+        VkRenderPassCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        ci.attachmentCount = 1;
+        ci.pAttachments = &att;
+        ci.subpassCount = subpasses;
+        ci.pSubpasses = subs.data();
+        return vkCreateRenderPass(dev, &ci, nullptr, out) == VK_SUCCESS;
+    };
+    auto clear_rbi = [&](VkRenderPass rp, VkFramebuffer fb, float r, float g,
+                         float b, VkClearValue* cv) {
+        cv->color.float32[0] = r;
+        cv->color.float32[1] = g;
+        cv->color.float32[2] = b;
+        cv->color.float32[3] = 1.0f;
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rp;
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, {8, 8}};
+        rbi.clearValueCount = 1;
+        rbi.pClearValues = cv;
+        return rbi;
+    };
+
+    // Legacy render-pass mixed contents gating and vkCmdNextSubpass
+    // INLINE_AND_SECONDARY acceptance, plus dynamic-rendering INLINE flag
+    // gating, observed through clear colours written by accepted commands.
+    {
+        // Feature-off device: INLINE_AND_SECONDARY begin rejected; valid
+        // subsequent INLINE render pass clears green (not the rejected red).
+        TestImg oi{};
+        if (!make_img(off.device, &oi)) return false;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        if (!make_rp(off.device, 1, &rp) ||
+            !make_fb(off.device, rp, oi.view, &fb))
+            return false;
+        seed_img(off.device, oi, 0x5A);
+        if (!begin_cb(off)) return false;
+        VkClearValue red{}, green{};
+        VkRenderPassBeginInfo rbi_red = clear_rbi(rp, fb, 1, 0, 0, &red);
+        VkRenderPassBeginInfo rbi_green = clear_rbi(rp, fb, 0, 1, 0, &green);
+        vkCmdBeginRenderPass(
+            off.cb, &rbi_red,
+            VK_SUBPASS_CONTENTS_INLINE_AND_SECONDARY_COMMAND_BUFFERS_KHR);
+        vkCmdBeginRenderPass(off.cb, &rbi_green, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdEndRenderPass(off.cb);
+        if (!submit_cb(off)) return false;
+        uint8_t rgb[3] = {0, 0, 0};
+        read_rgb(off.device, oi, rgb);
+        EXPECT(rgb[0] == 0 && rgb[1] == 255 && rgb[2] == 0,
+               "feature-off maintenance7 mixed render-pass contents rejected "
+               "without corrupting following valid pass");
+
+        // Feature-off dynamic-rendering INLINE flag rejected; valid flags=0
+        // clear green rather than the rejected red.
+        seed_img(off.device, oi, 0x5A);
+        if (!begin_cb(off)) return false;
+        auto make_ri = [&](VkRenderingFlags flags, float r, float g,
+                           VkClearValue* cv) {
+            cv->color.float32[0] = r;
+            cv->color.float32[1] = g;
+            cv->color.float32[2] = 0.0f;
+            cv->color.float32[3] = 1.0f;
+            VkRenderingAttachmentInfo att{};
+            att.sType =
+                VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            att.imageView = oi.view;
+            att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            att.clearValue = *cv;
+            VkRenderingInfo ri{};
+            ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+            ri.flags = flags;
+            ri.renderArea = {{0, 0}, {8, 8}};
+            ri.layerCount = 1;
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &att;
+            return std::pair<VkRenderingInfo, VkRenderingAttachmentInfo>{
+                ri, att};
+        };
+        VkClearValue crev{};
+        auto [ri_red, att_red] = make_ri(
+            VK_RENDERING_CONTENTS_INLINE_BIT_KHR, 1.0f, 0.0f, &crev);
+        ri_red.pColorAttachments = &att_red;
+        vkCmdBeginRendering(off.cb, &ri_red);
+        VkClearValue cgreen{};
+        auto [ri_green, att_green] = make_ri(0, 0.0f, 1.0f, &cgreen);
+        ri_green.pColorAttachments = &att_green;
+        vkCmdBeginRendering(off.cb, &ri_green);
+        vkCmdEndRendering(off.cb);
+        if (!submit_cb(off)) return false;
+        read_rgb(off.device, oi, rgb);
+        EXPECT(rgb[0] == 0 && rgb[1] == 255 && rgb[2] == 0,
+               "feature-off VK_RENDERING_CONTENTS_INLINE_BIT_KHR rejected "
+               "without corrupting following valid dynamic rendering");
+
+        // Secondary inheritance INLINE flag rejected on feature-off device
+        // and accepted on feature-on device.
+        auto inheritance_result = [&](TempDev& d) -> VkResult {
+            VkCommandBuffer sec = VK_NULL_HANDLE;
+            VkCommandBufferAllocateInfo ai{};
+            ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            ai.commandPool = d.pool;
+            ai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+            ai.commandBufferCount = 1;
+            if (vkAllocateCommandBuffers(d.device, &ai, &sec) != VK_SUCCESS)
+                return VK_ERROR_INITIALIZATION_FAILED;
+            VkCommandBufferInheritanceRenderingInfo iri{};
+            iri.sType =
+                VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO;
+            iri.flags = VK_RENDERING_CONTENTS_INLINE_BIT_KHR;
+            iri.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+            VkCommandBufferInheritanceInfo ih{};
+            ih.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+            ih.pNext = &iri;
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bi.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+            bi.pInheritanceInfo = &ih;
+            VkResult r = vkBeginCommandBuffer(sec, &bi);
+            if (r == VK_SUCCESS) vkEndCommandBuffer(sec);
+            vkFreeCommandBuffers(d.device, d.pool, 1, &sec);
+            return r;
+        };
+        EXPECT(inheritance_result(off) != VK_SUCCESS,
+               "feature-off secondary inheritance INLINE flag rejected");
+        EXPECT(inheritance_result(on) == VK_SUCCESS,
+               "maintenance7 secondary inheritance INLINE flag accepted");
+
+        vkDestroyFramebuffer(off.device, fb, nullptr);
+        vkDestroyRenderPass(off.device, rp, nullptr);
+        destroy_img(off.device, &oi);
+        (void)plain;
+
+        // Feature-on legacy INLINE_AND_SECONDARY begin + next subpass accepted
+        // (second render pass clear green proves end/next were accepted).
+        TestImg oi2{};
+        if (!make_img(on.device, &oi2)) return false;
+        VkRenderPass rp2 = VK_NULL_HANDLE, rp2sub = VK_NULL_HANDLE;
+        VkFramebuffer fb2 = VK_NULL_HANDLE, fb2sub = VK_NULL_HANDLE;
+        if (!make_rp(on.device, 1, &rp2) ||
+            !make_rp(on.device, 2, &rp2sub) ||
+            !make_fb(on.device, rp2, oi2.view, &fb2) ||
+            !make_fb(on.device, rp2sub, oi2.view, &fb2sub))
+            return false;
+        seed_img(on.device, oi2, 0x5A);
+        if (!begin_cb(on)) return false;
+        VkClearValue red2{}, green2{};
+        VkRenderPassBeginInfo rbi_red2 = clear_rbi(rp2sub, fb2sub, 1, 0, 0,
+                                                   &red2);
+        VkRenderPassBeginInfo rbi_green2 = clear_rbi(rp2, fb2, 0, 1, 0,
+                                                     &green2);
+        vkCmdBeginRenderPass(
+            on.cb, &rbi_red2,
+            VK_SUBPASS_CONTENTS_INLINE_AND_SECONDARY_COMMAND_BUFFERS_KHR);
+        vkCmdNextSubpass(
+            on.cb,
+            VK_SUBPASS_CONTENTS_INLINE_AND_SECONDARY_COMMAND_BUFFERS_KHR);
+        vkCmdEndRenderPass(on.cb);
+        vkCmdBeginRenderPass(on.cb, &rbi_green2, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdEndRenderPass(on.cb);
+        if (!submit_cb(on)) return false;
+        read_rgb(on.device, oi2, rgb);
+        EXPECT(rgb[0] == 0 && rgb[1] == 255 && rgb[2] == 0,
+               "maintenance7 INLINE_AND_SECONDARY begin and next-subpass "
+               "accepted");
+        // Feature-on dynamic rendering INLINE and SECONDARY|INLINE flags
+        // accepted (clears red).
+        seed_img(on.device, oi2, 0x5A);
+        if (!begin_cb(on)) return false;
+        VkClearValue rv{};
+        VkRenderingAttachmentInfo att{};
+        att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        att.imageView = oi2.view;
+        att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        rv.color.float32[0] = 1.0f;
+        rv.color.float32[1] = 0.0f;
+        rv.color.float32[2] = 0.0f;
+        rv.color.float32[3] = 1.0f;
+        att.clearValue = rv;
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
+                   VK_RENDERING_CONTENTS_INLINE_BIT_KHR;
+        ri.renderArea = {{0, 0}, {8, 8}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &att;
+        vkCmdBeginRendering(on.cb, &ri);
+        vkCmdEndRendering(on.cb);
+        if (!submit_cb(on)) return false;
+        read_rgb(on.device, oi2, rgb);
+        EXPECT(rgb[0] == 255 && rgb[1] == 0 && rgb[2] == 0,
+               "maintenance7 dynamic SECONDARY|INLINE flags accepted");
+        vkDestroyFramebuffer(on.device, fb2sub, nullptr);
+        vkDestroyRenderPass(on.device, rp2sub, nullptr);
+        vkDestroyFramebuffer(on.device, fb2, nullptr);
+        vkDestroyRenderPass(on.device, rp2, nullptr);
+        destroy_img(on.device, &oi2);
+    }
+    destroy_dev(&off);
+    destroy_dev(&on);
+    destroy_dev(&plain);
+    std::printf("maintenance7 contract PASS\n");
+    return g_failures == failures_before;
+}
+
 bool test_image_compression_control(Ctx& ctx) {
     const int failures_before = g_failures;
 
@@ -11369,6 +12007,7 @@ int main() {
     ok = test_memory_priority(ctx) && ok;
     ok = test_map_memory2(ctx) && ok;
     ok = test_maintenance6(ctx) && ok;
+    ok = test_maintenance7(ctx) && ok;
     ok = test_image_compression_control(ctx) && ok;
     ok = test_separate_stencil_usage(ctx) && ok;
     ok = test_depth_range_unrestricted(ctx) && ok;

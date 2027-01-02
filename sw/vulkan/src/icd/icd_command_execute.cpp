@@ -3140,7 +3140,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         if (!sec->inherited_dynamic_rendering ||
                             sec->inherited_render_pass != nullptr ||
                             sec->inherited_framebuffer != nullptr ||
-                            sec->inherited_rendering_flags != 0 ||
+                            sec->inherited_rendering_flags !=
+                                (c.rendering_flags &
+                                 ~VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) ||
                             sec->inherited_view_mask != c.view_mask) {
                             *error = "vkCmdExecuteCommands: secondary command "
                                      "buffer dynamic-rendering inheritance "

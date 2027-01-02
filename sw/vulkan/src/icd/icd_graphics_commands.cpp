@@ -47,13 +47,25 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
                   "must not span render-pass boundaries");
         return;
     }
+    const bool maintenance7_contents =
+        contents ==
+        VK_SUBPASS_CONTENTS_INLINE_AND_SECONDARY_COMMAND_BUFFERS_KHR;
     if (contents != VK_SUBPASS_CONTENTS_INLINE &&
-        contents != VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS) {
+        contents != VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS &&
+        !maintenance7_contents) {
         ICD_ERROR("vkCmdBeginRenderPass: unsupported subpass contents %d "
-                  "(only VK_SUBPASS_CONTENTS_INLINE and "
-                  "VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS are "
-                  "supported)",
+                  "(only INLINE, SECONDARY_COMMAND_BUFFERS and "
+                  "INLINE_AND_SECONDARY_COMMAND_BUFFERS_KHR are supported)",
                   static_cast<int>(contents));
+        return;
+    }
+    if (maintenance7_contents &&
+        !maintenance7_feature_enabled(commandBuffer->device)) {
+        ICD_ERROR("vkCmdBeginRenderPass: "
+                  "VK_SUBPASS_CONTENTS_INLINE_AND_SECONDARY_COMMAND_BUFFERS_"
+                  "KHR requires the VK_KHR_maintenance7 extension and "
+                  "maintenance7 feature (VUID-vkCmdBeginRenderPass-contents-"
+                  "09640)");
         return;
     }
     const VkRenderPassAttachmentBeginInfo* begin_attachments = nullptr;
@@ -216,7 +228,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
         group_begin ? group_begin->deviceMask
                     : commandBuffer->active_device_mask;
     commandBuffer->active_secondary_contents =
-        contents == VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
+        contents == VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS ||
+        maintenance7_contents;
+    commandBuffer->active_inline_allowed =
+        contents != VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
     commandBuffer->active_clear = c.clear_value;
     commandBuffer->active_depth_clear = c.depth_clear;
     commandBuffer->cmds.push_back(std::move(c));
@@ -271,6 +286,7 @@ vkCmdEndRenderPass(VkCommandBuffer commandBuffer) {
     commandBuffer->active_subpass = 0;
     commandBuffer->active_render_pass_drew = false;
     commandBuffer->active_secondary_contents = false;
+    commandBuffer->active_inline_allowed = true;
     commandBuffer->active_render_area_valid = false;
     commandBuffer->active_render_area = VkRect2D{};
     commandBuffer->active_render_pass_device_mask =
@@ -300,10 +316,22 @@ static void record_next_subpass(VkCommandBuffer_T* cb,
                   "subpass transitions", what);
         return;
     }
+    const bool maintenance7_contents =
+        contents ==
+        VK_SUBPASS_CONTENTS_INLINE_AND_SECONDARY_COMMAND_BUFFERS_KHR;
     if (contents != VK_SUBPASS_CONTENTS_INLINE &&
-        contents != VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS) {
+        contents != VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS &&
+        !maintenance7_contents) {
         ICD_ERROR("%s: unsupported subpass contents %d", what,
                   static_cast<int>(contents));
+        return;
+    }
+    if (maintenance7_contents &&
+        !maintenance7_feature_enabled(cb->device)) {
+        ICD_ERROR("%s: VK_SUBPASS_CONTENTS_INLINE_AND_SECONDARY_COMMAND_"
+                  "BUFFERS_KHR requires the VK_KHR_maintenance7 extension and "
+                  "maintenance7 feature (VUID-VkSubpassBeginInfo-contents-"
+                  "09382)", what);
         return;
     }
     const uint32_t subpass_count = static_cast<uint32_t>(
@@ -325,7 +353,10 @@ static void record_next_subpass(VkCommandBuffer_T* cb,
     cb->cmds.push_back(std::move(c));
     cb->active_subpass = c.next_subpass;
     cb->active_secondary_contents =
-        contents == VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
+        contents == VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS ||
+        maintenance7_contents;
+    cb->active_inline_allowed =
+        contents != VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL
@@ -383,7 +414,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
         } else {
             ICD_ERROR("vkCmdExecuteCommands: the active render pass was begun "
                       "with VK_SUBPASS_CONTENTS_INLINE; use "
-                      "VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS");
+                      "VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS or "
+                      "VK_SUBPASS_CONTENTS_INLINE_AND_SECONDARY_COMMAND_"
+                      "BUFFERS_KHR");
         }
         return;
     }
@@ -814,6 +847,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
     c.render_area = cb->active_render_area;
     if (cb->active_dynamic_rendering) {
         c.dynamic_rendering = true;
+        c.rendering_flags = cb->active_rendering_flags;
         c.render_area = cb->active_render_area;
         c.color_views = cb->active_color_views;
         c.color_formats = cb->active_color_formats;
@@ -899,16 +933,33 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                   "must not span dynamic-rendering boundaries");
         return;
     }
-    // G6.9g.3: dynamic rendering supports inline draws (flags 0) or
-    // VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT; suspend/resume,
-    // inline-content, legacy dithering and fragment-shading-rate flags remain
-    // outside the bounded subset.
-    if (pRenderingInfo->flags &
-        ~VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) {
-        ICD_ERROR("vkCmdBeginRendering: flags 0x%x are not supported "
-                  "(suspend/resume, legacy dithering and fragment shading "
-                  "rate are outside the subset)",
-                  static_cast<unsigned>(pRenderingInfo->flags));
+    // G6.9g.3 / VK_KHR_maintenance7: dynamic rendering supports inline draws
+    // (flags 0 or VK_RENDERING_CONTENTS_INLINE_BIT_KHR with maintenance7) and
+    // secondary command buffers (VK_RENDERING_CONTENTS_SECONDARY_COMMAND_
+    // BUFFERS_BIT), including both together when maintenance7 enables the
+    // inline bit.  Suspend/resume, legacy dithering and fragment-shading-rate
+    // flags remain outside the bounded subset.
+    const bool m7_inline =
+        maintenance7_feature_enabled(commandBuffer->device);
+    const VkRenderingFlags allowed_contents_flags =
+        VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
+        (m7_inline ? VK_RENDERING_CONTENTS_INLINE_BIT_KHR : 0);
+    if (pRenderingInfo->flags & ~allowed_contents_flags) {
+        if ((pRenderingInfo->flags & VK_RENDERING_CONTENTS_INLINE_BIT_KHR) &&
+            !m7_inline &&
+            !(pRenderingInfo->flags &
+              ~(VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
+                VK_RENDERING_CONTENTS_INLINE_BIT_KHR))) {
+            ICD_ERROR("vkCmdBeginRendering: "
+                      "VK_RENDERING_CONTENTS_INLINE_BIT_KHR requires the "
+                      "VK_KHR_maintenance7 extension and maintenance7 feature "
+                      "(VUID-VkRenderingInfo-flags-10012)");
+        } else {
+            ICD_ERROR("vkCmdBeginRendering: flags 0x%x are not supported "
+                      "(suspend/resume, legacy dithering and fragment shading "
+                      "rate are outside the subset)",
+                      static_cast<unsigned>(pRenderingInfo->flags));
+        }
         return;
     }
     const uint32_t dynamic_view_mask = pRenderingInfo->viewMask;
@@ -934,6 +985,9 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
     const bool secondary_contents =
         (pRenderingInfo->flags &
          VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) != 0;
+    const bool inline_contents =
+        !secondary_contents ||
+        (pRenderingInfo->flags & VK_RENDERING_CONTENTS_INLINE_BIT_KHR) != 0;
     if (requested_layer_count > kMaxImageArrayLayers) {
         ICD_ERROR("vkCmdBeginRendering: layerCount %u exceeds "
                   "maxFramebufferLayers %u", requested_layer_count,
@@ -1926,9 +1980,8 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
     commandBuffer->active_render_pass_device_mask =
         group_begin ? group_begin->deviceMask
                     : commandBuffer->active_device_mask;
-    commandBuffer->active_secondary_contents =
-        (pRenderingInfo->flags &
-         VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) != 0;
+    commandBuffer->active_secondary_contents = secondary_contents;
+    commandBuffer->active_inline_allowed = inline_contents;
     commandBuffer->active_color_views = color_views;
     commandBuffer->active_color_formats = color_formats;
     commandBuffer->active_color_layouts = color_layouts;
@@ -2004,6 +2057,7 @@ vkCmdEndRendering(VkCommandBuffer commandBuffer) {
     commandBuffer->cmds.push_back(std::move(c));
     commandBuffer->active_dynamic_rendering = false;
     commandBuffer->active_secondary_contents = false;
+    commandBuffer->active_inline_allowed = true;
     commandBuffer->active_rendering_flags = 0;
     commandBuffer->active_view_mask = 0;
     commandBuffer->active_layer_count = 1;
