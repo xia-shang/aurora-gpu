@@ -4,6 +4,26 @@
 
 namespace aurora_icd {
 
+namespace {
+
+// Deterministic conversions for the implementation-dependent legacy
+// float<->integer vertex-attribute fetch combinations.  Finiteness and range
+// are clamped explicitly so no C++ out-of-range float->integer UB is invoked.
+int32_t legacy_float_to_s32(float v) {
+    if (!(v == v)) return 0;  // NaN
+    if (v >= 2147483648.0f) return 2147483647;
+    if (v <= -2147483648.0f) return static_cast<int32_t>(-2147483647 - 1);
+    return static_cast<int32_t>(v);
+}
+
+uint32_t legacy_float_to_u32(float v) {
+    if (!(v > 0.0f)) return 0u;  // NaN/zero/negative
+    if (v >= 4294967296.0f) return 4294967295u;
+    return static_cast<uint32_t>(v);
+}
+
+}  // namespace
+
 // ---------------------------------------------------------------------------
 // RTL graphics path: the A20 fixed-function rasterizer and ROP driven by
 // aurora_sim, with both shader stages lowered to AISA and executed on the RTL.
@@ -1024,9 +1044,53 @@ VkResult fetch_vertex_input_range(VkDevice_T* device, VkPipeline_T* p,
                          std::to_string(base_offset) + ")";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            const uint64_t attrib_address =
+                buf->device_address + base_offset + element_offset;
+            // VUID-vkCmdDraw-format-10389/10390: without the legacy feature,
+            // packed formats require address alignment to the format size and
+            // non-packed formats to the component size.  With the feature
+            // enabled all supported (non-64-bit) formats are unrestricted.
+            const aurora::StageVarying* used_input = nullptr;
+            for (const aurora::StageVarying& vi :
+                 p->vertex_info.vertex_inputs) {
+                if (vi.location == ad.location) {
+                    used_input = &vi;
+                    break;
+                }
+            }
+            if (used_input) {
+                const uint32_t align = vertex_format_required_alignment(
+                    ad.format, device->legacy_vertex_attributes);
+                if (align > 1 && (attrib_address % align) != 0) {
+                    *error = std::string("vkCmdDraw: vertex attribute ") +
+                             std::to_string(ad.location) +
+                             " format " + std::to_string(static_cast<int>(
+                                              ad.format)) +
+                             " attribAddress 0x" +
+                             std::to_string(attrib_address) + " is not " +
+                             std::to_string(align) +
+                             "-byte aligned (VUID-vkCmdDraw-format-" +
+                             (vertex_format_is_packed(ad.format) ? "10389"
+                                                                 : "10390") +
+                             "); enable legacyVertexAttributes for "
+                             "unaligned non-64-bit fetches";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (p->graphics.dyn_vertex_input &&
+                    !device->legacy_vertex_attributes &&
+                    !vertex_format_numeric_matches_shader_input(
+                        ad.format, used_input->scalar)) {
+                    *error = std::string("vkCmdDraw: dynamic vertex attribute "
+                                         "location ") +
+                             std::to_string(ad.location) +
+                             " format numeric type does not match the vertex "
+                             "shader input numeric type "
+                             "(VUID-vkCmdDraw-Input-08734)";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+            }
             const void* src = device->memory.host_pointer(
-                buf->device_address + base_offset + element_offset,
-                attr_bytes, &err);
+                attrib_address, attr_bytes, &err);
             if (!src) {
                 *error = "vkCmdDraw: vertex fetch: " + err;
                 return VK_ERROR_DEVICE_LOST;
@@ -1035,14 +1099,9 @@ VkResult fetch_vertex_input_range(VkDevice_T* device, VkPipeline_T* p,
             // 16-byte 4x32-bit vertex shader input record.  Shader input
             // scalar types drive float vs integer interpretation; normalized
             // formats are normalized before conversion to float.
-            aurora::StageScalar in_scalar = aurora::StageScalar::Float32;
-            for (const aurora::StageVarying& vi :
-                 p->vertex_info.vertex_inputs) {
-                if (vi.location == ad.location) {
-                    in_scalar = vi.scalar;
-                    break;
-                }
-            }
+            const aurora::StageScalar in_scalar =
+                used_input ? used_input->scalar
+                           : aurora::StageScalar::Float32;
             const bool input_is_float =
                 in_scalar == aurora::StageScalar::Float32 ||
                 in_scalar == aurora::StageScalar::Float16;
@@ -1090,7 +1149,7 @@ VkResult fetch_vertex_input_range(VkDevice_T* device, VkPipeline_T* p,
                         float f[4];
                         aurora::fmt::decode_buffer_f32(ad.format, sbytes, f);
                         for (int c = 0; c < 4; ++c)
-                            v[c] = static_cast<int32_t>(f[c]);
+                            v[c] = legacy_float_to_s32(f[c]);
                     }
                     for (int c = 0; c < 4; ++c)
                         std::memcpy(&words[c], &v[c], 4);
@@ -1107,7 +1166,7 @@ VkResult fetch_vertex_input_range(VkDevice_T* device, VkPipeline_T* p,
                         float f[4];
                         aurora::fmt::decode_buffer_f32(ad.format, sbytes, f);
                         for (int c = 0; c < 4; ++c)
-                            v[c] = static_cast<uint32_t>(f[c]);
+                            v[c] = legacy_float_to_u32(f[c]);
                     }
                     for (int c = 0; c < 4; ++c)
                         std::memcpy(&words[c], &v[c], 4);

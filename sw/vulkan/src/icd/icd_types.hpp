@@ -2516,6 +2516,10 @@ struct VkDevice_T {
     // VK_EXT_vertex_input_dynamic_state bounded feature bit.  Enables
     // VK_DYNAMIC_STATE_VERTEX_INPUT_EXT and vkCmdSetVertexInputEXT.
     bool vertex_input_dynamic_state = false;
+    // VK_EXT_legacy_vertex_attributes feature bit.  Relaxes non-64-bit
+    // vertex attribute fetch alignment and (with dynamic vertex input state)
+    // numeric type matching.
+    bool legacy_vertex_attributes = false;
     // Core/VK_KHR_imageless_framebuffer feature.  Imageless framebuffer
     // creation and vkCmdBeginRenderPass attachment-view resolution require the
     // feature (and its VK_KHR_imageless_framebuffer extension) to be enabled.

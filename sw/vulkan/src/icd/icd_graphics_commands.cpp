@@ -2346,6 +2346,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
     c.first_vertex = firstVertex;
     c.instance_count = instanceCount;
     c.first_instance = firstInstance;
+    if (!validate_vertex_fetch_rules(commandBuffer, c, "vkCmdDraw")) return;
     trace_span.arg(aurora::trace::Args().str(
         "kernel", commandBuffer->graphics_pipeline->kernel.name.c_str()));
     if (!validate_protected_record(commandBuffer, c, "vkCmdDraw")) return;
@@ -2466,6 +2467,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
     c.vertex_offset = vertexOffset;
     c.instance_count = instanceCount;
     c.first_instance = firstInstance;
+    if (!validate_vertex_fetch_rules(commandBuffer, c, "vkCmdDrawIndexed"))
+        return;
     trace_span.arg(aurora::trace::Args().str(
         "kernel", commandBuffer->graphics_pipeline->kernel.name.c_str()));
     if (!validate_protected_record(commandBuffer, c, "vkCmdDrawIndexed"))

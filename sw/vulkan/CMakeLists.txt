@@ -2638,7 +2638,9 @@ target_link_libraries(test_dynamic_state_ext PRIVATE vulkan_aurora)
 target_compile_definitions(test_dynamic_state_ext PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_dynamic_state_ext shader_depth_tri_vert
-  shader_depth_tri_frag)
+  shader_depth_tri_frag shader_vk11_fmt_vfetch_i_vert
+  shader_vk11_fmt_vfetch_i_frag shader_vk11_fmt_vfetch_u_vert
+  shader_vk11_fmt_vfetch_u_frag)
 add_test(NAME dynamic_state_ext_host COMMAND test_dynamic_state_ext)
 
 # VK_EXT_extended_dynamic_state3 / VK_EXT_color_write_enable host contract,

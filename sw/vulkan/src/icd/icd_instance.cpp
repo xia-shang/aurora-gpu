@@ -1234,6 +1234,24 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                         : VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceLegacyVertexAttributesFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_FEATURES_EXT;
+                // Shared host-staged vertex fetch used by both RefBackend
+                // and RTL SimBackend; keep visibility consistent with the
+                // VK_EXT_vertex_input_dynamic_state dependency.
+                const bool available =
+                    find_device_extension(
+                        "VK_EXT_legacy_vertex_attributes") != nullptr &&
+                    find_device_extension(
+                        "VK_EXT_vertex_input_dynamic_state") != nullptr;
+                f->legacyVertexAttributes =
+                    available ? VK_TRUE : VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT: {
                 auto* f = reinterpret_cast<
                     VkPhysicalDeviceDepthBiasControlFeaturesEXT*>(s);
@@ -2022,6 +2040,18 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                     find_device_extension("VK_EXT_discard_rectangles") != nullptr
                         ? kMaxDiscardRectangles
                         : 0;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_PROPERTIES_EXT: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceLegacyVertexAttributesPropertiesEXT*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_PROPERTIES_EXT;
+                // Vertex fetch is staged in host memory on both backends,
+                // with byte-wise decoding for unaligned addresses; no native
+                // unaligned hardware fetch performance is claimed.
+                p->nativeUnalignedPerformance = VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT: {

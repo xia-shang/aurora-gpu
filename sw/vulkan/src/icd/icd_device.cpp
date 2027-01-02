@@ -319,6 +319,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool extended_dynamic_state2_requested = false;
     bool extended_dynamic_state2_logic_op_requested = false;
     bool vertex_input_dynamic_state_requested = false;
+    bool legacy_vertex_attributes_requested = false;
     bool eds3_depth_clamp_enable_requested = false;
     bool eds3_polygon_mode_requested = false;
     bool eds3_sample_mask_requested = false;
@@ -839,6 +840,27 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
             non_seamless_cube_map_requested = true;
+        }
+        return VK_SUCCESS;
+    };
+    auto capture_legacy_vertex_attributes =
+        [&](const VkPhysicalDeviceLegacyVertexAttributesFeaturesEXT* f)
+        -> VkResult {
+        if (f->legacyVertexAttributes != VK_FALSE &&
+            f->legacyVertexAttributes != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: legacyVertexAttributes must be a "
+                      "boolean value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->legacyVertexAttributes) {
+            if (enabled_ext_names.count(
+                    "VK_EXT_legacy_vertex_attributes") == 0) {
+                ICD_ERROR("vkCreateDevice: legacyVertexAttributes requires "
+                          "the VK_EXT_legacy_vertex_attributes extension to "
+                          "be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            legacy_vertex_attributes_requested = true;
         }
         return VK_SUCCESS;
     };
@@ -1482,6 +1504,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT) {
                         VkResult rr = capture_non_seamless_cube_map(
                             reinterpret_cast<const VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_FEATURES_EXT) {
+                        VkResult rr = capture_legacy_vertex_attributes(
+                            reinterpret_cast<const VkPhysicalDeviceLegacyVertexAttributesFeaturesEXT*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
@@ -3092,6 +3120,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 if (rr != VK_SUCCESS) return rr;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceLegacyVertexAttributesFeaturesEXT*>(s);
+                VkResult rr = capture_legacy_vertex_attributes(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceDepthBiasControlFeaturesEXT*>(s);
@@ -3417,6 +3452,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->extended_dynamic_state2_logic_op =
         extended_dynamic_state2_logic_op_requested;
     dev->vertex_input_dynamic_state = vertex_input_dynamic_state_requested;
+    dev->legacy_vertex_attributes = legacy_vertex_attributes_requested;
     dev->eds3_depth_clamp_enable = eds3_depth_clamp_enable_requested;
     dev->eds3_polygon_mode = eds3_polygon_mode_requested;
     dev->eds3_sample_mask = eds3_sample_mask_requested;

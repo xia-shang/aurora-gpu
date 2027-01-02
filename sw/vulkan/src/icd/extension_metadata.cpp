@@ -57,6 +57,11 @@ const ExtensionEntry kDeviceExtensions[] = {
     // VK_EXT_non_seamless_cube_map (registry 423, ratified, spec 1): per
     // sampler non-seamless cube-map filtering.
     {"VK_EXT_non_seamless_cube_map", 1},
+    // VK_EXT_legacy_vertex_attributes (registry 496, ratified, spec 1):
+    // unaligned/non-matching-numeric-type non-64-bit vertex attributes when
+    // dynamic vertex input state is active.  Depends on
+    // VK_EXT_vertex_input_dynamic_state.
+    {"VK_EXT_legacy_vertex_attributes", 1},
     // VK_EXT_depth_clamp_control (registry 583, spec 1); no promoted KHR
     // alias exists in the current Khronos registry.
     {"VK_EXT_depth_clamp_control", 1},
@@ -405,6 +410,8 @@ const DepAtom kDepAtoms[] = {
     {"VK_VERSION_1_1", 0x00401000u, false},
     {"VK_KHR_dynamic_rendering", 0u, false},
     {"VK_VERSION_1_3", 0x00403000u, false},
+    // VK_EXT_legacy_vertex_attributes: VK_EXT_vertex_input_dynamic_state
+    {"VK_EXT_vertex_input_dynamic_state", 0u, false},
 };
 const DepTerm kDepTerms[] = {
     {0, 1},  // VK_KHR_get_physical_device_properties2
@@ -566,6 +573,7 @@ const DepTerm kDepTerms[] = {
     {177, 1},  // VK_KHR_maintenance7: VK_VERSION_1_1
     {178, 2},  // VK_KHR_maintenance5: VK_VERSION_1_1 AND VK_KHR_dynamic_rendering
     {180, 1},  // VK_KHR_maintenance5: VK_VERSION_1_3
+    {181, 1},  // VK_EXT_legacy_vertex_attributes: VK_EXT_vertex_input_dynamic_state
 };
 const DepExtension kDepExtensions[] = {
     {"VK_EXT_color_write_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
@@ -579,6 +587,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_KHR_depth_clamp_zero_one", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_discard_rectangles", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_non_seamless_cube_map", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_EXT_legacy_vertex_attributes", 159, 1},  // VK_EXT_vertex_input_dynamic_state
     {"VK_EXT_descriptor_indexing", 4, 2},  // (VK_KHR_get_physical_device_properties2 & VK_KHR_maintenance3) OR (VK_VERSION_1_1)
     {"VK_EXT_extended_dynamic_state", 6, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_extended_dynamic_state2", 8, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)

@@ -1069,6 +1069,7 @@ void test_default_api13() {
              "VK_EXT_ycbcr_image_arrays",
              "VK_EXT_discard_rectangles",
              "VK_EXT_non_seamless_cube_map",
+             "VK_EXT_legacy_vertex_attributes",
              "VK_EXT_primitive_topology_list_restart",
              "VK_EXT_texel_buffer_alignment",
              "VK_EXT_image_sliced_view_of_3d",
@@ -1152,6 +1153,35 @@ void test_default_api13() {
         vkGetPhysicalDeviceFeatures2(phys, &nf);
         EXPECT(nq.nonSeamlessCubeMap == VK_TRUE,
                "nonSeamlessCubeMap feature advertised true");
+    }
+    {
+        uint32_t legacy_ver = 0;
+        EXPECT(has_ext(dexts, "VK_EXT_legacy_vertex_attributes",
+                       &legacy_ver) &&
+                   legacy_ver == 1 &&
+                   VK_EXT_LEGACY_VERTEX_ATTRIBUTES_SPEC_VERSION == 1 &&
+                   std::strcmp(VK_EXT_LEGACY_VERTEX_ATTRIBUTES_EXTENSION_NAME,
+                               "VK_EXT_legacy_vertex_attributes") == 0,
+               "VK_EXT_legacy_vertex_attributes advertised at spec version "
+               "1");
+        VkPhysicalDeviceLegacyVertexAttributesFeaturesEXT lq{};
+        lq.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 lf{};
+        lf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        lf.pNext = &lq;
+        vkGetPhysicalDeviceFeatures2(phys, &lf);
+        EXPECT(lq.legacyVertexAttributes == VK_TRUE,
+               "legacyVertexAttributes feature advertised true");
+        VkPhysicalDeviceLegacyVertexAttributesPropertiesEXT lp{};
+        lp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 lp2{};
+        lp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        lp2.pNext = &lp;
+        vkGetPhysicalDeviceProperties2(phys, &lp2);
+        EXPECT(lp.nativeUnalignedPerformance == VK_FALSE,
+               "nativeUnalignedPerformance truthfully reports false");
     }
     EXPECT(!has_ext(dexts, "VK_EXT_map_memory_placed"),
            "VK_EXT_map_memory_placed not advertised");
@@ -2523,6 +2553,109 @@ void test_default_api13() {
                                         &f, &dbad),
                           VK_ERROR_FEATURE_NOT_PRESENT,
                           "non-boolean nonSeamlessCubeMap rejected");
+            if (dbad) vkDestroyDevice(dbad, nullptr);
+            vkDestroyInstance(i10p, nullptr);
+        }
+    }
+    // VK_EXT_legacy_vertex_attributes dependency: requires the
+    // VK_EXT_vertex_input_dynamic_state extension (which in turn requires
+    // properties2 or Vulkan 1.1).  Direct/nested feature gating, boolean
+    // validation, extension-only devices and property visibility are checked.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(p10,
+                              {"VK_EXT_legacy_vertex_attributes",
+                               "VK_EXT_vertex_input_dynamic_state"},
+                              nullptr, &dmiss),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "1.0 legacy vertex attributes requires properties2 or "
+                "Vulkan 1.1 through its dependency");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10p));
+        if (i10p) {
+            VkPhysicalDevice p10 = get_single_phys(i10p);
+            VkPhysicalDeviceLegacyVertexAttributesFeaturesEXT f{};
+            f.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_FEATURES_EXT;
+            VkPhysicalDeviceFeatures2 query{};
+            query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            query.pNext = &f;
+            vkGetPhysicalDeviceFeatures2(p10, &query);
+            EXPECT(f.legacyVertexAttributes == VK_TRUE,
+                   "1.0 properties2 reports legacyVertexAttributes true");
+            VkPhysicalDeviceLegacyVertexAttributesPropertiesEXT prop{};
+            prop.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_PROPERTIES_EXT;
+            VkPhysicalDeviceProperties2 p2{};
+            p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            p2.pNext = &prop;
+            vkGetPhysicalDeviceProperties2(p10, &p2);
+            EXPECT(prop.nativeUnalignedPerformance == VK_FALSE,
+                   "1.0 properties2 reports nativeUnalignedPerformance "
+                   "false");
+            for (bool nested : {false, true}) {
+                f.legacyVertexAttributes = VK_TRUE;
+                VkPhysicalDeviceFeatures2 f2{};
+                f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                f2.pNext = &f;
+                const void* pnext =
+                    nested ? static_cast<const void*>(&f2)
+                           : static_cast<const void*>(&f);
+                VkDevice dfull = VK_NULL_HANDLE;
+                VK_CHECK(create_device(
+                    p10,
+                    {"VK_EXT_legacy_vertex_attributes",
+                     "VK_EXT_vertex_input_dynamic_state"},
+                    pnext, &dfull));
+                if (dfull) vkDestroyDevice(dfull, nullptr);
+                VkDevice dnoext = VK_NULL_HANDLE;
+                EXPECT_RESULT(create_device(p10, {}, pnext, &dnoext),
+                              VK_ERROR_FEATURE_NOT_PRESENT,
+                              nested ? "nested legacyVertexAttributes "
+                                       "requires extension"
+                                     : "direct legacyVertexAttributes "
+                                       "requires extension");
+                if (dnoext) vkDestroyDevice(dnoext, nullptr);
+                VkDevice dnodep = VK_NULL_HANDLE;
+                EXPECT_RESULT(create_device(
+                                  p10,
+                                  {"VK_EXT_legacy_vertex_attributes"},
+                                  pnext, &dnodep),
+                              VK_ERROR_FEATURE_NOT_PRESENT,
+                              nested ? "nested legacyVertexAttributes "
+                                       "requires dynamic vertex input "
+                                       "dependency"
+                                     : "direct legacyVertexAttributes "
+                                       "requires dynamic vertex input "
+                                       "dependency");
+                if (dnodep) vkDestroyDevice(dnodep, nullptr);
+            }
+            VkDevice dextonly = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10,
+                {"VK_EXT_legacy_vertex_attributes",
+                 "VK_EXT_vertex_input_dynamic_state"},
+                nullptr, &dextonly));
+            if (dextonly) vkDestroyDevice(dextonly, nullptr);
+            f.legacyVertexAttributes = static_cast<VkBool32>(2);
+            VkDevice dbad = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(
+                              p10,
+                              {"VK_EXT_legacy_vertex_attributes",
+                               "VK_EXT_vertex_input_dynamic_state"},
+                              &f, &dbad),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "non-boolean legacyVertexAttributes rejected");
             if (dbad) vkDestroyDevice(dbad, nullptr);
             vkDestroyInstance(i10p, nullptr);
         }
@@ -4149,6 +4282,23 @@ void test_profile11() {
         vkGetPhysicalDeviceFeatures2(phys, &f2);
         EXPECT(nscm11.nonSeamlessCubeMap == VK_TRUE,
                "1.1 profile reports nonSeamlessCubeMap true");
+    }
+    {
+        uint32_t legacy_11_ver = 0;
+        EXPECT(has_ext(dexts, "VK_EXT_legacy_vertex_attributes",
+                       &legacy_11_ver) &&
+                   legacy_11_ver == 1,
+               "1.1 profile advertises VK_EXT_legacy_vertex_attributes at "
+               "spec version 1");
+        VkPhysicalDeviceLegacyVertexAttributesFeaturesEXT lf11{};
+        lf11.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &lf11;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(lf11.legacyVertexAttributes == VK_TRUE,
+               "1.1 profile reports legacyVertexAttributes true");
     }
     {
         VkPhysicalDeviceDepthClampControlFeaturesEXT dcc11{};

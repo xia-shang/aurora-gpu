@@ -55,6 +55,7 @@ constexpr const char* kExtEd2 = "VK_EXT_extended_dynamic_state2";
 constexpr const char* kExtEd3 = "VK_EXT_extended_dynamic_state3";
 constexpr const char* kExtCw = "VK_EXT_color_write_enable";
 constexpr const char* kExtVi = "VK_EXT_vertex_input_dynamic_state";
+constexpr const char* kExtLegacy = "VK_EXT_legacy_vertex_attributes";
 constexpr const char* kExtDbc = "VK_EXT_depth_bias_control";
 constexpr const char* kExtDr = "VK_EXT_discard_rectangles";
 
@@ -159,7 +160,8 @@ struct Ctx {
     bool create_device(bool eds_ext, bool eds2_ext,
                        bool eds1_feature, bool eds2_feature,
                        bool eds2_logic_feature, bool eds2_patch_feature,
-                       bool direct_chain = false) {
+                       bool direct_chain = false,
+                       bool legacy_feature = false) {
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -211,6 +213,10 @@ struct Ctx {
         vi.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT;
         vi.vertexInputDynamicState = VK_TRUE;
+        VkPhysicalDeviceLegacyVertexAttributesFeaturesEXT legacy{};
+        legacy.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_FEATURES_EXT;
+        legacy.legacyVertexAttributes = legacy_feature ? VK_TRUE : VK_FALSE;
         VkPhysicalDeviceDepthBiasControlFeaturesEXT dbc{};
         dbc.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT;
@@ -224,6 +230,7 @@ struct Ctx {
         exts.push_back(kExtEd3);
         exts.push_back(kExtCw);
         exts.push_back(kExtVi);
+        if (legacy_feature) exts.push_back(kExtLegacy);
         exts.push_back(kExtDbc);
         exts.push_back(kExtDr);
         VkDeviceCreateInfo dci{};
@@ -236,6 +243,7 @@ struct Ctx {
         ed3.pNext = &cw;
         cw.pNext = &vi;
         vi.pNext = &dbc;
+        dbc.pNext = legacy_feature ? &legacy : nullptr;
         if (direct_chain) {
             if (eds1_feature) {
                 ed.pNext = &ed2;
@@ -684,6 +692,8 @@ void end_rendering_mode(Ctx& ctx, Mode mode) {
 }
 
 struct PipeSpec {
+    const char* vert = "depth_tri.vert.spv";
+    const char* frag = "depth_tri.frag.spv";
     std::vector<VkDynamicState> dyn;
     VkViewport vp{0, 0, float(kW), float(kH), 0, 1};
     VkRect2D sc{{0, 0}, {kW, kH}};
@@ -708,6 +718,8 @@ struct PipeSpec {
     VkLogicOp logic_op = VK_LOGIC_OP_COPY;
     bool null_vertex_input = false;
     bool conflicting_vertex_input = false;
+    VkFormat attr0_format = VK_FORMAT_R32G32B32_SFLOAT;
+    VkFormat attr1_format = VK_FORMAT_R32G32B32_SFLOAT;
     bool blend_enable = false;
     VkBlendOp blend_op = VK_BLEND_OP_ADD;
     VkBlendFactor src_color = VK_BLEND_FACTOR_ONE;
@@ -725,8 +737,8 @@ struct PipeSpec {
 VkResult create_pipe(Ctx& ctx, const PipeSpec& spec, VkRenderPass rp,
                      VkPipeline* out) {
     *out = VK_NULL_HANDLE;
-    VkShaderModule vs = module(ctx, "depth_tri.vert.spv");
-    VkShaderModule fs = module(ctx, "depth_tri.frag.spv");
+    VkShaderModule vs = module(ctx, spec.vert);
+    VkShaderModule fs = module(ctx, spec.frag);
     if (!vs || !fs) return VK_ERROR_INITIALIZATION_FAILED;
     VkPipelineLayoutCreateInfo pli{};
     pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -745,8 +757,8 @@ VkResult create_pipe(Ctx& ctx, const PipeSpec& spec, VkRenderPass rp,
     VkVertexInputBindingDescription binding{
         0, spec.binding_stride, VK_VERTEX_INPUT_RATE_VERTEX};
     VkVertexInputAttributeDescription attrs[2]{};
-    attrs[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0};
-    attrs[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12};
+    attrs[0] = {0, 0, spec.attr0_format, 0};
+    attrs[1] = {1, 0, spec.attr1_format, 12};
     VkPipelineVertexInputStateCreateInfo vis{};
     vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
     vis.vertexBindingDescriptionCount = 1;
@@ -1105,6 +1117,111 @@ bool test_contract(Ctx& ctx) {
                    (std::string("unsupported extension refused: ") + ext)
                        .c_str());
         }
+    }
+    // VK_EXT_legacy_vertex_attributes: spec-1 metadata, standalone
+    // feature/property queries, dependency/boolean gating and extension-only
+    // devices.
+    {
+        const auto* e = find_ext(kExtLegacy);
+        EXPECT(e && e->specVersion == 1 &&
+                   VK_EXT_LEGACY_VERTEX_ATTRIBUTES_SPEC_VERSION == 1 &&
+                   std::strcmp(VK_EXT_LEGACY_VERTEX_ATTRIBUTES_EXTENSION_NAME,
+                               "VK_EXT_legacy_vertex_attributes") == 0,
+               "VK_EXT_legacy_vertex_attributes advertised once at spec 1");
+        VkPhysicalDeviceLegacyVertexAttributesPropertiesEXT lp{};
+        lp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &lp;
+        vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
+        EXPECT(lp.nativeUnalignedPerformance == VK_FALSE,
+               "nativeUnalignedPerformance truthfully reports false");
+        VkPhysicalDeviceLegacyVertexAttributesFeaturesEXT lf{};
+        lf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &lf;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+        EXPECT(lf.legacyVertexAttributes == VK_TRUE,
+               "legacyVertexAttributes standalone query true");
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        auto probe_legacy = [&](const std::vector<const char*>& exts,
+                                bool include_feature, VkBool32 value,
+                                bool nested, VkDevice* out) -> VkResult {
+            *out = VK_NULL_HANDLE;
+            VkPhysicalDeviceLegacyVertexAttributesFeaturesEXT f{};
+            f.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_FEATURES_EXT;
+            f.legacyVertexAttributes = value;
+            VkPhysicalDeviceFeatures2 wrap{};
+            wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            wrap.pNext = &f;
+            VkDeviceCreateInfo dci{};
+            dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            dci.queueCreateInfoCount = 1;
+            dci.pQueueCreateInfos = &qci;
+            dci.enabledExtensionCount =
+                static_cast<uint32_t>(exts.size());
+            dci.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
+            if (include_feature)
+                dci.pNext = nested ? static_cast<void*>(&wrap)
+                                   : static_cast<void*>(&f);
+            return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+        };
+        for (bool nested : {false, true}) {
+            VkDevice d = VK_NULL_HANDLE;
+            EXPECT(probe_legacy({kExtLegacy, kExtVi}, true, VK_TRUE, nested,
+                                &d) == VK_SUCCESS &&
+                       d != VK_NULL_HANDLE,
+                   nested ? "nested legacyVertexAttributes with dependency "
+                            "accepted"
+                          : "direct legacyVertexAttributes with dependency "
+                            "accepted");
+            if (d) vkDestroyDevice(d, nullptr);
+            d = VK_NULL_HANDLE;
+            EXPECT(probe_legacy({}, true, VK_TRUE, nested, &d) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       d == VK_NULL_HANDLE,
+                   nested ? "nested legacyVertexAttributes requires extension"
+                          : "direct legacyVertexAttributes requires "
+                            "extension");
+            d = VK_NULL_HANDLE;
+            EXPECT(probe_legacy({kExtLegacy}, true, VK_TRUE, nested, &d) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       d == VK_NULL_HANDLE,
+                   nested ? "nested legacyVertexAttributes requires dynamic "
+                            "vertex input dependency extension"
+                          : "direct legacyVertexAttributes requires dynamic "
+                            "vertex input dependency extension");
+            d = VK_NULL_HANDLE;
+            EXPECT(probe_legacy({kExtLegacy, kExtVi}, true,
+                                static_cast<VkBool32>(2), nested, &d) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       d == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean legacyVertexAttributes "
+                            "rejected"
+                          : "direct non-boolean legacyVertexAttributes "
+                            "rejected");
+        }
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT(probe_legacy({kExtLegacy}, false, VK_FALSE, false, &d) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   d == VK_NULL_HANDLE,
+               "legacy extension without dynamic vertex input dependency "
+               "rejected");
+        d = VK_NULL_HANDLE;
+        EXPECT(probe_legacy({kExtLegacy, kExtVi}, false, VK_FALSE, false,
+                            &d) == VK_SUCCESS &&
+                   d != VK_NULL_HANDLE,
+               "legacy extension-only device accepted");
+        if (d) vkDestroyDevice(d, nullptr);
     }
     return true;
 }
@@ -2637,6 +2754,301 @@ bool test_vertex_input_dynamic(Ctx& ctx, Mode mode) {
         if (!draw(pipe, false, false, &after_reset)) return false;
         EXPECT(after_reset == clear_bytes(),
                "command buffer reset clears dynamic vertex input state");
+    }
+    // VK_EXT_legacy_vertex_attributes: feature-off alignment/numeric rejects
+    // and feature-on unaligned/arbitrary-stride/numeric-mismatch fetch on
+    // both RefBackend and RTL SimBackend staging.
+    {
+        // Feature-off: misaligned non-packed attribute address rejected.
+        if (!begin_cb(ctx)) return false;
+        VkRenderingAttachmentInfo ca{}, da{}, sa{};
+        VkRenderingInfo ri{};
+        begin_rendering_mode(ctx, t, mode, false, 1.0f, 0, &ca, &da, &sa, &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+        VkVertexInputBindingDescription2EXT bad_b{};
+        bad_b.sType =
+            VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT;
+        bad_b.binding = 0;
+        bad_b.stride = sizeof(Vertex3);
+        bad_b.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+        bad_b.divisor = 1;
+        VkVertexInputAttributeDescription2EXT bad_a[2]{};
+        bad_a[0].sType =
+            VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
+        bad_a[0].location = 0;
+        bad_a[0].binding = 0;
+        bad_a[0].format = VK_FORMAT_R32G32B32_SFLOAT;
+        bad_a[0].offset = 1;  // misaligned for a 4-byte component format
+        bad_a[1].sType =
+            VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
+        bad_a[1].location = 1;
+        bad_a[1].binding = 0;
+        bad_a[1].format = VK_FORMAT_R32G32B32_SFLOAT;
+        bad_a[1].offset = 12;
+        vkCmdSetVertexInputEXT(ctx.cb, 1, &bad_b, 2, bad_a);
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        end_rendering_mode(ctx, mode);
+        if (!submit(ctx)) return false;
+        EXPECT(read_image(ctx, t.color) == clear_bytes(),
+               "feature-off misaligned vertex attribute fetch rejected "
+               "(VUID 10390)");
+
+        // Build a 24-byte stride buffer with float position at offset 0 and
+        // an unaligned packed A2B10G10R10_UNORM color at offset 13 (green).
+        std::vector<uint8_t> packed_data(6 * 24, 0);
+        const float q[6][2] = {{-1, -1}, {1, -1}, {1, 1},
+                               {-1, -1}, {1, 1},  {-1, 1}};
+        for (int i = 0; i < 6; ++i) {
+            uint8_t* rec = packed_data.data() + i * 24;
+            float pos[3] = {q[i][0], q[i][1], 0.5f};
+            std::memcpy(rec, pos, sizeof pos);
+            const uint32_t packed = 0xC00FFC00u;  // A=3 G=1023 B=0 R=0
+            std::memcpy(rec + 13, &packed, sizeof packed);
+        }
+        Buffer packed_vb = make_buffer(
+            ctx, packed_data.data(), packed_data.size(),
+            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        // Feature-off: packed format requires format-size (4-byte) alignment.
+        if (!begin_cb(ctx)) return false;
+        begin_rendering_mode(ctx, t, mode, false, 1.0f, 0, &ca, &da, &sa, &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &packed_vb.buffer, &off);
+        VkVertexInputBindingDescription2EXT pb{};
+        pb.sType =
+            VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT;
+        pb.binding = 0;
+        pb.stride = 24;
+        pb.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+        pb.divisor = 1;
+        VkVertexInputAttributeDescription2EXT pa[2]{};
+        pa[0].sType =
+            VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
+        pa[0].location = 0;
+        pa[0].binding = 0;
+        pa[0].format = VK_FORMAT_R32G32B32_SFLOAT;
+        pa[0].offset = 0;
+        pa[1].sType =
+            VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
+        pa[1].location = 1;
+        pa[1].binding = 0;
+        pa[1].format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        pa[1].offset = 13;
+        vkCmdSetVertexInputEXT(ctx.cb, 1, &pb, 2, pa);
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        end_rendering_mode(ctx, mode);
+        if (!submit(ctx)) return false;
+        EXPECT(read_image(ctx, t.color) == clear_bytes(),
+               "feature-off unaligned packed vertex attribute rejected "
+               "(VUID 10389)");
+
+        // Feature-off: dynamic integer shader with unsigned format mismatch.
+        PipeSpec ispec;
+        ispec.vert = "vk11_fmt_vfetch_i.vert.spv";
+        ispec.frag = "vk11_fmt_vfetch_i.frag.spv";
+        ispec.dyn = {VK_DYNAMIC_STATE_VERTEX_INPUT_EXT};
+        ispec.null_vertex_input = true;
+        VkPipeline ipipe_off = VK_NULL_HANDLE;
+        EXPECT(create_pipe(ctx, ispec, t.rp, &ipipe_off) == VK_SUCCESS &&
+                   ipipe_off != VK_NULL_HANDLE,
+               "feature-off integer vertex pipeline created");
+        if (ipipe_off) {
+            if (!begin_cb(ctx)) return false;
+            begin_rendering_mode(ctx, t, mode, false, 1.0f, 0, &ca, &da, &sa,
+                                 &ri);
+            vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              ipipe_off);
+            vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+            VkVertexInputBindingDescription2EXT ib{};
+            ib.sType =
+                VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT;
+            ib.binding = 0;
+            ib.stride = 24;
+            ib.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+            ib.divisor = 1;
+            VkVertexInputAttributeDescription2EXT ia{};
+            ia.sType =
+                VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
+            ia.location = 0;
+            ia.binding = 0;
+            ia.format = VK_FORMAT_R8_UINT;
+            ia.offset = 0;
+            vkCmdSetVertexInputEXT(ctx.cb, 1, &ib, 1, &ia);
+            vkCmdDraw(ctx.cb, 3, 1, 0, 0);
+            end_rendering_mode(ctx, mode);
+            if (!submit(ctx)) return false;
+            EXPECT(read_image(ctx, t.color) == clear_bytes(),
+                   "feature-off dynamic vertex numeric-type mismatch "
+                   "rejected (VUID 08734)");
+            vkDestroyPipeline(ctx.device, ipipe_off, nullptr);
+        }
+
+        // Feature-on device: legacyVertexAttributes enabled with dependency.
+        Ctx lctx;
+        if (!lctx.create_instance()) return false;
+        if (!lctx.create_device(true, true, true, true, true, false, false,
+                                true)) {
+            EXPECT(false, "legacy vertex attributes device created");
+            lctx.destroy();
+            return false;
+        }
+        Target lt;
+        if (!create_target(lctx, mode, VK_FORMAT_UNDEFINED, false, &lt)) {
+            lctx.destroy();
+            return false;
+        }
+        VkPipeline fpipe = VK_NULL_HANDLE;
+        EXPECT(create_pipe(lctx, spec, lt.rp, &fpipe) == VK_SUCCESS &&
+                   fpipe != VK_NULL_HANDLE,
+               "legacy float dynamic vertex pipeline created");
+        VkPipeline ipipe = VK_NULL_HANDLE;
+        EXPECT(create_pipe(lctx, ispec, lt.rp, &ipipe) == VK_SUCCESS &&
+                   ipipe != VK_NULL_HANDLE,
+               "legacy integer dynamic vertex pipeline created");
+        {
+            PipeSpec bad_static;
+            bad_static.null_vertex_input = false;
+            bad_static.attr0_format = VK_FORMAT_R8_UINT;
+            VkPipeline badp = VK_NULL_HANDLE;
+            EXPECT(create_pipe(lctx, bad_static, lt.rp, &badp) ==
+                           VK_ERROR_INITIALIZATION_FAILED &&
+                       badp == VK_NULL_HANDLE,
+                   "legacy feature does not relax static vertex input "
+                   "numeric-type matching (VUID 08733)");
+            if (badp) vkDestroyPipeline(lctx.device, badp, nullptr);
+        }
+        PipeSpec uspec = ispec;
+        uspec.vert = "vk11_fmt_vfetch_u.vert.spv";
+        uspec.frag = "vk11_fmt_vfetch_u.frag.spv";
+        VkPipeline upipe = VK_NULL_HANDLE;
+        EXPECT(create_pipe(lctx, uspec, lt.rp, &upipe) == VK_SUCCESS &&
+                   upipe != VK_NULL_HANDLE,
+               "legacy unsigned dynamic vertex pipeline created");
+        auto attr2 = [](uint32_t loc, VkFormat fmt, uint32_t attr_off) {
+            VkVertexInputAttributeDescription2EXT a{};
+            a.sType =
+                VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
+            a.location = loc;
+            a.binding = 0;
+            a.format = fmt;
+            a.offset = attr_off;
+            return a;
+        };
+        auto legacy_draw =
+            [&](VkPipeline p, VkBuffer buf, VkDeviceSize bind_off,
+                uint32_t stride, uint32_t count,
+                std::vector<VkVertexInputAttributeDescription2EXT> attrs,
+                std::vector<uint8_t>* out) -> bool {
+            if (!begin_cb(lctx)) return false;
+            VkRenderingAttachmentInfo lca{}, lda{}, lsa{};
+            VkRenderingInfo lri{};
+            begin_rendering_mode(lctx, lt, mode, false, 1.0f, 0, &lca, &lda,
+                                 &lsa, &lri);
+            vkCmdBindPipeline(lctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+            vkCmdBindVertexBuffers(lctx.cb, 0, 1, &buf, &bind_off);
+            VkVertexInputBindingDescription2EXT b{};
+            b.sType =
+                VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT;
+            b.binding = 0;
+            b.stride = stride;
+            b.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+            b.divisor = 1;
+            for (auto& a : attrs) {
+                a.sType =
+                    VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
+                a.binding = 0;
+            }
+            vkCmdSetVertexInputEXT(lctx.cb, 1, &b,
+                                   static_cast<uint32_t>(attrs.size()),
+                                   attrs.data());
+            vkCmdDraw(lctx.cb, count, 1, 0, 0);
+            end_rendering_mode(lctx, mode);
+            if (!submit(lctx)) return false;
+            *out = read_image(lctx, lt.color);
+            return true;
+        };
+        if (fpipe && ipipe && upipe) {
+            // Proposal example: binding offset 7, R32_UINT stride 1, and
+            // R8_UINT read as signed int.  The prefixed green quad also
+            // exercises arbitrary buffer alignment with float attributes.
+            std::vector<uint8_t> prefixed(7 + 6 * sizeof(Vertex3), 0);
+            Vertex3* lv = reinterpret_cast<Vertex3*>(prefixed.data() + 7);
+            for (int i = 0; i < 6; ++i) {
+                lv[i].pos[0] = q[i][0];
+                lv[i].pos[1] = q[i][1];
+                lv[i].pos[2] = 0.5f;
+                lv[i].color[0] = 0.0f;
+                lv[i].color[1] = 1.0f;
+                lv[i].color[2] = 0.0f;
+            }
+            Buffer prefixed_vb = make_buffer(
+                lctx, prefixed.data(), prefixed.size(),
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+            std::vector<uint8_t> img;
+            if (!legacy_draw(
+                    fpipe, prefixed_vb.buffer, 7, sizeof(Vertex3), 6,
+                    {attr2(0, VK_FORMAT_R32G32B32_SFLOAT, 0),
+                     attr2(1, VK_FORMAT_R32G32B32_SFLOAT, 12)},
+                    &img))
+                return false;
+            EXPECT(all_pixels_are(img, 0, 255, 0, 255),
+                   "legacy unaligned float vertex fetch with binding offset "
+                   "7 renders the green quad");
+            // Unaligned packed format at offset 13 now succeeds.
+            Buffer lpacked = make_buffer(
+                lctx, packed_data.data(), packed_data.size(),
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+            if (!legacy_draw(
+                    fpipe, lpacked.buffer, 0, 24, 6,
+                    {attr2(0, VK_FORMAT_R32G32B32_SFLOAT, 0),
+                     attr2(1, VK_FORMAT_A2B10G10R10_UNORM_PACK32, 13)},
+                    &img))
+                return false;
+            EXPECT(all_pixels_are(img, 0, 255, 0, 255),
+                   "legacy unaligned packed vertex fetch decodes normalized "
+                   "color");
+            // R8_UINT read as signed int, stride 1, binding offset 7.
+            std::vector<uint8_t> ibytes(32, 0xFF);
+            Buffer ir8 = make_buffer(lctx, ibytes.data(), ibytes.size(),
+                                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+            if (!legacy_draw(
+                    ipipe, ir8.buffer, 7, 1, 3,
+                    {attr2(0, VK_FORMAT_R8_UINT, 0)}, &img))
+                return false;
+            EXPECT(all_pixels_are(img, 255, 0, 0, 255),
+                   "legacy R8_UINT read as signed int with stride 1 and "
+                   "offset 7 renders red");
+            // Arbitrary stride includes a zero vertex-rate stride (same
+            // element fetched for every vertex).
+            if (!legacy_draw(
+                    ipipe, ir8.buffer, 7, 0, 3,
+                    {attr2(0, VK_FORMAT_R8_UINT, 0)}, &img))
+                return false;
+            EXPECT(all_pixels_are(img, 255, 0, 0, 255),
+                   "legacy zero vertex-rate stride renders red");
+            // R32_UINT stride 1 with unaligned binding offset 7.
+            std::vector<uint8_t> ubytes(32, 0x01);
+            Buffer ur32 = make_buffer(lctx, ubytes.data(), ubytes.size(),
+                                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+            if (!legacy_draw(
+                    upipe, ur32.buffer, 7, 1, 3,
+                    {attr2(0, VK_FORMAT_R32_UINT, 0)}, &img))
+                return false;
+            EXPECT(all_pixels_are(img, 255, 0, 0, 255),
+                   "legacy R32_UINT stride 1 with unaligned offset 7 "
+                   "renders red");
+            destroy_buffer(lctx, &ur32);
+            destroy_buffer(lctx, &ir8);
+            destroy_buffer(lctx, &lpacked);
+            destroy_buffer(lctx, &prefixed_vb);
+        }
+        if (upipe) vkDestroyPipeline(lctx.device, upipe, nullptr);
+        if (ipipe) vkDestroyPipeline(lctx.device, ipipe, nullptr);
+        if (fpipe) vkDestroyPipeline(lctx.device, fpipe, nullptr);
+        destroy_target(lctx, &lt);
+        lctx.destroy();
+        destroy_buffer(ctx, &packed_vb);
     }
     vkDestroyPipeline(ctx.device, pipe, nullptr);
     destroy_target(ctx, &t);

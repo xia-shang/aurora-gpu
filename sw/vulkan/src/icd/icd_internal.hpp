@@ -1769,6 +1769,19 @@ bool validate_subpass_dependency(const VkSubpassDependency& d,
 
 uint32_t vertex_format_components(VkFormat format);
 
+// VK_EXT_legacy_vertex_attributes bounded vertex-format rules.
+bool vertex_format_is_packed(VkFormat format);
+uint32_t vertex_format_size_bytes(VkFormat format);
+uint32_t vertex_format_component_bytes(VkFormat format);
+// Required attribAddress alignment for the active legacyVertexAttributes
+// feature state (1 = no alignment requirement).  Unsupported formats return 0.
+uint32_t vertex_format_required_alignment(VkFormat format,
+                                          bool legacy_vertex_attributes);
+// Numeric type compatibility between a VkFormat and a vertex shader Input
+// scalar (float-like, signed integer or unsigned integer).
+bool vertex_format_numeric_matches_shader_input(VkFormat format,
+                                                aurora::StageScalar scalar);
+
 void compute_format_properties(VkFormat format, VkFormatProperties* out);
 void compute_format_properties_for_api(VkFormat format, uint32_t api_version,
                                        VkFormatProperties* out);
@@ -2633,6 +2646,14 @@ bool point_line_topology(VkPrimitiveTopology t);
 
 bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
                          GraphicsPipelineState* gs, const char* what);
+
+// Record-time validation of vertex-fetch address alignment rules
+// (VK_EXT_legacy_vertex_attributes / VUID-vkCmdDraw-format-10389/10390).
+// Returns false without recording the draw when the legacy feature is absent
+// and a statically used vertex attribute would be fetched at a misaligned
+// address.  With the feature enabled non-64-bit formats are unrestricted.
+bool validate_vertex_fetch_rules(VkCommandBuffer_T* cb, const Cmd& c,
+                                 const char* what);
 
 bool validate_indirect_buffer(VkBuffer_T* b, const char* what);
 

@@ -2734,9 +2734,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetVertexInputEXT(
         }
         if (bd.stride > 2048u ||
             (bd.stride == 0 &&
-             bd.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE)) {
+             bd.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE &&
+             !(cb->device && cb->device->legacy_vertex_attributes))) {
             ICD_ERROR("vkCmdSetVertexInputEXT: binding %u must have VERTEX "
-                      "rate with stride 1..2048 or INSTANCE rate with stride "
+                      "rate with stride 1..2048 (or 0 with "
+                      "legacyVertexAttributes) or INSTANCE rate with stride "
                       "0..2048 (got stride %u)", bd.binding, bd.stride);
             return;
         }

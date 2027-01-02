@@ -11142,6 +11142,111 @@ bool test_sampler_limits(Ctx& ctx) {
             vkDestroyDevice(ext_only, nullptr);
         }
     }
+    // VK_EXT_legacy_vertex_attributes metadata, feature/property query and
+    // direct/nested dependency/boolean device gating.
+    {
+        uint32_t n = 0;
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                      nullptr));
+        std::vector<VkExtensionProperties> exts(n);
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                      exts.data()));
+        uint32_t count = 0;
+        bool spec1 = false;
+        for (const VkExtensionProperties& e : exts)
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_legacy_vertex_attributes") == 0) {
+                ++count;
+                spec1 = e.specVersion == 1;
+            }
+        EXPECT(count == 1 && spec1 &&
+                   VK_EXT_LEGACY_VERTEX_ATTRIBUTES_SPEC_VERSION == 1 &&
+                   std::strcmp(VK_EXT_LEGACY_VERTEX_ATTRIBUTES_EXTENSION_NAME,
+                               "VK_EXT_legacy_vertex_attributes") == 0,
+               "VK_EXT_legacy_vertex_attributes advertised once at spec 1");
+        VkPhysicalDeviceLegacyVertexAttributesFeaturesEXT q{};
+        q.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 qf2{};
+        qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        qf2.pNext = &q;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &qf2);
+        EXPECT(q.legacyVertexAttributes == VK_TRUE,
+               "legacyVertexAttributes feature advertised true");
+        VkPhysicalDeviceLegacyVertexAttributesPropertiesEXT qp{};
+        qp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 qp2{};
+        qp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        qp2.pNext = &qp;
+        vkGetPhysicalDeviceProperties2(ctx.phys, &qp2);
+        EXPECT(qp.nativeUnalignedPerformance == VK_FALSE,
+               "nativeUnalignedPerformance truthfully false");
+        const char* legacy_ext[] = {"VK_EXT_legacy_vertex_attributes"};
+        const char* both_ext[] = {"VK_EXT_legacy_vertex_attributes",
+                                  "VK_EXT_vertex_input_dynamic_state"};
+        auto make_dev = [&](const char* const* exts,
+                            uint32_t ext_count, const void* pnext,
+                            VkDevice* out) -> VkResult {
+            *out = VK_NULL_HANDLE;
+            float prio = 1.0f;
+            VkDeviceQueueCreateInfo qci{};
+            qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            qci.queueFamilyIndex = 0;
+            qci.queueCount = 1;
+            qci.pQueuePriorities = &prio;
+            VkDeviceCreateInfo dci{};
+            dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            dci.queueCreateInfoCount = 1;
+            dci.pQueueCreateInfos = &qci;
+            dci.enabledExtensionCount = ext_count;
+            dci.ppEnabledExtensionNames = ext_count ? exts : nullptr;
+            dci.pNext = const_cast<void*>(pnext);
+            return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+        };
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceLegacyVertexAttributesFeaturesEXT f{};
+            f.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_FEATURES_EXT;
+            f.legacyVertexAttributes = VK_TRUE;
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            const void* pn = nested ? static_cast<const void*>(&f2)
+                                    : static_cast<const void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(make_dev(nullptr, 0, pn, &bad) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                   nested ? "nested legacyVertexAttributes requires extension"
+                          : "direct legacyVertexAttributes requires "
+                            "extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            bad = VK_NULL_HANDLE;
+            EXPECT(make_dev(legacy_ext, 1, pn, &bad) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                   nested ? "nested legacyVertexAttributes requires dynamic "
+                            "vertex input dependency"
+                          : "direct legacyVertexAttributes requires dynamic "
+                            "vertex input dependency");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            VkDevice good = VK_NULL_HANDLE;
+            VK_CHECK(make_dev(both_ext, 2, pn, &good));
+            if (good) vkDestroyDevice(good, nullptr);
+            f.legacyVertexAttributes = static_cast<VkBool32>(2);
+            bad = VK_NULL_HANDLE;
+            EXPECT(make_dev(both_ext, 2, pn, &bad) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                   nested ? "nested non-boolean legacyVertexAttributes "
+                            "rejected"
+                          : "direct non-boolean legacyVertexAttributes "
+                            "rejected");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        VkDevice ext_only = VK_NULL_HANDLE;
+        EXPECT(make_dev(both_ext, 2, nullptr, &ext_only) == VK_SUCCESS,
+               "legacy extension-only device accepted");
+        if (ext_only) vkDestroyDevice(ext_only, nullptr);
+    }
     return true;
 }
 

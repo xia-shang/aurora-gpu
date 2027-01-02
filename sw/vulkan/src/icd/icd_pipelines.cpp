@@ -3581,10 +3581,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 (!dyn_vertex_stride &&
                  (bd.stride > 2048 ||
                   (bd.stride == 0 &&
-                   bd.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE)))) {
+                   bd.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE &&
+                   !d->legacy_vertex_attributes)))) {
                 ICD_ERROR("vkCreateGraphicsPipelines: binding %u must have "
-                          "VERTEX rate with stride 1..2048 or INSTANCE "
-                          "rate with stride 0..2048",
+                          "VERTEX rate with stride 1..2048 (or 0 with "
+                          "legacyVertexAttributes) or INSTANCE rate with "
+                          "stride 0..2048",
                           bd.binding);
                 vertex_state_ok = false;
                 break;
@@ -4987,6 +4989,34 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                               "VkVertexInputAttributeDescription",
                               loc);
                     inputs_ok = false;
+                }
+            }
+            // VK_EXT_legacy_vertex_attributes relaxes numeric-type matching
+            // only for dynamic vertex input state; static pipeline vertex
+            // input keeps VUID-VkGraphicsPipelineCreateInfo-Input-08733.
+            // Enforce it when the legacy feature is enabled without changing
+            // the pre-existing feature-off bounded behavior.
+            if (inputs_ok && d->legacy_vertex_attributes) {
+                for (uint32_t a = 0;
+                     a < vis.vertexAttributeDescriptionCount; ++a) {
+                    const VkVertexInputAttributeDescription& ad =
+                        vis.pVertexAttributeDescriptions[a];
+                    const aurora::StageVarying* input =
+                        find_stage_varying(vcr.graphics.vertex_inputs,
+                                           ad.location);
+                    if (!input) continue;
+                    if (!vertex_format_numeric_matches_shader_input(
+                            ad.format, input->scalar)) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: static vertex "
+                                  "attribute location %u format numeric type "
+                                  "does not match the vertex shader input "
+                                  "(VUID-VkGraphicsPipelineCreateInfo-Input-"
+                                  "08733; legacyVertexAttributes only applies "
+                                  "to dynamic vertex input state)",
+                                  ad.location);
+                        inputs_ok = false;
+                        break;
+                    }
                 }
             }
         }

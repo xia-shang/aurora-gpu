@@ -1497,6 +1497,125 @@ uint32_t vertex_format_components(VkFormat format) {
     }
 }
 
+bool vertex_format_is_packed(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+        case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
+        case VK_FORMAT_A8B8G8R8_UINT_PACK32:
+        case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+        case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+        case VK_FORMAT_R10X6_UNORM_PACK16:
+        case VK_FORMAT_R10X6G10X6_UNORM_2PACK16:
+        case VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16:
+        case VK_FORMAT_R12X4_UNORM_PACK16:
+        case VK_FORMAT_R12X4G12X4_UNORM_2PACK16:
+            return true;
+        default:
+            return false;
+    }
+}
+
+uint32_t vertex_format_size_bytes(VkFormat format) {
+    const aurora::fmt::FormatDesc* fd = aurora::fmt::find_format(format);
+    if (fd && fd->bytes != 0) return fd->bytes;
+    const uint32_t comps = vertex_format_components(format);
+    return comps ? comps * 4u : 0u;
+}
+
+uint32_t vertex_format_component_bytes(VkFormat format) {
+    const aurora::fmt::FormatDesc* fd = aurora::fmt::find_format(format);
+    if (fd && fd->bytes != 0) {
+        if (vertex_format_is_packed(format)) return fd->bytes;
+        for (int c = 0; c < 4; ++c)
+            if (fd->component_bits[c] != 0)
+                return (static_cast<uint32_t>(fd->component_bits[c]) + 7u) /
+                       8u;
+        return 0;
+    }
+    return vertex_format_components(format) ? 4u : 0u;
+}
+
+uint32_t vertex_format_required_alignment(VkFormat format,
+                                          bool legacy_vertex_attributes) {
+    if (vertex_format_components(format) == 0) return 0;
+    // Supported vertex-buffer formats have only 8/16/32-bit components; the
+    // extension relaxes all non-64-bit alignment requirements.  Unsupported
+    // 64-bit formats are rejected before reaching this helper.
+    if (legacy_vertex_attributes) return 1u;
+    if (vertex_format_is_packed(format))
+        return vertex_format_size_bytes(format);
+    return vertex_format_component_bytes(format);
+}
+
+bool vertex_format_numeric_matches_shader_input(VkFormat format,
+                                                aurora::StageScalar scalar) {
+    enum class Kind { Float, SInt, UInt };
+    Kind fk = Kind::Float;
+    bool known = true;
+    const aurora::fmt::FormatDesc* fd = aurora::fmt::find_format(format);
+    if (fd) {
+        switch (fd->type) {
+            case aurora::fmt::NumericType::SINT:
+                fk = Kind::SInt;
+                break;
+            case aurora::fmt::NumericType::UINT:
+                fk = Kind::UInt;
+                break;
+            case aurora::fmt::NumericType::UNORM:
+            case aurora::fmt::NumericType::SNORM:
+            case aurora::fmt::NumericType::USCALED:
+            case aurora::fmt::NumericType::SSCALED:
+            case aurora::fmt::NumericType::SRGB:
+            case aurora::fmt::NumericType::SFLOAT:
+            case aurora::fmt::NumericType::UFLOAT:
+                fk = Kind::Float;
+                break;
+            default:
+                known = false;
+                break;
+        }
+    } else {
+        switch (format) {
+            case VK_FORMAT_R32_SINT:
+            case VK_FORMAT_R32G32_SINT:
+            case VK_FORMAT_R32G32B32_SINT:
+            case VK_FORMAT_R32G32B32A32_SINT:
+                fk = Kind::SInt;
+                break;
+            case VK_FORMAT_R32_UINT:
+            case VK_FORMAT_R32G32_UINT:
+            case VK_FORMAT_R32G32B32_UINT:
+            case VK_FORMAT_R32G32B32A32_UINT:
+                fk = Kind::UInt;
+                break;
+            case VK_FORMAT_R32_SFLOAT:
+            case VK_FORMAT_R32G32_SFLOAT:
+            case VK_FORMAT_R32G32B32_SFLOAT:
+            case VK_FORMAT_R32G32B32A32_SFLOAT:
+                fk = Kind::Float;
+                break;
+            default:
+                known = false;
+                break;
+        }
+    }
+    if (!known) return false;
+    switch (scalar) {
+        case aurora::StageScalar::Float32:
+        case aurora::StageScalar::Float16:
+            return fk == Kind::Float;
+        case aurora::StageScalar::SInt32:
+        case aurora::StageScalar::SInt16:
+            return fk == Kind::SInt;
+        case aurora::StageScalar::UInt32:
+        case aurora::StageScalar::UInt16:
+            return fk == Kind::UInt;
+    }
+    return false;
+}
+
 void compute_format_properties_for_api(VkFormat format, uint32_t api_version,
                                        VkFormatProperties* out) {
     if (!out) return;

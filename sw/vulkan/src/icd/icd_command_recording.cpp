@@ -1506,7 +1506,8 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
                  bd.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE) ||
                 bd.stride > 2048u ||
                 (bd.stride == 0 &&
-                 bd.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE))
+                 bd.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE &&
+                 !(cb->device && cb->device->legacy_vertex_attributes)))
                 return reject("dynamic vertex binding " +
                               std::to_string(bd.binding) +
                               " has an invalid rate/stride");
@@ -1533,6 +1534,29 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
                               " offset exceeds 2047");
         }
         if (p) {
+            for (const VkVertexInputAttributeDescription& ad :
+                 gs->attributes) {
+                const aurora::StageVarying* input = nullptr;
+                for (const aurora::StageVarying& sv :
+                     p->vertex_info.vertex_inputs)
+                    if (sv.location == ad.location) {
+                        input = &sv;
+                        break;
+                    }
+                if (!input) continue;
+                const bool legacy =
+                    cb->device && cb->device->legacy_vertex_attributes;
+                if (!vertex_format_numeric_matches_shader_input(
+                        ad.format, input->scalar) &&
+                    !legacy) {
+                    return reject(
+                        "dynamic vertex attribute location " +
+                        std::to_string(ad.location) +
+                        " format numeric type does not match the vertex "
+                        "shader input numeric type "
+                        "(VUID-vkCmdDraw-Input-08734)");
+                }
+            }
             for (uint32_t loc : p->vertex_info.input_locations) {
                 bool found = false;
                 for (const VkVertexInputAttributeDescription& ad :
@@ -1613,6 +1637,193 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
         return reject("non-zero depthBiasSlopeFactor is bounded to triangle "
                       "topology; point/line primitives support constant "
                       "depth bias only");
+    return true;
+}
+
+bool validate_vertex_fetch_rules(VkCommandBuffer_T* cb, const Cmd& c,
+                                 const char* what) {
+    if (!cb || !cb->device || !c.pipeline) return true;
+    const VkPipeline_T* p = c.pipeline;
+    const bool legacy = cb->device->legacy_vertex_attributes;
+    bool need_indices = false;
+    for (const VkVertexInputAttributeDescription& ad : c.graphics.attributes) {
+        const uint32_t align =
+            vertex_format_required_alignment(ad.format, legacy);
+        if (align <= 1) continue;
+        const VkVertexInputBindingDescription* bd = nullptr;
+        for (const VkVertexInputBindingDescription& cand :
+             c.graphics.bindings)
+            if (cand.binding == ad.binding) {
+                bd = &cand;
+                break;
+            }
+        if (!bd) continue;
+        if (bd->inputRate == VK_VERTEX_INPUT_RATE_VERTEX && c.indexed &&
+            bd->stride % align != 0) {
+            need_indices = true;
+            break;
+        }
+    }
+    std::vector<uint32_t> raw_indices;
+    bool indices_loaded = false;
+    bool indices_ok = false;
+    auto load_indices = [&]() -> bool {
+        if (indices_loaded) return indices_ok;
+        indices_loaded = true;
+        std::string err;
+        indices_ok = read_draw_indices(cb->device, c, &raw_indices, &err) ==
+                     VK_SUCCESS;
+        return indices_ok;
+    };
+    if (need_indices && !load_indices()) {
+        // Invalid index buffer/range wording is reported by the existing
+        // execution-time validation; do not preempt it here.
+        return true;
+    }
+    uint32_t restart_value = 0;
+    const bool has_restart =
+        c.indexed && c.graphics.primitive_restart &&
+        index_restart_value(c.index_type, &restart_value);
+
+    auto alignment_ok = [](uint64_t base, uint64_t stride, uint32_t align,
+                           uint64_t first_elem, uint64_t elem_count) -> bool {
+        if (elem_count == 0) return true;
+        if (align <= 1) return true;
+        if (stride % align == 0) return base % align == 0;
+        // The address residue repeats with a period no larger than align.
+        const uint64_t checks =
+            std::min<uint64_t>(elem_count, static_cast<uint64_t>(align));
+        for (uint64_t i = 0; i < checks; ++i)
+            if ((base + (first_elem + i) * stride) % align != 0) return false;
+        return true;
+    };
+    auto report_misaligned = [&](const VkVertexInputAttributeDescription& ad,
+                                 uint64_t address, uint32_t align) -> bool {
+        const char* api = c.indexed ? "vkCmdDrawIndexed" : "vkCmdDraw";
+        const char* vuid = vertex_format_is_packed(ad.format)
+                               ? "format-10389"
+                               : "format-10390";
+        ICD_ERROR("%s: vertex attribute location %u binding %u format %d "
+                  "attribAddress 0x%llx is not %u-byte aligned "
+                  "(VUID-%s-%s); enable legacyVertexAttributes for "
+                  "unaligned non-64-bit vertex fetches",
+                  what, ad.location, ad.binding,
+                  static_cast<int>(ad.format),
+                  static_cast<unsigned long long>(address), align, api, vuid);
+        return false;
+    };
+    for (const VkVertexInputAttributeDescription& ad :
+         c.graphics.attributes) {
+        const uint32_t align =
+            vertex_format_required_alignment(ad.format, legacy);
+        if (align <= 1) continue;
+        const aurora::StageVarying* input = nullptr;
+        for (const aurora::StageVarying& sv : p->vertex_info.vertex_inputs) {
+            if (sv.location == ad.location) {
+                input = &sv;
+                break;
+            }
+        }
+        if (!input) continue;  // VUID applies to statically used inputs.
+        const VkVertexInputBindingDescription* bd = nullptr;
+        for (const VkVertexInputBindingDescription& cand :
+             c.graphics.bindings)
+            if (cand.binding == ad.binding) {
+                bd = &cand;
+                break;
+            }
+        if (!bd) continue;
+        auto vit = c.vertex_buffers.find(ad.binding);
+        if (vit == c.vertex_buffers.end()) continue;
+        VkBuffer_T* buf = vit->second.first;
+        if (!buf || !is_obj(&buf->h, ObjType::Buffer) || !buf->bound)
+            continue;
+        const uint64_t base =
+            buf->device_address + vit->second.second + ad.offset;
+        if (bd->inputRate == VK_VERTEX_INPUT_RATE_VERTEX) {
+            if (!c.indexed) {
+                if (!alignment_ok(base, bd->stride, align, c.first_vertex,
+                                  c.vertex_count)) {
+                    // Report the concrete failing vertex address.
+                    uint64_t bad = base + static_cast<uint64_t>(c.first_vertex) *
+                                              bd->stride;
+                    if (bd->stride % align != 0) {
+                        const uint64_t checks = std::min<uint64_t>(
+                            c.vertex_count, static_cast<uint64_t>(align));
+                        for (uint64_t i = 0; i < checks; ++i) {
+                            const uint64_t a =
+                                base + (static_cast<uint64_t>(c.first_vertex) +
+                                        i) *
+                                           bd->stride;
+                            if (a % align != 0) {
+                                bad = a;
+                                break;
+                            }
+                        }
+                    }
+                    return report_misaligned(ad, bad, align);
+                }
+                continue;
+            }
+            // Indexed draw: validate each referenced vertex index.  When
+            // stride is already aligned to the required alignment every
+            // vertex address has the same residue as the base.  Otherwise
+            // the primitive-restart marker (not fetched) is skipped.
+            if (bd->stride % align == 0) {
+                if (base % align != 0)
+                    return report_misaligned(ad, base, align);
+                continue;
+            }
+            bool skipped_invalid = false;
+            bool failed = false;
+            uint64_t bad = 0;
+            for (uint32_t raw : raw_indices) {
+                if (has_restart && raw == restart_value) continue;
+                const int64_t eff =
+                    static_cast<int64_t>(c.vertex_offset) +
+                    static_cast<int64_t>(raw);
+                if (eff < 0 || eff > static_cast<int64_t>(0xFFFFFFFFu)) {
+                    skipped_invalid = true;
+                    break;
+                }
+                const uint64_t address =
+                    base + static_cast<uint64_t>(eff) * bd->stride;
+                if (address % align != 0) {
+                    failed = true;
+                    bad = address;
+                    break;
+                }
+            }
+            if (skipped_invalid) continue;
+            if (failed) return report_misaligned(ad, bad, align);
+        } else if (bd->inputRate == VK_VERTEX_INPUT_RATE_INSTANCE) {
+            uint32_t divisor = 0;
+            auto dit = c.graphics.divisors.find(ad.binding);
+            if (dit != c.graphics.divisors.end()) divisor = dit->second;
+            uint64_t first_elem = static_cast<uint64_t>(c.first_instance);
+            uint64_t elems = 1;
+            if (divisor != 0)
+                elems = (static_cast<uint64_t>(c.instance_count) - 1u) /
+                            divisor +
+                        1u;
+            if (!alignment_ok(base, bd->stride, align, first_elem, elems)) {
+                uint64_t bad = base + first_elem * bd->stride;
+                if (bd->stride % align != 0) {
+                    const uint64_t checks = std::min<uint64_t>(
+                        elems, static_cast<uint64_t>(align));
+                    for (uint64_t i = 0; i < checks; ++i) {
+                        const uint64_t a =
+                            base + (first_elem + i) * bd->stride;
+                        if (a % align != 0) {
+                            bad = a;
+                            break;
+                        }
+                    }
+                }
+                return report_misaligned(ad, bad, align);
+            }
+        }
+    }
     return true;
 }
 
