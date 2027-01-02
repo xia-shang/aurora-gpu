@@ -156,6 +156,15 @@ supported mask bits with `AllowTransform` coupling, duplicate rejection and
 Fast-math modes are permissions only; the compiler keeps strict IEEE
 per-operation lowering, which is valid for every accepted mask and preserves
 AISA byte-identically.
+`VK_EXT_shader_stencil_export` accepts `SPV_EXT_shader_stencil_export`,
+`StencilExportEXT` (5013), `FragStencilRefEXT` (5014) and
+`StencilRefReplacingEXT` (5027) in fragment shaders: fragment-only Output
+scalar-integer declarations, extension/capability/mode consistency and
+write/initialize-or-discard (VUID 06686) are validated, the low 8 bits lower
+into a trailing 16-byte fragment output slot (`has_stencil_ref`,
+`stencil_ref_offset`), and shaders not using the extension keep unchanged
+layout and AISA byte-identically; malformed/partial-write forms reject
+loudly.
 
 Descriptor slots use `CompileOptions::binding_offsets` when the ICD supplies a
 pipeline layout, otherwise ascending `(set, binding)` slots at `0x100 + 16*i`.
