@@ -62,6 +62,75 @@ float depth_from_32(uint32_t depth) {
     return static_cast<float>(static_cast<double>(depth) / 4294967295.0);
 }
 
+void depth_bounds_raw_range(uint32_t depth_format, bool host_codes,
+                            float min_depth, float max_depth,
+                            uint32_t* min_raw, uint32_t* max_raw) {
+    bool is32 = false;
+    bool is16 = false;
+    bool no_depth = false;
+    uint32_t raw_max = 0xFFFFFFu;
+    if (host_codes) {
+        // Host encoding: 0 D32/D24 float-staged (24-bit), 1 packed
+        // D24S8/X8, 2 D32S8 (32-bit), 3 S8, 4 D16.
+        if (depth_format == 2) {
+            is32 = true;
+            raw_max = 0xFFFFFFFFu;
+        } else if (depth_format == 3) {
+            no_depth = true;
+            raw_max = 0u;
+        } else if (depth_format == 4) {
+            is16 = true;
+            raw_max = 0xFFFFu;
+        }
+    } else {
+        // RTL encoding: 0 D32/D24 (24-bit), 1 D24S8, 2 D32S8 (32-bit),
+        // 3 D16, 4 X8_D24, 5 S8.
+        if (depth_format == 2) {
+            is32 = true;
+            raw_max = 0xFFFFFFFFu;
+        } else if (depth_format == 3) {
+            is16 = true;
+            raw_max = 0xFFFFu;
+        } else if (depth_format == 5) {
+            no_depth = true;
+            raw_max = 0u;
+        }
+    }
+    if (no_depth) {
+        *min_raw = 0;
+        *max_raw = 0;
+        return;
+    }
+    // The inclusive bounds compare raw attachment values.  A range wholly
+    // below 0 or above 1 can never contain a representable value; encoding
+    // min > max makes the ROP's inclusive test reject every sample.  A range
+    // covering all of [0,1] passes every representable value.
+    if (!(max_depth >= 0.0f) || min_depth > 1.0f) {
+        *min_raw = 1;
+        *max_raw = 0;
+        return;
+    }
+    if (min_depth <= 0.0f && max_depth >= 1.0f) {
+        *min_raw = 0;
+        *max_raw = raw_max;
+        return;
+    }
+    auto quantise = [&](float v) -> uint32_t {
+        return is32 ? depth32_from_float(v)
+               : is16 ? depth16_from_float(v)
+                      : depth24_from_float(v);
+    };
+    const uint32_t lo = min_depth <= 0.0f ? 0u : quantise(min_depth);
+    const uint32_t hi = max_depth >= 1.0f ? raw_max : quantise(max_depth);
+    if (lo > hi) {
+        *min_raw = 1;
+        *max_raw = 0;
+        return;
+    }
+    *min_raw = lo;
+    *max_raw = hi;
+}
+
 // Raw representable depth maximum for a bias-domain format encoding.
 // Host encoding: 0/1 D32_SFLOAT/D24 memory-domain (24-bit), 2 D32S8
 // (32-bit), 3 S8 (no depth), 4 D16 (16-bit).

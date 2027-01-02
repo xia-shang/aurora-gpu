@@ -1267,6 +1267,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
     }
     for (uint32_t i = 0; i < attachmentCount; ++i) {
         const VkClearAttachment& a = pAttachments[i];
+        VkFormat clear_depth_fmt = VK_FORMAT_UNDEFINED;
         if (a.aspectMask == 0 ||
             (a.aspectMask & ~(VK_IMAGE_ASPECT_COLOR_BIT |
                               VK_IMAGE_ASPECT_DEPTH_BIT |
@@ -1335,6 +1336,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
                               static_cast<int>(df));
                     return;
                 }
+                clear_depth_fmt = df;
+            } else {
+                clear_depth_fmt = commandBuffer->active_depth_format;
             }
         } else if (sub && sub->has_depth) {
             const VkFormat df =
@@ -1349,7 +1353,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
                           static_cast<int>(df));
                 return;
             }
+            clear_depth_fmt = df;
         }
+        if ((a.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 &&
+            clear_depth_fmt != VK_FORMAT_UNDEFINED &&
+            !validate_clear_depth_value(commandBuffer->device,
+                                        clear_depth_fmt,
+                                        a.clearValue.depthStencil.depth,
+                                        "vkCmdClearAttachments"))
+            return;
         // In a render pass, a depth/stencil clear with no active
         // depth/stencil attachment (including VK_ATTACHMENT_UNUSED) is a
         // valid no-op.

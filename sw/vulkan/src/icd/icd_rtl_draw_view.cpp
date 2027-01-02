@@ -815,6 +815,10 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
     RenderTarget target;
     if (!resolve_render_target(cmd, &target, error))
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (!viewport_depth_format_supported(
+            device, effective_viewports(cmd), target.depth_format,
+            target.has_depth && target.depth != nullptr, "vkCmdDraw"))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     VkImage_T* depth_image = target.has_depth ? target.depth : nullptr;
     auto color_fmt = [&](uint32_t t) -> VkFormat {
         return t < target.color_formats.size()
@@ -1523,19 +1527,12 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
         return depth_pixels_base +
                layer_byte_offset(target.depth_view, depth_image, layer);
     };
-    const bool host_depth32 = depth_format == 2;
-    const bool host_depth16 = depth_format == 4;
-    auto host_depth_raw = [host_depth32, host_depth16](float v) -> uint32_t {
-        if (!(v >= 0.0f)) v = 0.0f;
-        if (v > 1.0f) v = 1.0f;
-        return host_depth32 ? depth32_from_float(v)
-               : host_depth16 ? depth16_from_float(v)
-                              : depth24_from_float(v);
-    };
-    const uint32_t depth_bounds_min_raw =
-        host_depth_raw(p->graphics.depth_bounds_min);
-    const uint32_t depth_bounds_max_raw =
-        host_depth_raw(p->graphics.depth_bounds_max);
+    uint32_t depth_bounds_min_raw = 0;
+    uint32_t depth_bounds_max_raw = 0;
+    depth_bounds_raw_range(depth_format, true,
+                           p->graphics.depth_bounds_min,
+                           p->graphics.depth_bounds_max,
+                           &depth_bounds_min_raw, &depth_bounds_max_raw);
     // host_rop_1x indexes per-target blend state by colour target order;
     // remap subpass slot-indexed state when VK_ATTACHMENT_UNUSED slots shift
     // active output locations.
@@ -1596,12 +1593,12 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                                        uint32_t sample_count,
                                        int32_t bias_units,
                                        uint8_t* depth_bytes) -> bool {
-            if (p->graphics.depth_clamp_enable) {
-                if (depth < 0.0f) depth = 0.0f;
-                if (depth > 1.0f) depth = 1.0f;
-            } else if (!(depth >= 0.0f && depth <= 1.0f)) {
-                return false;
-            }
+            // Rasterized viewport depth saturates into the bounded 24-bit
+            // storage domain [0,1] (a permitted poison resolution for
+            // fixed-point attachments; the bounded D32 contract stores the
+            // same 24-bit domain), matching the RTL rasterizer.
+            if (!(depth >= 0.0f)) depth = 0.0f;
+            if (depth > 1.0f) depth = 1.0f;
             return host_rop_1x(
                 early_colors, early_color_pixels, early_color_formats,
                 early_blend_modes, early_write_masks, early_words,
@@ -1770,14 +1767,20 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                 float depth = 0.0f;
                 if (!fi.early_fragment_tests) {
                     std::memcpy(&depth, rec + 8, 4);
-                    if (fi.has_frag_depth)
+                    if (fi.has_frag_depth) {
                         std::memcpy(&depth,
                                     out_rec + fi.frag_depth_offset, 4);
-                    if (p->graphics.depth_clamp_enable) {
-                        if (depth < 0.0f) depth = 0.0f;
+                        if (p->graphics.depth_clamp_enable) {
+                            if (depth < 0.0f) depth = 0.0f;
+                            if (depth > 1.0f) depth = 1.0f;
+                        } else if (depth < 0.0f || depth > 1.0f) {
+                            continue;
+                        }
+                    } else {
+                        // Rasterized viewport depth saturates to the bounded
+                        // 24-bit [0,1] storage domain on both backends.
+                        if (!(depth >= 0.0f)) depth = 0.0f;
                         if (depth > 1.0f) depth = 1.0f;
-                    } else if (depth < 0.0f || depth > 1.0f) {
-                        continue;
                     }
                 }
                 std::vector<uint8_t*> color_ptrs;
@@ -1975,12 +1978,20 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                         }
                     }
                     if (depth_active) {
-                        // The same far-plane/clamp rule applies per sample.
-                        if (p->graphics.depth_clamp_enable) {
-                            if (depth < 0.0f) depth = 0.0f;
+                        // The same rule applies per sample: a shader
+                        // FragDepth replacement keeps its legacy clamp/drop
+                        // behavior, while rasterized viewport depth saturates
+                        // to the bounded 24-bit [0,1] storage domain.
+                        if (fi.has_frag_depth && !fi.early_fragment_tests) {
+                            if (p->graphics.depth_clamp_enable) {
+                                if (depth < 0.0f) depth = 0.0f;
+                                if (depth > 1.0f) depth = 1.0f;
+                            } else if (depth < 0.0f || depth > 1.0f) {
+                                continue;
+                            }
+                        } else {
+                            if (!(depth >= 0.0f)) depth = 0.0f;
                             if (depth > 1.0f) depth = 1.0f;
-                        } else if (depth < 0.0f || depth > 1.0f) {
-                            continue;
                         }
                         if (depth_format == 2) {
                             src_raw = depth24_to_32(

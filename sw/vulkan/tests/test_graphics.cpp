@@ -188,12 +188,13 @@ struct GfxContext {
                                   "VK_EXT_depth_clip_control",
                                   "VK_EXT_depth_clip_enable",
                                   "VK_EXT_depth_bias_control",
-                                  "VK_KHR_line_rasterization"};
+                                  "VK_KHR_line_rasterization",
+                                  "VK_EXT_depth_range_unrestricted"};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 6;
+        dci.enabledExtensionCount = 7;
         dci.ppEnabledExtensionNames = gfx_exts;
         dci.pNext = &features2;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
@@ -630,7 +631,8 @@ bool create_depth_pipeline(GfxContext& ctx, VkRenderPass rp,
                            VkResult* create_result = nullptr,
                            const void* raster_pnext = nullptr,
                            const std::vector<VkDynamicState>* dyn_states =
-                               nullptr) {
+                               nullptr,
+                           const VkViewport* override_vp = nullptr) {
     VkShaderModule vs =
         make_module(ctx, std::string(AURORA_SPV_DIR) + "/depth_tri.vert.spv");
     VkShaderModule fs =
@@ -666,8 +668,10 @@ bool create_depth_pipeline(GfxContext& ctx, VkRenderPass rp,
     VkPipelineInputAssemblyStateCreateInfo ias{};
     ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
     ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    VkViewport vp{0.0f, 0.0f, static_cast<float>(kW),
-                  static_cast<float>(kH), 0.0f, 1.0f};
+    const VkViewport vp =
+        override_vp ? *override_vp
+                    : VkViewport{0.0f, 0.0f, static_cast<float>(kW),
+                                 static_cast<float>(kH), 0.0f, 1.0f};
     VkRect2D sc = scissor;
     VkPipelineViewportStateCreateInfo vps{};
     vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
@@ -12022,6 +12026,243 @@ bool test_depth_bias_control(GfxContext& ctx, const char* outdir) {
     return ok;
 }
 
+
+// VK_EXT_depth_range_unrestricted end-to-end depth transform/depth-state
+// contract on a fixed-point D24_UNORM_S8_UINT depth attachment.
+bool test_depth_range_unrestricted(GfxContext& ctx, const char* outdir) {
+    Image color{}, depth{};
+    if (!create_image_format(ctx, &color, kW, kH, VK_FORMAT_R8G8B8A8_UNORM,
+                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                             VK_IMAGE_ASPECT_COLOR_BIT))
+        return false;
+    if (!create_image_format(
+            ctx, &depth, kW, kH, VK_FORMAT_D24_UNORM_S8_UINT,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_ASPECT_DEPTH_BIT))
+        return false;
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, 6u * sizeof(DepthVertex),
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+    void* vb_map = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vb_map));
+    auto stage_quad = [&](float z, float r, float g, float b) {
+        DepthVertex v[6];
+        const float xs[6] = {-0.95f, 0.95f, 0.95f, -0.95f, 0.95f, -0.95f};
+        const float ys[6] = {-0.95f, -0.95f, 0.95f, -0.95f, 0.95f, 0.95f};
+        for (int i = 0; i < 6; ++i) {
+            v[i].pos[0] = xs[i];
+            v[i].pos[1] = ys[i];
+            v[i].pos[2] = z;
+            v[i].color[0] = r;
+            v[i].color[1] = g;
+            v[i].color[2] = b;
+        }
+        std::memcpy(vb_map, v, sizeof v);
+    };
+    auto write_dump = [&](const std::string& name,
+                          const std::vector<uint8_t>& bytes) {
+        if (!outdir || !*outdir) return;
+        std::ofstream f(std::string(outdir) + "/" + name,
+                        std::ios::binary);
+        if (f)
+            f.write(reinterpret_cast<const char*>(bytes.data()),
+                    static_cast<std::streamsize>(bytes.size()));
+    };
+    auto read_attachment = [&](VkDeviceMemory mem, size_t bytes,
+                               std::vector<uint8_t>* out) -> bool {
+        void* p = nullptr;
+        if (vkMapMemory(ctx.device, mem, 0, VK_WHOLE_SIZE, 0, &p) !=
+            VK_SUCCESS)
+            return false;
+        out->assign(static_cast<const uint8_t*>(p),
+                    static_cast<const uint8_t*>(p) + bytes);
+        vkUnmapMemory(ctx.device, mem);
+        return true;
+    };
+    auto make_pipe = [&](VkViewport vp, bool depth_test, bool depth_write,
+                         VkCompareOp compare, bool depth_clamp, bool bounds,
+                         float bmin, float bmax, bool bias_enable,
+                         float bias_const, VkResult* res) -> VkPipeline {
+        VkPipeline p = VK_NULL_HANDLE;
+        if (!create_depth_pipeline(
+                ctx, VK_NULL_HANDLE, &p, depth_test, depth_write, compare,
+                false, bounds, {{0, 0}, {kW, kH}}, bmin, bmax, depth_clamp,
+                bias_enable, bias_const, nullptr, VK_SAMPLE_COUNT_1_BIT,
+                nullptr, true, VK_FORMAT_R8G8B8A8_UNORM,
+                VK_FORMAT_D24_UNORM_S8_UINT, res, nullptr, nullptr, &vp))
+            return VK_NULL_HANDLE;
+        return p;
+    };
+    auto draw_case = [&](VkPipeline pipe, uint32_t count, float clear_depth,
+                         float z, float r, float g, float b,
+                         bool expect_drawn, float expect_depth,
+                         const char* tag) -> bool {
+        if (count) stage_quad(z, r, g, b);
+        if (!run_commands(ctx)) return false;
+        VkRenderingAttachmentInfo ca{};
+        ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        ca.imageView = color.view;
+        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ca.clearValue.color.float32[3] = 1.0f;
+        VkRenderingAttachmentInfo da{};
+        da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        da.imageView = depth.view;
+        da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.clearValue.depthStencil.depth = clear_depth;
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = {{0, 0}, {kW, kH}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca;
+        ri.pDepthAttachment = &da;
+        vkCmdBeginRendering(ctx.cb, &ri);
+        if (pipe && count) {
+            vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            VkDeviceSize off = 0;
+            vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &off);
+            vkCmdDraw(ctx.cb, count, 1, 0, 0);
+        }
+        vkCmdEndRendering(ctx.cb);
+        if (!submit(ctx)) return false;
+        std::vector<uint8_t> px, dp;
+        if (!read_attachment(color.memory,
+                             static_cast<size_t>(kW) * kH * 4, &px) ||
+            !read_attachment(depth.memory,
+                             static_cast<size_t>(kW) * kH * 4, &dp))
+            return false;
+        write_dump(std::string(tag) + "_color.bin", px);
+        write_dump(std::string(tag) + "_depth.bin", dp);
+        const size_t center = (static_cast<size_t>(kH / 2) * kW + kW / 2);
+        const uint8_t* cpx = px.data() + center * 4;
+        const uint32_t word =
+            *reinterpret_cast<const uint32_t*>(dp.data() + center * 4);
+        const double got_depth =
+            static_cast<double>(word & 0xFFFFFFu) / 16777215.0;
+        if (expect_drawn) {
+            EXPECT(cpx[0] == static_cast<uint8_t>(r * 255.0f) &&
+                       cpx[1] == static_cast<uint8_t>(g * 255.0f) &&
+                       cpx[2] == static_cast<uint8_t>(b * 255.0f) &&
+                       cpx[3] == 255,
+                   (std::string("depth_range_unrestricted colour ") + tag)
+                       .c_str());
+        } else {
+            EXPECT(cpx[0] == 0 && cpx[1] == 0 && cpx[2] == 0 &&
+                       cpx[3] == 255,
+                   (std::string("depth_range_unrestricted clear colour ") +
+                    tag)
+                       .c_str());
+        }
+        EXPECT(std::fabs(got_depth - expect_depth) < 2e-4,
+               (std::string("depth_range_unrestricted depth ") + tag +
+                " got " + std::to_string(got_depth) + " want " +
+                std::to_string(expect_depth))
+                   .c_str());
+        return true;
+    };
+
+    VkResult pr = VK_SUCCESS;
+    const VkViewport vp_min{-1.0f, 0.0f, static_cast<float>(kW),
+                            static_cast<float>(kH), -1.0f, 1.0f};
+    const VkViewport vp_max{0.0f, 0.0f, static_cast<float>(kW),
+                            static_cast<float>(kH), 0.0f, 2.0f};
+    const VkViewport vp_inv{0.0f, 0.0f, static_cast<float>(kW),
+                            static_cast<float>(kH), 1.5f, -0.5f};
+    bool ok = true;
+    VkPipeline p_min =
+        make_pipe(vp_min, true, true, VK_COMPARE_OP_LESS, false, false, 0.0f,
+                  1.0f, false, 0.0f, &pr);
+    ok = ok && pr == VK_SUCCESS && p_min != VK_NULL_HANDLE;
+    VkPipeline p_max =
+        make_pipe(vp_max, true, true, VK_COMPARE_OP_LESS, false, false, 0.0f,
+                  1.0f, false, 0.0f, &pr);
+    ok = ok && pr == VK_SUCCESS && p_max != VK_NULL_HANDLE;
+    VkPipeline p_inv =
+        make_pipe(vp_inv, true, true, VK_COMPARE_OP_LESS, false, false, 0.0f,
+                  1.0f, false, 0.0f, &pr);
+    ok = ok && pr == VK_SUCCESS && p_inv != VK_NULL_HANDLE;
+    VkPipeline p_clamp =
+        make_pipe(vp_max, true, true, VK_COMPARE_OP_LESS, true, false, 0.0f,
+                  1.0f, false, 0.0f, &pr);
+    ok = ok && pr == VK_SUCCESS && p_clamp != VK_NULL_HANDLE;
+    VkPipeline p_noclamp =
+        make_pipe(vp_max, true, true, VK_COMPARE_OP_LESS, false, false, 0.0f,
+                  1.0f, false, 0.0f, &pr);
+    ok = ok && pr == VK_SUCCESS && p_noclamp != VK_NULL_HANDLE;
+    VkPipeline p_bias =
+        make_pipe(vp_max, true, true, VK_COMPARE_OP_ALWAYS, false, false,
+                  0.0f, 1.0f, true, 1677722.0f, &pr);
+    ok = ok && pr == VK_SUCCESS && p_bias != VK_NULL_HANDLE;
+    VkPipeline p_bfail =
+        make_pipe(vp_max, true, true, VK_COMPARE_OP_ALWAYS, false, true,
+                  2.0f, 3.0f, false, 0.0f, &pr);
+    ok = ok && pr == VK_SUCCESS && p_bfail != VK_NULL_HANDLE;
+    VkPipeline p_bpass =
+        make_pipe(vp_max, true, true, VK_COMPARE_OP_ALWAYS, false, true,
+                  -1.0f, 2.0f, false, 0.0f, &pr);
+    ok = ok && pr == VK_SUCCESS && p_bpass != VK_NULL_HANDLE;
+    EXPECT(ok, "depth range unrestricted pipelines created");
+    if (!ok) {
+        if (p_min) vkDestroyPipeline(ctx.device, p_min, nullptr);
+        if (p_max) vkDestroyPipeline(ctx.device, p_max, nullptr);
+        if (p_inv) vkDestroyPipeline(ctx.device, p_inv, nullptr);
+        if (p_clamp) vkDestroyPipeline(ctx.device, p_clamp, nullptr);
+        if (p_noclamp) vkDestroyPipeline(ctx.device, p_noclamp, nullptr);
+        if (p_bias) vkDestroyPipeline(ctx.device, p_bias, nullptr);
+        if (p_bfail) vkDestroyPipeline(ctx.device, p_bfail, nullptr);
+        if (p_bpass) vkDestroyPipeline(ctx.device, p_bpass, nullptr);
+        vkUnmapMemory(ctx.device, vb_mem);
+        vkDestroyBuffer(ctx.device, vb, nullptr);
+        vkFreeMemory(ctx.device, vb_mem, nullptr);
+        return false;
+    }
+
+    ok = ok && draw_case(p_min, 6, 1.0f, 0.75f, 0.0f, 1.0f, 0.0f, true,
+                         0.5f, "viewport_min_out");
+    ok = ok && draw_case(p_max, 6, 1.0f, 0.25f, 0.0f, 1.0f, 0.0f, true,
+                         0.5f, "viewport_max_out");
+    ok = ok && draw_case(p_inv, 6, 1.0f, 0.5f, 0.0f, 1.0f, 0.0f, true,
+                         0.5f, "viewport_inverted");
+    ok = ok && draw_case(p_clamp, 6, 1.0f, -1.0f, 0.0f, 1.0f, 0.0f, true,
+                         0.0f, "viewport_clamp_on");
+    ok = ok && draw_case(p_noclamp, 6, 1.0f, -1.0f, 0.0f, 1.0f, 0.0f, false,
+                         1.0f, "viewport_clamp_off");
+    ok = ok && draw_case(p_bias, 6, 1.0f, 0.25f, 1.0f, 1.0f, 0.0f, true,
+                         0.6f, "viewport_bias");
+    ok = ok && draw_case(p_bfail, 6, 1.0f, 0.25f, 0.0f, 1.0f, 0.0f, false,
+                         1.0f, "bounds_above_one_reject");
+    ok = ok && draw_case(p_bpass, 6, 1.0f, 0.25f, 0.0f, 1.0f, 0.0f, true,
+                         0.5f, "bounds_out_of_range_pass");
+    ok = ok && draw_case(VK_NULL_HANDLE, 0, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                         false, 1.0f, "clear_depth_out_of_range");
+
+    vkDestroyPipeline(ctx.device, p_min, nullptr);
+    vkDestroyPipeline(ctx.device, p_max, nullptr);
+    vkDestroyPipeline(ctx.device, p_inv, nullptr);
+    vkDestroyPipeline(ctx.device, p_clamp, nullptr);
+    vkDestroyPipeline(ctx.device, p_noclamp, nullptr);
+    vkDestroyPipeline(ctx.device, p_bias, nullptr);
+    vkDestroyPipeline(ctx.device, p_bfail, nullptr);
+    vkDestroyPipeline(ctx.device, p_bpass, nullptr);
+    vkUnmapMemory(ctx.device, vb_mem);
+    vkDestroyBuffer(ctx.device, vb, nullptr);
+    vkFreeMemory(ctx.device, vb_mem, nullptr);
+    vkDestroyImageView(ctx.device, color.view, nullptr);
+    vkDestroyImage(ctx.device, color.image, nullptr);
+    vkFreeMemory(ctx.device, color.memory, nullptr);
+    vkDestroyImageView(ctx.device, depth.view, nullptr);
+    vkDestroyImage(ctx.device, depth.image, nullptr);
+    vkFreeMemory(ctx.device, depth.memory, nullptr);
+    return ok;
+}
+
 int main() {
     // Optional square target size for the directed early-Z mode.  The RTL
     // full-GPU model is slow (~400-800 cycles/s on the -O0 build), so the
@@ -12065,6 +12306,21 @@ int main() {
                "all ICD objects released (no leaks)");
         if (!ok || g_failures) return 1;
         std::printf("test_graphics depth_clip_control: PASS\n");
+        return 0;
+    }
+    if (std::getenv("AURORA_VK_DEPTH_RANGE_UNRESTRICTED")) {
+        const char* out =
+            std::getenv("AURORA_VK_DEPTH_RANGE_UNRESTRICTED_OUT");
+        ok = ok && test_depth_range_unrestricted(ctx, out);
+        if (depth_rp) vkDestroyRenderPass(ctx.device, depth_rp, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
+        vkDestroyDevice(ctx.device, nullptr);
+        vkDestroyInstance(ctx.instance, nullptr);
+        EXPECT(aurora_icd_live_objects() == 0,
+               "all ICD objects released (no leaks)");
+        if (!ok || g_failures) return 1;
+        std::printf("test_graphics depth_range_unrestricted: PASS\n");
         return 0;
     }
     if (std::getenv("AURORA_VK_DEPTH_BIAS_CONTROL")) {
@@ -12474,6 +12730,7 @@ int main() {
         ok = ok && test_shader_breadth(ctx, rp);
         ok = ok && test_depth_draw(ctx, depth_rp);
         ok = ok && test_depth_clip_control(ctx, depth_rp, nullptr);
+        ok = ok && test_depth_range_unrestricted(ctx, nullptr);
         ok = ok && test_d16_depth(ctx);
         ok = ok && test_dynamic_rendering(ctx, rp);
         ok = ok && test_queries(ctx);

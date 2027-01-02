@@ -143,6 +143,16 @@ inline bool map_memory2_extension_enabled(const VkDevice_T* dev) {
     return dev && dev->enabled_extensions.count("VK_KHR_map_memory2") != 0;
 }
 
+// VK_EXT_depth_range_unrestricted availability.  The extension has no feature
+// struct, feature bits, new functions or dependency metadata; enabling it
+// removes the [0,1] range restrictions on viewport depth endpoints, depth
+// bounds and clear depth values.
+inline bool depth_range_unrestricted_enabled(const VkDevice_T* dev) {
+    return dev &&
+           dev->enabled_extensions.count("VK_EXT_depth_range_unrestricted") !=
+               0;
+}
+
 // 2-plane 4:4:4 formats are optional core Vulkan 1.3 formats; before 1.3 they
 // require the VK_EXT_ycbcr_2plane_444_formats extension and its
 // ycbcr2plane444Formats feature (VUID-VkImageCreateInfo-None-12279).
@@ -1472,6 +1482,29 @@ bool device_has_dedicated_allocation(const VkDevice_T* d);
 bool validate_viewport_values(const VkDevice_T* dev, const VkViewport& vp,
                               const char* what, uint32_t index);
 
+// Validate a VkClearDepthStencilValue depth against
+// VUID-VkClearDepthStencilValue-depth-00022 (0..1 unless
+// VK_EXT_depth_range_unrestricted is enabled) and the bounded depth storage
+// contract: fixed-point attachments clamp to [0,1] per UNORM conversion while
+// out-of-[0,1] clear values on floating-point depth formats are rejected
+// loudly because the bounded 24-bit depth path cannot store them.
+bool validate_clear_depth_value(const VkDevice_T* dev, VkFormat format,
+                                float depth, const char* what);
+
+// True when any effective viewport's minDepth/maxDepth lies outside [0,1].
+bool viewports_need_depth_range_unrestricted(
+    const std::vector<VkViewport>& viewports);
+
+// Reject out-of-[0,1] viewport depth ranges on floating-point depth formats.
+// Fixed-point depth attachments are supported (out-of-[0,1] fragment depth is
+// poison per the extension and the bounded 24-bit path saturates it to
+// [0,1]); floating-point attachments would require preserving out-of-range
+// D32 values, which the bounded 24-bit depth path cannot represent.
+bool viewport_depth_format_supported(const VkDevice_T* dev,
+                                     const std::vector<VkViewport>& viewports,
+                                     VkFormat depth_format, bool has_depth,
+                                     const char* what);
+
 VkResult unsupported(const char* what);
 
 bool is_srgb_image_format(VkFormat format);
@@ -1720,6 +1753,18 @@ float depth_from_24(uint32_t depth);
 uint32_t depth32_from_float(float depth);
 
 float depth_from_32(uint32_t depth);
+
+// Convert pipeline/dynamic depth bounds (validated finite min <= max, and
+// outside [0,1] only with VK_EXT_depth_range_unrestricted) into inclusive raw
+// attachment storage bounds without incorrectly clamping a wholly-outside
+// range onto the storage endpoints.  host_codes selects the RefBackend depth
+// format encoding (0 D24/F32, 1 packed D24S8/X8, 2 D32S8, 3 S8, 4 D16);
+// otherwise the RTL encoding is used (0 D32/D24, 1 D24S8, 2 D32S8, 3 D16,
+// 4 X8_D24, 5 S8).  A range with no possible matching raw depth is encoded as
+// min=1, max=0 so the ROP's inclusive comparison rejects every sample.
+void depth_bounds_raw_range(uint32_t depth_format, bool host_codes,
+                            float min_depth, float max_depth,
+                            uint32_t* min_raw, uint32_t* max_raw);
 
 uint16_t unorm16(float value);
 

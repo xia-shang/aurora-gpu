@@ -228,6 +228,7 @@ struct Ctx {
                               "VK_KHR_buffer_device_address",
                               "VK_EXT_rgba10x6_formats",
                               "VK_EXT_depth_bias_control",
+                              "VK_EXT_depth_range_unrestricted",
                               "VK_EXT_memory_budget",
                               "VK_EXT_memory_priority",
                               "VK_KHR_map_memory2",
@@ -247,7 +248,7 @@ struct Ctx {
                               "VK_KHR_maintenance6",
                               "VK_EXT_image_compression_control",
                               "VK_KHR_push_descriptor"};
-        dci.enabledExtensionCount = 23;
+        dci.enabledExtensionCount = 24;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -366,6 +367,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_astc_decode_mode",
         "VK_KHR_maintenance6",
         "VK_EXT_image_compression_control",
+        "VK_EXT_depth_range_unrestricted",
     };
     for (const char* name : required) {
         const bool found = has_extension(exts, name);
@@ -877,6 +879,322 @@ bool test_depth_clip_control(Ctx& ctx) {
     std::printf("conformance: VK_EXT_depth_clip_control feature/gating "
                 "verified\n");
     return true;
+}
+
+bool test_depth_range_unrestricted(Ctx& ctx) {
+    // VK_EXT_depth_range_unrestricted shared RefBackend/RTL contract: spec-1
+    // device extension with no feature struct/new commands, and viewport
+    // depth mapping with out-of-[0,1] minDepth/maxDepth on a fixed-point
+    // D24_UNORM_S8_UINT depth attachment.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    bool found = false, spec1 = false;
+    uint32_t ext_count = 0;
+    for (const VkExtensionProperties& e : exts)
+        if (std::strcmp(e.extensionName,
+                        "VK_EXT_depth_range_unrestricted") == 0) {
+            ++ext_count;
+            found = true;
+            spec1 = e.specVersion == 1;
+        }
+    EXPECT(found && spec1 && ext_count == 1 &&
+               VK_EXT_DEPTH_RANGE_UNRESTRICTED_SPEC_VERSION == 1,
+           "VK_EXT_depth_range_unrestricted advertised once at spec version "
+           "1 (no feature struct)");
+
+    constexpr uint32_t kW = 8, kH = 8;
+    const std::vector<uint8_t> vs_blob =
+        read_file(std::string(AURORA_SPV_DIR) + "/depth_tri.vert.spv");
+    const std::vector<uint8_t> fs_blob =
+        read_file(std::string(AURORA_SPV_DIR) + "/depth_tri.frag.spv");
+    EXPECT(!vs_blob.empty() && !fs_blob.empty(),
+           "depth range depth_tri shaders available");
+    if (vs_blob.empty() || fs_blob.empty()) return false;
+
+    struct LocalImage {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        size_t bytes = 0;
+    };
+    auto make_image = [&](VkFormat fmt, VkImageUsageFlags usage,
+                          VkImageAspectFlags aspect, LocalImage* out) -> bool {
+        *out = LocalImage{};
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = fmt;
+        ii.extent = {kW, kH, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = usage;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(ctx.device, &ii, nullptr, &out->image) !=
+            VK_SUCCESS)
+            return false;
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(ctx.device, out->image, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        if (vkAllocateMemory(ctx.device, &mai, nullptr, &out->memory) !=
+                VK_SUCCESS ||
+            vkBindImageMemory(ctx.device, out->image, out->memory, 0) !=
+                VK_SUCCESS)
+            return false;
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = out->image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = fmt;
+        vi.subresourceRange = {aspect, 0, 1, 0, 1};
+        if (vkCreateImageView(ctx.device, &vi, nullptr, &out->view) !=
+            VK_SUCCESS)
+            return false;
+        out->bytes = static_cast<size_t>(req.size);
+        return true;
+    };
+    auto destroy_image = [&](LocalImage* img) {
+        if (img->view) vkDestroyImageView(ctx.device, img->view, nullptr);
+        if (img->image) vkDestroyImage(ctx.device, img->image, nullptr);
+        if (img->memory) vkFreeMemory(ctx.device, img->memory, nullptr);
+        *img = LocalImage{};
+    };
+
+    LocalImage color{}, depth{};
+    EXPECT(make_image(VK_FORMAT_R8G8B8A8_UNORM,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                      VK_IMAGE_ASPECT_COLOR_BIT, &color) &&
+               make_image(VK_FORMAT_D24_UNORM_S8_UINT,
+                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                          VK_IMAGE_ASPECT_DEPTH_BIT, &depth),
+           "depth range test attachments created");
+
+    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo smi{};
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi.codeSize = vs_blob.size();
+    smi.pCode = reinterpret_cast<const uint32_t*>(vs_blob.data());
+    VK_CHECK(vkCreateShaderModule(ctx.device, &smi, nullptr, &vs));
+    smi.codeSize = fs_blob.size();
+    smi.pCode = reinterpret_cast<const uint32_t*>(fs_blob.data());
+    VK_CHECK(vkCreateShaderModule(ctx.device, &smi, nullptr, &fs));
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+
+    VkBuffer vb = VK_NULL_HANDLE;
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = 3u * 6u * sizeof(float);
+    bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VK_CHECK(vkCreateBuffer(ctx.device, &bci, nullptr, &vb));
+    VkMemoryRequirements breq{};
+    vkGetBufferMemoryRequirements(ctx.device, vb, &breq);
+    VkMemoryAllocateInfo bmai{};
+    bmai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    bmai.allocationSize = breq.size;
+    bmai.memoryTypeIndex = 0;
+    VK_CHECK(vkAllocateMemory(ctx.device, &bmai, nullptr, &vb_mem));
+    VK_CHECK(vkBindBufferMemory(ctx.device, vb, vb_mem, 0));
+
+    auto make_pipe = [&](VkViewport vp) -> VkPipeline {
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0].sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vs;
+        stages[0].pName = "main";
+        stages[1].sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = fs;
+        stages[1].pName = "main";
+        VkVertexInputBindingDescription bind{
+            0, 6u * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription attrs[2] = {
+            {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+            {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 3u * sizeof(float)}};
+        VkPipelineVertexInputStateCreateInfo vis{};
+        vis.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        vis.vertexBindingDescriptionCount = 1;
+        vis.pVertexBindingDescriptions = &bind;
+        vis.vertexAttributeDescriptionCount = 2;
+        vis.pVertexAttributeDescriptions = attrs;
+        VkPipelineInputAssemblyStateCreateInfo ias{};
+        ias.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkRect2D sc{{0, 0}, {kW, kH}};
+        VkPipelineViewportStateCreateInfo vps{};
+        vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vps.viewportCount = 1;
+        vps.pViewports = &vp;
+        vps.scissorCount = 1;
+        vps.pScissors = &sc;
+        VkPipelineRasterizationStateCreateInfo rs{};
+        rs.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{};
+        ms.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo ds{};
+        ds.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+        ds.depthTestEnable = VK_TRUE;
+        ds.depthWriteEnable = VK_TRUE;
+        ds.depthCompareOp = VK_COMPARE_OP_LESS;
+        VkPipelineColorBlendAttachmentState cba{};
+        cba.colorWriteMask = 0xF;
+        VkPipelineColorBlendStateCreateInfo cbs{};
+        cbs.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cbs.attachmentCount = 1;
+        cbs.pAttachments = &cba;
+        VkFormat cfmt = VK_FORMAT_R8G8B8A8_UNORM;
+        VkPipelineRenderingCreateInfo pri{};
+        pri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        pri.colorAttachmentCount = 1;
+        pri.pColorAttachmentFormats = &cfmt;
+        pri.depthAttachmentFormat = VK_FORMAT_D24_UNORM_S8_UINT;
+        pri.stencilAttachmentFormat = VK_FORMAT_D24_UNORM_S8_UINT;
+        VkGraphicsPipelineCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        ci.pNext = &pri;
+        ci.stageCount = 2;
+        ci.pStages = stages;
+        ci.pVertexInputState = &vis;
+        ci.pInputAssemblyState = &ias;
+        ci.pViewportState = &vps;
+        ci.pRasterizationState = &rs;
+        ci.pMultisampleState = &ms;
+        ci.pDepthStencilState = &ds;
+        ci.pColorBlendState = &cbs;
+        ci.layout = layout;
+        VkPipeline p = VK_NULL_HANDLE;
+        if (vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &ci,
+                                      nullptr, &p) != VK_SUCCESS) {
+            EXPECT(false, "depth range pipeline created");
+            return VK_NULL_HANDLE;
+        }
+        return p;
+    };
+
+    auto run_case = [&](VkPipeline pipe, float z, float expect_depth,
+                        const char* tag) {
+        void* vbm = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vbm));
+        const float verts[18] = {
+            -0.8f, -0.8f, z, 1.0f, 0.0f, 0.0f,
+            0.8f,  -0.8f, z, 1.0f, 0.0f, 0.0f,
+            0.0f,  0.8f,  z, 1.0f, 0.0f, 0.0f};
+        std::memcpy(vbm, verts, sizeof verts);
+        vkUnmapMemory(ctx.device, vb_mem);
+        VK_CHECK(vkResetCommandBuffer(ctx.cb, 0));
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &cbbi));
+        VkRenderingAttachmentInfo ca{};
+        ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        ca.imageView = color.view;
+        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ca.clearValue.color.float32[3] = 1.0f;
+        VkRenderingAttachmentInfo da{};
+        da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        da.imageView = depth.view;
+        da.imageLayout =
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.clearValue.depthStencil.depth = 1.0f;
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = {{0, 0}, {kW, kH}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca;
+        ri.pDepthAttachment = &da;
+        vkCmdBeginRendering(ctx.cb, &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &off);
+        vkCmdDraw(ctx.cb, 3, 1, 0, 0);
+        vkCmdEndRendering(ctx.cb);
+        VK_CHECK(vkEndCommandBuffer(ctx.cb));
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &ctx.cb;
+        VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+        VK_CHECK(vkQueueWaitIdle(ctx.queue));
+        void* cm = nullptr;
+        void* dm = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, color.memory, 0, VK_WHOLE_SIZE, 0,
+                             &cm));
+        VK_CHECK(vkMapMemory(ctx.device, depth.memory, 0, VK_WHOLE_SIZE, 0,
+                             &dm));
+        const size_t center = (static_cast<size_t>(kH / 2) * kW + kW / 2);
+        const uint8_t* cp = static_cast<const uint8_t*>(cm) + center * 4;
+        const uint32_t dp =
+            static_cast<const uint32_t*>(dm)[center] & 0xFFFFFFu;
+        EXPECT(cp[0] == 255 && cp[1] == 0 && cp[2] == 0 && cp[3] == 255,
+               (std::string("depth_range_unrestricted colour ") + tag)
+                   .c_str());
+        const double got = static_cast<double>(dp) / 16777215.0;
+        EXPECT(std::fabs(got - expect_depth) < 1e-4,
+               (std::string("depth_range_unrestricted depth ") + tag + " got " +
+                std::to_string(got) + " want " +
+                std::to_string(expect_depth))
+                   .c_str());
+        const uint32_t corner =
+            static_cast<const uint32_t*>(dm)[0] & 0xFFFFFFu;
+        EXPECT(corner == 0xFFFFFFu,
+               (std::string("depth_range_unrestricted clear ") + tag).c_str());
+        vkUnmapMemory(ctx.device, color.memory);
+        vkUnmapMemory(ctx.device, depth.memory);
+        return true;
+    };
+
+    // viewport minDepth < 0, z=0.75 -> 0.5; viewport maxDepth > 1, z=0.25 ->
+    // 0.5. Both exercise the untruncated minDepth/maxDepth transform.
+    VkPipeline p_a = make_pipe(
+        VkViewport{0, 0, float(kW), float(kH), -1.0f, 1.0f});
+    VkPipeline p_b = make_pipe(
+        VkViewport{0, 0, float(kW), float(kH), 0.0f, 2.0f});
+    bool ok = run_case(p_a, 0.75f, 0.5f, "min_out_of_range");
+    ok = run_case(p_b, 0.25f, 0.5f, "max_out_of_range") && ok;
+    vkDestroyPipeline(ctx.device, p_a, nullptr);
+    vkDestroyPipeline(ctx.device, p_b, nullptr);
+    vkDestroyBuffer(ctx.device, vb, nullptr);
+    vkFreeMemory(ctx.device, vb_mem, nullptr);
+    vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    vkDestroyShaderModule(ctx.device, vs, nullptr);
+    vkDestroyShaderModule(ctx.device, fs, nullptr);
+    destroy_image(&color);
+    destroy_image(&depth);
+    if (ok)
+        std::printf("conformance: VK_EXT_depth_range_unrestricted metadata/"
+                    "transform verified\n");
+    return ok;
 }
 
 bool test_depth_clip_enable(Ctx& ctx) {
@@ -9375,6 +9693,7 @@ int main() {
               test_image_query_matrix(ctx) && test_create_negative_matrix(ctx) &&
               test_sampler_limits(ctx) && test_query_consistency_breadth(ctx) &&
               test_depth_clip_control(ctx) &&
+              test_depth_range_unrestricted(ctx) &&
               test_depth_clip_enable(ctx) &&
               test_shader_expect_assume(ctx) &&
               test_workgroup_memory_explicit_layout(ctx) &&

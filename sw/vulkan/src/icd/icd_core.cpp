@@ -382,10 +382,76 @@ bool validate_viewport_values(const VkDevice_T* dev, const VkViewport& vp,
                   "[-8192, 8191]", what, index);
         return false;
     }
-    if (vp.minDepth < 0.0f || vp.maxDepth > 1.0f ||
-        vp.minDepth > vp.maxDepth) {
-        ICD_ERROR("%s: viewport %u depth range [%g, %g] is outside 0..1 or "
-                  "inverted", what, index, vp.minDepth, vp.maxDepth);
+    // VUID-VkViewport-minDepth-01234 / VUID-VkViewport-maxDepth-01235: when
+    // VK_EXT_depth_range_unrestricted is not enabled, both endpoints must be
+    // in [0,1].  The extension removes the range restriction; VkViewport
+    // permits minDepth to be less than, equal to, or greater than maxDepth
+    // (there is no ordering VUID), and the transform supports inverted ranges.
+    if (!depth_range_unrestricted_enabled(dev) &&
+        (vp.minDepth < 0.0f || vp.minDepth > 1.0f || vp.maxDepth < 0.0f ||
+         vp.maxDepth > 1.0f)) {
+        ICD_ERROR("%s: viewport %u depth range [%g, %g] is outside 0..1 and "
+                  "VK_EXT_depth_range_unrestricted is not enabled",
+                  what, index, vp.minDepth, vp.maxDepth);
+        return false;
+    }
+    return true;
+}
+
+bool validate_clear_depth_value(const VkDevice_T* dev, VkFormat format,
+                                float depth, const char* what) {
+    if (!format_has_depth_aspect(format)) return true;
+    if (!std::isfinite(depth)) {
+        ICD_ERROR("%s: clear depth value must be finite", what);
+        return false;
+    }
+    if (!depth_range_unrestricted_enabled(dev)) {
+        if (depth < 0.0f || depth > 1.0f) {
+            ICD_ERROR("%s: clear depth value %g is outside 0..1 "
+                      "(VUID-VkClearDepthStencilValue-depth-00022; enable "
+                      "VK_EXT_depth_range_unrestricted to use out-of-range "
+                      "values)", what, static_cast<double>(depth));
+            return false;
+        }
+        return true;
+    }
+    if (depth < 0.0f || depth > 1.0f) {
+        const aurora::depthfmt::DepthFormatInfo* di =
+            aurora::depthfmt::info(format);
+        if (di && di->has_depth && di->depth_is_float) {
+            ICD_ERROR("%s: out-of-[0,1] clear depth %g on floating-point "
+                      "depth format %d is unsupported by the bounded 24-bit "
+                      "depth path", what, static_cast<double>(depth),
+                      static_cast<int>(format));
+            return false;
+        }
+    }
+    return true;
+}
+
+bool viewports_need_depth_range_unrestricted(
+    const std::vector<VkViewport>& viewports) {
+    for (const VkViewport& vp : viewports)
+        if (vp.minDepth < 0.0f || vp.minDepth > 1.0f ||
+            vp.maxDepth < 0.0f || vp.maxDepth > 1.0f)
+            return true;
+    return false;
+}
+
+bool viewport_depth_format_supported(const VkDevice_T* dev,
+                                     const std::vector<VkViewport>& viewports,
+                                     VkFormat depth_format, bool has_depth,
+                                     const char* what) {
+    if (!depth_range_unrestricted_enabled(dev)) return true;
+    if (!has_depth || !format_has_depth_aspect(depth_format)) return true;
+    if (!viewports_need_depth_range_unrestricted(viewports)) return true;
+    const aurora::depthfmt::DepthFormatInfo* di =
+        aurora::depthfmt::info(depth_format);
+    if (di && di->has_depth && di->depth_is_float) {
+        ICD_ERROR("%s: out-of-[0,1] viewport depth range on floating-point "
+                  "depth format %d is unsupported by the bounded 24-bit "
+                  "depth path (fixed-point D16/D24/X8_D24 depth attachments "
+                  "are supported)", what, static_cast<int>(depth_format));
         return false;
     }
     return true;

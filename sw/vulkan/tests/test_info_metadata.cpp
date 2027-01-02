@@ -956,6 +956,7 @@ void test_default_api13() {
              "VK_EXT_memory_priority",
              "VK_KHR_map_memory2",
              "VK_EXT_depth_clip_control",
+             "VK_EXT_depth_range_unrestricted",
              "VK_EXT_primitive_topology_list_restart",
              "VK_EXT_texel_buffer_alignment",
              "VK_EXT_image_sliced_view_of_3d",
@@ -1000,6 +1001,11 @@ void test_default_api13() {
     EXPECT(has_ext(dexts, "VK_KHR_map_memory2", &map_memory2_ver) &&
                map_memory2_ver == 1,
            "VK_KHR_map_memory2 advertised at spec version 1");
+    uint32_t depth_range_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_depth_range_unrestricted",
+                   &depth_range_ver) &&
+               depth_range_ver == 1,
+           "VK_EXT_depth_range_unrestricted advertised at spec version 1");
     EXPECT(!has_ext(dexts, "VK_EXT_map_memory_placed"),
            "VK_EXT_map_memory_placed not advertised");
     uint32_t tba_ver = 0;
@@ -3207,6 +3213,12 @@ void test_profile11() {
     EXPECT(has_ext(dexts, "VK_KHR_map_memory2", &map_memory2_11_ver) &&
                map_memory2_11_ver == 1,
            "1.1 profile advertises VK_KHR_map_memory2 at spec version 1");
+    uint32_t depth_range_11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_depth_range_unrestricted",
+                   &depth_range_11_ver) &&
+               depth_range_11_ver == 1,
+           "1.1 profile advertises VK_EXT_depth_range_unrestricted at spec "
+           "version 1");
     EXPECT(!has_ext(dexts, "VK_EXT_map_memory_placed"),
            "1.1 profile does not advertise VK_EXT_map_memory_placed");
     EXPECT(!has_ext(dexts, "VK_EXT_pageable_device_local_memory"),
@@ -3244,6 +3256,7 @@ void test_profile11() {
                has_ext(dexts, "VK_EXT_image_view_min_lod") &&
                has_ext(dexts, "VK_EXT_image_2d_view_of_3d") &&
                has_ext(dexts, "VK_EXT_mutable_descriptor_type") &&
+               has_ext(dexts, "VK_EXT_depth_range_unrestricted") &&
                has_ext(dexts, "VK_EXT_astc_decode_mode") &&
                has_ext(dexts, "VK_EXT_image_compression_control") &&
                has_ext(dexts, "VK_EXT_load_store_op_none"),

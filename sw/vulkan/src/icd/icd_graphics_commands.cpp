@@ -187,6 +187,19 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
         for (uint32_t i = 0; i < pBeginInfo->clearValueCount; ++i)
             c.clear_values.push_back(pBeginInfo->pClearValues[i]);
         c.clear_value = c.clear_values[0];
+        const uint32_t check_count =
+            std::min<uint32_t>(pBeginInfo->clearValueCount,
+                               static_cast<uint32_t>(rp->attachments.size()));
+        for (uint32_t i = 0; i < check_count; ++i) {
+            const VkAttachmentDescription& ad = rp->attachments[i].desc;
+            if (format_has_depth_aspect(ad.format) &&
+                ad.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+                !validate_clear_depth_value(
+                    commandBuffer->device, ad.format,
+                    pBeginInfo->pClearValues[i].depthStencil.depth,
+                    "vkCmdBeginRenderPass"))
+                return;
+        }
     }
     if (!validate_protected_record(commandBuffer, c, "vkCmdBeginRenderPass"))
         return;
@@ -1550,6 +1563,11 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
         depth_load_op = da.loadOp;
         depth_store_op = da.storeOp;
         depth_clear = da.clearValue;
+        if (depth_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+            !validate_clear_depth_value(
+                commandBuffer->device, depth_view->format,
+                depth_clear.depthStencil.depth, "vkCmdBeginRendering"))
+            return;
     }
     // G6.9f dynamic stencil attachment / combined depth-stencil support. A
     // combined D24S8/D32S8 depth attachment requires pStencilAttachment to
@@ -2836,11 +2854,19 @@ extern "C" VKAPI_ATTR void VKAPI_CALL
 vkCmdSetDepthBounds(VkCommandBuffer commandBuffer, float minDepthBounds,
                     float maxDepthBounds) {
     if (!check_recording(commandBuffer, "vkCmdSetDepthBounds")) return;
+    const bool unrestricted =
+        depth_range_unrestricted_enabled(commandBuffer->device);
+    // VUID-vkCmdSetDepthBounds-minDepthBounds-00600/-maxDepthBounds-00601
+    // require [0,1] unless VK_EXT_depth_range_unrestricted is enabled;
+    // VUID-vkCmdSetDepthBounds-minDepthBounds-10912 still requires
+    // minDepthBounds <= maxDepthBounds.
     if (!std::isfinite(minDepthBounds) || !std::isfinite(maxDepthBounds) ||
-        minDepthBounds < 0.0f || maxDepthBounds > 1.0f ||
-        minDepthBounds > maxDepthBounds) {
-        ICD_ERROR("vkCmdSetDepthBounds: bounds must satisfy 0 <= min <= max "
-                  "<= 1 and be finite");
+        minDepthBounds > maxDepthBounds ||
+        (!unrestricted &&
+         (minDepthBounds < 0.0f || maxDepthBounds > 1.0f))) {
+        ICD_ERROR("vkCmdSetDepthBounds: finite bounds with min <= max%s are "
+                  "required",
+                  unrestricted ? "" : " in [0,1]");
         return;
     }
     commandBuffer->dyn_depth_bounds_min = minDepthBounds;
@@ -3375,6 +3401,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearDepthStencilImage(
         ICD_ERROR("vkCmdClearDepthStencilImage: null clear value or ranges");
         return;
     }
+    if (!validate_clear_depth_value(commandBuffer->device,
+                                    img->info.format, pDepthStencil->depth,
+                                    "vkCmdClearDepthStencilImage"))
+        return;
     const bool separate_ds =
         reinterpret_cast<VkDevice_T*>(commandBuffer->device)
             ->separate_depth_stencil_layouts;

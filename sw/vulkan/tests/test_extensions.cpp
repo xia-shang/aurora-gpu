@@ -291,6 +291,7 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_map_memory2",
     "VK_EXT_depth_clip_control",
     "VK_EXT_depth_clip_enable",
+    "VK_EXT_depth_range_unrestricted",
     "VK_EXT_robustness2",
     "VK_EXT_image_robustness",
     "VK_EXT_shader_module_identifier",
@@ -411,6 +412,38 @@ int main(int argc, char** argv) {
                          "FAIL: map_memory2 extension missing at Vulkan 1.0 "
                          "(no dependencies)\n");
             ++failures;
+        }
+        if (!has_extension(exts, "VK_EXT_depth_range_unrestricted")) {
+            std::fprintf(stderr,
+                         "FAIL: depth-range-unrestricted extension missing "
+                         "at Vulkan 1.0 (no dependencies)\n");
+            ++failures;
+        }
+        {
+            const char* dr_ext[] = {"VK_EXT_depth_range_unrestricted"};
+            float drprio = 1.0f;
+            VkDeviceQueueCreateInfo drqci{};
+            drqci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            drqci.queueFamilyIndex = 0;
+            drqci.queueCount = 1;
+            drqci.pQueuePriorities = &drprio;
+            VkDeviceCreateInfo drdci{};
+            drdci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            drdci.queueCreateInfoCount = 1;
+            drdci.pQueueCreateInfos = &drqci;
+            drdci.enabledExtensionCount = 1;
+            drdci.ppEnabledExtensionNames = dr_ext;
+            VkDevice drd = VK_NULL_HANDLE;
+            VkResult dr = vkCreateDevice(phys, &drdci, nullptr, &drd);
+            if (dr != VK_SUCCESS || !drd) {
+                std::fprintf(stderr,
+                             "FAIL: 1.0 depth-range-unrestricted "
+                             "extension-only device creation failed (%d)\n",
+                             static_cast<int>(dr));
+                ++failures;
+            } else {
+                vkDestroyDevice(drd, nullptr);
+            }
         }
         {
             const char* mm2_ext[] = {"VK_KHR_map_memory2"};
@@ -784,6 +817,8 @@ int main(int argc, char** argv) {
         uint32_t image_compression_control_count = 0;
         bool map_memory2_v1 = false;
         uint32_t map_memory2_count = 0;
+        bool depth_range_v1 = false;
+        uint32_t depth_range_count = 0;
         for (const auto& e : exts) {
             if (std::strcmp(e.extensionName,
                             "VK_EXT_depth_bias_control") == 0)
@@ -883,6 +918,11 @@ int main(int argc, char** argv) {
                 map_memory2_v1 = e.specVersion == 1;
                 ++map_memory2_count;
             }
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_depth_range_unrestricted") == 0) {
+                depth_range_v1 = e.specVersion == 1;
+                ++depth_range_count;
+            }
         }
         EXPECT(dbc_v1,
                "VK_EXT_depth_bias_control advertised at spec version 1");
@@ -952,6 +992,12 @@ int main(int argc, char** argv) {
         EXPECT(separate_stencil_v1 && separate_stencil_count == 1,
                "VK_EXT_separate_stencil_usage advertised once at spec "
                "version 1");
+        EXPECT(depth_range_v1 && depth_range_count == 1 &&
+                   VK_EXT_DEPTH_RANGE_UNRESTRICTED_SPEC_VERSION == 1 &&
+                   std::strcmp(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME,
+                               "VK_EXT_depth_range_unrestricted") == 0,
+               "VK_EXT_depth_range_unrestricted advertised once at spec "
+               "version 1 with no feature struct");
         EXPECT(n == exts.size(),
                "device extension count matches enumerated entries");
         EXPECT(!has_extension(exts, "VK_EXT_transform_feedback"),

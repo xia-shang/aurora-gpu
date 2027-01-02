@@ -1444,10 +1444,12 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
     if (gs->depth_bounds_enable &&
         (!std::isfinite(gs->depth_bounds_min) ||
          !std::isfinite(gs->depth_bounds_max) ||
-         gs->depth_bounds_min < 0.0f || gs->depth_bounds_max > 1.0f ||
-         gs->depth_bounds_min > gs->depth_bounds_max))
-        return reject("effective depth bounds must satisfy 0 <= min <= max "
-                      "<= 1");
+         gs->depth_bounds_min > gs->depth_bounds_max ||
+         (!depth_range_unrestricted_enabled(cb->device) &&
+          (gs->depth_bounds_min < 0.0f || gs->depth_bounds_max > 1.0f))))
+        return reject("effective depth bounds must be finite with min <= max"
+                      " (and in [0,1] without "
+                      "VK_EXT_depth_range_unrestricted)");
     if (gs->depth_test_enable &&
         (gs->depth_compare_op < VK_COMPARE_OP_NEVER ||
          gs->depth_compare_op > VK_COMPARE_OP_ALWAYS))

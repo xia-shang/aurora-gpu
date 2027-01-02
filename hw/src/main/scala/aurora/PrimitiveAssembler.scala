@@ -68,7 +68,10 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   val depthMin = Input(SInt(32.W))
   val depthMax = Input(SInt(32.W))
   // G6.3b: depthClampEnable skips the near/far depth clip planes; the
-  // viewport transform then saturates z into the attachment's [0,1] range.
+  // viewport transform clamps z into the viewport depth range
+  // [min(n,f), max(n,f)] (which can lie outside [0,1] with
+  // VK_EXT_depth_range_unrestricted), then the bounded 24-bit depth output
+  // saturates to the attachment's [0,1] range.
   val depthClamp = Input(Bool())
   // VK_EXT_depth_clip_control negativeOneToOne: near clip plane z >= -w,
   // far plane remains w - z >= 0, and NDC z [-1,1] maps to viewport [0,1].
@@ -702,8 +705,17 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     // viewport minDepth/maxDepth transform: z01 = 0.5*z_ndc + 0.5.
     val ndcZ01 = ((ndcZRaw >> 1) + 32768.S(64.W))(63, 0).asSInt
     val ndcZUsed = Mux(negativeOneToOne, ndcZ01, ndcZRaw)
-    val dz = (((range * ndcZUsed)(63, 0).asSInt >> 16) +
+    val dzRaw = (((range * ndcZUsed)(63, 0).asSInt >> 16) +
       primDepthMin.pad(64))
+    // depthClampEnable clamps the viewport depth to [z_min, z_max] where
+    // z_min = min(n,f), z_max = max(n,f) (preserving inverted ranges and
+    // out-of-[0,1] endpoints enabled by VK_EXT_depth_range_unrestricted).
+    val zLo = Mux(primDepthMin < primDepthMax, primDepthMin, primDepthMax)
+      .pad(64)
+    val zHi = Mux(primDepthMin < primDepthMax, primDepthMax, primDepthMin)
+      .pad(64)
+    val dz = Mux(depthClamp,
+      Mux(dzRaw < zLo, zLo, Mux(dzRaw > zHi, zHi, dzRaw)), dzRaw)
     val depthScaled = ((dz * 16777215.S(64.W))(63, 0).asSInt >> 16)
     val depth = Mux(depthScaled < 0.S, 0.U(24.W),
       Mux(depthScaled > 16777215.S, 16777215.U(24.W),

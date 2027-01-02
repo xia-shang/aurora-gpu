@@ -20,6 +20,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     RenderTarget target;
     if (!resolve_render_target(cmd, &target, error))
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (!viewport_depth_format_supported(
+            device, effective_viewports(cmd), target.depth_format,
+            target.has_depth && target.depth != nullptr, "vkCmdDraw"))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     const uint32_t rtl_view_index = cmd.view_index;
     auto rtl_color_device_addr = [&](uint32_t t) -> uint64_t {
         VkImage_T* img = target.colors[t];
@@ -1176,21 +1180,16 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         }
     }
 
-    // G6.3b: bounds are Vulkan floats in [0,1] and the ROP compares raw
-    // attachment units, so quantise once here for both backends. The constant
+    // G6.3b: the ROP compares raw attachment units; VK_EXT_depth_range_unrestricted
+    // allows bounds outside [0,1], handled by depth_bounds_raw_range without
+    // folding a wholly-outside range onto a storage endpoint. The constant
     // bias is one depth-storage unit per Vulkan r (the fixed-point ULP).
-    auto depth_raw = [depth_format](float v) -> uint32_t {
-        if (!(v >= 0.0f)) v = 0.0f;
-        if (v > 1.0f) v = 1.0f;
-        if (depth_format == 2) return depth32_from_float(v);
-        if (depth_format == 3) return depth16_from_float(v);
-        if (depth_format == 5) return 0;  // stencil-only attachment
-        return depth24_from_float(v);
-    };
-    const uint32_t depth_bounds_min_raw =
-        depth_raw(p->graphics.depth_bounds_min);
-    const uint32_t depth_bounds_max_raw =
-        depth_raw(p->graphics.depth_bounds_max);
+    uint32_t depth_bounds_min_raw = 0;
+    uint32_t depth_bounds_max_raw = 0;
+    depth_bounds_raw_range(depth_format, false,
+                           p->graphics.depth_bounds_min,
+                           p->graphics.depth_bounds_max,
+                           &depth_bounds_min_raw, &depth_bounds_max_raw);
 
     // ---- early-Z: test-only pass before the fragment shader ---------------
     // The supported 1x/4x/8x paths run a test-only ROP pass over the rasterized

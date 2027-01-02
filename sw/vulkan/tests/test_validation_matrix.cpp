@@ -135,14 +135,15 @@ struct Ctx {
                               "VK_KHR_line_rasterization",
                               "VK_EXT_pipeline_properties",
                               "VK_KHR_pipeline_executable_properties",
-                              "VK_EXT_image_compression_control"};
+                              "VK_EXT_image_compression_control",
+                              "VK_EXT_depth_range_unrestricted"};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.pEnabledFeatures = &f;
         dci.pNext = &sync2;
-        dci.enabledExtensionCount = 7;
+        dci.enabledExtensionCount = 8;
         dci.ppEnabledExtensionNames = exts;
         EXPECT_RESULT(vkCreateDevice(phys, &dci, nullptr, &device),
                       VK_SUCCESS, "vkCreateDevice");
@@ -9405,6 +9406,713 @@ bool test_image_compression_control(Ctx& ctx) {
 }
 
 
+bool test_depth_range_unrestricted(Ctx& ctx) {
+    const int failures_before = g_failures;
+    // Metadata: device extension 14, spec version 1, no feature struct/new
+    // commands or dependencies.
+    {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> exts(n);
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                             exts.data());
+        uint32_t count = 0;
+        bool spec1 = false;
+        for (const auto& e : exts) {
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_depth_range_unrestricted") == 0) {
+                ++count;
+                spec1 = e.specVersion == 1;
+            }
+        }
+        EXPECT(count == 1 && spec1 &&
+                   VK_EXT_DEPTH_RANGE_UNRESTRICTED_SPEC_VERSION == 1,
+               "VK_EXT_depth_range_unrestricted advertised once at spec "
+               "version 1");
+    }
+
+    struct TempDev {
+        VkDevice device = VK_NULL_HANDLE;
+        VkQueue queue = VK_NULL_HANDLE;
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+    };
+    auto make_dev = [&](bool enable_ext, TempDev* out) -> VkResult {
+        *out = TempDev{};
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        const char* ext[] = {"VK_EXT_depth_range_unrestricted"};
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = enable_ext ? 1u : 0u;
+        dci.ppEnabledExtensionNames = enable_ext ? ext : nullptr;
+        VkResult r = vkCreateDevice(ctx.phys, &dci, nullptr, &out->device);
+        if (r != VK_SUCCESS) return r;
+        vkGetDeviceQueue(out->device, 0, 0, &out->queue);
+        VkCommandPoolCreateInfo pci{};
+        pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pci.queueFamilyIndex = 0;
+        r = vkCreateCommandPool(out->device, &pci, nullptr, &out->pool);
+        if (r != VK_SUCCESS) return r;
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = out->pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        return vkAllocateCommandBuffers(out->device, &ai, &out->cb);
+    };
+    auto destroy_dev = [&](TempDev* d) {
+        if (d->pool) vkDestroyCommandPool(d->device, d->pool, nullptr);
+        if (d->device) vkDestroyDevice(d->device, nullptr);
+        *d = TempDev{};
+    };
+    TempDev on{}, off{};
+    VK_CHECK(make_dev(true, &on));
+    VK_CHECK(make_dev(false, &off));
+
+    auto load_mod = [&](VkDevice dev, const char* name) -> VkShaderModule {
+        const std::vector<uint8_t> blob =
+            read_file(std::string(AURORA_SPV_DIR) + "/" + name);
+        if (blob.empty()) return VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        si.codeSize = blob.size();
+        si.pCode = reinterpret_cast<const uint32_t*>(blob.data());
+        VkShaderModule m = VK_NULL_HANDLE;
+        if (vkCreateShaderModule(dev, &si, nullptr, &m) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+        return m;
+    };
+    auto create_pipe = [&](VkDevice dev, VkViewport vp,
+                           const std::vector<VkDynamicState>& dyns,
+                           bool dyn_count, VkFormat depth_fmt, bool bounds,
+                           float bmin, float bmax,
+                           VkResult* out_res) -> VkPipeline {
+        if (out_res) *out_res = VK_ERROR_INITIALIZATION_FAILED;
+        VkShaderModule vs = load_mod(dev, "depth_tri.vert.spv");
+        VkShaderModule fs = load_mod(dev, "depth_tri.frag.spv");
+        if (!vs || !fs) return VK_NULL_HANDLE;
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkResult r = vkCreatePipelineLayout(dev, &pli, nullptr, &layout);
+        if (r != VK_SUCCESS) return VK_NULL_HANDLE;
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0].sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vs;
+        stages[0].pName = "main";
+        stages[1].sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = fs;
+        stages[1].pName = "main";
+        VkVertexInputBindingDescription bind{
+            0, 6u * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription attrs[2] = {
+            {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+            {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 3u * sizeof(float)}};
+        VkPipelineVertexInputStateCreateInfo vis{};
+        vis.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        vis.vertexBindingDescriptionCount = 1;
+        vis.pVertexBindingDescriptions = &bind;
+        vis.vertexAttributeDescriptionCount = 2;
+        vis.pVertexAttributeDescriptions = attrs;
+        VkPipelineInputAssemblyStateCreateInfo ias{};
+        ias.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkRect2D sc{{0, 0}, {8, 8}};
+        VkPipelineViewportStateCreateInfo vps{};
+        vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        if (dyn_count) {
+            vps.viewportCount = 0;
+            vps.scissorCount = 0;
+        } else {
+            vps.viewportCount = 1;
+            vps.pViewports = &vp;
+            vps.scissorCount = 1;
+            vps.pScissors = &sc;
+        }
+        VkPipelineRasterizationStateCreateInfo rs{};
+        rs.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{};
+        ms.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo ds{};
+        ds.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+        ds.depthTestEnable = VK_TRUE;
+        ds.depthWriteEnable = VK_TRUE;
+        ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+        ds.depthBoundsTestEnable = bounds ? VK_TRUE : VK_FALSE;
+        ds.minDepthBounds = bmin;
+        ds.maxDepthBounds = bmax;
+        VkPipelineColorBlendAttachmentState cba{};
+        cba.colorWriteMask = 0xF;
+        VkPipelineColorBlendStateCreateInfo cbs{};
+        cbs.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cbs.attachmentCount = 1;
+        cbs.pAttachments = &cba;
+        VkPipelineDynamicStateCreateInfo dsi{};
+        dsi.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        dsi.dynamicStateCount = static_cast<uint32_t>(dyns.size());
+        dsi.pDynamicStates = dyns.empty() ? nullptr : dyns.data();
+        VkFormat cfmt = VK_FORMAT_R8G8B8A8_UNORM;
+        VkPipelineRenderingCreateInfo pri{};
+        pri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        pri.colorAttachmentCount = 1;
+        pri.pColorAttachmentFormats = &cfmt;
+        pri.depthAttachmentFormat = depth_fmt;
+        if (depth_fmt == VK_FORMAT_D24_UNORM_S8_UINT ||
+            depth_fmt == VK_FORMAT_D32_SFLOAT_S8_UINT)
+            pri.stencilAttachmentFormat = depth_fmt;
+        VkGraphicsPipelineCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        ci.pNext = &pri;
+        ci.stageCount = 2;
+        ci.pStages = stages;
+        ci.pVertexInputState = &vis;
+        ci.pInputAssemblyState = &ias;
+        ci.pViewportState = &vps;
+        ci.pRasterizationState = &rs;
+        ci.pMultisampleState = &ms;
+        ci.pDepthStencilState = &ds;
+        ci.pColorBlendState = &cbs;
+        ci.pDynamicState = dyns.empty() ? nullptr : &dsi;
+        ci.layout = layout;
+        VkPipeline p = VK_NULL_HANDLE;
+        r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr,
+                                      &p);
+        if (out_res) *out_res = r;
+        vkDestroyShaderModule(dev, vs, nullptr);
+        vkDestroyShaderModule(dev, fs, nullptr);
+        vkDestroyPipelineLayout(dev, layout, nullptr);
+        if (r != VK_SUCCESS && p) {
+            vkDestroyPipeline(dev, p, nullptr);
+            p = VK_NULL_HANDLE;
+        }
+        return p;
+    };
+    auto expect_pipe = [&](VkDevice dev, const char* what, VkViewport vp,
+                           const std::vector<VkDynamicState>& dyns,
+                           bool dyn_count, VkFormat dfmt, bool bounds,
+                           float bmin, float bmax, VkResult want) {
+        VkResult r = VK_SUCCESS;
+        VkPipeline p = create_pipe(dev, vp, dyns, dyn_count, dfmt, bounds,
+                                   bmin, bmax, &r);
+        EXPECT(r == want, what);
+        if (p) vkDestroyPipeline(dev, p, nullptr);
+    };
+
+    const VkViewport vp_ok{0, 0, 8, 8, 0, 1};
+    const VkViewport vp_min_out{0, 0, 8, 8, -1, 1};
+    const VkViewport vp_max_out{0, 0, 8, 8, 0, 2};
+    const VkViewport vp_inv{0, 0, 8, 8, 0.75f, 0.25f};
+    const VkViewport vp_inv_out{0, 0, 8, 8, 2, -1};
+    VkViewport vp_nan = vp_ok;
+    vp_nan.minDepth = std::numeric_limits<float>::quiet_NaN();
+    VkViewport vp_inf = vp_ok;
+    vp_inf.maxDepth = std::numeric_limits<float>::infinity();
+    VkViewport vp_ninf = vp_ok;
+    vp_ninf.minDepth = -std::numeric_limits<float>::infinity();
+
+    expect_pipe(on.device, "in-range static viewport accepted", vp_ok, {},
+                false, VK_FORMAT_UNDEFINED, false, 0, 1, VK_SUCCESS);
+    expect_pipe(on.device, "out-of-[0,1] minDepth accepted with extension",
+                vp_min_out, {}, false, VK_FORMAT_UNDEFINED, false, 0, 1,
+                VK_SUCCESS);
+    expect_pipe(on.device, "out-of-[0,1] maxDepth accepted with extension",
+                vp_max_out, {}, false, VK_FORMAT_UNDEFINED, false, 0, 1,
+                VK_SUCCESS);
+    expect_pipe(on.device,
+                "minDepth > maxDepth viewport accepted (VkViewport permits "
+                "inverted depth ranges)",
+                vp_inv, {}, false, VK_FORMAT_UNDEFINED, false, 0, 1,
+                VK_SUCCESS);
+    expect_pipe(on.device,
+                "inverted out-of-[0,1] viewport accepted with extension",
+                vp_inv_out, {}, false, VK_FORMAT_UNDEFINED, false, 0, 1,
+                VK_SUCCESS);
+    expect_pipe(on.device, "NaN viewport minDepth rejected", vp_nan, {},
+                false, VK_FORMAT_UNDEFINED, false, 0, 1,
+                VK_ERROR_INITIALIZATION_FAILED);
+    expect_pipe(on.device, "+inf viewport maxDepth rejected", vp_inf, {},
+                false, VK_FORMAT_UNDEFINED, false, 0, 1,
+                VK_ERROR_INITIALIZATION_FAILED);
+    expect_pipe(on.device, "-inf viewport minDepth rejected", vp_ninf, {},
+                false, VK_FORMAT_UNDEFINED, false, 0, 1,
+                VK_ERROR_INITIALIZATION_FAILED);
+    expect_pipe(off.device, "minDepth < 0 rejected without extension",
+                vp_min_out, {}, false, VK_FORMAT_UNDEFINED, false, 0, 1,
+                VK_ERROR_INITIALIZATION_FAILED);
+    expect_pipe(off.device, "maxDepth > 1 rejected without extension",
+                vp_max_out, {}, false, VK_FORMAT_UNDEFINED, false, 0, 1,
+                VK_ERROR_INITIALIZATION_FAILED);
+    expect_pipe(off.device,
+                "in-range inverted viewport accepted without extension",
+                vp_inv, {}, false, VK_FORMAT_UNDEFINED, false, 0, 1,
+                VK_SUCCESS);
+    expect_pipe(off.device, "out-of-range inverted viewport rejected without "
+                "extension", vp_inv_out, {}, false, VK_FORMAT_UNDEFINED,
+                false, 0, 1, VK_ERROR_INITIALIZATION_FAILED);
+
+    // Static/dynamic depth bounds restrictions.
+    expect_pipe(on.device, "out-of-[0,1] static depth bounds accepted",
+                vp_ok, {}, false, VK_FORMAT_D24_UNORM_S8_UINT, true, -1, 2,
+                VK_SUCCESS);
+    expect_pipe(on.device, "all-above-1 static depth bounds accepted",
+                vp_ok, {}, false, VK_FORMAT_D24_UNORM_S8_UINT, true, 2, 3,
+                VK_SUCCESS);
+    expect_pipe(on.device, "inverted static depth bounds rejected",
+                vp_ok, {}, false, VK_FORMAT_D24_UNORM_S8_UINT, true, 0.9f,
+                0.1f, VK_ERROR_INITIALIZATION_FAILED);
+    expect_pipe(on.device, "NaN static depth bounds rejected", vp_ok, {},
+                false, VK_FORMAT_D24_UNORM_S8_UINT, true,
+                std::numeric_limits<float>::quiet_NaN(), 1,
+                VK_ERROR_INITIALIZATION_FAILED);
+    expect_pipe(off.device, "out-of-[0,1] static depth bounds rejected "
+                "without extension", vp_ok, {}, false,
+                VK_FORMAT_D24_UNORM_S8_UINT, true, -1, 2,
+                VK_ERROR_INITIALIZATION_FAILED);
+
+    const std::vector<VkDynamicState> dyn_vp = {
+        VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    const std::vector<VkDynamicState> dyn_count = {
+        VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT,
+        VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT};
+    const std::vector<VkDynamicState> dyn_bounds = {
+        VK_DYNAMIC_STATE_DEPTH_BOUNDS};
+    expect_pipe(on.device, "dynamic viewport pipeline created", vp_ok,
+                dyn_vp, false, VK_FORMAT_UNDEFINED, false, 0, 1, VK_SUCCESS);
+    expect_pipe(off.device, "dynamic viewport pipeline created (no ext)",
+                vp_ok, dyn_vp, false, VK_FORMAT_UNDEFINED, false, 0, 1,
+                VK_SUCCESS);
+    expect_pipe(on.device, "viewport-with-count pipeline created", vp_ok,
+                dyn_count, true, VK_FORMAT_UNDEFINED, false, 0, 1,
+                VK_SUCCESS);
+    expect_pipe(off.device, "viewport-with-count pipeline created (no ext)",
+                vp_ok, dyn_count, true, VK_FORMAT_UNDEFINED, false, 0, 1,
+                VK_SUCCESS);
+    expect_pipe(on.device, "dynamic depth-bounds pipeline created", vp_ok,
+                dyn_bounds, false, VK_FORMAT_D24_UNORM_S8_UINT, true, 0, 1,
+                VK_SUCCESS);
+
+    // Dynamic setters reject malformed values loudly.
+    auto begin_cb = [&](TempDev& d) {
+        vkResetCommandBuffer(d.cb, 0);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        if (vkBeginCommandBuffer(d.cb, &bi) != VK_SUCCESS) ++g_failures;
+    };
+    auto end_submit = [&](TempDev& d) -> VkResult {
+        if (vkEndCommandBuffer(d.cb) != VK_SUCCESS)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &d.cb;
+        VkResult r = vkQueueSubmit(d.queue, 1, &si, VK_NULL_HANDLE);
+        if (r != VK_SUCCESS) return r;
+        return vkQueueWaitIdle(d.queue);
+    };
+    begin_cb(on);
+    vkCmdSetViewport(on.cb, 0, 1, &vp_min_out);
+    vkCmdSetViewport(on.cb, 0, 1, &vp_nan);
+    vkCmdSetViewportWithCount(on.cb, 1, &vp_max_out);
+    vkCmdSetViewportWithCount(on.cb, 1, &vp_nan);
+    vkCmdSetDepthBounds(on.cb, -1.0f, 2.0f);
+    vkCmdSetDepthBounds(on.cb, 0.9f, 0.1f);
+    vkCmdSetDepthBounds(on.cb,
+                        std::numeric_limits<float>::quiet_NaN(), 1.0f);
+    EXPECT(end_submit(on) == VK_SUCCESS,
+           "dynamic out-of-range viewport/depth-bounds setters accepted; "
+           "malformed setters ignored");
+    begin_cb(off);
+    vkCmdSetViewport(off.cb, 0, 1, &vp_min_out);
+    vkCmdSetViewport(off.cb, 0, 1, &vp_nan);
+    vkCmdSetViewportWithCount(off.cb, 1, &vp_max_out);
+    vkCmdSetDepthBounds(off.cb, -1.0f, 2.0f);
+    EXPECT(end_submit(off) == VK_SUCCESS,
+           "out-of-range dynamic setters rejected without extension");
+
+    struct Target {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        size_t bytes = 0;
+    };
+    auto make_target = [&](VkDevice dev, VkFormat fmt,
+                           VkImageUsageFlags usage, VkImageAspectFlags aspect,
+                           Target* out) -> bool {
+        *out = Target{};
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = fmt;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = usage;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(dev, &ii, nullptr, &out->image) != VK_SUCCESS)
+            return false;
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(dev, out->image, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        if (vkAllocateMemory(dev, &mai, nullptr, &out->memory) !=
+                VK_SUCCESS ||
+            vkBindImageMemory(dev, out->image, out->memory, 0) != VK_SUCCESS)
+            return false;
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = out->image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = fmt;
+        vi.subresourceRange = {aspect, 0, 1, 0, 1};
+        if (vkCreateImageView(dev, &vi, nullptr, &out->view) != VK_SUCCESS)
+            return false;
+        out->bytes = static_cast<size_t>(req.size);
+        return true;
+    };
+    auto destroy_target = [&](VkDevice dev, Target* t) {
+        if (t->view) vkDestroyImageView(dev, t->view, nullptr);
+        if (t->image) vkDestroyImage(dev, t->image, nullptr);
+        if (t->memory) vkFreeMemory(dev, t->memory, nullptr);
+        *t = Target{};
+    };
+    auto make_vb = [&](VkDevice dev, VkDeviceMemory* mem) -> VkBuffer {
+        VkBufferCreateInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = 3u * 6u * sizeof(float);
+        bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkBuffer buf = VK_NULL_HANDLE;
+        if (vkCreateBuffer(dev, &bi, nullptr, &buf) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(dev, buf, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        if (vkAllocateMemory(dev, &mai, nullptr, mem) != VK_SUCCESS ||
+            vkBindBufferMemory(dev, buf, *mem, 0) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+        return buf;
+    };
+    auto fill_vb = [&](VkDevice dev, VkDeviceMemory mem, float z) {
+        void* p = nullptr;
+        vkMapMemory(dev, mem, 0, VK_WHOLE_SIZE, 0, &p);
+        const float v[18] = {-0.8f, -0.8f, z, 1, 0, 0,
+                             0.8f,  -0.8f, z, 1, 0, 0,
+                             0.0f,  0.8f,  z, 1, 0, 0};
+        std::memcpy(p, v, sizeof v);
+        vkUnmapMemory(dev, mem);
+    };
+
+    // Dynamic viewport execution: extension-enabled out-of-range viewport
+    // draws; extension-disabled invalid setter is ignored so the draw is not
+    // recorded and the clear remains.
+    auto run_viewport_draw = [&](TempDev& d, bool with_count, bool on_ext,
+                                 bool inject_nan, const char* what) {
+        Target color{};
+        EXPECT(make_target(d.device, VK_FORMAT_R8G8B8A8_UNORM,
+                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                           VK_IMAGE_ASPECT_COLOR_BIT, &color),
+               "depth range color target created");
+        VkDeviceMemory vbm = VK_NULL_HANDLE;
+        VkBuffer vb = make_vb(d.device, &vbm);
+        fill_vb(d.device, vbm, 0.0f);
+        VkResult pr = VK_SUCCESS;
+        VkPipeline p = create_pipe(
+            d.device, vp_ok,
+            with_count ? dyn_count : dyn_vp, with_count,
+            VK_FORMAT_UNDEFINED, false, 0, 1, &pr);
+        EXPECT(pr == VK_SUCCESS && p != VK_NULL_HANDLE,
+               "depth range dynamic viewport pipeline");
+        if (p) {
+            const VkViewport vp{0, 0, 8, 8, -1, 2};
+            const VkRect2D sc{{0, 0}, {8, 8}};
+            begin_cb(d);
+            VkRenderingAttachmentInfo ca{};
+            ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            ca.imageView = color.view;
+            ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            ca.clearValue.color.float32[3] = 1.0f;
+            VkRenderingInfo ri{};
+            ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+            ri.renderArea = {{0, 0}, {8, 8}};
+            ri.layerCount = 1;
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &ca;
+            vkCmdBeginRendering(d.cb, &ri);
+            vkCmdBindPipeline(d.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+            VkDeviceSize off = 0;
+            vkCmdBindVertexBuffers(d.cb, 0, 1, &vb, &off);
+            if (with_count) {
+                vkCmdSetViewportWithCount(d.cb, 1, &vp);
+                if (inject_nan) vkCmdSetViewportWithCount(d.cb, 1, &vp_nan);
+                vkCmdSetScissorWithCount(d.cb, 1, &sc);
+            } else {
+                vkCmdSetViewport(d.cb, 0, 1, &vp);
+                if (inject_nan) vkCmdSetViewport(d.cb, 0, 1, &vp_nan);
+                vkCmdSetScissor(d.cb, 0, 1, &sc);
+            }
+            vkCmdDraw(d.cb, 3, 1, 0, 0);
+            vkCmdEndRendering(d.cb);
+            EXPECT(end_submit(d) == VK_SUCCESS,
+                   (std::string("depth range draw submit ") + what).c_str());
+            void* cm = nullptr;
+            vkMapMemory(d.device, color.memory, 0, VK_WHOLE_SIZE, 0, &cm);
+            const size_t center = (4u * 8u + 4u) * 4u;
+            const uint8_t* px = static_cast<const uint8_t*>(cm) + center;
+            const uint8_t c0 = px[0];
+            bool drawn = c0 == 255;
+            if (on_ext) {
+                EXPECT(drawn,
+                       (std::string("depth range dynamic viewport draws ") +
+                        what)
+                           .c_str());
+            } else {
+                EXPECT(c0 == 0,
+                       (std::string("depth range invalid dynamic viewport "
+                                    "rejected ") +
+                        what)
+                           .c_str());
+            }
+            vkUnmapMemory(d.device, color.memory);
+            vkDestroyPipeline(d.device, p, nullptr);
+        }
+        if (vb) vkDestroyBuffer(d.device, vb, nullptr);
+        if (vbm) vkFreeMemory(d.device, vbm, nullptr);
+        destroy_target(d.device, &color);
+    };
+    run_viewport_draw(on, false, true, true, "viewport+scissor ext on");
+    run_viewport_draw(on, true, true, true, "viewport-with-count ext on");
+    run_viewport_draw(off, false, false, false, "viewport ext off");
+    run_viewport_draw(off, true, false, false, "viewport-with-count ext off");
+
+    // Dynamic depth bounds execution with D24S8.
+    auto run_bounds_draw = [&](TempDev& d, bool on_ext,
+                               const char* what) {
+        Target color{}, depth{};
+        EXPECT(make_target(d.device, VK_FORMAT_R8G8B8A8_UNORM,
+                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                           VK_IMAGE_ASPECT_COLOR_BIT, &color) &&
+                   make_target(d.device, VK_FORMAT_D24_UNORM_S8_UINT,
+                               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                               VK_IMAGE_ASPECT_DEPTH_BIT, &depth),
+               "depth range bounds targets created");
+        VkDeviceMemory vbm = VK_NULL_HANDLE;
+        VkBuffer vb = make_vb(d.device, &vbm);
+        fill_vb(d.device, vbm, 0.5f);
+        VkResult pr = VK_SUCCESS;
+        VkPipeline p = create_pipe(d.device, vp_ok, dyn_bounds, false,
+                                   VK_FORMAT_D24_UNORM_S8_UINT, true, 0, 1,
+                                   &pr);
+        EXPECT(pr == VK_SUCCESS && p != VK_NULL_HANDLE,
+               "depth range dynamic bounds pipeline");
+        if (p) {
+            begin_cb(d);
+            VkRenderingAttachmentInfo ca{};
+            ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            ca.imageView = color.view;
+            ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            ca.clearValue.color.float32[3] = 1.0f;
+            VkRenderingAttachmentInfo da{};
+            da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            da.imageView = depth.view;
+            da.imageLayout =
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            da.clearValue.depthStencil.depth = 1.0f;
+            VkRenderingInfo ri{};
+            ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+            ri.renderArea = {{0, 0}, {8, 8}};
+            ri.layerCount = 1;
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &ca;
+            ri.pDepthAttachment = &da;
+            vkCmdBeginRendering(d.cb, &ri);
+            vkCmdBindPipeline(d.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+            VkDeviceSize off = 0;
+            vkCmdBindVertexBuffers(d.cb, 0, 1, &vb, &off);
+            if (on_ext) {
+                vkCmdSetDepthBounds(d.cb, -1.0f, 2.0f); // out-of-range valid
+                vkCmdSetDepthBounds(d.cb, 0.9f, 0.1f);  // rejected, ignored
+            } else {
+                vkCmdSetDepthBounds(d.cb, -1.0f, 2.0f); // rejected, ignored
+            }
+            vkCmdDraw(d.cb, 3, 1, 0, 0);
+            vkCmdEndRendering(d.cb);
+            EXPECT(end_submit(d) == VK_SUCCESS,
+                   (std::string("depth range bounds submit ") + what).c_str());
+            void* cm = nullptr;
+            vkMapMemory(d.device, color.memory, 0, VK_WHOLE_SIZE, 0, &cm);
+            const uint8_t* px = static_cast<const uint8_t*>(cm) +
+                                (4u * 8u + 4u) * 4u;
+            EXPECT(on_ext ? px[0] == 255 : px[0] == 0,
+                   (std::string("depth range dynamic bounds ") + what +
+                    (on_ext ? " passes" : " rejects out-of-range"))
+                       .c_str());
+            vkUnmapMemory(d.device, color.memory);
+            vkDestroyPipeline(d.device, p, nullptr);
+        }
+        if (vb) vkDestroyBuffer(d.device, vb, nullptr);
+        if (vbm) vkFreeMemory(d.device, vbm, nullptr);
+        destroy_target(d.device, &color);
+        destroy_target(d.device, &depth);
+    };
+    run_bounds_draw(on, true, "ext on");
+    run_bounds_draw(off, false, "ext off");
+
+    // Clear depth validation/gating: fixed-point clamps out-of-range values
+    // when enabled; extension-off values must be in [0,1]; floating-point
+    // out-of-exact-range clears are rejected loudly by the bounded path.
+    auto read_clear_word = [&](VkDevice dev, VkDeviceMemory mem,
+                               uint32_t* out) {
+        void* p = nullptr;
+        vkMapMemory(dev, mem, 0, VK_WHOLE_SIZE, 0, &p);
+        std::memcpy(out, p, sizeof(uint32_t));
+        vkUnmapMemory(dev, mem);
+    };
+    auto clear_depth_test = [&](TempDev& d, VkFormat fmt, bool on_ext) {
+        Target img{};
+        EXPECT(make_target(d.device, fmt,
+                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                           VK_IMAGE_ASPECT_DEPTH_BIT, &img),
+               "depth range clear target created");
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+        VkClearDepthStencilValue half{0.5f, 0};
+        VkClearDepthStencilValue over{2.0f, 0};
+        begin_cb(d);
+        vkCmdClearDepthStencilImage(d.cb, img.image, VK_IMAGE_LAYOUT_GENERAL,
+                                    &half, 1, &range);
+        vkCmdClearDepthStencilImage(d.cb, img.image, VK_IMAGE_LAYOUT_GENERAL,
+                                    &over, 1, &range);
+        EXPECT(end_submit(d) == VK_SUCCESS, "depth range clear submits");
+        uint32_t w = 0;
+        read_clear_word(d.device, img.memory, &w);
+        const bool is_float = fmt == VK_FORMAT_D32_SFLOAT;
+        if (is_float) {
+            float f = 0.0f;
+            std::memcpy(&f, &w, 4);
+            if (on_ext) {
+                EXPECT(std::fabs(f - 0.5f) < 1e-6f,
+                       "out-of-range D32 clear rejected without clobber");
+            } else {
+                EXPECT(std::fabs(f - 0.5f) < 1e-6f,
+                       "out-of-range extension-off D32 clear rejected");
+            }
+        } else if (on_ext) {
+            EXPECT((w & 0xFFFFFFu) == 0xFFFFFFu,
+                   "out-of-range fixed-point clear clamps to 1.0");
+        } else {
+            EXPECT((w & 0xFFFFFFu) == 0x800000u,
+                   "out-of-range extension-off fixed-point clear rejected");
+        }
+        destroy_target(d.device, &img);
+    };
+    clear_depth_test(on, VK_FORMAT_D24_UNORM_S8_UINT, true);
+    clear_depth_test(off, VK_FORMAT_D24_UNORM_S8_UINT, false);
+    clear_depth_test(on, VK_FORMAT_D32_SFLOAT, true);
+
+    // Out-of-[0,1] viewport depth range with D32_SFLOAT is rejected loudly at
+    // draw execution (fixed-point depth attachments are the supported subset).
+    {
+        Target color{}, depth{};
+        make_target(on.device, VK_FORMAT_R8G8B8A8_UNORM,
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                    VK_IMAGE_ASPECT_COLOR_BIT, &color);
+        make_target(on.device, VK_FORMAT_D32_SFLOAT,
+                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                    VK_IMAGE_ASPECT_DEPTH_BIT, &depth);
+        VkDeviceMemory vbm = VK_NULL_HANDLE;
+        VkBuffer vb = make_vb(on.device, &vbm);
+        fill_vb(on.device, vbm, 0.5f);
+        VkResult pr = VK_SUCCESS;
+        VkPipeline p = create_pipe(on.device, vp_max_out, {}, false,
+                                   VK_FORMAT_D32_SFLOAT, false, 0, 1, &pr);
+        EXPECT(pr == VK_SUCCESS && p != VK_NULL_HANDLE,
+               "dynamically-rendered D32 out-of-range viewport pipeline "
+               "creation accepted after validation");
+        if (p) {
+            begin_cb(on);
+            VkRenderingAttachmentInfo ca{};
+            ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            ca.imageView = color.view;
+            ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            ca.clearValue.color.float32[3] = 1.0f;
+            VkRenderingAttachmentInfo da{};
+            da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            da.imageView = depth.view;
+            da.imageLayout =
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            da.clearValue.depthStencil.depth = 1.0f;
+            VkRenderingInfo ri{};
+            ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+            ri.renderArea = {{0, 0}, {8, 8}};
+            ri.layerCount = 1;
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &ca;
+            ri.pDepthAttachment = &da;
+            vkCmdBeginRendering(on.cb, &ri);
+            vkCmdBindPipeline(on.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+            VkDeviceSize off = 0;
+            vkCmdBindVertexBuffers(on.cb, 0, 1, &vb, &off);
+            vkCmdDraw(on.cb, 3, 1, 0, 0);
+            vkCmdEndRendering(on.cb);
+            EXPECT(end_submit(on) != VK_SUCCESS,
+                   "out-of-[0,1] viewport depth with D32 depth rejected "
+                   "loudly on bounded 24-bit path");
+            vkDestroyPipeline(on.device, p, nullptr);
+        }
+        if (vb) vkDestroyBuffer(on.device, vb, nullptr);
+        if (vbm) vkFreeMemory(on.device, vbm, nullptr);
+        destroy_target(on.device, &color);
+        destroy_target(on.device, &depth);
+    }
+
+    destroy_dev(&off);
+    destroy_dev(&on);
+    return g_failures == failures_before;
+}
+
+
 }  // namespace
 
 int main() {
@@ -9427,6 +10135,7 @@ int main() {
     ok = test_maintenance6(ctx) && ok;
     ok = test_image_compression_control(ctx) && ok;
     ok = test_separate_stencil_usage(ctx) && ok;
+    ok = test_depth_range_unrestricted(ctx) && ok;
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD has no live objects");
     if (g_failures || !ok) {

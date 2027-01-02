@@ -3230,7 +3230,8 @@ target_link_libraries(test_conformance PRIVATE vulkan_aurora)
 target_compile_definitions(test_conformance PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_conformance shader_conformance_update
-  shader_triangle_vert shader_triangle_frag)
+  shader_triangle_vert shader_triangle_frag
+  shader_depth_tri_vert shader_depth_tri_frag)
 add_test(NAME conformance_host COMMAND test_conformance)
 add_test(NAME conformance_rtl
   COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_conformance_rtl.py"

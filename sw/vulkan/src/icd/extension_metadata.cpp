@@ -49,6 +49,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_mutable_descriptor_type", 1},
     {"VK_EXT_conditional_rendering", 2},
     {"VK_EXT_depth_bias_control", 1},
+    {"VK_EXT_depth_range_unrestricted", 1},
     {"VK_EXT_memory_budget", 1},
     {"VK_EXT_memory_priority", 1},
     {"VK_KHR_map_memory2", 1},

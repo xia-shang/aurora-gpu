@@ -3494,15 +3494,23 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 *depth_stencil_state_ci;
             if (ds.depthBoundsTestEnable != VK_FALSE &&
                 !dyn_depth_bounds_test) {
+                const bool unrestricted =
+                    depth_range_unrestricted_enabled(d);
                 if (!pipeline_has_depth ||
                     (!dyn_depth_bounds &&
                      (!std::isfinite(ds.minDepthBounds) ||
                       !std::isfinite(ds.maxDepthBounds) ||
-                      ds.minDepthBounds < 0.0f ||
-                      ds.maxDepthBounds > 1.0f ||
-                      ds.minDepthBounds > ds.maxDepthBounds))) {
+                      ds.minDepthBounds > ds.maxDepthBounds ||
+                      (!unrestricted &&
+                       (ds.minDepthBounds < 0.0f ||
+                        ds.maxDepthBounds > 1.0f))))) {
+                    // VUID-VkGraphicsPipelineCreateInfo-pDynamicStates-02510
+                    // (0..1 unless VK_EXT_depth_range_unrestricted) and
+                    // VUID-VkGraphicsPipelineCreateInfo-pDynamicStates-10913
+                    // (minDepthBounds <= maxDepthBounds).
                     ICD_ERROR("vkCreateGraphicsPipelines: depth bounds need a "
-                              "depth attachment and 0 <= min <= max <= 1");
+                              "depth attachment and finite min <= max%s",
+                              unrestricted ? "" : " in [0,1]");
                     overall = VK_ERROR_INITIALIZATION_FAILED;
                     continue;
                 }

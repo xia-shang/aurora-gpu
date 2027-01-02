@@ -748,6 +748,24 @@ void test_depth_clamp_bias(Ctx& c) {
     vkDestroyPipeline(c.device, p_clamp, nullptr);
     vkDestroyPipeline(c.device, p_noclamp, nullptr);
 
+    // depthClamp clamps to the active viewport's depth range, not [0,1]:
+    // viewport [0.25, 0.75] with transformed z=1.0 clamps to 0.75.
+    d.rs.depthClampEnable = VK_TRUE;
+    d.viewports = {VkViewport{0, 0, float(kW), float(kH), 0.25f, 0.75f}};
+    VkPipeline p_narrow = make_pipe(c, d);
+    c.begin();
+    begin_pass(c, rp, fb, {{{0, 0, 0, 1}}, {1.0f, 0}});
+    draw_tri(c, p_narrow, vb);
+    vkCmdEndRenderPass(c.cb);
+    c.submit();
+    c.read_color(color, px);
+    c.read_depth(depth, dz);
+    EXPECT(count_non_clear(px, 0, 0, 0) > 0,
+           "depthClamp keeps the triangle for narrow viewport depth range");
+    EXPECT(std::fabs(dz[(8 * kW) + 8] - 0.75f) < 1e-3f,
+           "depthClamp clamps to the viewport maxDepth 0.75");
+    vkDestroyPipeline(c.device, p_narrow, nullptr);
+
     // depthBiasClamp: large positive constant bias is clamped to 0.05 (passes
     // vs clear 0.5) and 0.20 (fails) with geometry depth 0.4.
     fill_verts(0.4f);

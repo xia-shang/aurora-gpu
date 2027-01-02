@@ -279,7 +279,8 @@ def clip_line(a: ClipVertex, b: ClipVertex, guard: int,
 
 
 def to_screen(v: ClipVertex, vp: Viewport,
-              negative_one_to_one: bool = False) -> ScreenVertex:
+              negative_one_to_one: bool = False,
+              depth_clamp: bool = False) -> ScreenVertex:
     w = v.w if v.w > 0 else (1 << 32)
 
     def ndc_q32(x: int) -> int:
@@ -303,6 +304,10 @@ def to_screen(v: ClipVertex, vp: Viewport,
         ndc_z = (ndc_z >> 1) + 32768
     drange = vp.depth_max - vp.depth_min
     dz = (s64(drange * ndc_z) >> 16) + vp.depth_min
+    if depth_clamp:
+        lo = min(vp.depth_min, vp.depth_max)
+        hi = max(vp.depth_min, vp.depth_max)
+        dz = max(lo, min(hi, dz))
     scaled = s64(dz * 16777215) >> 16
     depth = max(0, min(0xFFFFFF, scaled))
     invw = min(0xFFFFFFFF, (1 << 48) // w)
@@ -607,7 +612,8 @@ def assemble(
         if v is None:
             transformed.append(ScreenVertex(0, 0, 0, 0, 0))
         else:
-            transformed.append(to_screen(v, vp, negative_one_to_one))
+            transformed.append(to_screen(v, vp, negative_one_to_one,
+                                          depth_clamp))
 
     indexed = indices is not None
     if restart:
@@ -678,7 +684,8 @@ def assemble(
             if not clip_point(verts[0], guard, depth_clamp, clip_count,
                               negative_one_to_one):
                 continue
-            s = to_screen(verts[0], vsel, negative_one_to_one)
+            s = to_screen(verts[0], vsel, negative_one_to_one,
+                          depth_clamp)
             s = ScreenVertex(s.sx, s.sy, s.depth, s.invw, prov,
                              s.attrs, s.attrs2, s.attrs3, s.attrs4)
             # One screen vertex duplicated into the three-slot record ABI.
@@ -695,8 +702,10 @@ def assemble(
                              clip_count, negative_one_to_one)
             if len(poly) < 2:
                 continue
-            s0 = to_screen(poly[0], vsel, negative_one_to_one)
-            s1 = to_screen(poly[1], vsel, negative_one_to_one)
+            s0 = to_screen(poly[0], vsel, negative_one_to_one,
+                           depth_clamp)
+            s1 = to_screen(poly[1], vsel, negative_one_to_one,
+                           depth_clamp)
             s0 = ScreenVertex(s0.sx, s0.sy, s0.depth, s0.invw, prov,
                               s0.attrs, s0.attrs2, s0.attrs3, s0.attrs4)
             s1 = ScreenVertex(s1.sx, s1.sy, s1.depth, s1.invw, prov,
@@ -717,7 +726,8 @@ def assemble(
         provoking.append(prov)
         if len(poly) < 3:
             continue
-        screen = [to_screen(p, vsel, negative_one_to_one) for p in poly]
+        screen = [to_screen(p, vsel, negative_one_to_one, depth_clamp)
+                      for p in poly]
         for k in range(1, len(screen) - 1):
             v0, v1, v2 = screen[0], screen[k], screen[k + 1]
             v0 = ScreenVertex(v0.sx, v0.sy, v0.depth, v0.invw, prov,
@@ -942,6 +952,11 @@ class _DepthClipControlChecks(unittest.TestCase):
         wide = to_screen(clip_vertex((0.0, 0.0, -1.0, 2.0)), vp,
                          negative_one_to_one=True)
         self.assertEqual(wide.depth, 0x3FFFFF)
+        # Out-of-[0,1] viewport endpoints use the full signed Q16.16 depth
+        # range in the transform (VK_EXT_depth_range_unrestricted).
+        off_vp = Viewport(depth_min=-(1 << 16), depth_max=1 << 16)
+        mapped = to_screen(clip_vertex((0.0, 0.0, 0.75, 1.0)), off_vp)
+        self.assertEqual(mapped.depth, ((1 << 15) * 16777215) >> 16)
 
     def check_near_far_clip_planes(self) -> None:
         guard = 2
@@ -1022,6 +1037,11 @@ class _DepthClipControlChecks(unittest.TestCase):
         self.assertEqual(len(out.triangles), 1)
         self.assertTrue(all(v.depth == 0xFFFFFF for v in out.triangles[0]))
         self.assertTrue(all(v.depth == 0xFFFFFF for v in out.transformed))
+        # depthClamp clamps to the viewport range, not [0,1].
+        narrow_vp = Viewport(depth_min=1 << 14, depth_max=3 << 14)
+        narrow = to_screen(clip_vertex((0.0, 0.0, 1.5, 1.0)), narrow_vp,
+                           depth_clamp=True)
+        self.assertEqual(narrow.depth, ((3 << 14) * 16777215) >> 16)
 
 
 class TestTopology(unittest.TestCase):

@@ -839,8 +839,16 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                             static_cast<double>(vp.min_depth)) *
                                ndc_z;
                 if (config.depth_clamp) {
-                    if (d < 0.0) d = 0.0;
-                    if (d > 1.0) d = 1.0;
+                    // Vulkan depthClamp clamps to [min(minDepth,maxDepth),
+                    // max(minDepth,maxDepth)] of the active viewport; this
+                    // can lie outside [0,1] with
+                    // VK_EXT_depth_range_unrestricted.
+                    const double lo = std::min<double>(vp.min_depth,
+                                                       vp.max_depth);
+                    const double hi = std::max<double>(vp.min_depth,
+                                                       vp.max_depth);
+                    if (d < lo) d = lo;
+                    if (d > hi) d = hi;
                 }
                 return d;
             };
@@ -1217,8 +1225,16 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                 // Vulkan depthClampEnable clamps the viewport depth instead
                 // of clipping against the depth planes.
                 if (config.depth_clamp) {
-                    if (d < 0.0) d = 0.0;
-                    if (d > 1.0) d = 1.0;
+                    // Vulkan depthClamp clamps to [min(minDepth,maxDepth),
+                    // max(minDepth,maxDepth)] of the active viewport; this
+                    // can lie outside [0,1] with
+                    // VK_EXT_depth_range_unrestricted.
+                    const double lo = std::min<double>(vp.min_depth,
+                                                       vp.max_depth);
+                    const double hi = std::max<double>(vp.min_depth,
+                                                       vp.max_depth);
+                    if (d < lo) d = lo;
+                    if (d > hi) d = hi;
                 }
                 return d;
             };

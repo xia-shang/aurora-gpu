@@ -116,8 +116,10 @@ struct RasterConfig {
     // (VK_POLYGON_MODE_FILL/LINE/POINT). Non-fill modes rasterize each
     // surviving triangle's edges or vertices (after culling/clipping) at 1x.
     uint32_t polygon_mode = 0;
-    // Vulkan depthClampEnable: clamp viewport depth into [0,1] instead of
-    // clipping primitives against the near/far depth planes.
+    // Vulkan depthClampEnable: clamp viewport depth into the active
+    // viewport's [min(minDepth,maxDepth), max(minDepth,maxDepth)] range
+    // (which can lie outside [0,1] with VK_EXT_depth_range_unrestricted)
+    // instead of clipping primitives against the near/far depth planes.
     bool depth_clamp = false;
     // VK_EXT_depth_clip_control negativeOneToOne: clip-space z spans
     // [-w, w] and NDC z [-1, 1] maps to viewport [0, 1] (z_f = 0.5*z_ndc +
