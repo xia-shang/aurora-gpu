@@ -291,6 +291,16 @@ VKAPI_ATTR void VKAPI_CALL vkGetShaderModuleCreateInfoIdentifierEXT(
     VkDevice, const VkShaderModuleCreateInfo*, VkShaderModuleIdentifierEXT*);
 VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelinePropertiesEXT(
     VkDevice, const VkPipelineInfoEXT*, VkBaseOutStructure*);
+VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelineExecutablePropertiesKHR(
+    VkDevice, const VkPipelineInfoKHR*, uint32_t*,
+    VkPipelineExecutablePropertiesKHR*);
+VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelineExecutableStatisticsKHR(
+    VkDevice, const VkPipelineExecutableInfoKHR*, uint32_t*,
+    VkPipelineExecutableStatisticKHR*);
+VKAPI_ATTR VkResult VKAPI_CALL
+vkGetPipelineExecutableInternalRepresentationsKHR(
+    VkDevice, const VkPipelineExecutableInfoKHR*, uint32_t*,
+    VkPipelineExecutableInternalRepresentationKHR*);
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
     VkDevice, const VkDescriptorSetLayoutCreateInfo*,
     const VkAllocationCallbacks*, VkDescriptorSetLayout*);

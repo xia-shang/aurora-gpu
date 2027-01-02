@@ -1331,6 +1331,15 @@ struct VkPipeline_T {
     aurora::Kernel fragment_kernel;
     aurora::GraphicsInfo vertex_info;
     aurora::GraphicsInfo fragment_info;
+    // VK_KHR_pipeline_executable_properties: entry point names and opt-in
+    // capture flags retained from pipeline creation.  Compute pipelines keep
+    // the entry point in kernel.name; graphics pipelines record both stage
+    // entry points so executable properties can report truthful stage/entry
+    // identities.
+    std::string vertex_entry_point;
+    std::string fragment_entry_point;
+    bool capture_statistics = false;
+    bool capture_internal_representations = false;
     // Vertex-only graphics pipelines (no fragment shader stage) are a bounded
     // Vulkan form: the vertex stage executes and pipeline-statistics counters
     // reflect input assembly/vertex work, but no fragment work or colour
@@ -2320,6 +2329,11 @@ struct VkDevice_T {
     // gates the require-full-subgroups stage flag.
     bool subgroup_size_control = false;
     bool compute_full_subgroups = false;
+    // VK_KHR_pipeline_executable_properties feature pipelineExecutableInfo
+    // enabled at device creation.  Gates the executable query commands and
+    // the CAPTURE_STATISTICS / CAPTURE_INTERNAL_REPRESENTATIONS create flags
+    // in addition to the enabled extension.
+    bool pipeline_executable_info = false;
     // VK_EXT_subpass_merge_feedback: extension enabled and the
     // subpassMergeFeedback feature enabled at device creation.  Gate for
     // VkRenderPassCreationControlEXT and the render-pass/subpass feedback

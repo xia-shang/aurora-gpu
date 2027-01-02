@@ -2,6 +2,7 @@
 // (split from sw/vulkan/src/icd/icd.cpp; see icd_internal.hpp for shared declarations.)
 #include "icd_internal.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <type_traits>
 
@@ -404,9 +405,27 @@ bool validate_pipeline_create_flags(
     const VkPipelineCreateFlags protected_access_flags =
         VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT |
         VK_PIPELINE_CREATE_PROTECTED_ACCESS_ONLY_BIT_EXT;
+    const VkPipelineCreateFlags pipeline_executable_flags =
+        VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR |
+        VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
     VkPipelineCreateFlags allowed =
         kPipelineDerivativeFlags | kPipelineCacheControlFlags |
         extra_allowed;
+    if ((flags & pipeline_executable_flags) != 0) {
+        if (d->enabled_extensions.count(
+                "VK_KHR_pipeline_executable_properties") == 0 ||
+            !d->pipeline_executable_info) {
+            ICD_ERROR("%s: VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR/"
+                      "VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_"
+                      "BIT_KHR require the "
+                      "VK_KHR_pipeline_executable_properties extension and "
+                      "pipelineExecutableInfo feature",
+                      api);
+            *error = VK_ERROR_FEATURE_NOT_PRESENT;
+            return false;
+        }
+        allowed |= pipeline_executable_flags;
+    }
     if ((flags & protected_access_flags) != 0) {
         if (!d->pipeline_protected_access) {
             ICD_ERROR("%s: VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT/"
@@ -1326,6 +1345,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             (ci.flags & VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT) != 0;
         p->protected_access_only =
             (ci.flags & VK_PIPELINE_CREATE_PROTECTED_ACCESS_ONLY_BIT_EXT) != 0;
+        p->capture_statistics =
+            (ci.flags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR) != 0;
+        p->capture_internal_representations =
+            (ci.flags &
+             VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR) != 0;
         const uint64_t pipeline_duration_ns = steady_elapsed_ns(
             pipeline_start, std::chrono::steady_clock::now());
         apply_pipeline_creation_feedback(feedback, 1, pipeline_duration_ns,
@@ -4306,6 +4330,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             (ci.flags & VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT) != 0;
         p->protected_access_only =
             (ci.flags & VK_PIPELINE_CREATE_PROTECTED_ACCESS_ONLY_BIT_EXT) != 0;
+        p->capture_statistics =
+            (ci.flags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR) != 0;
+        p->capture_internal_representations =
+            (ci.flags &
+             VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR) != 0;
+        p->vertex_entry_point = vs->pName ? vs->pName : "";
+        p->fragment_entry_point =
+            (has_fragment && fs && fs->pName) ? fs->pName : "";
         p->render_pass = dynamic_pipeline ? nullptr : rp;
         p->render_pass_compat =
             dynamic_pipeline ? RenderPassCompatData{}
@@ -4921,6 +4953,244 @@ void compute_pipeline_identifier(const VkPipeline_T* p,
 
 }  // namespace
 
+namespace {
+
+// VK_KHR_pipeline_executable_properties helpers.  The bounded compiler emits
+// one AISA kernel per shader stage and performs no optimization-pass split or
+// specialization expansion, so each pipeline reports exactly one executable
+// per compiled stage (one compute kernel, or vertex plus optional fragment
+// kernels for graphics).  All reported metadata is derived from immutable
+// kernel state retained for the pipeline lifetime.
+
+struct PipelineExecutableView {
+    VkShaderStageFlags stages = 0;
+    const aurora::Kernel* kernel = nullptr;
+    std::string entry_point;
+    const char* stage_label = "";
+};
+
+std::vector<PipelineExecutableView> collect_pipeline_executables(
+    const VkPipeline_T* p) {
+    std::vector<PipelineExecutableView> out;
+    if (p->kind == PipelineKind::Compute) {
+        PipelineExecutableView ex;
+        ex.stages = VK_SHADER_STAGE_COMPUTE_BIT;
+        ex.kernel = &p->kernel;
+        ex.entry_point = p->kernel.name;
+        ex.stage_label = "compute";
+        out.push_back(std::move(ex));
+        return out;
+    }
+    PipelineExecutableView vertex;
+    vertex.stages = VK_SHADER_STAGE_VERTEX_BIT;
+    vertex.kernel = &p->vertex_kernel;
+    vertex.entry_point = p->vertex_entry_point;
+    vertex.stage_label = "vertex";
+    out.push_back(std::move(vertex));
+    if (p->has_fragment) {
+        PipelineExecutableView fragment;
+        fragment.stages = VK_SHADER_STAGE_FRAGMENT_BIT;
+        fragment.kernel = &p->fragment_kernel;
+        fragment.entry_point = p->fragment_entry_point;
+        fragment.stage_label = "fragment";
+        out.push_back(std::move(fragment));
+    }
+    return out;
+}
+
+// Copy a UTF-8 string into a fixed VkPipelineExecutable* char array with NUL
+// termination, truncating on a code-point boundary if it exceeds the field.
+void write_bounded_description(char (&dst)[VK_MAX_DESCRIPTION_SIZE],
+                               const std::string& value) {
+    std::memset(dst, 0, sizeof dst);
+    size_t n = std::min(value.size(),
+                        static_cast<size_t>(VK_MAX_DESCRIPTION_SIZE - 1));
+    if (n < value.size()) {
+        while (n > 0 &&
+               (static_cast<unsigned char>(value[n]) & 0xC0u) == 0x80u)
+            --n;
+    }
+    if (n != 0) std::memcpy(dst, value.data(), n);
+    dst[n] = '\0';
+}
+
+std::string executable_name(const PipelineExecutableView& ex) {
+    const std::string entry =
+        ex.entry_point.empty() ? std::string("<unknown>") : ex.entry_point;
+    return std::string(ex.stage_label) + ":" + entry;
+}
+
+std::string executable_description(const PipelineExecutableView& ex) {
+    const std::string entry =
+        ex.entry_point.empty() ? std::string("<unknown>") : ex.entry_point;
+    return std::string("Aurora AISA ") + ex.stage_label +
+           " kernel compiled from entry point '" + entry + "'";
+}
+
+VkResult validate_output_pnext_null(const void* pnext,
+                                    VkStructureType self_type,
+                                    const char* api) {
+    if (!pnext) return VK_SUCCESS;
+    const auto* extra =
+        reinterpret_cast<const VkBaseOutStructure*>(pnext);
+    bool duplicate = false;
+    bool unknown = false;
+    uint32_t guard = 0;
+    while (extra && guard < 64) {
+        if (extra->sType == self_type)
+            duplicate = true;
+        else
+            unknown = true;
+        extra = extra->pNext;
+        ++guard;
+    }
+    if (extra != nullptr) {
+        ICD_ERROR("%s: cyclic or malformed output pNext chain", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (duplicate) {
+        ICD_ERROR("%s: duplicate output structure in pNext chain", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (unknown) {
+        ICD_ERROR("%s: unsupported structure in output pNext chain (pNext "
+                  "must be NULL)", api);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    ICD_ERROR("%s: output pNext must be NULL", api);
+    return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+VkResult pipeline_executable_device_enabled(VkDevice device, const char* api,
+                                            VkDevice_T** out) {
+    if (!valid_device(device)) {
+        ICD_ERROR("%s: invalid device", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (d->enabled_extensions.count(
+            "VK_KHR_pipeline_executable_properties") == 0) {
+        ICD_ERROR("%s: requires the VK_KHR_pipeline_executable_properties "
+                  "extension to be enabled", api);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!d->pipeline_executable_info) {
+        ICD_ERROR("%s: requires the pipelineExecutableInfo feature to be "
+                  "enabled", api);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    *out = d;
+    return VK_SUCCESS;
+}
+
+VkResult resolve_executable_info(VkDevice_T* d, const char* api,
+                                 const VkPipelineExecutableInfoKHR* info,
+                                 VkPipeline_T** out_pipeline,
+                                 std::vector<PipelineExecutableView>* out) {
+    if (!info) {
+        ICD_ERROR("%s: pExecutableInfo must not be null", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (info->sType !=
+        VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR) {
+        ICD_ERROR("%s: pExecutableInfo->sType must be "
+                  "VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (info->pNext != nullptr) {
+        ICD_ERROR("%s: VkPipelineExecutableInfoKHR pNext must be NULL",
+                  api);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!info->pipeline) {
+        ICD_ERROR("%s: pipeline must not be VK_NULL_HANDLE", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkPipeline_T* p =
+        reinterpret_cast<VkPipeline_T*>(info->pipeline);
+    if (!is_obj(&p->h, ObjType::Pipeline) || p->device != d) {
+        ICD_ERROR("%s: invalid pipeline handle or pipeline was not created "
+                  "with device", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    std::vector<PipelineExecutableView> execs =
+        collect_pipeline_executables(p);
+    if (info->executableIndex >= execs.size()) {
+        ICD_ERROR("%s: executableIndex %u is out of range for the %zu "
+                  "pipeline executable(s)", api, info->executableIndex,
+                  execs.size());
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    *out_pipeline = p;
+    *out = std::move(execs);
+    return VK_SUCCESS;
+}
+
+struct PipelineStatisticSpec {
+    const char* name;
+    const char* description;
+    uint64_t value;
+};
+
+std::vector<PipelineStatisticSpec> collect_executable_statistics(
+    const aurora::Kernel* kernel) {
+    std::vector<PipelineStatisticSpec> stats;
+    if (!kernel) return stats;
+    const uint64_t instruction_words =
+        static_cast<uint64_t>(kernel->code.size());
+    const uint64_t code_bytes =
+        instruction_words * static_cast<uint64_t>(sizeof(uint64_t));
+    stats.push_back(
+        {"AISA instruction words",
+         "Number of 64-bit AISA instruction words in the compiled executable",
+         instruction_words});
+    stats.push_back(
+        {"AISA code size",
+         "Size in bytes of the compiled AISA instruction stream",
+         code_bytes});
+    stats.push_back(
+        {"GPRs per lane",
+         "General-purpose registers per lane in the compiled executable",
+         static_cast<uint64_t>(kernel->num_gprs)});
+    stats.push_back(
+        {"Shared memory bytes",
+         "Workgroup shared memory bytes declared by the compiled executable",
+         static_cast<uint64_t>(kernel->smem_bytes)});
+    stats.push_back(
+        {"Subgroup size",
+         "Subgroup width in lanes used to dispatch the compiled executable",
+         static_cast<uint64_t>(kernel->lanes)});
+    return stats;
+}
+
+struct InternalRepresentationSpec {
+    const char* name;
+    std::string description;
+    bool is_text = false;
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+};
+
+std::vector<InternalRepresentationSpec> collect_internal_representations(
+    const PipelineExecutableView& ex) {
+    std::vector<InternalRepresentationSpec> reps;
+    if (!ex.kernel) return reps;
+    InternalRepresentationSpec rep;
+    rep.name = "AISA binary";
+    rep.description = std::string("Compiled AISA instruction stream for the ") +
+                      ex.stage_label + " executable";
+    rep.is_text = false;
+    rep.size = ex.kernel->code.size() * sizeof(uint64_t);
+    rep.data = rep.size != 0
+                   ? reinterpret_cast<const uint8_t*>(
+                         ex.kernel->code.data())
+                   : nullptr;
+    reps.push_back(std::move(rep));
+    return reps;
+}
+
+}  // namespace
+
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelinePropertiesEXT(
     VkDevice device, const VkPipelineInfoEXT* pPipelineInfo,
     VkBaseOutStructure* pPipelineProperties) {
@@ -5027,6 +5297,231 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelinePropertiesEXT(
             pPipelineProperties);
     std::memcpy(out->pipelineIdentifier, identifier, VK_UUID_SIZE);
     return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkGetPipelineExecutablePropertiesKHR(
+    VkDevice device, const VkPipelineInfoKHR* pPipelineInfo,
+    uint32_t* pExecutableCount,
+    VkPipelineExecutablePropertiesKHR* pProperties) {
+    const char* api = "vkGetPipelineExecutablePropertiesKHR";
+    VkDevice_T* d = nullptr;
+    VkResult rr = pipeline_executable_device_enabled(device, api, &d);
+    if (rr != VK_SUCCESS) return rr;
+    if (!pPipelineInfo) {
+        ICD_ERROR("%s: pPipelineInfo must not be null", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pPipelineInfo->sType != VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR) {
+        ICD_ERROR("%s: pPipelineInfo->sType must be "
+                  "VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pPipelineInfo->pNext != nullptr) {
+        // VUID-VkPipelineInfoKHR-pNext-pNext requires pNext to be NULL.
+        ICD_ERROR("%s: VkPipelineInfoKHR pNext must be NULL", api);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!pPipelineInfo->pipeline) {
+        ICD_ERROR("%s: pipeline must not be VK_NULL_HANDLE", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkPipeline_T* p =
+        reinterpret_cast<VkPipeline_T*>(pPipelineInfo->pipeline);
+    if (!is_obj(&p->h, ObjType::Pipeline) || p->device != d) {
+        // VUID-vkGetPipelineExecutablePropertiesKHR-pipeline-03271.
+        ICD_ERROR("%s: invalid pipeline handle or pipeline was not created "
+                  "with device", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!pExecutableCount) {
+        ICD_ERROR("%s: pExecutableCount must not be null", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const std::vector<PipelineExecutableView> execs =
+        collect_pipeline_executables(p);
+    const uint32_t count = static_cast<uint32_t>(execs.size());
+    if (!pProperties) {
+        *pExecutableCount = count;
+        return VK_SUCCESS;
+    }
+    const uint32_t capacity = *pExecutableCount;
+    const uint32_t write_count = std::min(capacity, count);
+    // Validate every output structure before writing any entry or count so a
+    // malformed array leaves all caller memory untouched.
+    for (uint32_t i = 0; i < write_count; ++i) {
+        if (pProperties[i].sType !=
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR) {
+            ICD_ERROR("%s: pProperties[%u].sType must be "
+                      "VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR",
+                      api, i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        rr = validate_output_pnext_null(
+            pProperties[i].pNext,
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR, api);
+        if (rr != VK_SUCCESS) return rr;
+    }
+    for (uint32_t i = 0; i < write_count; ++i) {
+        VkPipelineExecutablePropertiesKHR& out = pProperties[i];
+        const PipelineExecutableView& ex = execs[i];
+        out.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
+        out.pNext = nullptr;
+        out.stages = ex.stages;
+        write_bounded_description(out.name, executable_name(ex));
+        write_bounded_description(out.description,
+                                  executable_description(ex));
+        out.subgroupSize = ex.kernel ? ex.kernel->lanes : 0u;
+    }
+    *pExecutableCount = write_count;
+    // VUID-vkGetPipelineExecutablePropertiesKHR-pProperties-parameter and
+    // the command description require VK_INCOMPLETE when the caller's array
+    // is smaller than the available executable count.
+    return capacity < count ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkGetPipelineExecutableStatisticsKHR(
+    VkDevice device, const VkPipelineExecutableInfoKHR* pExecutableInfo,
+    uint32_t* pStatisticCount,
+    VkPipelineExecutableStatisticKHR* pStatistics) {
+    const char* api = "vkGetPipelineExecutableStatisticsKHR";
+    VkDevice_T* d = nullptr;
+    VkResult rr = pipeline_executable_device_enabled(device, api, &d);
+    if (rr != VK_SUCCESS) return rr;
+    VkPipeline_T* p = nullptr;
+    std::vector<PipelineExecutableView> execs;
+    rr = resolve_executable_info(d, api, pExecutableInfo, &p, &execs);
+    if (rr != VK_SUCCESS) return rr;
+    if (!p->capture_statistics) {
+        // VUID-vkGetPipelineExecutableStatisticsKHR-pipeline-03274.
+        ICD_ERROR("%s: pipeline was not created with "
+                  "VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR", api);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!pStatisticCount) {
+        ICD_ERROR("%s: pStatisticCount must not be null", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const std::vector<PipelineStatisticSpec> stats =
+        collect_executable_statistics(
+            execs[pExecutableInfo->executableIndex].kernel);
+    const uint32_t count = static_cast<uint32_t>(stats.size());
+    if (!pStatistics) {
+        *pStatisticCount = count;
+        return VK_SUCCESS;
+    }
+    const uint32_t capacity = *pStatisticCount;
+    const uint32_t write_count = std::min(capacity, count);
+    for (uint32_t i = 0; i < write_count; ++i) {
+        if (pStatistics[i].sType !=
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR) {
+            ICD_ERROR("%s: pStatistics[%u].sType must be "
+                      "VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR",
+                      api, i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        rr = validate_output_pnext_null(
+            pStatistics[i].pNext,
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR, api);
+        if (rr != VK_SUCCESS) return rr;
+    }
+    for (uint32_t i = 0; i < write_count; ++i) {
+        VkPipelineExecutableStatisticKHR& out = pStatistics[i];
+        const PipelineStatisticSpec& spec = stats[i];
+        out.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+        out.pNext = nullptr;
+        write_bounded_description(out.name, spec.name);
+        write_bounded_description(out.description, spec.description);
+        out.format = VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR;
+        out.value = {};
+        out.value.u64 = spec.value;
+    }
+    *pStatisticCount = write_count;
+    return capacity < count ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkGetPipelineExecutableInternalRepresentationsKHR(
+    VkDevice device, const VkPipelineExecutableInfoKHR* pExecutableInfo,
+    uint32_t* pInternalRepresentationCount,
+    VkPipelineExecutableInternalRepresentationKHR*
+        pInternalRepresentations) {
+    const char* api =
+        "vkGetPipelineExecutableInternalRepresentationsKHR";
+    VkDevice_T* d = nullptr;
+    VkResult rr = pipeline_executable_device_enabled(device, api, &d);
+    if (rr != VK_SUCCESS) return rr;
+    VkPipeline_T* p = nullptr;
+    std::vector<PipelineExecutableView> execs;
+    rr = resolve_executable_info(d, api, pExecutableInfo, &p, &execs);
+    if (rr != VK_SUCCESS) return rr;
+    if (!p->capture_internal_representations) {
+        // VUID-vkGetPipelineExecutableInternalRepresentationsKHR-pipeline-03278.
+        ICD_ERROR("%s: pipeline was not created with "
+                  "VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR",
+                  api);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!pInternalRepresentationCount) {
+        ICD_ERROR("%s: pInternalRepresentationCount must not be null", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const std::vector<InternalRepresentationSpec> reps =
+        collect_internal_representations(
+            execs[pExecutableInfo->executableIndex]);
+    const uint32_t count = static_cast<uint32_t>(reps.size());
+    if (!pInternalRepresentations) {
+        *pInternalRepresentationCount = count;
+        return VK_SUCCESS;
+    }
+    const uint32_t capacity = *pInternalRepresentationCount;
+    const uint32_t write_count = std::min(capacity, count);
+    // Validate all output structures and destination buffers before any
+    // write so an undersized pData buffer fails cleanly without overflow.
+    for (uint32_t i = 0; i < write_count; ++i) {
+        const VkPipelineExecutableInternalRepresentationKHR& out =
+            pInternalRepresentations[i];
+        if (out.sType !=
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR) {
+            ICD_ERROR("%s: pInternalRepresentations[%u].sType must be "
+                      "VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_"
+                      "REPRESENTATION_KHR",
+                      api, i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        rr = validate_output_pnext_null(
+            out.pNext,
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR,
+            api);
+        if (rr != VK_SUCCESS) return rr;
+        if (out.pData != nullptr && out.dataSize < reps[i].size) {
+            ICD_ERROR("%s: pInternalRepresentations[%u].dataSize %zu is "
+                      "smaller than the %zu-byte representation",
+                      api, i, out.dataSize, reps[i].size);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    for (uint32_t i = 0; i < write_count; ++i) {
+        VkPipelineExecutableInternalRepresentationKHR& out =
+            pInternalRepresentations[i];
+        const InternalRepresentationSpec& rep = reps[i];
+        out.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR;
+        out.pNext = nullptr;
+        write_bounded_description(out.name, rep.name);
+        write_bounded_description(out.description, rep.description);
+        out.isText = rep.is_text ? VK_TRUE : VK_FALSE;
+        if (out.pData != nullptr) {
+            if (rep.size != 0)
+                std::memcpy(out.pData, rep.data, rep.size);
+            out.dataSize = rep.size;
+        } else {
+            out.dataSize = rep.size;
+        }
+    }
+    *pInternalRepresentationCount = write_count;
+    return capacity < count ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL

@@ -293,6 +293,7 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_image_robustness",
     "VK_EXT_shader_module_identifier",
     "VK_EXT_pipeline_properties",
+    "VK_KHR_pipeline_executable_properties",
     "VK_EXT_subpass_merge_feedback",
     "VK_EXT_pipeline_robustness",
     "VK_EXT_pipeline_creation_feedback",
@@ -549,6 +550,8 @@ int main(int argc, char** argv) {
         uint32_t shader_identifier_count = 0;
         bool pipeline_properties_v1 = false;
         uint32_t pipeline_properties_count = 0;
+        bool pipeline_executable_v1 = false;
+        uint32_t pipeline_executable_count = 0;
         bool subpass_feedback_v2 = false;
         uint32_t subpass_feedback_count = 0;
         bool shader_expect_assume_v1 = false;
@@ -602,6 +605,11 @@ int main(int argc, char** argv) {
                             "VK_EXT_pipeline_properties") == 0) {
                 pipeline_properties_v1 = e.specVersion == 1;
                 ++pipeline_properties_count;
+            }
+            if (std::strcmp(e.extensionName,
+                            "VK_KHR_pipeline_executable_properties") == 0) {
+                pipeline_executable_v1 = e.specVersion == 1;
+                ++pipeline_executable_count;
             }
             if (std::strcmp(e.extensionName,
                             "VK_EXT_subpass_merge_feedback") == 0) {
@@ -666,6 +674,10 @@ int main(int argc, char** argv) {
                "version 1");
         EXPECT(pipeline_properties_v1 && pipeline_properties_count == 1,
                "VK_EXT_pipeline_properties advertised once at spec version 1");
+        EXPECT(pipeline_executable_v1 &&
+                   pipeline_executable_count == 1,
+               "VK_KHR_pipeline_executable_properties advertised once at "
+               "spec version 1");
         EXPECT(subpass_feedback_v2 && subpass_feedback_count == 1,
                "VK_EXT_subpass_merge_feedback advertised once at spec "
                "version 2");
@@ -767,6 +779,10 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceSubgroupSizeControlFeatures ssc_feat{};
         ssc_feat.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+        VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR
+            pie_feat{};
+        pie_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
         VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg_explicit{};
         wg_explicit.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
@@ -794,6 +810,7 @@ int main(int argc, char** argv) {
         smf_feat.pNext = &minlod_feat;
         minlod_feat.pNext = &pp_feat;
         pp_feat.pNext = &ssc_feat;
+        ssc_feat.pNext = &pie_feat;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &f16i8;
@@ -893,6 +910,9 @@ int main(int argc, char** argv) {
                    ssc_feat.computeFullSubgroups == VK_TRUE,
                "VK_EXT_subgroup_size_control subgroupSizeControl and "
                "computeFullSubgroups advertised true");
+        EXPECT(pie_feat.pipelineExecutableInfo == VK_TRUE,
+               "VK_KHR_pipeline_executable_properties "
+               "pipelineExecutableInfo advertised true");
         EXPECT(wg_explicit.workgroupMemoryExplicitLayout == VK_TRUE &&
                    wg_explicit
                            .workgroupMemoryExplicitLayoutScalarBlockLayout ==
@@ -1788,6 +1808,10 @@ int main(int argc, char** argv) {
     pp_create.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROPERTIES_FEATURES_EXT;
     pp_create.pipelinePropertiesIdentifier = VK_TRUE;
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pie_create{};
+    pie_create.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
+    pie_create.pipelineExecutableInfo = VK_TRUE;
     base.features.vertexPipelineStoresAndAtomics = VK_TRUE;
     base.pNext = &f16i8;
     f16i8.pNext = &s16;
@@ -1820,6 +1844,7 @@ int main(int argc, char** argv) {
     smi_create.pNext = &minlod_create;
     minlod_create.pNext = &line_create;
     line_create.pNext = &pp_create;
+    pp_create.pNext = &pie_create;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
@@ -4927,6 +4952,144 @@ int main(int argc, char** argv) {
                        nullptr,
                    "pipeline properties command does not resolve without the "
                    "extension");
+            vkDestroyDevice(plain, nullptr);
+        }
+    }
+
+    // VK_KHR_pipeline_executable_properties feature/extension gating and
+    // entry-point resolution.  The feature is extension-only (no core
+    // aggregate promotion), direct and nested VkPhysicalDeviceFeatures2
+    // chains behave identically, non-boolean values are refused, and
+    // extension-only devices resolve the commands but reject queries until
+    // the feature is enabled.
+    {
+        VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
+        f.pipelineExecutableInfo = VK_TRUE;
+        const char* pe_ext[] = {"VK_KHR_pipeline_executable_properties"};
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested pipelineExecutableInfo requires its "
+                            "extension"
+                          : "direct pipelineExecutableInfo requires its "
+                            "extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = pe_ext;
+            VkDevice d = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &d) == VK_SUCCESS &&
+                       d != VK_NULL_HANDLE,
+                   nested ? "nested extension+pipelineExecutableInfo device "
+                            "created"
+                          : "direct extension+pipelineExecutableInfo device "
+                            "created");
+            if (d) {
+                EXPECT(vkGetDeviceProcAddr(
+                           d, "vkGetPipelineExecutablePropertiesKHR") !=
+                               nullptr &&
+                           vkGetDeviceProcAddr(
+                               d, "vkGetPipelineExecutableStatisticsKHR") !=
+                               nullptr &&
+                           vkGetDeviceProcAddr(
+                               d,
+                               "vkGetPipelineExecutableInternalRepresentationsKHR") !=
+                               nullptr,
+                       "pipeline executable commands resolve with extension "
+                       "and feature enabled");
+                vkDestroyDevice(d, nullptr);
+            }
+        }
+        f.pipelineExecutableInfo = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = pe_ext;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean pipelineExecutableInfo "
+                            "refused"
+                          : "direct non-boolean pipelineExecutableInfo "
+                            "refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        f.pipelineExecutableInfo = VK_TRUE;
+        VkDeviceCreateInfo probe = dci;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = pe_ext;
+        probe.pNext = nullptr;
+        VkDevice ext_only = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &ext_only) == VK_SUCCESS &&
+                   ext_only != VK_NULL_HANDLE,
+               "VK_KHR_pipeline_executable_properties extension-only device "
+               "created");
+        if (ext_only) {
+            EXPECT(vkGetDeviceProcAddr(
+                       ext_only, "vkGetPipelineExecutablePropertiesKHR") !=
+                           nullptr &&
+                       vkGetDeviceProcAddr(
+                           ext_only,
+                           "vkGetPipelineExecutableStatisticsKHR") != nullptr &&
+                       vkGetDeviceProcAddr(
+                           ext_only,
+                           "vkGetPipelineExecutableInternalRepresentationsKHR") !=
+                           nullptr,
+                   "pipeline executable commands resolve on extension-only "
+                   "device");
+            VkPipelineInfoKHR info{};
+            info.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
+            uint32_t cnt = 0;
+            EXPECT(vkGetPipelineExecutablePropertiesKHR(
+                       ext_only, &info, &cnt, nullptr) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                   "extension-only device query requires "
+                   "pipelineExecutableInfo feature");
+            vkDestroyDevice(ext_only, nullptr);
+        }
+        VkDeviceCreateInfo no_ext = dci;
+        no_ext.enabledExtensionCount = 0;
+        no_ext.ppEnabledExtensionNames = nullptr;
+        no_ext.pNext = nullptr;
+        VkDevice plain = VK_NULL_HANDLE;
+        if (vkCreateDevice(phys, &no_ext, nullptr, &plain) == VK_SUCCESS &&
+            plain != VK_NULL_HANDLE) {
+            EXPECT(vkGetDeviceProcAddr(
+                       plain, "vkGetPipelineExecutablePropertiesKHR") ==
+                           nullptr &&
+                       vkGetDeviceProcAddr(
+                           plain, "vkGetPipelineExecutableStatisticsKHR") ==
+                           nullptr &&
+                       vkGetDeviceProcAddr(
+                           plain,
+                           "vkGetPipelineExecutableInternalRepresentationsKHR") ==
+                           nullptr,
+                   "pipeline executable commands do not resolve without the "
+                   "extension");
+            VkPipelineInfoKHR info{};
+            info.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
+            uint32_t cnt = 0;
+            EXPECT(vkGetPipelineExecutablePropertiesKHR(
+                       plain, &info, &cnt, nullptr) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                   "query without extension rejected before input validation");
             vkDestroyDevice(plain, nullptr);
         }
     }

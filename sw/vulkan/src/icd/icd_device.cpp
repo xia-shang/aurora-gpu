@@ -277,6 +277,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool pipeline_properties_identifier_requested = false;
     bool subgroup_size_control_requested = false;
     bool compute_full_subgroups_requested = false;
+    bool pipeline_executable_info_requested = false;
     bool subpass_merge_feedback_requested = false;
     bool robust_image_access_requested = false;
     bool robust_image_access2_requested = false;
@@ -1049,6 +1050,27 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         return VK_SUCCESS;
     };
+    auto capture_pipeline_executable_info =
+        [&](const VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR* f)
+        -> VkResult {
+        if (f->pipelineExecutableInfo != VK_FALSE &&
+            f->pipelineExecutableInfo != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: pipelineExecutableInfo must be a "
+                      "boolean value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->pipelineExecutableInfo == VK_TRUE) {
+            if (enabled_ext_names.count(
+                    "VK_KHR_pipeline_executable_properties") == 0) {
+                ICD_ERROR("vkCreateDevice: pipelineExecutableInfo requires "
+                          "the VK_KHR_pipeline_executable_properties "
+                          "extension to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            pipeline_executable_info_requested = true;
+        }
+        return VK_SUCCESS;
+    };
     auto capture_subpass_merge_feedback =
         [&](const VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT* f)
         -> VkResult {
@@ -1282,6 +1304,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
                         VkResult rr = capture_vulkan13_features(
                             reinterpret_cast<const VkPhysicalDeviceVulkan13Features*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR) {
+                        VkResult rr = capture_pipeline_executable_info(
+                            reinterpret_cast<const VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
@@ -2344,6 +2372,14 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 if (rr != VK_SUCCESS) return rr;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR*>(
+                    s);
+                VkResult rr = capture_pipeline_executable_info(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT*>(s);
@@ -2853,6 +2889,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         pipeline_properties_identifier_requested;
     dev->subgroup_size_control = subgroup_size_control_requested;
     dev->compute_full_subgroups = compute_full_subgroups_requested;
+    dev->pipeline_executable_info = pipeline_executable_info_requested;
     dev->subpass_merge_feedback = subpass_merge_feedback_requested;
     dev->private_data_reserved_slots =
         static_cast<uint32_t>(private_data_reserved);

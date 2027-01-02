@@ -97,6 +97,10 @@ struct Ctx {
         pp.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROPERTIES_FEATURES_EXT;
         pp.pipelinePropertiesIdentifier = VK_TRUE;
+        VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pe{};
+        pe.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
+        pe.pipelineExecutableInfo = VK_TRUE;
         VkPhysicalDeviceLineRasterizationFeaturesKHR line_feat{};
         line_feat.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR;
@@ -105,19 +109,21 @@ struct Ctx {
         di.pNext = &pccc;
         pccc.pNext = &smi;
         smi.pNext = &pp;
-        pp.pNext = &line_feat;
+        pp.pNext = &pe;
+        pe.pNext = &line_feat;
         const char* exts[] = {"VK_EXT_descriptor_indexing",
                               "VK_EXT_shader_module_identifier",
                               "VK_EXT_pipeline_creation_cache_control",
                               "VK_KHR_line_rasterization",
-                              "VK_EXT_pipeline_properties"};
+                              "VK_EXT_pipeline_properties",
+                              "VK_KHR_pipeline_executable_properties"};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.pEnabledFeatures = &f;
         dci.pNext = &sync2;
-        dci.enabledExtensionCount = 5;
+        dci.enabledExtensionCount = 6;
         dci.ppEnabledExtensionNames = exts;
         EXPECT_RESULT(vkCreateDevice(phys, &dci, nullptr, &device),
                       VK_SUCCESS, "vkCreateDevice");
@@ -5349,6 +5355,995 @@ bool test_subgroup_size_control(Ctx& ctx) {
     return g_failures == failures_before;
 }
 
+bool test_pipeline_executable_properties(Ctx& ctx) {
+    // VK_KHR_pipeline_executable_properties positive/negative validation
+    // matrix: metadata/feature query, properties count/array/partial/NUL rules
+    // for compute and graphics pipelines, capture-flag gating for statistics
+    // and internal representations, two-pass pData handling, executableIndex
+    // bounds, device ownership, extension/feature gating, destroyed handles,
+    // and no-write-on-failure behavior.
+    const int failures_before = g_failures;
+    uint32_t n = 0;
+    EXPECT_RESULT(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                       nullptr),
+                  VK_SUCCESS, "pipeline-executable extension count");
+    std::vector<VkExtensionProperties> exts(n);
+    EXPECT_RESULT(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                       exts.data()),
+                  VK_SUCCESS, "pipeline-executable extension enumeration");
+    uint32_t pe_count = 0;
+    bool pe_spec1 = false;
+    for (const auto& e : exts) {
+        if (std::strcmp(e.extensionName,
+                        "VK_KHR_pipeline_executable_properties") == 0) {
+            ++pe_count;
+            pe_spec1 = e.specVersion == 1;
+        }
+    }
+    EXPECT(pe_count == 1 && pe_spec1,
+           "VK_KHR_pipeline_executable_properties advertised once at spec "
+           "version 1");
+    {
+        VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR feat{};
+        feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &feat;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+        EXPECT(feat.pipelineExecutableInfo == VK_TRUE,
+               "pipelineExecutableInfo queried true");
+    }
+    auto make_spirv = [](uint32_t local_x) {
+        std::vector<uint32_t> w;
+        auto ins = [&](uint16_t op, std::initializer_list<uint32_t> args) {
+            w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+            w.insert(w.end(), args.begin(), args.end());
+        };
+        w = {0x07230203u, 0x00010000u, 0u, 9u, 0u};
+        ins(17, {1});                 // OpCapability Shader
+        ins(14, {0, 1});              // OpMemoryModel Logical GLSL450
+        ins(15, {5, 4, 0x6e69616du}); // OpEntryPoint GLCompute %main
+        ins(16, {4, 17, local_x, 1u, 1u});  // OpExecutionMode LocalSize
+        ins(19, {1});                 // OpTypeVoid
+        ins(33, {2, 1});              // OpTypeFunction
+        ins(54, {1, 4, 0, 2});        // OpFunction %void %main
+        ins(248, {5});                // OpLabel
+        ins(253, {});                 // OpReturn
+        ins(56, {});                  // OpFunctionEnd
+        return w;
+    };
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout),
+                  VK_SUCCESS, "pipeline-executable layout created");
+    const std::vector<uint32_t> spv = make_spirv(1);
+    VkShaderModuleCreateInfo smi{};
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi.codeSize = spv.size() * sizeof(uint32_t);
+    smi.pCode = spv.data();
+    VkShaderModule mod = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkCreateShaderModule(ctx.device, &smi, nullptr, &mod),
+                  VK_SUCCESS, "pipeline-executable shader module created");
+    auto create_compute = [&](VkDevice dev, VkShaderModule module,
+                              VkPipelineLayout pl, VkPipelineCreateFlags flags,
+                              VkPipeline* out) {
+        *out = VK_NULL_HANDLE;
+        VkComputePipelineCreateInfo cpi{};
+        cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpi.flags = flags;
+        cpi.stage.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpi.stage.module = module;
+        cpi.stage.pName = "main";
+        cpi.layout = pl;
+        return vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, nullptr,
+                                        out);
+    };
+    VkPipeline pipe_plain = VK_NULL_HANDLE;
+    VkPipeline pipe_stats = VK_NULL_HANDLE;
+    VkPipeline pipe_ir = VK_NULL_HANDLE;
+    VkPipeline pipe_both = VK_NULL_HANDLE;
+    EXPECT_RESULT(create_compute(ctx.device, mod, layout, 0, &pipe_plain),
+                  VK_SUCCESS, "plain compute pipeline created");
+    EXPECT_RESULT(create_compute(
+                      ctx.device, mod, layout,
+                      VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR,
+                      &pipe_stats),
+                  VK_SUCCESS, "stats-capture compute pipeline created");
+    EXPECT_RESULT(create_compute(
+                      ctx.device, mod, layout,
+                      VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR,
+                      &pipe_ir),
+                  VK_SUCCESS, "IR-capture compute pipeline created");
+    EXPECT_RESULT(create_compute(
+                      ctx.device, mod, layout,
+                      VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR |
+                          VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR,
+                      &pipe_both),
+                  VK_SUCCESS, "both-capture compute pipeline created");
+
+    VkPipelineInfoKHR pinfo{};
+    pinfo.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
+    pinfo.pipeline = pipe_both;
+
+    // ---- properties queries and validation --------------------------------
+    uint32_t prop_count = 0;
+    EXPECT_RESULT(vkGetPipelineExecutablePropertiesKHR(
+                      ctx.device, &pinfo, &prop_count, nullptr),
+                  VK_SUCCESS,
+                  "properties count-only query succeeds");
+    EXPECT(prop_count == 1,
+           "bounded compute pipeline reports one compiled executable");
+    VkPipelineExecutablePropertiesKHR props[3]{};
+    for (auto& p : props)
+        p.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
+    for (auto& p : props) {
+        p.stages = static_cast<VkShaderStageFlags>(0x1234);
+        p.subgroupSize = 0xABCD;
+        std::memset(p.name, 'X', sizeof p.name);
+        std::memset(p.description, 'Y', sizeof p.description);
+    }
+    uint32_t prop_cap = 3;
+    EXPECT_RESULT(vkGetPipelineExecutablePropertiesKHR(
+                      ctx.device, &pinfo, &prop_cap, props),
+                  VK_SUCCESS,
+                  "properties query with oversized array succeeds");
+    EXPECT(prop_cap == 1 &&
+               props[0].stages == VK_SHADER_STAGE_COMPUTE_BIT &&
+               props[0].subgroupSize == 32u &&
+               props[0].pNext == nullptr,
+           "compute executable properties have truthful stage/subgroup");
+    EXPECT(::strnlen(props[0].name, VK_MAX_DESCRIPTION_SIZE) <
+               VK_MAX_DESCRIPTION_SIZE &&
+               props[0].name[0] != '\0' &&
+               std::strstr(props[0].name, "main") != nullptr &&
+               ::strnlen(props[0].description,
+                            VK_MAX_DESCRIPTION_SIZE) <
+                   VK_MAX_DESCRIPTION_SIZE &&
+               props[0].description[0] != '\0',
+           "executable name/description are non-empty NUL-terminated strings");
+    EXPECT(props[1].stages == static_cast<VkShaderStageFlags>(0x1234) &&
+               props[1].name[0] == 'X',
+           "properties query leaves entries beyond returned count untouched");
+    VkPipelineExecutablePropertiesKHR prop_repeat{};
+    prop_repeat.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
+    uint32_t repeat_cap = 1;
+    EXPECT_RESULT(vkGetPipelineExecutablePropertiesKHR(
+                      ctx.device, &pinfo, &repeat_cap, &prop_repeat),
+                  VK_SUCCESS,
+                  "repeated properties query succeeds");
+    EXPECT(prop_repeat.stages == props[0].stages &&
+               prop_repeat.subgroupSize == props[0].subgroupSize &&
+               std::strcmp(prop_repeat.name, props[0].name) == 0 &&
+               std::strcmp(prop_repeat.description,
+                           props[0].description) == 0,
+           "repeated properties query is stable");
+    {
+        VkPipelineExecutablePropertiesKHR partial{};
+        partial.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
+        std::memset(partial.name, 'Z', sizeof partial.name);
+        uint32_t zero_cap = 0;
+        EXPECT_RESULT(vkGetPipelineExecutablePropertiesKHR(
+                          ctx.device, &pinfo, &zero_cap, &partial),
+                      VK_INCOMPLETE,
+                      "properties query with zero capacity is incomplete");
+        EXPECT(zero_cap == 0 && partial.name[0] == 'Z',
+               "properties zero-capacity query writes nothing");
+    }
+    {
+        uint32_t cnt = 0xDEADBEEFu;
+        EXPECT_RESULT(vkGetPipelineExecutablePropertiesKHR(
+                          ctx.device, nullptr, &cnt, nullptr),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "null pPipelineInfo rejected");
+        EXPECT(cnt == 0xDEADBEEFu, "null pPipelineInfo writes nothing");
+        VkPipelineInfoKHR bad = pinfo;
+        bad.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        EXPECT_RESULT(vkGetPipelineExecutablePropertiesKHR(
+                          ctx.device, &bad, &cnt, nullptr),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "bad pPipelineInfo sType rejected");
+        VkBaseInStructure dummy{};
+        dummy.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
+        bad = pinfo;
+        bad.pNext = &dummy;
+        EXPECT_RESULT(vkGetPipelineExecutablePropertiesKHR(
+                          ctx.device, &bad, &cnt, nullptr),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "non-null pPipelineInfo pNext rejected");
+        bad = pinfo;
+        bad.pipeline = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkGetPipelineExecutablePropertiesKHR(
+                          ctx.device, &bad, &cnt, nullptr),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "null pipeline rejected by properties query");
+        bad = pinfo;
+        bad.pipeline = reinterpret_cast<VkPipeline>(mod);
+        EXPECT_RESULT(vkGetPipelineExecutablePropertiesKHR(
+                          ctx.device, &bad, &cnt, nullptr),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "non-pipeline handle rejected by properties query");
+        EXPECT_RESULT(vkGetPipelineExecutablePropertiesKHR(
+                          ctx.device, &pinfo, nullptr, nullptr),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "null pExecutableCount rejected by properties query");
+        EXPECT(cnt == 0xDEADBEEFu, "failed properties query writes no count");
+        VkPipelineExecutablePropertiesKHR out{};
+        out.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
+        uint32_t cap = 1;
+        EXPECT_RESULT(vkGetPipelineExecutablePropertiesKHR(
+                          ctx.device, &pinfo, &cap, &out),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "bad output properties sType rejected");
+        EXPECT(cap == 1 && out.stages == 0,
+               "bad output properties sType writes nothing");
+        out.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
+        VkBaseOutStructure unknown{};
+        unknown.sType = static_cast<VkStructureType>(0x7fff0101);
+        out.pNext = &unknown;
+        cap = 1;
+        EXPECT_RESULT(vkGetPipelineExecutablePropertiesKHR(
+                          ctx.device, &pinfo, &cap, &out),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "unknown output properties pNext rejected");
+        EXPECT(cap == 1 && out.stages == 0,
+               "unknown output pNext writes nothing");
+        VkBaseOutStructure duplicate{};
+        duplicate.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
+        out.pNext = &duplicate;
+        cap = 1;
+        EXPECT_RESULT(vkGetPipelineExecutablePropertiesKHR(
+                          ctx.device, &pinfo, &cap, &out),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "duplicate output properties pNext rejected");
+        EXPECT(cap == 1, "duplicate output pNext writes nothing");
+    }
+
+    VkPipelineExecutableInfoKHR einfo{};
+    einfo.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR;
+    einfo.pipeline = pipe_both;
+    einfo.executableIndex = 0;
+
+    // ---- statistics positive/negative matrix ------------------------------
+    {
+        uint32_t cnt = 0xDEADBEEFu;
+        VkPipelineExecutableInfoKHR plain_info = einfo;
+        plain_info.pipeline = pipe_plain;
+        EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                          ctx.device, &plain_info, &cnt, nullptr),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "statistics require CAPTURE_STATISTICS create flag");
+        EXPECT(cnt == 0xDEADBEEFu, "rejected statistics query writes nothing");
+        VkPipelineExecutableInfoKHR ir_info = einfo;
+        ir_info.pipeline = pipe_ir;
+        EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                          ctx.device, &ir_info, &cnt, nullptr),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "IR-only pipeline rejects statistics query");
+        VkPipelineExecutableInfoKHR stats_info = einfo;
+        stats_info.pipeline = pipe_stats;
+        EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                          ctx.device, &stats_info, &cnt, nullptr),
+                      VK_SUCCESS, "stats-capture pipeline statistics query");
+        EXPECT(cnt > 0, "statistics count-only query returns entries");
+        const uint32_t stat_count = cnt;
+        std::vector<VkPipelineExecutableStatisticKHR> stats(stat_count);
+        for (auto& s : stats)
+            s.sType =
+                VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+        uint32_t cap = stat_count;
+        EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                          ctx.device, &einfo, &cap, stats.data()),
+                      VK_SUCCESS, "populated statistics query succeeds");
+        EXPECT(cap == stat_count, "statistics count matches written entries");
+        bool stats_ok = true;
+        bool saw_code_size = false;
+        for (const auto& s : stats) {
+            if (::strnlen(s.name, VK_MAX_DESCRIPTION_SIZE) >=
+                    VK_MAX_DESCRIPTION_SIZE ||
+                s.name[0] == '\0' ||
+                ::strnlen(s.description, VK_MAX_DESCRIPTION_SIZE) >=
+                    VK_MAX_DESCRIPTION_SIZE ||
+                s.description[0] == '\0' || s.pNext != nullptr ||
+                s.format !=
+                    VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR)
+                stats_ok = false;
+            if (std::strcmp(s.name, "AISA code size") == 0 &&
+                s.value.u64 > 0)
+                saw_code_size = true;
+        }
+        EXPECT(stats_ok && saw_code_size,
+               "statistics metadata is NUL terminated and values truthful");
+        std::vector<VkPipelineExecutableStatisticKHR> repeat(stat_count);
+        for (auto& s : repeat)
+            s.sType =
+                VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+        uint32_t repeat_cap = stat_count;
+        EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                          ctx.device, &einfo, &repeat_cap, repeat.data()),
+                      VK_SUCCESS, "repeated statistics query succeeds");
+        bool stable = true;
+        for (uint32_t i = 0; i < stat_count; ++i)
+            if (std::strcmp(stats[i].name, repeat[i].name) != 0 ||
+                std::strcmp(stats[i].description,
+                            repeat[i].description) != 0 ||
+                stats[i].format != repeat[i].format ||
+                stats[i].value.u64 != repeat[i].value.u64)
+                stable = false;
+        EXPECT(stable, "statistics are stable across repeated queries");
+        VkPipelineExecutableStatisticKHR partial[2]{};
+        for (auto& s : partial)
+            s.sType =
+                VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+        uint32_t partial_cap = 2;
+        EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                          ctx.device, &einfo, &partial_cap, partial),
+                      VK_INCOMPLETE,
+                      "partial statistics array returns VK_INCOMPLETE");
+        EXPECT(partial_cap == 2 &&
+                   std::strcmp(partial[0].name, stats[0].name) == 0 &&
+                   partial[0].value.u64 == stats[0].value.u64 &&
+                   std::strcmp(partial[1].name, stats[1].name) == 0 &&
+                   partial[1].value.u64 == stats[1].value.u64,
+               "partial statistics writes matching prefix");
+        VkPipelineExecutableStatisticKHR zero_partial{};
+        zero_partial.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+        std::memset(zero_partial.name, 'Z', sizeof zero_partial.name);
+        uint32_t zero_cap = 0;
+        EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                          ctx.device, &einfo, &zero_cap, &zero_partial),
+                      VK_INCOMPLETE,
+                      "zero-capacity statistics array is incomplete");
+        EXPECT(zero_cap == 0 && zero_partial.name[0] == 'Z',
+               "zero-capacity statistics writes nothing");
+    }
+    {
+        uint32_t cnt = 0xDEADBEEFu;
+        VkPipelineExecutableInfoKHR bad = einfo;
+        bad.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
+        EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                          ctx.device, &bad, &cnt, nullptr),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "bad pExecutableInfo sType rejected for statistics");
+        VkBaseInStructure dummy{};
+        dummy.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR;
+        bad = einfo;
+        bad.pNext = &dummy;
+        EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                          ctx.device, &bad, &cnt, nullptr),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "non-null pExecutableInfo pNext rejected");
+        bad = einfo;
+        bad.pipeline = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                          ctx.device, &bad, &cnt, nullptr),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "null pExecutableInfo pipeline rejected");
+        bad = einfo;
+        bad.pipeline = reinterpret_cast<VkPipeline>(layout);
+        EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                          ctx.device, &bad, &cnt, nullptr),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "non-pipeline handle rejected for statistics");
+        bad = einfo;
+        bad.executableIndex = 1;
+        EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                          ctx.device, &bad, &cnt, nullptr),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "out-of-range executableIndex rejected for statistics");
+        EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                          ctx.device, &einfo, nullptr, nullptr),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "null pStatisticCount rejected");
+        EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                          ctx.device, nullptr, &cnt, nullptr),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "null pExecutableInfo rejected for statistics");
+        EXPECT(cnt == 0xDEADBEEFu,
+               "failed statistics queries leave count unchanged");
+        VkPipelineExecutableStatisticKHR out{};
+        out.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
+        uint32_t cap = 1;
+        EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                          ctx.device, &einfo, &cap, &out),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "bad statistics output sType rejected");
+        EXPECT(cap == 1 && out.format == 0 && out.value.u64 == 0,
+               "bad statistics output writes nothing");
+        out.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+        VkBaseOutStructure unknown{};
+        unknown.sType = static_cast<VkStructureType>(0x7fff0101);
+        out.pNext = &unknown;
+        cap = 1;
+        EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                          ctx.device, &einfo, &cap, &out),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "unknown statistics output pNext rejected");
+        EXPECT(cap == 1 && out.format == 0,
+               "unknown statistics pNext writes nothing");
+    }
+
+    // ---- internal representations positive/negative matrix ----------------
+    {
+        uint32_t cnt = 0xDEADBEEFu;
+        VkPipelineExecutableInfoKHR plain_info = einfo;
+        plain_info.pipeline = pipe_plain;
+        EXPECT_RESULT(
+            vkGetPipelineExecutableInternalRepresentationsKHR(
+                ctx.device, &plain_info, &cnt, nullptr),
+            VK_ERROR_FEATURE_NOT_PRESENT,
+            "IR require CAPTURE_INTERNAL_REPRESENTATIONS create flag");
+        EXPECT(cnt == 0xDEADBEEFu, "rejected IR query writes nothing");
+        VkPipelineExecutableInfoKHR stats_info = einfo;
+        stats_info.pipeline = pipe_stats;
+        EXPECT_RESULT(
+            vkGetPipelineExecutableInternalRepresentationsKHR(
+                ctx.device, &stats_info, &cnt, nullptr),
+            VK_ERROR_FEATURE_NOT_PRESENT,
+            "statistics-only pipeline rejects IR query");
+        VkPipelineExecutableInfoKHR ir_info = einfo;
+        ir_info.pipeline = pipe_ir;
+        EXPECT_RESULT(
+            vkGetPipelineExecutableInternalRepresentationsKHR(
+                ctx.device, &ir_info, &cnt, nullptr),
+            VK_SUCCESS, "IR-capture pipeline IR count query succeeds");
+        EXPECT(cnt == 1, "bounded compiler reports one AISA binary IR");
+        VkPipelineExecutableInternalRepresentationKHR rep{};
+        rep.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR;
+        uint32_t cap = 1;
+        EXPECT_RESULT(
+            vkGetPipelineExecutableInternalRepresentationsKHR(
+                ctx.device, &einfo, &cap, &rep),
+            VK_SUCCESS, "IR size query succeeds");
+        EXPECT(cap == 1 && rep.dataSize > 0 && rep.pData == nullptr &&
+                   rep.isText == VK_FALSE &&
+                   ::strnlen(rep.name, VK_MAX_DESCRIPTION_SIZE) <
+                       VK_MAX_DESCRIPTION_SIZE &&
+                   ::strnlen(rep.description, VK_MAX_DESCRIPTION_SIZE) <
+                       VK_MAX_DESCRIPTION_SIZE,
+               "IR size query returns NUL-terminated metadata and dataSize");
+        const size_t data_size = rep.dataSize;
+        std::vector<uint8_t> blob(data_size, 0);
+        rep.pData = blob.data();
+        rep.dataSize = blob.size();
+        cap = 1;
+        EXPECT_RESULT(
+            vkGetPipelineExecutableInternalRepresentationsKHR(
+                ctx.device, &einfo, &cap, &rep),
+            VK_SUCCESS, "IR data query succeeds");
+        EXPECT(rep.dataSize == data_size,
+               "IR data query writes dataSize bytes");
+        bool nonzero = false;
+        for (uint8_t b : blob)
+            if (b != 0) nonzero = true;
+        EXPECT(nonzero, "IR binary data is non-zero");
+        std::vector<uint8_t> repeat_blob(data_size, 0);
+        VkPipelineExecutableInternalRepresentationKHR repeat{};
+        repeat.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR;
+        repeat.pData = repeat_blob.data();
+        repeat.dataSize = repeat_blob.size();
+        cap = 1;
+        EXPECT_RESULT(
+            vkGetPipelineExecutableInternalRepresentationsKHR(
+                ctx.device, &einfo, &cap, &repeat),
+            VK_SUCCESS, "repeated IR data query succeeds");
+        EXPECT(repeat.dataSize == data_size && repeat_blob == blob,
+               "IR data is stable across repeated queries");
+        VkPipelineExecutableInternalRepresentationKHR partial{};
+        partial.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR;
+        std::memset(partial.name, 'Z', sizeof partial.name);
+        uint32_t zero_cap = 0;
+        EXPECT_RESULT(
+            vkGetPipelineExecutableInternalRepresentationsKHR(
+                ctx.device, &einfo, &zero_cap, &partial),
+            VK_INCOMPLETE, "zero-capacity IR query is incomplete");
+        EXPECT(zero_cap == 0 && partial.name[0] == 'Z',
+               "zero-capacity IR query writes nothing");
+        std::vector<uint8_t> small(data_size > 1 ? data_size - 1 : 0, 0xA5);
+        VkPipelineExecutableInternalRepresentationKHR bad = repeat;
+        bad.pData = small.data();
+        bad.dataSize = small.size();
+        cap = 1;
+        EXPECT_RESULT(
+            vkGetPipelineExecutableInternalRepresentationsKHR(
+                ctx.device, &einfo, &cap, &bad),
+            VK_ERROR_INITIALIZATION_FAILED,
+            "undersized IR pData buffer rejected");
+        EXPECT(cap == 1 && bad.dataSize == small.size() &&
+                   (small.empty() || small[0] == 0xA5),
+               "undersized IR buffer failure writes nothing");
+    }
+    {
+        uint32_t cnt = 0xDEADBEEFu;
+        VkPipelineExecutableInfoKHR bad = einfo;
+        bad.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
+        EXPECT_RESULT(vkGetPipelineExecutableInternalRepresentationsKHR(
+                          ctx.device, &bad, &cnt, nullptr),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "bad pExecutableInfo sType rejected for IR");
+        VkBaseInStructure dummy{};
+        dummy.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR;
+        bad = einfo;
+        bad.pNext = &dummy;
+        EXPECT_RESULT(vkGetPipelineExecutableInternalRepresentationsKHR(
+                          ctx.device, &bad, &cnt, nullptr),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "non-null pExecutableInfo pNext rejected for IR");
+        bad = einfo;
+        bad.pipeline = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkGetPipelineExecutableInternalRepresentationsKHR(
+                          ctx.device, &bad, &cnt, nullptr),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "null pExecutableInfo pipeline rejected for IR");
+        bad = einfo;
+        bad.pipeline = reinterpret_cast<VkPipeline>(mod);
+        EXPECT_RESULT(vkGetPipelineExecutableInternalRepresentationsKHR(
+                          ctx.device, &bad, &cnt, nullptr),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "non-pipeline handle rejected for IR");
+        bad = einfo;
+        bad.executableIndex = 1;
+        EXPECT_RESULT(vkGetPipelineExecutableInternalRepresentationsKHR(
+                          ctx.device, &bad, &cnt, nullptr),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "out-of-range executableIndex rejected for IR");
+        EXPECT_RESULT(
+            vkGetPipelineExecutableInternalRepresentationsKHR(
+                ctx.device, &einfo, nullptr, nullptr),
+            VK_ERROR_INITIALIZATION_FAILED,
+            "null pInternalRepresentationCount rejected");
+        EXPECT_RESULT(
+            vkGetPipelineExecutableInternalRepresentationsKHR(
+                ctx.device, nullptr, &cnt, nullptr),
+            VK_ERROR_INITIALIZATION_FAILED,
+            "null pExecutableInfo rejected for IR");
+        EXPECT(cnt == 0xDEADBEEFu, "failed IR queries leave count unchanged");
+        VkPipelineExecutableInternalRepresentationKHR out{};
+        out.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
+        uint32_t cap = 1;
+        EXPECT_RESULT(
+            vkGetPipelineExecutableInternalRepresentationsKHR(
+                ctx.device, &einfo, &cap, &out),
+            VK_ERROR_INITIALIZATION_FAILED,
+            "bad IR output sType rejected");
+        EXPECT(cap == 1 && out.dataSize == 0 && out.isText == 0 &&
+                   out.pData == nullptr,
+               "bad IR output writes nothing");
+        out.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR;
+        VkBaseOutStructure duplicate{};
+        duplicate.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR;
+        out.pNext = &duplicate;
+        cap = 1;
+        EXPECT_RESULT(
+            vkGetPipelineExecutableInternalRepresentationsKHR(
+                ctx.device, &einfo, &cap, &out),
+            VK_ERROR_INITIALIZATION_FAILED,
+            "duplicate IR output pNext rejected");
+        EXPECT(cap == 1 && out.dataSize == 0,
+               "duplicate IR pNext writes nothing");
+    }
+
+    // ---- graphics pipeline: two executables, capture flags retained --------
+    VkShaderModule vs = load_shader(ctx, "depth_tri.vert.spv");
+    VkShaderModule fs = load_shader(ctx, "depth_tri.frag.spv");
+    VkPipelineLayout glayout = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &glayout),
+                  VK_SUCCESS, "graphics executable layout created");
+    auto create_graphics = [&](VkPipelineCreateFlags flags,
+                               VkPipeline* out) {
+        *out = VK_NULL_HANDLE;
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vs;
+        stages[0].pName = "main";
+        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = fs;
+        stages[1].pName = "main";
+        VkVertexInputBindingDescription vbind{0, 24,
+                                              VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription vattr[2] = {
+            {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+            {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12}};
+        VkPipelineVertexInputStateCreateInfo vis{};
+        vis.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        vis.vertexBindingDescriptionCount = 1;
+        vis.pVertexBindingDescriptions = &vbind;
+        vis.vertexAttributeDescriptionCount = 2;
+        vis.pVertexAttributeDescriptions = vattr;
+        VkPipelineInputAssemblyStateCreateInfo ias{};
+        ias.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkViewport vp{0, 0, 8, 4, 0, 1};
+        VkRect2D sc{{0, 0}, {8, 4}};
+        VkPipelineViewportStateCreateInfo vps{};
+        vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vps.viewportCount = 1;
+        vps.pViewports = &vp;
+        vps.scissorCount = 1;
+        vps.pScissors = &sc;
+        VkPipelineRasterizationStateCreateInfo rs{};
+        rs.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{};
+        ms.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState cba{};
+        cba.colorWriteMask = 0xF;
+        VkPipelineColorBlendStateCreateInfo cbs{};
+        cbs.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cbs.attachmentCount = 1;
+        cbs.pAttachments = &cba;
+        VkFormat color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+        VkPipelineRenderingCreateInfo pri{};
+        pri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        pri.colorAttachmentCount = 1;
+        pri.pColorAttachmentFormats = &color_fmt;
+        VkGraphicsPipelineCreateInfo gpi{};
+        gpi.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        gpi.flags = flags;
+        gpi.pNext = &pri;
+        gpi.stageCount = 2;
+        gpi.pStages = stages;
+        gpi.pVertexInputState = &vis;
+        gpi.pInputAssemblyState = &ias;
+        gpi.pViewportState = &vps;
+        gpi.pRasterizationState = &rs;
+        gpi.pMultisampleState = &ms;
+        gpi.pColorBlendState = &cbs;
+        gpi.layout = glayout;
+        return vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &gpi,
+                                         nullptr, out);
+    };
+    VkPipeline gpipe_both = VK_NULL_HANDLE;
+    VkPipeline gpipe_plain = VK_NULL_HANDLE;
+    EXPECT_RESULT(create_graphics(
+                      VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR |
+                          VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR,
+                      &gpipe_both),
+                  VK_SUCCESS,
+                  "graphics pipeline with executable capture flags created");
+    EXPECT_RESULT(create_graphics(0, &gpipe_plain), VK_SUCCESS,
+                  "plain graphics pipeline created");
+    if (gpipe_both) {
+        VkPipelineInfoKHR ginfo{};
+        ginfo.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
+        ginfo.pipeline = gpipe_both;
+        uint32_t gcount = 0;
+        EXPECT_RESULT(vkGetPipelineExecutablePropertiesKHR(
+                          ctx.device, &ginfo, &gcount, nullptr),
+                      VK_SUCCESS,
+                      "graphics executable properties count succeeds");
+        EXPECT(gcount == 2,
+               "graphics pipeline reports vertex and fragment executables");
+        VkPipelineExecutablePropertiesKHR gprops[2]{};
+        for (auto& p : gprops)
+            p.sType =
+                VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
+        uint32_t gcap = 2;
+        EXPECT_RESULT(vkGetPipelineExecutablePropertiesKHR(
+                          ctx.device, &ginfo, &gcap, gprops),
+                      VK_SUCCESS, "graphics executable properties query");
+        EXPECT(gcap == 2 &&
+                   gprops[0].stages == VK_SHADER_STAGE_VERTEX_BIT &&
+                   gprops[1].stages == VK_SHADER_STAGE_FRAGMENT_BIT &&
+                   gprops[0].subgroupSize == 32u &&
+                   gprops[1].subgroupSize == 32u &&
+                   std::strstr(gprops[0].name, "vertex") != nullptr &&
+                   std::strstr(gprops[0].name, "main") != nullptr &&
+                   std::strstr(gprops[1].name, "fragment") != nullptr &&
+                   std::strstr(gprops[1].name, "main") != nullptr &&
+                   ::strnlen(gprops[0].name, VK_MAX_DESCRIPTION_SIZE) <
+                       VK_MAX_DESCRIPTION_SIZE &&
+                   ::strnlen(gprops[1].description,
+                                VK_MAX_DESCRIPTION_SIZE) <
+                       VK_MAX_DESCRIPTION_SIZE,
+               "graphics executables report truthful stage/entry identities");
+        VkPipelineExecutableInfoKHR ginfo_exec{};
+        ginfo_exec.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR;
+        ginfo_exec.pipeline = gpipe_both;
+        for (uint32_t idx = 0; idx < 2; ++idx) {
+            ginfo_exec.executableIndex = idx;
+            uint32_t scnt = 0;
+            EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                              ctx.device, &ginfo_exec, &scnt, nullptr),
+                          VK_SUCCESS,
+                          "graphics executable statistics count succeeds");
+            EXPECT(scnt > 0, "graphics executable statistics non-empty");
+            std::vector<VkPipelineExecutableStatisticKHR> gs(scnt);
+            for (auto& s : gs)
+                s.sType =
+                    VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+            uint32_t scap = scnt;
+            EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                              ctx.device, &ginfo_exec, &scap, gs.data()),
+                          VK_SUCCESS,
+                          "graphics executable statistics query succeeds");
+            uint32_t rcnt = 0;
+            EXPECT_RESULT(
+                vkGetPipelineExecutableInternalRepresentationsKHR(
+                    ctx.device, &ginfo_exec, &rcnt, nullptr),
+                VK_SUCCESS,
+                "graphics executable IR count succeeds");
+            EXPECT(rcnt == 1, "graphics executable has one AISA binary IR");
+            VkPipelineExecutableInternalRepresentationKHR grep{};
+            grep.sType =
+                VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR;
+            uint32_t rcap = 1;
+            EXPECT_RESULT(
+                vkGetPipelineExecutableInternalRepresentationsKHR(
+                    ctx.device, &ginfo_exec, &rcap, &grep),
+                VK_SUCCESS, "graphics executable IR size query succeeds");
+            EXPECT(grep.dataSize > 0 && grep.pData == nullptr,
+                   "graphics executable IR has non-zero dataSize");
+        }
+        ginfo_exec.executableIndex = 2;
+        uint32_t gscnt = 0;
+        EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                          ctx.device, &ginfo_exec, &gscnt, nullptr),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "graphics executableIndex 2 rejected for statistics");
+        EXPECT_RESULT(
+            vkGetPipelineExecutableInternalRepresentationsKHR(
+                ctx.device, &ginfo_exec, &gscnt, nullptr),
+            VK_ERROR_INITIALIZATION_FAILED,
+            "graphics executableIndex 2 rejected for IR");
+    }
+    if (gpipe_plain) {
+        VkPipelineExecutableInfoKHR plain_exec{};
+        plain_exec.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR;
+        plain_exec.pipeline = gpipe_plain;
+        uint32_t cnt = 0;
+        EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                          ctx.device, &plain_exec, &cnt, nullptr),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "plain graphics pipeline rejects statistics query");
+        EXPECT_RESULT(
+            vkGetPipelineExecutableInternalRepresentationsKHR(
+                ctx.device, &plain_exec, &cnt, nullptr),
+            VK_ERROR_FEATURE_NOT_PRESENT,
+            "plain graphics pipeline rejects IR query");
+    }
+
+    // ---- destroyed handles ------------------------------------------------
+    {
+        VkPipeline doomed = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_compute(ctx.device, mod, layout, 0, &doomed),
+                      VK_SUCCESS, "temporary pipeline created for destroy");
+        if (doomed) vkDestroyPipeline(ctx.device, doomed, nullptr);
+        VkPipelineInfoKHR dinfo = pinfo;
+        dinfo.pipeline = doomed;
+        uint32_t cnt = 0xDEADBEEFu;
+        EXPECT_RESULT(vkGetPipelineExecutablePropertiesKHR(
+                          ctx.device, &dinfo, &cnt, nullptr),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "destroyed pipeline rejected by properties query");
+        EXPECT(cnt == 0xDEADBEEFu,
+               "destroyed pipeline properties failure writes nothing");
+        VkPipelineExecutableInfoKHR deinfo = einfo;
+        deinfo.pipeline = doomed;
+        EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                          ctx.device, &deinfo, &cnt, nullptr),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "destroyed pipeline rejected by statistics query");
+        EXPECT_RESULT(
+            vkGetPipelineExecutableInternalRepresentationsKHR(
+                ctx.device, &deinfo, &cnt, nullptr),
+            VK_ERROR_INITIALIZATION_FAILED,
+            "destroyed pipeline rejected by IR query");
+    }
+
+    // ---- extension/feature gating, device ownership, create-flag gating ----
+    {
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo base{};
+        base.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        base.queueCreateInfoCount = 1;
+        base.pQueueCreateInfos = &qci;
+        const char* pe_ext[] = {"VK_KHR_pipeline_executable_properties"};
+
+        // Extension-only device: commands resolve, queries reject until the
+        // feature is enabled, and capture create flags are refused.
+        VkDeviceCreateInfo probe = base;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = pe_ext;
+        VkDevice ext_only = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDevice(ctx.phys, &probe, nullptr, &ext_only),
+                      VK_SUCCESS,
+                      "extension-only pipeline-executable device created");
+        if (ext_only) {
+            EXPECT(vkGetDeviceProcAddr(
+                       ext_only, "vkGetPipelineExecutablePropertiesKHR") !=
+                           nullptr &&
+                       vkGetDeviceProcAddr(
+                           ext_only,
+                           "vkGetPipelineExecutableStatisticsKHR") != nullptr &&
+                       vkGetDeviceProcAddr(
+                           ext_only,
+                           "vkGetPipelineExecutableInternalRepresentationsKHR") !=
+                           nullptr,
+                   "pipeline executable commands resolve on extension-only "
+                   "device");
+            uint32_t cnt = 0;
+            EXPECT_RESULT(vkGetPipelineExecutablePropertiesKHR(
+                              ext_only, &pinfo, &cnt, nullptr),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "extension-only device query requires feature");
+            EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                              ext_only, &einfo, &cnt, nullptr),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "extension-only device statistics requires feature");
+            EXPECT_RESULT(
+                vkGetPipelineExecutableInternalRepresentationsKHR(
+                    ext_only, &einfo, &cnt, nullptr),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "extension-only device IR requires feature");
+            VkShaderModuleCreateInfo esmi = smi;
+            VkShaderModule emod = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateShaderModule(ext_only, &esmi, nullptr,
+                                               &emod),
+                          VK_SUCCESS,
+                          "extension-only device shader module created");
+            VkPipelineLayoutCreateInfo epli = pli;
+            VkPipelineLayout elayout = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreatePipelineLayout(ext_only, &epli, nullptr,
+                                                 &elayout),
+                          VK_SUCCESS,
+                          "extension-only device layout created");
+            VkPipeline epipe = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_compute(ext_only, emod, elayout,
+                               VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR,
+                               &epipe),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "capture-statistics create flag requires feature");
+            EXPECT(epipe == VK_NULL_HANDLE,
+                   "rejected capture-flag pipeline leaves handle null");
+            EXPECT_RESULT(create_compute(ext_only, emod, elayout, 0, &epipe),
+                          VK_SUCCESS,
+                          "plain pipeline on extension-only device created");
+            if (epipe) vkDestroyPipeline(ext_only, epipe, nullptr);
+            if (elayout) vkDestroyPipelineLayout(ext_only, elayout, nullptr);
+            if (emod) vkDestroyShaderModule(ext_only, emod, nullptr);
+            vkDestroyDevice(ext_only, nullptr);
+        }
+
+        // Device without extension: commands do not resolve and direct calls
+        // reject extension gating even with a valid pipeline info.
+        VkDeviceCreateInfo no_ext = base;
+        VkDevice noext = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDevice(ctx.phys, &no_ext, nullptr, &noext),
+                      VK_SUCCESS,
+                      "plain device for pipeline-executable gating created");
+        if (noext) {
+            EXPECT(vkGetDeviceProcAddr(
+                       noext, "vkGetPipelineExecutablePropertiesKHR") ==
+                           nullptr &&
+                       vkGetDeviceProcAddr(
+                           noext, "vkGetPipelineExecutableStatisticsKHR") ==
+                           nullptr &&
+                       vkGetDeviceProcAddr(
+                           noext,
+                           "vkGetPipelineExecutableInternalRepresentationsKHR") ==
+                           nullptr,
+                   "pipeline executable commands do not resolve without "
+                   "extension");
+            uint32_t cnt = 0;
+            EXPECT_RESULT(vkGetPipelineExecutablePropertiesKHR(
+                              noext, &pinfo, &cnt, nullptr),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "properties query without extension rejected");
+            EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                              noext, &einfo, &cnt, nullptr),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "statistics query without extension rejected");
+            EXPECT_RESULT(
+                vkGetPipelineExecutableInternalRepresentationsKHR(
+                    noext, &einfo, &cnt, nullptr),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "IR query without extension rejected");
+            VkPipelineLayoutCreateInfo epli = pli;
+            VkPipelineLayout elayout = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreatePipelineLayout(noext, &epli, nullptr,
+                                                 &elayout),
+                          VK_SUCCESS, "plain-device layout created");
+            VkShaderModuleCreateInfo esmi = smi;
+            VkShaderModule emod = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateShaderModule(noext, &esmi, nullptr, &emod),
+                          VK_SUCCESS, "plain-device shader module created");
+            VkPipeline epipe = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_compute(noext, emod, elayout,
+                               VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR,
+                               &epipe),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "capture-IR create flag requires feature and extension");
+            if (elayout)
+                vkDestroyPipelineLayout(noext, elayout, nullptr);
+            if (emod) vkDestroyShaderModule(noext, emod, nullptr);
+            vkDestroyDevice(noext, nullptr);
+        }
+
+        // Second feature-enabled device: pipelines belong to their creating
+        // device and must be rejected by queries on another device.
+        VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR feat{};
+        feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
+        feat.pipelineExecutableInfo = VK_TRUE;
+        VkDeviceCreateInfo feat_dci = base;
+        feat_dci.enabledExtensionCount = 1;
+        feat_dci.ppEnabledExtensionNames = pe_ext;
+        feat_dci.pNext = &feat;
+        VkDevice other = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDevice(ctx.phys, &feat_dci, nullptr, &other),
+                      VK_SUCCESS,
+                      "second feature-enabled pipeline-executable device "
+                      "created");
+        if (other) {
+            uint32_t cnt = 0;
+            EXPECT_RESULT(vkGetPipelineExecutablePropertiesKHR(
+                              other, &pinfo, &cnt, nullptr),
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "pipeline owned by another device rejected");
+            EXPECT_RESULT(vkGetPipelineExecutableStatisticsKHR(
+                              other, &einfo, &cnt, nullptr),
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "statistics pipeline owned by another device "
+                          "rejected");
+            EXPECT_RESULT(
+                vkGetPipelineExecutableInternalRepresentationsKHR(
+                    other, &einfo, &cnt, nullptr),
+                VK_ERROR_INITIALIZATION_FAILED,
+                "IR pipeline owned by another device rejected");
+            vkDestroyDevice(other, nullptr);
+        }
+    }
+
+    if (gpipe_plain) vkDestroyPipeline(ctx.device, gpipe_plain, nullptr);
+    if (gpipe_both) vkDestroyPipeline(ctx.device, gpipe_both, nullptr);
+    if (glayout) vkDestroyPipelineLayout(ctx.device, glayout, nullptr);
+    if (fs) vkDestroyShaderModule(ctx.device, fs, nullptr);
+    if (vs) vkDestroyShaderModule(ctx.device, vs, nullptr);
+    if (pipe_both) vkDestroyPipeline(ctx.device, pipe_both, nullptr);
+    if (pipe_ir) vkDestroyPipeline(ctx.device, pipe_ir, nullptr);
+    if (pipe_stats) vkDestroyPipeline(ctx.device, pipe_stats, nullptr);
+    if (pipe_plain) vkDestroyPipeline(ctx.device, pipe_plain, nullptr);
+    if (mod) vkDestroyShaderModule(ctx.device, mod, nullptr);
+    if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    return g_failures == failures_before;
+}
+
+
 }  // namespace
 
 int main() {
@@ -5362,6 +6357,7 @@ int main() {
     ok = test_pipelines(ctx) && ok;
     ok = test_pipeline_properties(ctx) && ok;
     ok = test_subgroup_size_control(ctx) && ok;
+    ok = test_pipeline_executable_properties(ctx) && ok;
     ok = test_compute_specialization(ctx) && ok;
     ok = test_bgra8_alias_rendering_and_transfers(ctx) && ok;
     ok = test_clear_raw_and_d16_aspects(ctx) && ok;

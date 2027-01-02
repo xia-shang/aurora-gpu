@@ -1263,6 +1263,23 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                         : VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR*>(
+                    s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
+                // The extension-only feature is available whenever
+                // VK_KHR_pipeline_executable_properties is advertised under
+                // the active API profile (default 1.3 and forced 1.1).
+                f->pipelineExecutableInfo =
+                    find_device_extension(
+                        "VK_KHR_pipeline_executable_properties") != nullptr
+                        ? VK_TRUE
+                        : VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT: {
                 auto* f = reinterpret_cast<
                     VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT*>(s);

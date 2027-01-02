@@ -243,6 +243,10 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     VkPhysicalDeviceSubgroupSizeControlFeatures ssc_feat{};
     ssc_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR
+        pipeline_exec_feat{};
+    pipeline_exec_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
 
     VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maxreconv{};
     maxreconv.sType =
@@ -257,6 +261,7 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     minlod.pNext = &line_feat;
     line_feat.pNext = &pp_feat;
     pp_feat.pNext = &ssc_feat;
+    ssc_feat.pNext = &pipeline_exec_feat;
     v11.pNext = &s16;
     s16.pNext = &mv;
     mv.pNext = &vp;
@@ -354,6 +359,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     EXPECT(ssc_feat.subgroupSizeControl == VK_TRUE &&
                ssc_feat.computeFullSubgroups == VK_TRUE,
            "subgroup size control feature bits report true in this profile");
+    EXPECT(pipeline_exec_feat.pipelineExecutableInfo == VK_TRUE,
+           "VK_KHR_pipeline_executable_properties feature reports true in "
+           "this profile");
     EXPECT(expect_assume.shaderExpectAssume == VK_TRUE,
            "VK_KHR_shader_expect_assume feature reports true in this "
            "profile");
@@ -873,6 +881,7 @@ void test_default_api13() {
              "VK_EXT_shader_module_identifier",
              "VK_EXT_pipeline_properties",
              "VK_EXT_subgroup_size_control",
+             "VK_KHR_pipeline_executable_properties",
              "VK_EXT_subpass_merge_feedback",
              "VK_KHR_shader_expect_assume",
              "VK_KHR_workgroup_memory_explicit_layout",
@@ -949,6 +958,12 @@ void test_default_api13() {
                    &subgroup_size_control_ver) &&
                subgroup_size_control_ver == 2,
            "VK_EXT_subgroup_size_control advertised at spec version 2");
+    uint32_t pipeline_executable_ver = 0;
+    EXPECT(has_ext(dexts, "VK_KHR_pipeline_executable_properties",
+                   &pipeline_executable_ver) &&
+               pipeline_executable_ver == 1,
+           "VK_KHR_pipeline_executable_properties advertised at spec version "
+           "1");
     uint32_t subpass_feedback_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_subpass_merge_feedback",
                    &subpass_feedback_ver) &&
@@ -1118,6 +1133,19 @@ void test_default_api13() {
         vkGetPhysicalDeviceFeatures2(phys, &ppf2);
         EXPECT(pp.pipelinePropertiesIdentifier == VK_TRUE,
                "VK_EXT_pipeline_properties feature queried true on 1.3");
+    }
+    {
+        VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pe{};
+        pe.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
+        pe.pipelineExecutableInfo = VK_FALSE;
+        VkPhysicalDeviceFeatures2 pef2{};
+        pef2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        pef2.pNext = &pe;
+        vkGetPhysicalDeviceFeatures2(phys, &pef2);
+        EXPECT(pe.pipelineExecutableInfo == VK_TRUE,
+               "VK_KHR_pipeline_executable_properties feature queried true "
+               "on 1.3");
     }
     {
         VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT smf{};
@@ -1951,6 +1979,15 @@ void test_default_api13() {
                 VK_ERROR_FEATURE_NOT_PRESENT,
                 "1.0 subgroup-size-control extension requires Vulkan 1.1");
             if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            VkDevice dmiss_pe = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(
+                    p10, {"VK_KHR_pipeline_executable_properties"}, nullptr,
+                    &dmiss_pe),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "1.0 pipeline-executable-properties extension requires "
+                "properties2 or Vulkan 1.1");
+            if (dmiss_pe) vkDestroyDevice(dmiss_pe, nullptr);
             VkPhysicalDeviceSubgroupSizeControlFeatures f{};
             f.sType =
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
@@ -1969,14 +2006,43 @@ void test_default_api13() {
             {"VK_KHR_get_physical_device_properties2"}, &i10p));
         if (i10p) {
             VkPhysicalDevice p10 = get_single_phys(i10p);
-            VkDevice dmiss = VK_NULL_HANDLE;
+            VkDevice dmiss_ssc = VK_NULL_HANDLE;
             EXPECT_RESULT(
                 create_device(
-                    p10, {"VK_EXT_subgroup_size_control"}, nullptr, &dmiss),
+                    p10, {"VK_EXT_subgroup_size_control"}, nullptr,
+                    &dmiss_ssc),
                 VK_ERROR_FEATURE_NOT_PRESENT,
                 "1.0 subgroup-size-control dependency is Vulkan 1.1, not "
                 "properties2");
-            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            if (dmiss_ssc) vkDestroyDevice(dmiss_ssc, nullptr);
+            VkDevice dextonly = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_KHR_pipeline_executable_properties"}, nullptr,
+                &dextonly));
+            if (dextonly) vkDestroyDevice(dextonly, nullptr);
+            VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pe{};
+            pe.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
+            pe.pipelineExecutableInfo = VK_TRUE;
+            VkDevice dfull = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_KHR_pipeline_executable_properties"}, &pe, &dfull));
+            if (dfull) vkDestroyDevice(dfull, nullptr);
+            VkDevice dnoext = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(p10, {}, &pe, &dnoext),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "pipelineExecutableInfo without the extension is rejected");
+            if (dnoext) vkDestroyDevice(dnoext, nullptr);
+            pe.pipelineExecutableInfo = static_cast<VkBool32>(2);
+            VkDevice dbad = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(
+                    p10, {"VK_KHR_pipeline_executable_properties"}, &pe,
+                    &dbad),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "non-boolean pipelineExecutableInfo rejected");
+            if (dbad) vkDestroyDevice(dbad, nullptr);
             vkDestroyInstance(i10p, nullptr);
         }
     }
@@ -2790,6 +2856,7 @@ void test_profile11() {
                has_ext(dexts, "VK_EXT_image_robustness") &&
                has_ext(dexts, "VK_EXT_shader_module_identifier") &&
                has_ext(dexts, "VK_EXT_pipeline_properties") &&
+               has_ext(dexts, "VK_KHR_pipeline_executable_properties") &&
                has_ext(dexts, "VK_EXT_subpass_merge_feedback") &&
                has_ext(dexts, "VK_KHR_shader_expect_assume") &&
                has_ext(dexts, "VK_KHR_workgroup_memory_explicit_layout") &&
@@ -2934,6 +3001,48 @@ void test_profile11() {
                           &dbad),
             VK_ERROR_FEATURE_NOT_PRESENT,
             "1.1 non-boolean computeFullSubgroups rejected");
+        if (dbad) vkDestroyDevice(dbad, nullptr);
+    }
+    uint32_t pe11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_KHR_pipeline_executable_properties",
+                   &pe11_ver) &&
+               pe11_ver == 1,
+           "1.1 profile advertises VK_KHR_pipeline_executable_properties at "
+           "spec version 1");
+    {
+        VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pe{};
+        pe.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 pef2{};
+        pef2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        pef2.pNext = &pe;
+        vkGetPhysicalDeviceFeatures2(phys, &pef2);
+        EXPECT(pe.pipelineExecutableInfo == VK_TRUE,
+               "1.1 profile reports pipelineExecutableInfo feature true");
+        VkDevice dextonly = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_KHR_pipeline_executable_properties"}, nullptr,
+            &dextonly));
+        if (dextonly) vkDestroyDevice(dextonly, nullptr);
+        pe.pipelineExecutableInfo = VK_TRUE;
+        VkDevice dfull = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_KHR_pipeline_executable_properties"}, &pe, &dfull));
+        if (dfull) vkDestroyDevice(dfull, nullptr);
+        VkDevice dnoext = VK_NULL_HANDLE;
+        EXPECT_RESULT(
+            create_device(phys, {}, &pe, &dnoext),
+            VK_ERROR_FEATURE_NOT_PRESENT,
+            "1.1 pipelineExecutableInfo feature requires the extension");
+        if (dnoext) vkDestroyDevice(dnoext, nullptr);
+        pe.pipelineExecutableInfo = static_cast<VkBool32>(2);
+        VkDevice dbad = VK_NULL_HANDLE;
+        EXPECT_RESULT(
+            create_device(
+                phys, {"VK_KHR_pipeline_executable_properties"}, &pe,
+                &dbad),
+            VK_ERROR_FEATURE_NOT_PRESENT,
+            "1.1 non-boolean pipelineExecutableInfo rejected");
         if (dbad) vkDestroyDevice(dbad, nullptr);
     }
     {

@@ -127,6 +127,53 @@ int main() {
             vkDestroyDevice(plain, nullptr);
         }
     }
+    // Loader-level resolution of the VK_KHR_pipeline_executable_properties
+    // device commands through the ICD dispatch table.
+    {
+        const char* exts[] = {"VK_KHR_pipeline_executable_properties"};
+        VkDeviceCreateInfo pe_dci = dci;
+        pe_dci.enabledExtensionCount = 1;
+        pe_dci.ppEnabledExtensionNames = exts;
+        VkDevice pe_dev = VK_NULL_HANDLE;
+        r = vkCreateDevice(phys, &pe_dci, nullptr, &pe_dev);
+        EXPECT(r == VK_SUCCESS && pe_dev != VK_NULL_HANDLE,
+               "loader creates device with "
+               "VK_KHR_pipeline_executable_properties");
+        if (pe_dev) {
+            EXPECT(
+                vkGetDeviceProcAddr(
+                    pe_dev, "vkGetPipelineExecutablePropertiesKHR") !=
+                        nullptr &&
+                    vkGetDeviceProcAddr(
+                        pe_dev, "vkGetPipelineExecutableStatisticsKHR") !=
+                        nullptr &&
+                    vkGetDeviceProcAddr(
+                        pe_dev,
+                        "vkGetPipelineExecutableInternalRepresentationsKHR") !=
+                        nullptr,
+                "loader resolves pipeline executable commands");
+            vkDestroyDevice(pe_dev, nullptr);
+        }
+        VkDevice pe_plain = VK_NULL_HANDLE;
+        VkDeviceCreateInfo pe_plain_dci = dci;
+        r = vkCreateDevice(phys, &pe_plain_dci, nullptr, &pe_plain);
+        if (r == VK_SUCCESS && pe_plain) {
+            EXPECT(
+                vkGetDeviceProcAddr(
+                    pe_plain, "vkGetPipelineExecutablePropertiesKHR") ==
+                        nullptr &&
+                    vkGetDeviceProcAddr(
+                        pe_plain, "vkGetPipelineExecutableStatisticsKHR") ==
+                        nullptr &&
+                    vkGetDeviceProcAddr(
+                        pe_plain,
+                        "vkGetPipelineExecutableInternalRepresentationsKHR") ==
+                        nullptr,
+                "loader does not resolve pipeline executable commands "
+                "without the extension");
+            vkDestroyDevice(pe_plain, nullptr);
+        }
+    }
     // Loader-level resolution of the VK_KHR_line_rasterization (and
     // VK_EXT_line_rasterization alias) stipple command through the ICD
     // dispatch table; the command must not resolve without an extension.
