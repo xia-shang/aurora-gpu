@@ -2163,6 +2163,28 @@ remains fixed at 32 (only required size 32 accepted); clustered/partitioned
 operations and non-compute subgroup use reject loudly, and no RTL/ISA/TMU/
 MMIO/ABI change is added.
 
+**Pipeline executable properties.** `VK_KHR_pipeline_executable_properties` (spec
+version 1; dependency metadata `(VK_KHR_get_physical_device_properties2) OR
+(VK_VERSION_1_1)`) is advertised (`docs/06` §143) with standalone
+`pipelineExecutableInfo = TRUE` query and direct/nested feature gating.
+`vkGetPipelineExecutablePropertiesKHR`,
+`vkGetPipelineExecutableStatisticsKHR` and
+`vkGetPipelineExecutableInternalRepresentationsKHR` are registered in
+dispatch/function tables and metadata. The implementation validates
+feature/extension gating, device-owned valid pipeline handles, pipeline
+capture flags (`CAPTURE_STATISTICS`/`CAPTURE_INTERNAL_REPRESENTATIONS`),
+`executableIndex` bounds, input/output sType and null-pNext rules, count-only
+and partial/full array query semantics (`VK_INCOMPLETE`), destroyed handles
+and two-pass IR `pData` queries without writing on failure. Truthful output
+is one executable per actually compiled stage (compute, or vertex/fragment
+graphics), bounded NUL-terminated stage/entry-point names with
+`subgroupSize = 32`, five real compile-time statistics as `UINT64` (`AISA
+instruction words`, `AISA code size`, `GPRs per lane`, `Shared memory bytes`,
+`Subgroup size`), and one opaque `AISA binary` internal representation holding
+the actual compiled AISA stream. No optimization-pass or specialization
+splitting, disassembly IR, ray-tracing executable kinds or runtime performance
+counters are claimed; no RTL/ISA/TMU/MMIO/ABI change is added.
+
 **8-bit stage interface gating.** Vulkan `VUID-RuntimeSpirv-None-10980`
 unconditionally forbids 8-bit integer (and floating-point) elements in SPIR-V
 `Input`/`Output` storage classes; declaring the `Int8` capability or enabling
@@ -2263,7 +2285,7 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_global_priority`/`VK_EXT_global_priority`/`VK_EXT_global_priority_query`, `VK_EXT_pipeline_properties`, `VK_EXT_subgroup_size_control`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_global_priority`/`VK_EXT_global_priority`/`VK_EXT_global_priority_query`, `VK_EXT_pipeline_properties`, `VK_EXT_subgroup_size_control`, `VK_KHR_pipeline_executable_properties`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
 `VK_EXT_mesh_shader`, `VK_KHR_variable_pointers` and
