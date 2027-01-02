@@ -2432,8 +2432,23 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     const VkDevice_T* dev = reinterpret_cast<const VkDevice_T*>(device);
-    if (pCreateInfo->flags != 0) {
-        ICD_ERROR("vkCreateSampler: sampler flags are not supported");
+    const VkSamplerCreateFlags allowed_sampler_flags =
+        VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT;
+    if ((pCreateInfo->flags & ~allowed_sampler_flags) != 0) {
+        ICD_ERROR("vkCreateSampler: unsupported sampler flags 0x%x",
+                  static_cast<unsigned>(pCreateInfo->flags &
+                                        ~allowed_sampler_flags));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    const bool non_seamless_cube =
+        (pCreateInfo->flags &
+         VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT) != 0;
+    if (non_seamless_cube && !dev->non_seamless_cube_map) {
+        ICD_ERROR("vkCreateSampler: "
+                  "VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT requires "
+                  "the VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT::"
+                  "nonSeamlessCubeMap feature to be enabled "
+                  "(VUID-VkSamplerCreateInfo-nonSeamlessCubeMap-06788)");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     const VkSamplerReductionModeCreateInfo* reduction_info = nullptr;
@@ -2660,6 +2675,7 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
     s->compare_op = pCreateInfo->compareOp;
     s->max_anisotropy = max_aniso;
     s->reduction_mode = reduction_mode;
+    s->non_seamless_cube_map = non_seamless_cube;
     s->has_ycbcr = sampler_has_ycbcr;
     s->ycbcr = sampler_ycbcr_cfg;
     *pSampler = reinterpret_cast<VkSampler>(s);

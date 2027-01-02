@@ -912,6 +912,62 @@ class EmulatorMinMaxTests(unittest.TestCase):
         self.assertEqual(res.fault.code, 3,
                          "generic cube-array TLD layer 12 of 12 faults code 3")
 
+        # VK_EXT_non_seamless_cube_map (descriptor bit 29) on the generic
+        # cube path: direction (1, 0, -1) selects +X with s=1.0, so a 2x2
+        # face has raw x=2 at the right edge.  Clamp/repeat/border resolve
+        # within face 0 while the seamless default crosses to face 5.
+        nsimg = bytearray(cprog.image())
+        if len(nsimg) < 0x8000:
+            nsimg.extend(b"\0" * (0x8000 - len(nsimg)))
+        nsbase, nsw, nsh, nsl = 0x4000, 2, 2, 6
+        nspitch = nsw * 2
+        def ns_raw(layer, x, y):
+            return bytes((155 * 37 + layer * 71 + y * 19 + x * 7 + i * 23 +
+                          5) & 0xFF for i in range(2))
+        for layer in range(nsl):
+            for y in range(nsh):
+                for x in range(nsw):
+                    off = nsbase + layer * nspitch * nsh + y * nspitch + x * 2
+                    nsimg[off:off + 2] = ns_raw(layer, x, y)
+        for l in range(32):
+            struct.pack_into("<II", nsimg, rts.CUBE_XY + l * 8,
+                             f32_bits(1.0), f32_bits(0.0))
+            struct.pack_into("<I", nsimg, rts.CUBE_Z + l * 4,
+                             f32_bits(-1.0))
+            struct.pack_into("<I", nsimg, rts.CUBE_LAYER + l * 4,
+                             f32_bits(0.0))
+
+        def ns_want(layer, x, y):
+            r = ns_raw(layer, x, y)
+            return (f32_bits(r[0] / 255.0), f32_bits(r[1] / 255.0), 0,
+                    f32_bits(1.0))
+
+        ns_bank = bytearray(base_bank)
+        for name, wu, wv, border, want in (
+                ("clamp", 0, 0, 0, ns_want(0, 1, 1)),
+                ("repeat", 1, 1, 0, ns_want(0, 0, 1)),
+                ("border", 3, 3, 2, (0x3F800000,) * 4)):
+            im = bytearray(nsimg)
+            bk = bytearray(ns_bank)
+            rts.put_desc(im, bk, filt=0, wu=wu, wv=wv, width=nsw,
+                         height=nsh, pitch=nspitch, fmt=155, base=nsbase,
+                         mip_count=1, layer_count=nsl,
+                         flags=(1 << 27) | (1 << 29) | (border << 2))
+            ref = self._run(cprog, bytes(im), bk)
+            got = struct.unpack_from("<IIII", ref.memory, 0x2000)
+            self.assertEqual(got, want,
+                             f"generic cube non-seamless {name}")
+        # Seamless clamp crosses to the neighboring face and differs.
+        im = bytearray(nsimg)
+        bk = bytearray(ns_bank)
+        rts.put_desc(im, bk, filt=0, wu=0, wv=0, width=nsw, height=nsh,
+                     pitch=nspitch, fmt=155, base=nsbase, mip_count=1,
+                     layer_count=nsl, flags=(1 << 27))
+        ref = self._run(cprog, bytes(im), bk)
+        self.assertNotEqual(
+            struct.unpack_from("<IIII", ref.memory, 0x2000),
+            ns_want(0, 1, 1), "seamless cube crosses face edge")
+
     def test_mip_trilinear_min_max_matches_reference(self):
         prog, base_image, base_bank = rts.build_mip_data()
         tex = RefTex(base_image, rts.TEX_ADDR, 8, 8, 32, mips=4)

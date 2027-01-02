@@ -920,6 +920,8 @@ struct VkSampler_T {
     uint32_t max_anisotropy = 1;
     VkSamplerReductionMode reduction_mode =
         VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+    // VK_EXT_non_seamless_cube_map sampler create flag.
+    bool non_seamless_cube_map = false;
     // Vulkan 1.1 Y'CbCr conversion attached through VkSamplerYcbcrConversionInfo.
     bool has_ycbcr = false;
     YcbcrConfig ycbcr{};
@@ -2650,6 +2652,9 @@ struct VkDevice_T {
     // VK_EXT_depth_clamp_control
     // VkPhysicalDeviceDepthClampControlFeaturesEXT::depthClampControl.
     bool depth_clamp_control = false;
+    // VK_EXT_non_seamless_cube_map
+    // VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT::nonSeamlessCubeMap.
+    bool non_seamless_cube_map = false;
     // VK_EXT_depth_clip_control enabled feature (depthClipControl).
     bool depth_clip_control = false;
     // VK_EXT_depth_clip_enable enabled feature (depthClipEnable).

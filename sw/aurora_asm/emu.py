@@ -2338,7 +2338,9 @@ class _Sim:
         arrayed = bool(flags & (1 << 7))
         cube = bool(flags & (1 << 27))
         volume = bool(flags & (1 << 28))
-        raw_wrap_w = (flags >> 29) & 3
+        cube_non_seamless = (cube and not volume and
+                             bool(flags & (1 << 29)))
+        raw_wrap_w = ((flags >> 29) & 3) if volume else 0
         # Volume W MIRROR_CLAMP_TO_EDGE uses FLAGS bits 31:29 = 110 (bit 31
         # plus W field 2); bit 31 is otherwise the ASTC HDR-profile selector.
         mirror_clamp_w = (volume and bool(flags & (1 << 31)) and
@@ -2557,8 +2559,9 @@ class _Sim:
             is_float = kind in (0, 3, 4, 5, 6)
             is_int = not is_float
             border_mode = (flags >> 2) & 3
-            allowed_flags = 0x0FF8FF8C
-            if (flags & ~allowed_flags) != 0 or border_mode > 2:
+            allowed_flags = 0x0FF8FF8C | (1 << 29)
+            if ((flags & ~allowed_flags) != 0 or border_mode > 2 or
+                    (bool(flags & (1 << 29)) and not cube)):
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "TEX generic descriptor flags use unsupported "
                              "bits (nearest single-mip 2D/array/cube only: no "
@@ -2883,9 +2886,15 @@ class _Sim:
                             x0 = (cube_sq * width - 32768) // 65536
                             y0 = (cube_tq * width - 32768) // 65536
                             ddx, ddy = ((0, 1), (1, 1), (1, 0), (0, 0))[tap]
-                            nf, x, y = gen_cube_seamless(
-                                face, x0 + ddx, y0 + ddy, width)
-                            layer = cube_base + nf
+                            if cube_non_seamless:
+                                x, bx = gen_tap(x0 + ddx, width, wrap_u)
+                                y, by = gen_tap(y0 + ddy, width, wrap_v)
+                                border = bx or by
+                                layer = cube_base + face
+                            else:
+                                nf, x, y = gen_cube_seamless(
+                                    face, x0 + ddx, y0 + ddy, width)
+                                layer = cube_base + nf
                     else:
                         x = isa.sign_extend(
                             self._read_reg(warp, lane, inst.ra,
@@ -2937,9 +2946,16 @@ class _Sim:
                             layer = face
                         rx = (qu * width) >> 16
                         ry = (qv * height) >> 16
-                        nf, x, y = gen_cube_seamless(face, rx, ry, width)
-                        addr_layer = (layer - face) + nf
-                        border = False
+                        if cube_non_seamless:
+                            x, bx = gen_tap(rx, width, wrap_u)
+                            y, by = gen_tap(ry, height, wrap_v)
+                            border = bx or by
+                            addr_layer = layer
+                        else:
+                            nf, x, y = gen_cube_seamless(face, rx, ry,
+                                                         width)
+                            addr_layer = (layer - face) + nf
+                            border = False
                     else:
                         qu = gen_q16(_f32(u_bits), wrap_u)
                         qv = gen_q16(_f32(v_bits), wrap_v)
@@ -3099,7 +3115,8 @@ class _Sim:
         # Bits 28..30 (volume flag + W address mode) are valid only for
         # volume descriptors; bit 31 is the bounded ASTC HDR-profile selector
         # validated above.  Older descriptors keep the strict 0..27 contract.
-        if not volume and (flags & 0x70000000) != 0:
+        if not volume and (((flags & 0x50000000) != 0) or
+                           (bool(flags & (1 << 29)) and not cube)):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX descriptor flags 0x{flags:08x} use reserved "
                          "bits (valid: bit0 sRGB, bit1 trilinear, "
@@ -3108,7 +3125,8 @@ class _Sim:
                          "op (or bits16..17 min/max reduction with compare "
                          "disabled; bit18 reserved), 19..22 minLod, 23..26 "
                          "maxLod, bit27 cube, bit28 volume, bits29..30 W "
-                         "address mode, bit31 ASTC HDR profile)")
+                         "address mode (bit29 = non-seamless cube on a cube "
+                         "descriptor), bit31 ASTC HDR profile)")
         if volume:
             if arrayed or cube:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
@@ -3734,6 +3752,10 @@ class _Sim:
                 return i % n
             return clamp_index(i, n)
 
+        def cube_tap_xy(raw: int, n: int, mode: int) -> tuple[int, bool]:
+            return (wrap_index(raw, n, mode),
+                    mode == 3 and (raw < 0 or raw >= n))
+
         def border_tap8() -> tuple[int, int, int, int]:
             if compare:
                 white = border_mode == 2
@@ -3844,14 +3866,14 @@ class _Sim:
             cube_base = layer - cube_face if cube else layer
 
             def tap_addr(tx: int, ty: int) -> tuple[int, int, int]:
-                if cube:
+                if cube and not cube_non_seamless:
                     nf, mx, my = cube_seamless_tap(cube_face, tx, ty, w)
                     return mx, my, cube_base + nf
                 return (wrap_index(tx, w, wrap_u),
                         wrap_index(ty, h, wrap_v), layer)
 
             def tap_xy(tx: int, ty: int):
-                if not cube and (
+                if (not cube or cube_non_seamless) and (
                         (wrap_u == 3 and (tx < 0 or tx >= w)) or
                         (wrap_v == 3 and (ty < 0 or ty >= h))):
                     return border_tap8()
@@ -3958,6 +3980,7 @@ class _Sim:
         for lane in _lanes(mask):
             layer = 0
             cur_ms_sample = 0
+            tld_border = False
             if tld:
                 x = y = 0
                 z = 0
@@ -4026,10 +4049,16 @@ class _Sim:
                         x0 = (cube_sq * lw - 32768) // 65536
                         y0 = (cube_tq * lw - 32768) // 65536
                         ddx, ddy = ((0, 1), (1, 1), (1, 0), (0, 0))[tap]
-                        nf, mx, my = cube_seamless_tap(
-                            face, x0 + ddx, y0 + ddy, lw)
-                        x, y = mx, my
-                        layer = cube_base + nf
+                        if cube_non_seamless:
+                            x, bx = cube_tap_xy(x0 + ddx, lw, wrap_u)
+                            y, by = cube_tap_xy(y0 + ddy, lw, wrap_v)
+                            tld_border = bx or by
+                            layer = cube_base + face
+                        else:
+                            nf, mx, my = cube_seamless_tap(
+                                face, x0 + ddx, y0 + ddy, lw)
+                            x, y = mx, my
+                            layer = cube_base + nf
                 else:
                     x = isa.sign_extend(
                         self._read_reg(warp, lane, inst.ra, inst.ra_uni), 32)
@@ -4064,7 +4093,17 @@ class _Sim:
                         raise _Fault(FaultCode.PAGE_FAULT,
                                      f"TLD texel ({x},{y}) outside "
                                      f"{lw}x{lh}", lane)
-                if input_ds_fmt:
+                if tld_border:
+                    if raw_depth_tld:
+                        white = border_mode == 2
+                        if fmt == 15:
+                            raw = _f32_bits(1.0) if white else 0
+                        else:
+                            raw = cmp_max if white else 0
+                        out = [raw, 0, 0, _f32_bits(1.0)]
+                    else:
+                        out = list(border_rgba())
+                elif input_ds_fmt:
                     addr = texel_addr(lod, x, y, layer, z)
                     if addr < 0 or addr + bpp > len(self.memory):
                         raise _Fault(

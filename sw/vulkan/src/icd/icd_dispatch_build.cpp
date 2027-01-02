@@ -1837,6 +1837,9 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             std::memcpy(d + aurora::abi::TEXTURE_MIP_STRIDE, &mip_stride, 4);
             uint32_t flags = 0;
             if (view_cube) flags |= aurora::abi::TEXTURE_FLAG_CUBE;
+            if (view_cube && img.sampler &&
+                img.sampler->non_seamless_cube_map)
+                flags |= aurora::abi::TEXTURE_FLAG_CUBE_NON_SEAMLESS;
             if (view_arrayed) flags |= aurora::abi::TEXTURE_FLAG_ARRAYED;
             if (view_volume) {
                 flags |= aurora::abi::TEXTURE_FLAG_VOLUME;

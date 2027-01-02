@@ -549,6 +549,10 @@ struct Ctx {
         minlod.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
         minlod.minLod = VK_TRUE;
+        VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT nonseamless{};
+        nonseamless.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT;
+        nonseamless.nonSeamlessCubeMap = VK_TRUE;
         if (image_sliced_view) {
             rgba10x6.pNext = &sliced;
             sliced.pNext = &image2dview;
@@ -556,13 +560,15 @@ struct Ctx {
             rgba10x6.pNext = &image2dview;
         }
         image2dview.pNext = &minlod;
+        minlod.pNext = &nonseamless;
         const bool use_v12 = sampler_filter_minmax || sampler_mirror_clamp ||
                              v12_struct_always;
-        const char* ext_names[8];
+        const char* ext_names[9];
         uint32_t ext_count = 0;
         ext_names[ext_count++] = "VK_EXT_rgba10x6_formats";
         ext_names[ext_count++] = "VK_EXT_image_view_min_lod";
         ext_names[ext_count++] = "VK_EXT_astc_decode_mode";
+        ext_names[ext_count++] = "VK_EXT_non_seamless_cube_map";
         if (image_sliced_view)
             ext_names[ext_count++] = "VK_EXT_image_sliced_view_of_3d";
         if (image_2d_view_ext)
@@ -1248,9 +1254,11 @@ bool create_sampler(Ctx& ctx, VkFilter filter, VkSamplerAddressMode wrap,
                         VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
                     bool compare = false,
                     VkCompareOp compare_op = VK_COMPARE_OP_NEVER,
-                    bool aniso_enable = false, float max_aniso = 1.0f) {
+                    bool aniso_enable = false, float max_aniso = 1.0f,
+                    VkSamplerCreateFlags sampler_flags = 0) {
     VkSamplerCreateInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    si.flags = sampler_flags;
     si.magFilter = filter;
     si.minFilter = filter;
     si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
@@ -12398,6 +12406,188 @@ bool test_cube(Ctx& ctx, const char* out_path) {
         if (sampler) vkDestroySampler(ctx.device, sampler, nullptr);
     }
 
+    // ---- VK_EXT_non_seamless_cube_map: face-local address modes on cube ----
+    {
+        auto desc_wrap = [](VkSamplerAddressMode m) -> uint32_t {
+            switch (m) {
+                case VK_SAMPLER_ADDRESS_MODE_REPEAT:
+                    return aurora::abi::TEXTURE_ADDRESS_REPEAT;
+                case VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT:
+                    return aurora::abi::TEXTURE_ADDRESS_MIRROR;
+                case VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER:
+                    return aurora::abi::TEXTURE_ADDRESS_BORDER;
+                case VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE:
+                    return aurora::abi::TEXTURE_ADDRESS_MIRROR_CLAMP_TO_EDGE;
+                default:
+                    return aurora::abi::TEXTURE_ADDRESS_CLAMP;
+            }
+        };
+        auto cpu_cube_sample_ns = [&](uint32_t cube_idx, float u, float v,
+                                      bool linear, VkSamplerAddressMode wrap,
+                                      VkBorderColor border, uint8_t out[4]) {
+            const float dx = u * 8.0f - 4.0f;
+            const float dy = v * 8.0f - 4.0f;
+            const float dz = (9.0f - u * 8.0f) - v * 8.0f;
+            uint32_t xb = 0, yb = 0, zb = 0;
+            std::memcpy(&xb, &dx, 4);
+            std::memcpy(&yb, &dy, 4);
+            std::memcpy(&zb, &dz, 4);
+            aurora::abi::TextureCubeCoord cc{};
+            if (!aurora::abi::texture_cube_map(xb, yb, zb, &cc)) {
+                out[0] = out[1] = out[2] = out[3] = 0;
+                return;
+            }
+            const uint32_t layer =
+                cc.face + cube_idx * aurora::abi::TEXTURE_CUBE_FACES;
+            const uint32_t w = mip_dim(0);
+            const uint32_t wu = desc_wrap(wrap);
+            const uint32_t wv = wu;
+            auto border_byte = [&](uint32_t c) -> uint8_t {
+                const bool white =
+                    border == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE ||
+                    border == VK_BORDER_COLOR_INT_OPAQUE_WHITE;
+                const bool opaque =
+                    border != VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK &&
+                    border != VK_BORDER_COLOR_INT_TRANSPARENT_BLACK;
+                if (white) return 255;
+                if (c == 3) return opaque ? 255 : 0;
+                return 0;
+            };
+            const int64_t sx = static_cast<int64_t>(cc.s_q16) * w;
+            const int64_t sy = static_cast<int64_t>(cc.t_q16) * w;
+            auto tap_byte = [&](int64_t tx, int64_t ty, uint32_t c) -> uint8_t {
+                bool oob = false;
+                const auto ct = aurora::abi::texture_cube_face_tap(
+                    cc.face, tx, ty, w, wu, wv, &oob);
+                if (oob) return border_byte(c);
+                return cube_pixel(layer - cc.face + ct.face, 0, ct.x, ct.y,
+                                  c);
+            };
+            if (!linear) {
+                for (uint32_t c = 0; c < 4; ++c)
+                    out[c] = tap_byte(sx >> 16, sy >> 16, c);
+                return;
+            }
+            const int64_t fxs = sx - 32768;
+            const int64_t fys = sy - 32768;
+            const int64_t x0 = fxs >> 16;
+            const int64_t y0 = fys >> 16;
+            const uint32_t tx = static_cast<uint32_t>(fxs) & 0xffffu;
+            const uint32_t ty = static_cast<uint32_t>(fys) & 0xffffu;
+            const uint32_t invx = 65536u - tx, invy = 65536u - ty;
+            for (uint32_t c = 0; c < 4; ++c) {
+                const uint64_t h0 =
+                    static_cast<uint64_t>(tap_byte(x0, y0, c)) * invx +
+                    static_cast<uint64_t>(tap_byte(x0 + 1, y0, c)) * tx;
+                const uint64_t h1 =
+                    static_cast<uint64_t>(tap_byte(x0, y0 + 1, c)) * invx +
+                    static_cast<uint64_t>(tap_byte(x0 + 1, y0 + 1, c)) * tx;
+                const uint64_t val = h0 * invy + h1 * ty;
+                out[c] = static_cast<uint8_t>((val + (1ull << 31)) >> 32);
+            }
+        };
+        struct NonSeamlessCase {
+            const char* name;
+            Pipeline* pipe;
+            const Image* src;
+            VkFilter filter;
+            VkSamplerAddressMode wrap;
+            VkBorderColor border;
+            bool array;
+        } ns_cases[] = {
+            {"cube non-seamless nearest clamp edges", &p_cube, &cube,
+             VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+             VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, false},
+            {"cube non-seamless nearest repeat edges", &p_cube, &cube,
+             VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_REPEAT,
+             VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, false},
+            {"cube non-seamless nearest border white", &p_cube, &cube,
+             VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+             VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE, false},
+            {"cube non-seamless linear clamp edges", &p_cube, &cube,
+             VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+             VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, false},
+            {"cube non-seamless linear repeat edges", &p_cube, &cube,
+             VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT,
+             VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, false},
+            {"cube non-seamless linear border white", &p_cube, &cube,
+             VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+             VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE, false},
+            {"cube array non-seamless linear clamp edges", &p_array, &carray,
+             VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+             VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, true},
+        };
+        for (const NonSeamlessCase& sc : ns_cases) {
+            VkSampler sampler = VK_NULL_HANDLE;
+            bool g = create_sampler(
+                ctx, sc.filter, sc.wrap, &sampler, sc.border, false,
+                VK_COMPARE_OP_NEVER, false, 1.0f,
+                VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT);
+            ok = ok && g;
+            std::vector<uint8_t> got;
+            if (g)
+                g = draw_textured(ctx, sc.pipe, rp, fb, target, *sc.src,
+                                  sampler, vb, rb, rb_mem, &got, nullptr,
+                                  kSize);
+            std::vector<uint8_t> want(kSize * kSize * 4, 0);
+            for (uint32_t py = 0; py < kSize; ++py) {
+                for (uint32_t px = 0; px < kSize; ++px) {
+                    const UV uv = interp_uv(px, py, kSize, 1.0f, 1.0f);
+                    const uint32_t cube_idx =
+                        sc.array && py >= ((kSize + 1) / 2) ? 1u : 0u;
+                    uint8_t rgba[4] = {0, 0, 0, 0};
+                    cpu_cube_sample_ns(cube_idx, uv.u, uv.v,
+                                       sc.filter == VK_FILTER_LINEAR,
+                                       sc.wrap, sc.border, rgba);
+                    std::memcpy(want.data() +
+                                    (static_cast<size_t>(py) * kSize + px) * 4,
+                                rgba, 4);
+                }
+            }
+            uint32_t mm = 0;
+            if (g) {
+                g = compare_images(got, want, 1, sc.name, &mm) && mm == 0;
+                EXPECT(g && mm == 0, sc.name);
+                if (g && mm == 0) {
+                    std::printf("ok   %s: %u/%u pixels match the exact CPU "
+                                "reference\n", sc.name, kSize * kSize,
+                                kSize * kSize);
+                    out_all.insert(out_all.end(), got.begin(), got.end());
+                }
+            }
+            // The flag must actually change edge filtering relative to the
+            // default seamless behavior for clamp-to-edge linear sampling.
+            if (std::string(sc.name) ==
+                    "cube non-seamless linear clamp edges" && g &&
+                sampler) {
+                VkSampler seamless = VK_NULL_HANDLE;
+                bool sok = create_sampler(
+                    ctx, sc.filter, sc.wrap, &seamless, sc.border, false,
+                    VK_COMPARE_OP_NEVER, false, 1.0f, 0);
+                std::vector<uint8_t> sgot;
+                if (sok)
+                    sok = draw_textured(ctx, sc.pipe, rp, fb, target,
+                                        *sc.src, seamless, vb, rb, rb_mem,
+                                        &sgot, nullptr, kSize);
+                size_t diffs = 0;
+                if (sok && sgot.size() == got.size())
+                    for (size_t i = 0; i < got.size(); ++i)
+                        if (sgot[i] != got[i]) ++diffs;
+                EXPECT(sok && diffs > 0,
+                       "non-seamless linear clamp differs from seamless");
+                if (sok && diffs > 0)
+                    std::printf("ok   cube non-seamless linear clamp differs "
+                                "from seamless (%zu byte differences)\n",
+                                diffs);
+                ok = ok && sok && diffs > 0;
+                if (seamless)
+                    vkDestroySampler(ctx.device, seamless, nullptr);
+            }
+            ok = ok && g && mm == 0;
+            if (sampler) vkDestroySampler(ctx.device, sampler, nullptr);
+        }
+    }
+
     // ---- cube/cube-array shadow explicit Lod (constant/dynamic/Lod 0) -----
     {
         const VkImageUsageFlags sh_usage = VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -13101,6 +13291,98 @@ bool test_cube(Ctx& ctx, const char* out_path) {
                 out_all.insert(out_all.end(), lin_got.begin(), lin_got.end());
             }
             ok = ok && lok && lmm == 0;
+            // VK_EXT_non_seamless_cube_map cube shadow compare: face-local
+            // clamp taps stay on the selected face through TEX.CUBE.
+            VkSampler ssamp_ns_lin = VK_NULL_HANDLE;
+            bool nslok = sok && create_sampler(
+                ctx, VK_FILTER_LINEAR,
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &ssamp_ns_lin,
+                VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, true,
+                VK_COMPARE_OP_LESS_OR_EQUAL, false, 1.0f,
+                VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT);
+            std::vector<uint8_t> ns_lin_got;
+            if (nslok)
+                nslok = draw_textured(ctx, &p_shadow_imp, rp, fb, target,
+                                      shadow, ssamp_ns_lin, vb, rb, rb_mem,
+                                      &ns_lin_got, nullptr, kSize);
+            std::vector<uint8_t> ns_lin_want(kSize * kSize * 4, 0);
+            for (uint32_t py = 0; py < kSize; ++py) {
+                for (uint32_t px = 0; px < kSize; ++px) {
+                    const UV uv = interp_uv(px, py, kSize, 1.0f, 1.0f);
+                    const float dx = uv.u * 8.0f - 4.0f;
+                    const float dy = uv.v * 8.0f - 4.0f;
+                    const float dz = (9.0f - uv.u * 8.0f) - uv.v * 8.0f;
+                    uint32_t xb = 0, yb = 0, zb = 0;
+                    std::memcpy(&xb, &dx, 4);
+                    std::memcpy(&yb, &dy, 4);
+                    std::memcpy(&zb, &dz, 4);
+                    aurora::abi::TextureCubeCoord cc{};
+                    uint8_t v = 0;
+                    if (aurora::abi::texture_cube_map(xb, yb, zb, &cc)) {
+                        const int64_t sx =
+                            static_cast<int64_t>(cc.s_q16) * kTexDim;
+                        const int64_t sy =
+                            static_cast<int64_t>(cc.t_q16) * kTexDim;
+                        const int64_t fxs = sx - 32768, fys = sy - 32768;
+                        const int64_t x0 = fxs >> 16, y0 = fys >> 16;
+                        const uint32_t tx =
+                            static_cast<uint32_t>(fxs) & 0xffffu;
+                        const uint32_t ty =
+                            static_cast<uint32_t>(fys) & 0xffffu;
+                        auto tapb = [&](int64_t qx, int64_t qy) -> uint8_t {
+                            const auto ct = aurora::abi::texture_cube_face_tap(
+                                cc.face, qx, qy, kTexDim,
+                                aurora::abi::TEXTURE_ADDRESS_CLAMP,
+                                aurora::abi::TEXTURE_ADDRESS_CLAMP, nullptr);
+                            return 128u <= depth_pixel(ct.face, ct.x, ct.y)
+                                       ? 255u
+                                       : 0u;
+                        };
+                        const int64_t invx = 65536 - tx, invy = 65536 - ty;
+                        const auto b00 = tapb(x0, y0), b10 = tapb(x0 + 1, y0);
+                        const auto b01 = tapb(x0, y0 + 1),
+                                   b11 = tapb(x0 + 1, y0 + 1);
+                        const uint64_t h0 = static_cast<uint64_t>(b00) * invx +
+                                            static_cast<uint64_t>(b10) * tx;
+                        const uint64_t h1 = static_cast<uint64_t>(b01) * invx +
+                                            static_cast<uint64_t>(b11) * tx;
+                        const uint64_t val = h0 * invy + h1 * ty;
+                        v = static_cast<uint8_t>((val + (1ull << 31)) >> 32);
+                    }
+                    const size_t off =
+                        (static_cast<size_t>(py) * kSize + px) * 4;
+                    for (uint32_t c = 0; c < 4; ++c) ns_lin_want[off + c] = v;
+                }
+            }
+            uint32_t nsmm = 0;
+            nslok = nslok &&
+                    compare_images(ns_lin_got, ns_lin_want, 0,
+                                   "cube non-seamless shadow linear",
+                                   &nsmm) &&
+                    nsmm == 0;
+            EXPECT(nslok && nsmm == 0,
+                   "cube non-seamless shadow compare linear");
+            if (nslok && nsmm == 0) {
+                std::printf("ok   cube non-seamless shadow compare linear: "
+                            "%u/%u pixels match the CPU reference\n",
+                            kSize * kSize, kSize * kSize);
+                out_all.insert(out_all.end(), ns_lin_got.begin(),
+                               ns_lin_got.end());
+            }
+            // The flag must change the shadow edge result relative to the
+            // seamless compare image above.
+            size_t ns_diffs = 0;
+            if (nslok && ns_lin_got.size() == lin_got.size())
+                for (size_t i = 0; i < ns_lin_got.size(); ++i)
+                    if (ns_lin_got[i] != lin_got[i]) ++ns_diffs;
+            EXPECT(nslok && ns_diffs > 0,
+                   "non-seamless shadow linear differs from seamless");
+            if (nslok && ns_diffs > 0)
+                std::printf("ok   cube non-seamless shadow differs from "
+                            "seamless (%zu byte differences)\n", ns_diffs);
+            ok = ok && nslok && nsmm == 0 && ns_diffs > 0;
+            if (ssamp_ns_lin)
+                vkDestroySampler(ctx.device, ssamp_ns_lin, nullptr);
             // G6.6p: cube compare anisotropy is accepted; an isotropic
             // face-local direction selects one ellipse tap and matches the
             // non-anisotropic linear compare image (seamless coverage stays

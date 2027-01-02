@@ -197,7 +197,12 @@ static bool volume_w_mirror_clamp(const Desc &d) {
          (((d.flags >> 29) & 3u) == 2u);
 }
 static uint32_t wrap_w(const Desc &d) {
+  if (!is_volume(d)) return 0u;
   return volume_w_mirror_clamp(d) ? 4u : ((d.flags >> 29) & 3u);
+}
+static bool cube_non_seamless(const Desc &d) {
+  return (d.flags & (1u << 27)) != 0 && !is_volume(d) &&
+         ((d.flags >> 29) & 1u) != 0;
 }
 static bool is_bc(uint32_t fmt) { return fmt >= 4 && fmt <= 11; }
 static bool is_astc_ldr(uint32_t fmt) { return fmt >= 16 && fmt <= 59; }
@@ -455,6 +460,25 @@ static bool cubeMap(uint32_t xb, uint32_t yb, uint32_t zb,
 }
 // G6.6n exact seamless cube tap mapping (shared with backend.hpp/emu/RTL).
 struct CubeTap { uint32_t face, x, y; };
+static CubeTap cubeFaceTap(uint32_t face, int64_t x, int64_t y,
+                           uint32_t size, uint32_t wrapU, uint32_t wrapV,
+                           bool *border) {
+  auto idx = [size](int64_t v, uint32_t mode) -> uint32_t {
+    if (mode == 1) {
+      v %= static_cast<int64_t>(size);
+      if (v < 0) v += static_cast<int64_t>(size);
+      return static_cast<uint32_t>(v);
+    }
+    if (v < 0) v = 0;
+    if (static_cast<uint64_t>(v) >= size) v = static_cast<int64_t>(size) - 1;
+    return static_cast<uint32_t>(v);
+  };
+  const bool outU = x < 0 || static_cast<uint64_t>(x) >= size;
+  const bool outV = y < 0 || static_cast<uint64_t>(y) >= size;
+  if (border)
+    *border = (wrapU == 3 && outU) || (wrapV == 3 && outV);
+  return {face, idx(x, wrapU), idx(y, wrapV)};
+}
 static CubeTap cubeSeamlessTap(uint32_t face, int64_t x, int64_t y,
                                uint32_t size) {
   const int64_t n = size, m = n - 1;
@@ -557,6 +581,7 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     return f2b(c / 255.0f);
   };
   const bool cube = (d.flags & (1u << 27)) != 0;
+  const bool cubeNS = cube_non_seamless(d);
   const bool volume = is_volume(d);
   const uint32_t ww = wrap_w(d);
   const uint32_t volDepth = volume ? d.layerCount : 1u;
@@ -664,6 +689,7 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
         aurora::tex::astc_half_to_f32(c.b),
         aurora::tex::astc_half_to_f32(c.a)};
   };
+  bool tldBorder = false;
   if (op == 3) {
     if (is_input_ds(d.format)) {
       const uint32_t x = static_cast<uint32_t>(static_cast<int32_t>(uBits));
@@ -747,8 +773,12 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
                 ? static_cast<uint32_t>(static_cast<int32_t>(layerBits)) *
                       6u
                 : 0u;
-        const CubeTap ct = cubeSeamlessTap(cubeFaceMapped, x0 + dxs[tap],
-                                           y0 + dys[tap], cubeLw);
+        const CubeTap ct =
+            cubeNS ? cubeFaceTap(cubeFaceMapped, x0 + dxs[tap],
+                                  y0 + dys[tap], cubeLw, d.wrapU, d.wrapV,
+                                  &tldBorder)
+                   : cubeSeamlessTap(cubeFaceMapped, x0 + dxs[tap],
+                                     y0 + dys[tap], cubeLw);
         x = ct.x;
         y = ct.y;
         layer = cubeBase + ct.face;
@@ -760,8 +790,26 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     if (cmp && d.format >= 12 && d.format <= 15) {
       // Bounded B1 raw-depth TLD: channel 0 is the unswizzled raw word
       // (R8/R16/D16 zero-extended, D32 F32 bits), zero G/B, alpha 1.0.
-      const uint32_t raw = fetch_raw(tldMip, x, y, layer, z);
+      uint32_t raw;
+      if (tldBorder) {
+        const bool white = ((d.flags >> 2) & 0x3u) == 2;
+        raw = d.format == 15 ? (white ? f2b(1.0f) : 0u)
+                             : (white ? (d.format == 12 ? 255u : 65535u)
+                                      : 0u);
+      } else {
+        raw = fetch_raw(tldMip, x, y, layer, z);
+      }
       return {raw, 0, 0, f2b(1.0f)};
+    }
+    if (tldBorder) {
+      const uint32_t border = (d.flags >> 2) & 0x3u;
+      if (integer_fmt) {
+        if (border == 2) return {1, 1, 1, 1};
+        return {0, 0, 0, border == 0 ? 0u : 1u};
+      }
+      const uint32_t one = f2b(1.0f), zero = f2b(0.0f);
+      if (border == 2) return {one, one, one, one};
+      return {zero, zero, zero, border == 0 ? zero : one};
     }
     auto c = fetch(tldMip, x, y, layer, z);
     return {encode(c[0]), encode(c[1]), encode(c[2]), encode(c[3])};
@@ -1032,7 +1080,7 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     const uint32_t cubeBase = layer - cubeFace;
     auto tapAddr = [&](int64_t tx, int64_t ty, uint32_t *ox, uint32_t *oy,
                        uint32_t *ol) {
-      if (cube) {
+      if (cube && !cubeNS) {
         CubeTap ct = cubeSeamlessTap(cubeFace, tx, ty, l.w);
         *ox = ct.x; *oy = ct.y; *ol = cubeBase + ct.face;
       } else {
@@ -1042,7 +1090,7 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
       }
     };
     auto tap2d = [&](int64_t xi, int64_t yi) -> std::array<uint8_t, 4> {
-      if (!cube &&
+      if ((!cube || cubeNS) &&
           ((d.wrapU == 3 && (xi < 0 || xi >= l.w)) ||
            (d.wrapV == 3 && (yi < 0 || yi >= l.h))))
         return border_tap8();
@@ -1057,7 +1105,7 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
       return fetch(mip, mx, my, tl);
     };
     if (!lane_linear) {
-      if (!cube) return tap2d(sx >> 16, sy >> 16);
+      if (!cube || cubeNS) return tap2d(sx >> 16, sy >> 16);
       uint32_t x = 0, y = 0, tl = layer;
       if (du != 0 || dv != 0) {
         tapAddr(sx >> 16, sy >> 16, &x, &y, &tl);
@@ -2246,6 +2294,7 @@ static void testGenericFormats() {
     Desc nvol = nb; nvol.flags = 1u << 28; nvol.layerCount = 2;
     Desc nminmax = nb; nminmax.flags = 1u << 16;
     Desc ncmp = nb; ncmp.flags = 1u << 6;
+    Desc nns = nb; nns.flags = 1u << 29;
     GenNeg ngs[] = {
         {nlin, "generic SNORM linear filter faults code 1"},
         {naniso, "generic SNORM anisotropy faults code 1"},
@@ -2257,6 +2306,7 @@ static void testGenericFormats() {
         {nvol, "generic SNORM volume faults code 1"},
         {nminmax, "generic SNORM min/max reduction faults code 1"},
         {ncmp, "generic SNORM compare flag faults code 1"},
+        {nns, "generic SNORM non-seamless flag without cube faults code 1"},
     };
     for (const GenNeg &ng : ngs) {
       writeDesc(0x900, ng.d);
@@ -3027,6 +3077,48 @@ static void testGenericFormats() {
       std::snprintf(label, sizeof(label),
                     "generic %u %s cube TEX face exact", sp.fmt, sp.name);
       check(ok, label);
+
+      // VK_EXT_non_seamless_cube_map generic cube: direction (1,0,-1) on
+      // +X gives s=1.0 (raw x=2 on a 2x2 face), so non-seamless clamp /
+      // repeat / border modes resolve inside face 0 while seamless crosses.
+      {
+        const uint32_t masks[3] = {0x1, 0x1, 0x1};
+        const uint32_t wraps[3] = {0, 1, 3};
+        const uint32_t borders[3] = {0, 0, 2};
+        const uint32_t ex[3] = {1, 0, 0};
+        const uint32_t ey[3] = {1, 1, 1};
+        gu[0] = f2b(1.0f); gv[0] = f2b(0.0f); gz[0] = f2b(-1.0f);
+        gl[0] = 0;
+        bool nsok = true;
+        for (int ci = 0; ci < 3 && nsok; ++ci) {
+          Desc dns = dc;
+          dns.flags = (1u << 27) | (1u << 29) | (borders[ci] << 2);
+          dns.wrapU = wraps[ci];
+          dns.wrapV = wraps[ci];
+          writeDesc(0x900, dns);
+          pulseInvalidate();
+          Sample sns = runTmu(false, 0x900, masks[ci], gu, gv, 200000, false,
+                              nullptr, nullptr, false, nullptr, nullptr,
+                              nullptr, nullptr, gl, gz);
+          if (sns.fault) {
+            nsok = false;
+            break;
+          }
+          uint32_t want[4];
+          if (ci < 2) {
+            wantAt(sp.fmt, sp.bpp, 0, ex[ci], ey[ci], want);
+          } else {
+            const bool is_int = (sp.fmt == 132 || sp.fmt == 133);
+            const uint32_t one = is_int ? 1u : f2b(1.0f);
+            want[0] = want[1] = want[2] = want[3] = one;
+          }
+          if (!sameWords(sns, 0, want)) nsok = false;
+        }
+        std::snprintf(label, sizeof(label),
+                      "generic %u %s cube non-seamless clamp/repeat/border",
+                      sp.fmt, sp.name);
+        check(nsok, label);
+      }
 
       // Cube TLD selector 4 flattened face/layer fetch.
       for (uint32_t f = 0; f < 6; ++f) {
@@ -6620,6 +6712,95 @@ int main(int argc, char **argv) {
                         sref, false, nullptr, nullptr, nullptr, nullptr, sl,
                         sz);
     check(!rca.fault, "cube compare with anisotropy accepted");
+
+    // VK_EXT_non_seamless_cube_map (flag bit 29): taps stay on the selected
+    // face and apply sampler U/V address modes within that face.
+    Desc dnsn = ds;
+    dnsn.flags |= (1u << 29);
+    dnsn.wrapU = 0; dnsn.wrapV = 0;
+    writeDesc(0x900, dnsn);
+    pulseInvalidate();
+    runModelCase("cube non-seamless nearest clamp edges", dnsn, false, false,
+                 kMask, su, sv, false, nullptr, nullptr, false, nullptr,
+                 nullptr, nullptr, nullptr, sl, sz);
+    Desc dnsl = dsl;
+    dnsl.flags |= (1u << 29);
+    dnsl.wrapU = 0; dnsl.wrapV = 0;
+    writeDesc(0x900, dnsl);
+    pulseInvalidate();
+    runModelCase("cube non-seamless linear clamp edges", dnsl, false, true,
+                 kMask, su, sv, false, nullptr, nullptr, false, nullptr,
+                 nullptr, nullptr, nullptr, sl, sz);
+    Desc dnsr = dnsl;
+    dnsr.wrapU = 1; dnsr.wrapV = 1;
+    writeDesc(0x900, dnsr);
+    pulseInvalidate();
+    runModelCase("cube non-seamless linear repeat edges", dnsr, false, true,
+                 kMask, su, sv, false, nullptr, nullptr, false, nullptr,
+                 nullptr, nullptr, nullptr, sl, sz);
+    Desc dnsb = dnsl;
+    dnsb.wrapU = 3; dnsb.wrapV = 3; dnsb.flags |= (2u << 2);
+    writeDesc(0x900, dnsb);
+    pulseInvalidate();
+    runModelCase("cube non-seamless linear border edges", dnsb, false, true,
+                 kMask, su, sv, false, nullptr, nullptr, false, nullptr,
+                 nullptr, nullptr, nullptr, sl, sz);
+    Desc dnst = dtx;
+    dnst.flags |= (1u << 29);
+    writeDesc(0x900, dnst);
+    pulseInvalidate();
+    runModelCase("cube non-seamless TXL trilinear edges", dnst, false, true,
+                 kMask, su, sv, true, slod, nullptr, false, nullptr, nullptr,
+                 nullptr, nullptr, sl, sz);
+    Desc dnsg = dtx;
+    dnsg.filter = 0;
+    dnsg.flags = (1u << 27) | (1u << 29) | (2u << 4) | (15u << 23);
+    writeDesc(0x900, dnsg);
+    pulseInvalidate();
+    runModelCase("cube non-seamless TEX.GRAD aniso edges", dnsg, false, false,
+                 kMask, su, sv, false, nullptr, nullptr, true, sgx, szero,
+                 szero, sgy, sl, sz);
+    Desc dnscmp = dcm;
+    dnscmp.flags |= (1u << 29);
+    writeDesc(0x900, dnscmp);
+    pulseInvalidate();
+    runModelCase("cube non-seamless R8 compare linear PCF", dnscmp, false,
+                 true, kMask, su, sv, false, nullptr, sref, false, nullptr,
+                 nullptr, nullptr, nullptr, sl, sz);
+    {
+      uint32_t tapBits[32]{};
+      for (int l = 0; l < 32; ++l) tapBits[l] = static_cast<uint32_t>(l & 3);
+      Desc dns_tld = ds;
+      dns_tld.flags = (1u << 27) | (1u << 29) | (15u << 23);
+      writeDesc(0x900, dns_tld);
+      pulseInvalidate();
+      runModelCase("cube non-seamless TLD gather clamp", dns_tld, true,
+                   false, kMask, su, sv, false, tapBits, nullptr, false,
+                   nullptr, nullptr, nullptr, nullptr, sl, sz);
+      dns_tld.wrapU = 1; dns_tld.wrapV = 1;
+      writeDesc(0x900, dns_tld);
+      pulseInvalidate();
+      runModelCase("cube non-seamless TLD gather repeat", dns_tld, true,
+                   false, kMask, su, sv, false, tapBits, nullptr, false,
+                   nullptr, nullptr, nullptr, nullptr, sl, sz);
+      dns_tld.wrapU = 3; dns_tld.wrapV = 3; dns_tld.flags |= (2u << 2);
+      writeDesc(0x900, dns_tld);
+      pulseInvalidate();
+      runModelCase("cube non-seamless TLD gather border", dns_tld, true,
+                   false, kMask, su, sv, false, tapBits, nullptr, false,
+                   nullptr, nullptr, nullptr, nullptr, sl, sz);
+    }
+    // Reserved bit 29 on a non-cube non-volume descriptor faults code 1.
+    Desc dns_bad = dsl;
+    dns_bad.layerCount = 0;
+    dns_bad.flags = (1u << 29) | (15u << 23);
+    writeDesc(0x900, dns_bad);
+    pulseInvalidate();
+    Sample rbns = runTmu(false, 0x900, 0x1, su, sv, 200000, false, nullptr,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         sl, sz);
+    check(rbns.fault && rbns.code == 1,
+          "non-seamless cube flag on non-cube descriptor faults code 1");
   }
   // ------------------------------------------------------------------
   // G6.6o: implicit-LOD cube / cube-array shadow compare (TEX.CUBE opcode 9

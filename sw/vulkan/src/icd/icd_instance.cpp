@@ -1220,6 +1220,20 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->depthClampControl = available ? VK_TRUE : VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT;
+                // Shared bounded RefBackend/RTL face-local cube addressing.
+                f->nonSeamlessCubeMap =
+                    find_device_extension("VK_EXT_non_seamless_cube_map") !=
+                            nullptr
+                        ? VK_TRUE
+                        : VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT: {
                 auto* f = reinterpret_cast<
                     VkPhysicalDeviceDepthBiasControlFeaturesEXT*>(s);

@@ -54,6 +54,9 @@ const ExtensionEntry kDeviceExtensions[] = {
     // VK_EXT_discard_rectangles (registry 100, ratified, spec 2): static and
     // dynamic framebuffer-space discard rectangles, featureless.
     {"VK_EXT_discard_rectangles", 2},
+    // VK_EXT_non_seamless_cube_map (registry 423, ratified, spec 1): per
+    // sampler non-seamless cube-map filtering.
+    {"VK_EXT_non_seamless_cube_map", 1},
     // VK_EXT_depth_clamp_control (registry 583, spec 1); no promoted KHR
     // alias exists in the current Khronos registry.
     {"VK_EXT_depth_clamp_control", 1},
@@ -567,6 +570,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_EXT_depth_clamp_zero_one", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_depth_clamp_zero_one", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_discard_rectangles", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_EXT_non_seamless_cube_map", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_descriptor_indexing", 4, 2},  // (VK_KHR_get_physical_device_properties2 & VK_KHR_maintenance3) OR (VK_VERSION_1_1)
     {"VK_EXT_extended_dynamic_state", 6, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_extended_dynamic_state2", 8, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)

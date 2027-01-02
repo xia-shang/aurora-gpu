@@ -903,6 +903,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val texLayerCount = RegInit(1.U(16.W))
   /** G6.6k: cube descriptor (flags bit 27) with face-local exact mapping. */
   val texCube = RegInit(false.B)
+  /** VK_EXT_non_seamless_cube_map: cube descriptor flag bit 29 disables
+    * seamless cross-face edge handling; sampler U/V address modes apply
+    * within the selected face. */
+  val texNonSeamlessCube = RegInit(false.B)
   /** G6.6l: volume/3D descriptor (flag bit 28): z-slices per mip, W address
     * mode in flags bits 29..30, base depth in MIP_COUNT high 16 bits. */
   val texVolume = RegInit(false.B)
@@ -1942,7 +1946,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
     val sxBase = (quS * w.pad(20).asSInt).pad(52)
     val syBase = (qvS * h.pad(20).asSInt).pad(52)
     val szBase = (qwS * d.pad(20).asSInt).pad(52)
-    val clampOnly = texAstcF16 || texCube
+    val clampOnly = texAstcF16 || (texCube && !texNonSeamlessCube)
     val modeU = Mux(clampOnly, 0.U(3.W), texWrapU)
     val modeV = Mux(clampOnly, 0.U(3.W), texWrapV)
     val modeW = Mux(clampOnly, 0.U(3.W), texWrapW)
@@ -2033,7 +2037,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
         // Generic nearest cube sampling keeps the raw out-of-face tap
         // coordinates so the shared seamless cube map can resolve the exact
         // edge tap (matching RefBackend/emulator for q16 == 65536).
-        val cubeRaw = texCube && (!nearest || uvTaps =/= 1.U || texGeneric)
+        val cubeRaw = texCube && !texNonSeamlessCube &&
+          (!nearest || uvTaps =/= 1.U || texGeneric)
         when(nearest) {
           when(cubeRaw) {
             tapX(s) := nx.asUInt(31, 0)
@@ -2047,7 +2052,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
             tapBorder(s) := bx || by
           }
         }.otherwise {
-          when(texCube) {
+          when(texCube && !texNonSeamlessCube) {
             tapX(4 * s + 0) := fx0.asUInt(31, 0)
             tapX(4 * s + 1) := (fx0 + 1.S).asUInt(31, 0)
             tapX(4 * s + 2) := fx0.asUInt(31, 0)
@@ -2586,7 +2591,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val rawTapY = tapY(tapIdx)
   val (mappedFace, mappedX, mappedY) =
     mapCubeTap(rawTapX.asSInt, rawTapY.asSInt, laneCubeFace, curW)
-  val cubeGatherTap = texCube && !laneCubeTexel
+  val cubeGatherTap = texCube && !laneCubeTexel && !texNonSeamlessCube
   val tapMapFace = Mux(cubeGatherTap, mappedFace, laneCubeFace)
   val tapMapX = Mux(cubeGatherTap, mappedX, rawTapX)
   val tapMapY = Mux(cubeGatherTap, mappedY, rawTapY)
@@ -3205,13 +3210,15 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val arrayed = flags(7)
       val cube = flags(27)
       val volume = flags(28)
+      val cubeNonSeamless = cube && !volume && flags(29)
       val wrapWLow = flags(30, 29)
       // Reserved bit 31 on volume descriptors is the W MIRROR_CLAMP_TO_EDGE
       // selector when W field bits 30:29 == 2 (bits 31:29 = 110).  Other
       // bit-31 combinations on volumes remain the rejected ASTC HDR-profile
       // selector / reserved W encoding.
       val wrapWMirrorClamp = volume && flags(31) && wrapWLow === 2.U
-      val wrapW = Mux(wrapWMirrorClamp, 4.U(3.W), wrapWLow.pad(3))
+      val wrapW = Mux(volume,
+        Mux(wrapWMirrorClamp, 4.U(3.W), wrapWLow.pad(3)), 0.U(3.W))
       val mips = Mux(mipCountRaw <= 1.U, 1.U(4.W), mipCountRaw(3, 0))
       val cubeArrayOk = layerCountRaw >= 6.U && layerCountRaw <= 60.U &&
         (layerCountRaw % 6.U) === 0.U
@@ -3459,7 +3466,6 @@ class TextureUnit(c: AuroraConfig) extends Module {
         // HDR-profile volumes reject loudly.  G6.6p supports bounded volume anisotropy.
         (volume && (arrayed || cube || astcHdr ||
           (compressed && !(bcFmt || astcVolumeFmt)))) ||
-        (!volume && wrapW =/= 0.U) ||
         // Integer formats use nearest filtering only (no linear filtering,
         // sRGB decode or trilinear blending), but support the packed mip
         // ladder: TEX/TLD explicit Lod, TXL explicit Lod and TEX.GRAD
@@ -3491,11 +3497,13 @@ class TextureUnit(c: AuroraConfig) extends Module {
           mipStride(1, 0) =/= 0.U) ||
         (layerStrideMode &&
           (!(arrayed || cube) || volume || mipStride === 0.U)) ||
-        // Reserved flags: bits 28..30 on non-volume descriptors; bit 7 is
+        // Reserved flags: bit 28 (volume) and bit 30 on non-volume
+        // descriptors; bit 29 is the W address-mode low bit on volumes and
+        // the VK_EXT_non_seamless_cube_map cube flag otherwise.  Bit 7 is
         // the arrayed flag, bit 31 the bounded ASTC HDR-profile selector
         // (validated above), bits 2..3 select the border colour and bits
         // 19..26 carry the G6.6f integer [minLod,maxLod].
-        (!volume && flags(30, 28) =/= 0.U) ||
+        (!volume && (flags(28) || flags(30) || (flags(29) && !cube))) ||
         flags(3, 2) > 2.U ||
         minLodQ8 > maxLodQ8 ||
         reduction === 3.U || reductionReserved ||
@@ -3558,6 +3566,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
       texLayerCount := Mux(cube, layerCountRaw,
         Mux(arrayed, layerCountRaw, 1.U))
       texCube := cube
+      texNonSeamlessCube := cubeNonSeamless
       texVolume := volume
       texDepth := Mux(volume, layerCountRaw, 1.U)
       texWrapW := Mux(volume, wrapW, 0.U(3.W))
@@ -3728,10 +3737,18 @@ class TextureUnit(c: AuroraConfig) extends Module {
           mipLo := 0.U
           mipHi := 0.U
           mipFrac := 0.U
-          tapX(0) := Mux(texCube && !cubeTexelMode, cubeTapX, tldX.asUInt)
-          tapY(0) := Mux(texCube && !cubeTexelMode, cubeTapY, tldY.asUInt)
+          val tldCubeGather = texCube && !cubeTexelMode
+          val (tldCubeTapX, tldCubeBx) =
+            tapIndex(cubeTapX.asSInt, tldW, texWrapU)
+          val (tldCubeTapY, tldCubeBy) =
+            tapIndex(cubeTapY.asSInt, tldH, texWrapV)
+          tapX(0) := Mux(tldCubeGather,
+            Mux(texNonSeamlessCube, tldCubeTapX, cubeTapX), tldX.asUInt)
+          tapY(0) := Mux(tldCubeGather,
+            Mux(texNonSeamlessCube, tldCubeTapY, cubeTapY), tldY.asUInt)
           tapZ(0) := Mux(texVolume, tldZ.asUInt, 0.U)
-          tapBorder(0) := false.B
+          tapBorder(0) := tldCubeGather && texNonSeamlessCube &&
+            (tldCubeBx || tldCubeBy)
         }.elsewhen(texYcbcr) {
           val ycRound = texYcbcrBits =/= 8.U
           val yQu = Mux(ycRound,
@@ -3822,7 +3839,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
           cHA(tapIdx) := decA16
           when(reqReg.tld && texCompare && texFormat >= 12.U &&
               texFormat <= 15.U) {
-            tldRawDepth := depthRawLine(cacheHitLine)
+            tldRawDepth := Mux(tapBorder(tapIdx), borderCompareRaw(),
+              depthRawLine(cacheHitLine))
           }
           when(texDepthInput) {
             tldInputR := inputDecR
@@ -3862,7 +3880,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
           cHA(tapIdx) := decA16
           when(reqReg.tld && texCompare && texFormat >= 12.U &&
               texFormat <= 15.U) {
-            tldRawDepth := depthRawLine(rline)
+            tldRawDepth := Mux(tapBorder(tapIdx), borderCompareRaw(),
+              depthRawLine(rline))
           }
           when(texDepthInput) {
             tldInputR := inputDecR
@@ -4155,7 +4174,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
           cHA(tapIdx) := decA16
           when(reqReg.tld && texCompare && texFormat >= 12.U &&
               texFormat <= 15.U) {
-            tldRawDepth := depthRawLine(cacheHitLine)
+            tldRawDepth := Mux(tapBorder(tapIdx), borderCompareRaw(),
+              depthRawLine(cacheHitLine))
           }
           when(texDepthInput) {
             tldInputR := inputDecR

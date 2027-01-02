@@ -1068,6 +1068,7 @@ void test_default_api13() {
              "VK_KHR_depth_clamp_zero_one",
              "VK_EXT_ycbcr_image_arrays",
              "VK_EXT_discard_rectangles",
+             "VK_EXT_non_seamless_cube_map",
              "VK_EXT_primitive_topology_list_restart",
              "VK_EXT_texel_buffer_alignment",
              "VK_EXT_image_sliced_view_of_3d",
@@ -1134,6 +1135,24 @@ void test_default_api13() {
                std::strcmp(VK_EXT_DISCARD_RECTANGLES_EXTENSION_NAME,
                            "VK_EXT_discard_rectangles") == 0,
            "VK_EXT_discard_rectangles advertised at spec version 2");
+    uint32_t nscm_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_non_seamless_cube_map", &nscm_ver) &&
+               nscm_ver == 1 &&
+               VK_EXT_NON_SEAMLESS_CUBE_MAP_SPEC_VERSION == 1 &&
+               std::strcmp(VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME,
+                           "VK_EXT_non_seamless_cube_map") == 0,
+           "VK_EXT_non_seamless_cube_map advertised at spec version 1");
+    {
+        VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT nq{};
+        nq.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 nf{};
+        nf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        nf.pNext = &nq;
+        vkGetPhysicalDeviceFeatures2(phys, &nf);
+        EXPECT(nq.nonSeamlessCubeMap == VK_TRUE,
+               "nonSeamlessCubeMap feature advertised true");
+    }
     EXPECT(!has_ext(dexts, "VK_EXT_map_memory_placed"),
            "VK_EXT_map_memory_placed not advertised");
     uint32_t tba_ver = 0;
@@ -2352,6 +2371,77 @@ void test_default_api13() {
                                .c_str());
                 vkDestroyDevice(dextonly, nullptr);
             }
+            vkDestroyInstance(i10p, nullptr);
+        }
+    }
+    // VK_EXT_non_seamless_cube_map dependency: properties2 or Vulkan 1.1.
+    // 1.0 without properties2 rejects it; with properties2 the feature query
+    // is true, extension-only and extension+feature devices are accepted and
+    // the feature without the extension is refused.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(p10, {"VK_EXT_non_seamless_cube_map"}, nullptr,
+                              &dmiss),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "1.0 non-seamless cube map extension requires properties2 or "
+                "Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10p));
+        if (i10p) {
+            VkPhysicalDevice p10 = get_single_phys(i10p);
+            VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT f{};
+            f.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT;
+            VkPhysicalDeviceFeatures2 query{};
+            query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            query.pNext = &f;
+            vkGetPhysicalDeviceFeatures2(p10, &query);
+            EXPECT(f.nonSeamlessCubeMap == VK_TRUE,
+                   "1.0 properties2 reports nonSeamlessCubeMap true");
+            for (bool nested : {false, true}) {
+                f.nonSeamlessCubeMap = VK_TRUE;
+                VkPhysicalDeviceFeatures2 f2{};
+                f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                f2.pNext = &f;
+                const void* pnext =
+                    nested ? static_cast<const void*>(&f2)
+                           : static_cast<const void*>(&f);
+                VkDevice dfull = VK_NULL_HANDLE;
+                VK_CHECK(create_device(p10,
+                                       {"VK_EXT_non_seamless_cube_map"},
+                                       pnext, &dfull));
+                if (dfull) vkDestroyDevice(dfull, nullptr);
+                VkDevice dnoext = VK_NULL_HANDLE;
+                EXPECT_RESULT(create_device(p10, {}, pnext, &dnoext),
+                              VK_ERROR_FEATURE_NOT_PRESENT,
+                              nested ? "nested nonSeamlessCubeMap feature "
+                                       "requires the extension"
+                                     : "direct nonSeamlessCubeMap feature "
+                                       "requires the extension");
+                if (dnoext) vkDestroyDevice(dnoext, nullptr);
+            }
+            VkDevice dextonly = VK_NULL_HANDLE;
+            VK_CHECK(create_device(p10, {"VK_EXT_non_seamless_cube_map"},
+                                   nullptr, &dextonly));
+            if (dextonly) vkDestroyDevice(dextonly, nullptr);
+            f.nonSeamlessCubeMap = static_cast<VkBool32>(2);
+            VkDevice dbad = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(p10,
+                                        {"VK_EXT_non_seamless_cube_map"},
+                                        &f, &dbad),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "non-boolean nonSeamlessCubeMap rejected");
+            if (dbad) vkDestroyDevice(dbad, nullptr);
             vkDestroyInstance(i10p, nullptr);
         }
     }
@@ -3961,6 +4051,22 @@ void test_profile11() {
                dr_11_ver == 2,
            "1.1 profile advertises VK_EXT_discard_rectangles at spec "
            "version 2");
+    uint32_t nscm_11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_non_seamless_cube_map", &nscm_11_ver) &&
+               nscm_11_ver == 1,
+           "1.1 profile advertises VK_EXT_non_seamless_cube_map at spec "
+           "version 1");
+    {
+        VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT nscm11{};
+        nscm11.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &nscm11;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(nscm11.nonSeamlessCubeMap == VK_TRUE,
+               "1.1 profile reports nonSeamlessCubeMap true");
+    }
     {
         VkPhysicalDeviceDepthClampControlFeaturesEXT dcc11{};
         dcc11.sType =
@@ -4021,6 +4127,7 @@ void test_profile11() {
                has_ext(dexts, "VK_KHR_depth_clamp_zero_one") &&
                has_ext(dexts, "VK_EXT_ycbcr_image_arrays") &&
                has_ext(dexts, "VK_EXT_discard_rectangles") &&
+               has_ext(dexts, "VK_EXT_non_seamless_cube_map") &&
                has_ext(dexts, "VK_EXT_astc_decode_mode") &&
                has_ext(dexts, "VK_EXT_image_compression_control") &&
                has_ext(dexts, "VK_EXT_load_store_op_none"),

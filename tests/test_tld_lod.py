@@ -449,10 +449,10 @@ SH_TEX_ADDR = 0x5000
 
 
 def build_shadow_cube_descriptor(width=8, height=8, pitch=8, mip_count=3,
-                                 layers=6, flags=0, filt=0):
+                                 layers=6, flags=0, filt=0, wu=0, wv=0):
     d = bytearray(48)
     struct.pack_into("<QIIIIIII", d, 0, SH_TEX_ADDR, width, height, pitch,
-                     filt, 0, 0, 12)
+                     filt, wu, wv, 12)
     struct.pack_into("<I", d, 36, mip_count | (layers << 16))
     struct.pack_into("<I", d, 40, 0)
     struct.pack_into("<I", d, 44, flags)
@@ -618,6 +618,62 @@ class CubeShadowLodEmulatorTests(unittest.TestCase):
 
     def test_cube_explicit_lod_compare_linear_pcf(self):
         self._run_expect(arrayed=False, linear=True, cmp_op=3)
+        # VK_EXT_non_seamless_cube_map (descriptor flag bit 29): linear PCF
+        # taps stay on the selected face and apply sampler U/V address modes
+        # (clamp/repeat/border) instead of seamless cross-face mapping.
+        image = self._make_image(6)
+        dirs = [(0.9375, 0.0, 1.0), (-0.9375, 0.0, 1.0),
+                (0.0, 0.9375, 1.0), (0.0, -0.9375, 1.0),
+                (0.9375, -0.9375, 1.0), (-0.9375, 0.9375, 1.0)]
+        for wrap, border_sel in ((0, 0), (1, 0), (3, 2)):
+            desc = build_shadow_cube_descriptor(
+                layers=6,
+                flags=((1 << 27) | (1 << 29) | (1 << 6) | (3 << 16) |
+                       (15 << 23) | (border_sel << 2)),
+                filt=1, wu=wrap, wv=wrap)
+            lanes = []
+            for lane in range(32):
+                x, y, z = dirs[lane % len(dirs)]
+                ref = (0.25, 0.5, 0.75)[lane % 3]
+                lanes.append((x, y, z, 0.0, 0, ref))
+            res = self._run(desc, lanes, image)
+            self.assertTrue(res.ok, str(res.fault) if res.fault else "")
+            for lane, (x, y, z, _lf, mip, ref) in enumerate(lanes):
+                got = struct.unpack_from("<IIII", res.memory,
+                                         SH_OUT_ADDR + lane * 16)
+                # +Z face: s = (1+x)/2, t = (1-y)/2 with exact binary values.
+                squ = (65536 + int(round(x * 65536))) // 2
+                tqu = (65536 - int(round(y * 65536))) // 2
+                w = 8 >> mip
+                sx, sy = squ * w, tqu * w
+                fxs, fys = sx - 32768, sy - 32768
+                x0, y0 = fxs >> 16, fys >> 16
+                tx, ty = fxs & 0xFFFF, fys & 0xFFFF
+                refi = (0.25, 0.5, 0.75)[lane % 3]
+                refi = (int(refi * 65536.0) * 255 + 32768) >> 16
+
+                def tap_byte(qx, qy):
+                    if wrap == 3 and (qx < 0 or qx >= w or
+                                      qy < 0 or qy >= w):
+                        raw = 255 if border_sel == 2 else 0
+                    else:
+                        if wrap == 1:
+                            qx %= w
+                            qy %= w
+                        qx = min(max(qx, 0), w - 1)
+                        qy = min(max(qy, 0), w - 1)
+                        raw = self._depth(4, mip, qx, qy)
+                    return 255 if refi <= raw else 0
+
+                invx, invy = 65536 - tx, 65536 - ty
+                b00, b10 = tap_byte(x0, y0), tap_byte(x0 + 1, y0)
+                b01, b11 = tap_byte(x0, y0 + 1), tap_byte(x0 + 1, y0 + 1)
+                h0 = b00 * invx + b10 * tx
+                h1 = b01 * invx + b11 * tx
+                val = (h0 * invy + h1 * ty + (1 << 31)) >> 32
+                want = tuple(f32_bits(val / 255.0) for _ in range(4))
+                self.assertEqual(got, want,
+                                 f"non-seamless wrap={wrap} lane={lane}")
 
     def test_cube_explicit_lod_compare_trilinear_mip_nearest(self):
         self._run_expect(arrayed=False, linear=False, cmp_op=4,

@@ -307,9 +307,13 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         const bool g_arrayed = (flags & abi::TEXTURE_FLAG_ARRAYED) != 0;
         const bool g_cube = (flags & abi::TEXTURE_FLAG_CUBE) != 0;
         const bool g_volume = (flags & abi::TEXTURE_FLAG_VOLUME) != 0;
+        const bool g_non_seamless =
+            g_cube && !g_volume &&
+            (flags & abi::TEXTURE_FLAG_CUBE_NON_SEAMLESS) != 0;
         const uint32_t g_wrap_w_raw =
-            (flags >> abi::TEXTURE_ADDRESS_W_SHIFT) &
-            abi::TEXTURE_ADDRESS_W_MASK;
+            g_volume ? ((flags >> abi::TEXTURE_ADDRESS_W_SHIFT) &
+                        abi::TEXTURE_ADDRESS_W_MASK)
+                     : 0u;
         const bool g_w_mirror_clamp =
             g_volume && (flags & abi::TEXTURE_FLAG_ASTC_HDR) != 0 &&
             g_wrap_w_raw == abi::TEXTURE_ADDRESS_MIRROR;
@@ -368,9 +372,13 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                              "TEX generic volume descriptor needs depth 1..256 "
                              "and no array/cube flags");
-        } else if (g_wrap_w != 0) {
+        } else if ((flags & (1u << 30)) != 0 ||
+                   ((flags & abi::TEXTURE_FLAG_CUBE_NON_SEAMLESS) != 0 &&
+                    !g_cube) ||
+                   (g_cube && (flags & abi::TEXTURE_FLAG_VOLUME) != 0)) {
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                         "TEX W address mode requires the volume flag");
+                         "TEX generic W address mode / non-seamless cube flag "
+                         "requires the volume/cube descriptor form");
         }
         if (g_cube) {
             if (width != height)
@@ -617,7 +625,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 const int64_t ry = sy >> 16;
                 const int64_t rz = sz >> 16;
                 const bool nearest_border =
-                    !g_cube &&
+                    (!g_cube || g_non_seamless) &&
                     ((wrap_u == abi::TEXTURE_ADDRESS_BORDER &&
                       (rx < 0 || static_cast<uint64_t>(rx) >= lw)) ||
                      (wrap_v == abi::TEXTURE_ADDRESS_BORDER &&
@@ -634,12 +642,16 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                     return true;
                 }
                 uint32_t x = 0, y = 0, tl = layer;
-                if (g_cube) {
+                if (g_cube && !g_non_seamless) {
                     const auto ct = abi::texture_cube_seamless_tap(
                         cube_face, rx, ry, lw);
                     x = ct.x;
                     y = ct.y;
                     tl = cube_base + ct.face;
+                } else if (g_cube) {
+                    x = tap_idx(rx, lw, wrap_u);
+                    y = tap_idx(ry, lh, wrap_v);
+                    tl = layer;
                 } else {
                     x = clamp_idx(rx, lw);
                     y = clamp_idx(ry, lh);
@@ -696,12 +708,11 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                         const double wx =
                             kx == 0 ? (65536.0 - tx) / 65536.0 : tx / 65536.0;
                         if (wx == 0.0) continue;
-                        const int64_t qx =
-                            x0 + kx + (kx == 0 ? 0 : 0);
+                        const int64_t qx = x0 + kx;
                         const int64_t qy = y0 + ky;
                         bool border_oob = false;
                         uint32_t x = 0, y = 0, tl = layer;
-                        if (g_cube) {
+                        if (g_cube && !g_non_seamless) {
                             const auto ct = abi::texture_cube_seamless_tap(
                                 cube_face, qx, qy, lw);
                             x = ct.x;
@@ -709,12 +720,18 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                             tl = cube_base + ct.face;
                         } else {
                             border_oob =
-                                (wrap_u == abi::TEXTURE_ADDRESS_BORDER &&
-                                 (qx < 0 ||
-                                  static_cast<uint64_t>(qx) >= lw)) ||
-                                (wrap_v == abi::TEXTURE_ADDRESS_BORDER &&
-                                 (qy < 0 ||
-                                  static_cast<uint64_t>(qy) >= lh));
+                                ((!g_cube || g_non_seamless) &&
+                                 ((wrap_u == abi::TEXTURE_ADDRESS_BORDER &&
+                                   (qx < 0 ||
+                                    static_cast<uint64_t>(qx) >= lw)) ||
+                                  (wrap_v == abi::TEXTURE_ADDRESS_BORDER &&
+                                   (qy < 0 ||
+                                    static_cast<uint64_t>(qy) >= lh)))) ||
+                                (g_volume &&
+                                 g_wrap_w == abi::TEXTURE_ADDRESS_BORDER &&
+                                 (static_cast<int64_t>(zs[kz]) < 0 ||
+                                  static_cast<int64_t>(zs[kz]) >=
+                                      static_cast<int64_t>(ld)));
                             x = tap_idx(qx, lw, wrap_u);
                             y = tap_idx(qy, lh, wrap_v);
                         }
@@ -776,7 +793,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             const int64_t rz = (g_volume ? q16_signed(qw, g_wrap_w) * ld
                                          : static_cast<int64_t>(qw) * ld) >>
                                16;
-            if (!g_cube &&
+            if ((!g_cube || g_non_seamless) &&
                 ((wrap_u == abi::TEXTURE_ADDRESS_BORDER &&
                   (rx < 0 || static_cast<uint64_t>(rx) >= lw)) ||
                  (wrap_v == abi::TEXTURE_ADDRESS_BORDER &&
@@ -792,12 +809,16 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 return true;
             }
             uint32_t x = 0, y = 0, tl = layer;
-            if (g_cube) {
+            if (g_cube && !g_non_seamless) {
                 const auto ct = abi::texture_cube_seamless_tap(
                     cube_face, rx, ry, lw);
                 x = ct.x;
                 y = ct.y;
                 tl = layer - cube_face + ct.face;
+            } else if (g_cube) {
+                x = tap_idx(rx, lw, wrap_u);
+                y = tap_idx(ry, lh, wrap_v);
+                tl = layer;
             } else {
                 x = clamp_idx(rx, lw);
                 y = clamp_idx(ry, lh);
@@ -819,6 +840,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             if (!(mask & (1ull << lane))) continue;
             uint32_t layer = 0;
             uint32_t out_words[4] = {0, 0, 0, 0};
+            bool tld_border = false;
             g_cur_sample = 0;
             if (op == aisa::tex::TLD) {
                 int32_t x = 0, y = 0;
@@ -891,9 +913,17 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                             cube_base = static_cast<uint32_t>(ci) *
                                         abi::TEXTURE_CUBE_FACES;
                         }
-                        const auto ct = abi::texture_cube_gather_tap(
-                            cc.face, cc.s_q16, cc.t_q16, lw,
-                            static_cast<uint32_t>(tap));
+                        abi::TextureCubeTap ct;
+                        if (g_non_seamless) {
+                            ct = abi::texture_cube_gather_tap_face(
+                                cc.face, cc.s_q16, cc.t_q16, lw,
+                                static_cast<uint32_t>(tap), wrap_u, wrap_v,
+                                &tld_border);
+                        } else {
+                            ct = abi::texture_cube_gather_tap(
+                                cc.face, cc.s_q16, cc.t_q16, lw,
+                                static_cast<uint32_t>(tap));
+                        }
                         x = static_cast<int32_t>(ct.x);
                         y = static_cast<int32_t>(ct.y);
                         layer = cube_base + ct.face;
@@ -939,25 +969,32 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 }
                 uint32_t u[4];
                 int32_t s[4];
-                if (!tap_i64(static_cast<uint32_t>(lod),
-                             static_cast<uint32_t>(x),
-                             static_cast<uint32_t>(y), z, layer, lane, u,
-                             s))
-                    return false;
-                if (g_integer) {
+                if (tld_border) {
                     for (int c = 0; c < 4; ++c)
-                        out_words[c] = g_sint
-                                           ? static_cast<uint32_t>(s[c])
-                                           : u[c];
+                        out_words[c] = g_integer
+                                           ? border_int(c)
+                                           : as_bits(border_val(c));
                 } else {
-                    float f[4];
-                    if (!tap_f32(static_cast<uint32_t>(lod),
+                    if (!tap_i64(static_cast<uint32_t>(lod),
                                  static_cast<uint32_t>(x),
                                  static_cast<uint32_t>(y), z, layer, lane,
-                                 f))
+                                 u, s))
                         return false;
-                    for (int c = 0; c < 4; ++c)
-                        out_words[c] = as_bits(f[c]);
+                    if (g_integer) {
+                        for (int c = 0; c < 4; ++c)
+                            out_words[c] = g_sint
+                                               ? static_cast<uint32_t>(s[c])
+                                               : u[c];
+                    } else {
+                        float f[4];
+                        if (!tap_f32(static_cast<uint32_t>(lod),
+                                     static_cast<uint32_t>(x),
+                                     static_cast<uint32_t>(y), z, layer,
+                                     lane, f))
+                            return false;
+                        for (int c = 0; c < 4; ++c)
+                            out_words[c] = as_bits(f[c]);
+                    }
                 }
                 apply_swizzle_words(out_words, g_integer);
                 for (int c = 0; c < 4; ++c)
@@ -1478,9 +1515,13 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     const bool arrayed = (flags & abi::TEXTURE_FLAG_ARRAYED) != 0;
     const bool cube = (flags & abi::TEXTURE_FLAG_CUBE) != 0;
     const bool volume = (flags & abi::TEXTURE_FLAG_VOLUME) != 0;
+    const bool non_seamless_cube =
+        cube && !volume &&
+        (flags & abi::TEXTURE_FLAG_CUBE_NON_SEAMLESS) != 0;
     const uint32_t wrap_w_raw =
-        (flags >> abi::TEXTURE_ADDRESS_W_SHIFT) &
-        abi::TEXTURE_ADDRESS_W_MASK;
+        volume ? ((flags >> abi::TEXTURE_ADDRESS_W_SHIFT) &
+                  abi::TEXTURE_ADDRESS_W_MASK)
+               : 0u;
     // Volume descriptor W MIRROR_CLAMP_TO_EDGE uses FLAGS bits 31:29 = 110;
     // bit 31 is otherwise the ASTC HDR-profile selector (invalid on volumes).
     const bool w_mirror_clamp =
@@ -1669,9 +1710,12 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                              " is outside 1.." +
                              std::to_string(abi::TEXTURE_MAX_DEPTH));
         }
-    } else if (wrap_w != 0) {
+    } else if ((flags & (1u << 30)) != 0 ||
+               ((flags & abi::TEXTURE_FLAG_CUBE_NON_SEAMLESS) != 0 &&
+                !cube)) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                     "TEX W address mode requires the volume flag");
+                     "TEX reserved W address mode / non-seamless cube bit "
+                     "requires the volume/cube descriptor form");
     }
     if (astc_hdr_f16 && volume &&
         !tex::is_astc_hdr_f16_volume_format(format)) {
@@ -1797,7 +1841,9 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                          " must be 0 or a multiple of 4");
     }
     if ((flags & ~abi::TEXTURE_FLAG_VALID) != 0 ||
-        (!volume && (flags & 0x70000000u) != 0)) {
+        (!volume &&
+         (((flags & 0x50000000u) != 0) ||
+          (((flags & abi::TEXTURE_FLAG_CUBE_NON_SEAMLESS) != 0) && !cube)))) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX descriptor flags use reserved bits");
     }
@@ -2353,7 +2399,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         const uint32_t cube_layer = layer - cube_face;
         auto tap_addr = [&](int64_t tx, int64_t ty, uint32_t* ox,
                             uint32_t* oy, uint32_t* olayer) {
-            if (cube) {
+            if (cube && !non_seamless_cube) {
                 const auto ct = abi::texture_cube_seamless_tap(
                     cube_face, tx, ty, lw);
                 *ox = ct.x;
@@ -2368,14 +2414,15 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         if (!lane_linear) {
             const int64_t raw_x = sx >> 16;
             const int64_t raw_y = sy >> 16;
-            if (!cube &&
+            if ((!cube || non_seamless_cube) &&
                 ((wrap_u == abi::TEXTURE_ADDRESS_BORDER &&
                   (raw_x < 0 || static_cast<uint64_t>(raw_x) >= lw)) ||
                  (wrap_v == abi::TEXTURE_ADDRESS_BORDER &&
                   (raw_y < 0 || static_cast<uint64_t>(raw_y) >= lh))))
                 return border_tap();
             uint32_t x = 0, y = 0, tl = layer;
-            if (cube && (off_u != 0 || off_v != 0)) {
+            if (cube && !non_seamless_cube &&
+                (off_u != 0 || off_v != 0)) {
                 tap_addr(raw_x, raw_y, &x, &y, &tl);
             } else {
                 x = wrap_index(raw_x, lw, wrap_u);
@@ -2400,7 +2447,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         const uint32_t tx = static_cast<uint32_t>(fxs) & 0xffffu;
         const uint32_t ty = static_cast<uint32_t>(fys) & 0xffffu;
         auto tap = [&](int64_t qx, int64_t qy) {
-            if (!cube &&
+            if ((!cube || non_seamless_cube) &&
                 ((wrap_u == abi::TEXTURE_ADDRESS_BORDER &&
                   (qx < 0 || static_cast<uint64_t>(qx) >= lw)) ||
                  (wrap_v == abi::TEXTURE_ADDRESS_BORDER &&
@@ -2625,6 +2672,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             const uint32_t lw = level_width(static_cast<uint32_t>(lod));
             const uint32_t lh = level_height(static_cast<uint32_t>(lod));
             const uint32_t ld = level_depth(static_cast<uint32_t>(lod));
+            bool tld_border = false;
             if (cube) {
                 const int32_t tap = static_cast<int32_t>(
                     w.r[(i.ra + 2) & 31][lane]);
@@ -2687,9 +2735,17 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                         cube_base = static_cast<uint32_t>(ci) *
                                     abi::TEXTURE_CUBE_FACES;
                     }
-                    const auto ct = abi::texture_cube_gather_tap(
-                        cc.face, cc.s_q16, cc.t_q16, lw,
-                        static_cast<uint32_t>(tap));
+                    abi::TextureCubeTap ct;
+                    if (non_seamless_cube) {
+                        ct = abi::texture_cube_gather_tap_face(
+                            cc.face, cc.s_q16, cc.t_q16, lw,
+                            static_cast<uint32_t>(tap), wrap_u, wrap_v,
+                            &tld_border);
+                    } else {
+                        ct = abi::texture_cube_gather_tap(
+                            cc.face, cc.s_q16, cc.t_q16, lw,
+                            static_cast<uint32_t>(tap));
+                    }
                     x = static_cast<int32_t>(ct.x);
                     y = static_cast<int32_t>(ct.y);
                     layer = cube_base + ct.face;
@@ -2738,7 +2794,21 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                      std::to_string(lh));
                 }
             }
-            if (raw_depth_tld) {
+            if (tld_border) {
+                if (raw_depth_tld) {
+                    const bool white = border_mode == 2;
+                    const uint32_t raw =
+                        format == abi::TEXTURE_FORMAT_D32_SFLOAT
+                            ? (white ? as_bits(1.0f) : 0u)
+                            : (white ? cmp_max : 0u);
+                    r[0] = raw;
+                    r[1] = 0;
+                    r[2] = 0;
+                    r[3] = as_bits(1.0f);
+                } else {
+                    for (int n = 0; n < 4; ++n) r[n] = border_word(n);
+                }
+            } else if (raw_depth_tld) {
                 uint32_t raw = 0;
                 if (!load_raw(static_cast<uint32_t>(lod),
                               static_cast<uint32_t>(x),

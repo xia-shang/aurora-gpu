@@ -5955,7 +5955,7 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/cube_rtl")
   set_tests_properties(texture_cube_rtl PROPERTIES
     SKIP_RETURN_CODE 77
-    TIMEOUT 3600
+    TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
 
   # G6.6l: bounded 3D (volume) textures through the ICD/RefBackend and RTL

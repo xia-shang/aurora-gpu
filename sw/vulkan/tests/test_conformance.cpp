@@ -182,6 +182,10 @@ struct Ctx {
         minlod_create.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
         minlod_create.minLod = VK_TRUE;
+        VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT nonseamless_create{};
+        nonseamless_create.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT;
+        nonseamless_create.nonSeamlessCubeMap = VK_TRUE;
         VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg_explicit{};
         wg_explicit.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
@@ -234,7 +238,8 @@ struct Ctx {
         smi.pNext = &maxreconv;
         maxreconv.pNext = &smf;
         smf.pNext = &minlod_create;
-        minlod_create.pNext = &line_feat_create;
+        minlod_create.pNext = &nonseamless_create;
+        nonseamless_create.pNext = &line_feat_create;
         line_feat_create.pNext = &pp_create;
         pp_create.pNext = &subgroup_size_control;
         subgroup_size_control.pNext = &pipeline_exec_create;
@@ -277,8 +282,9 @@ struct Ctx {
                               "VK_KHR_maintenance7",
                               "VK_EXT_image_compression_control",
                               "VK_KHR_push_descriptor",
-                              "VK_EXT_discard_rectangles"};
-        dci.enabledExtensionCount = 31;
+                              "VK_EXT_discard_rectangles",
+                              "VK_EXT_non_seamless_cube_map"};
+        dci.enabledExtensionCount = 32;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -404,6 +410,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_image_compression_control",
         "VK_EXT_depth_range_unrestricted",
         "VK_EXT_discard_rectangles",
+        "VK_EXT_non_seamless_cube_map",
     };
     for (const char* name : required) {
         const bool found = has_extension(exts, name);
@@ -10750,6 +10757,136 @@ bool test_sampler_limits(Ctx& ctx) {
            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
            VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, 0.0f, 15.0f, 0.0f, false, 1.0f,
            true);
+
+    // VK_EXT_non_seamless_cube_map metadata, standalone feature query,
+    // direct/nested device gating, extension-only devices and VUID-06788
+    // sampler create flag validation (other sampler forms unaffected).
+    {
+        uint32_t n = 0;
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                      nullptr));
+        std::vector<VkExtensionProperties> exts(n);
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                      exts.data()));
+        uint32_t count = 0;
+        bool spec1 = false;
+        for (const VkExtensionProperties& e : exts)
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_non_seamless_cube_map") == 0) {
+                ++count;
+                spec1 = e.specVersion == 1;
+            }
+        EXPECT(count == 1 && spec1 &&
+                   VK_EXT_NON_SEAMLESS_CUBE_MAP_SPEC_VERSION == 1 &&
+                   std::strcmp(VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME,
+                               "VK_EXT_non_seamless_cube_map") == 0,
+               "VK_EXT_non_seamless_cube_map advertised once at spec 1");
+        VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT q{};
+        q.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 qf2{};
+        qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        qf2.pNext = &q;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &qf2);
+        EXPECT(q.nonSeamlessCubeMap == VK_TRUE,
+               "nonSeamlessCubeMap feature advertised true");
+
+        VkSamplerCreateInfo stmp{};
+        stmp.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        stmp.magFilter = stmp.minFilter = VK_FILTER_LINEAR;
+        stmp.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        stmp.addressModeU = stmp.addressModeV = stmp.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        stmp.maxLod = 1.0f;
+        stmp.flags = VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT;
+        VkSampler ok_s = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateSampler(ctx.device, &stmp, nullptr, &ok_s));
+        EXPECT(ok_s != VK_NULL_HANDLE,
+               "non-seamless sampler accepted on feature device");
+        if (ok_s) vkDestroySampler(ctx.device, ok_s, nullptr);
+        VkSamplerCreateInfo badflags = stmp;
+        badflags.flags = static_cast<VkSamplerCreateFlags>(
+            VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT | 1u);
+        VkSampler bad_s = VK_NULL_HANDLE;
+        EXPECT(vkCreateSampler(ctx.device, &badflags, nullptr, &bad_s) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "unsupported sampler flag rejected");
+        EXPECT(bad_s == VK_NULL_HANDLE,
+               "rejected sampler handle stays null");
+
+        const char* ext = "VK_EXT_non_seamless_cube_map";
+        auto make_dev = [&](const void* pnext, bool with_ext,
+                            VkDevice* out) -> VkResult {
+            *out = VK_NULL_HANDLE;
+            float prio = 1.0f;
+            VkDeviceQueueCreateInfo qci{};
+            qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            qci.queueFamilyIndex = 0;
+            qci.queueCount = 1;
+            qci.pQueuePriorities = &prio;
+            VkDeviceCreateInfo dci{};
+            dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            dci.queueCreateInfoCount = 1;
+            dci.pQueueCreateInfos = &qci;
+            dci.enabledExtensionCount = with_ext ? 1u : 0u;
+            dci.ppEnabledExtensionNames = with_ext ? &ext : nullptr;
+            dci.pNext = const_cast<void*>(pnext);
+            return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+        };
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT f{};
+            f.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT;
+            f.nonSeamlessCubeMap = VK_TRUE;
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            const void* pn = nested ? static_cast<const void*>(&f2)
+                                    : static_cast<const void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(make_dev(pn, false, &bad) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                   nested ? "nested nonSeamlessCubeMap requires extension"
+                          : "direct nonSeamlessCubeMap requires extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            VkDevice good = VK_NULL_HANDLE;
+            VK_CHECK(make_dev(pn, true, &good));
+            if (good) {
+                VkSampler s = VK_NULL_HANDLE;
+                EXPECT(vkCreateSampler(good, &stmp, nullptr, &s) ==
+                           VK_SUCCESS,
+                       "non-seamless sampler on extension+feature probe "
+                       "device");
+                if (s) vkDestroySampler(good, s, nullptr);
+                vkDestroyDevice(good, nullptr);
+            }
+            f.nonSeamlessCubeMap = static_cast<VkBool32>(2);
+            bad = VK_NULL_HANDLE;
+            EXPECT(make_dev(pn, true, &bad) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                   nested ? "nested non-boolean nonSeamlessCubeMap rejected"
+                          : "direct non-boolean nonSeamlessCubeMap rejected");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        VkDevice ext_only = VK_NULL_HANDLE;
+        EXPECT(make_dev(nullptr, true, &ext_only) == VK_SUCCESS,
+               "non-seamless extension-only device accepted");
+        if (ext_only) {
+            VkSampler s = VK_NULL_HANDLE;
+            EXPECT(vkCreateSampler(ext_only, &stmp, nullptr, &s) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                   "non-seamless sampler rejected without feature "
+                   "(VUID 06788)");
+            EXPECT(s == VK_NULL_HANDLE,
+                   "rejected non-seamless sampler handle stays null");
+            stmp.flags = 0;
+            EXPECT(vkCreateSampler(ext_only, &stmp, nullptr, &s) ==
+                       VK_SUCCESS,
+                   "seamless sampler accepted on extension-only device");
+            if (s) vkDestroySampler(ext_only, s, nullptr);
+            vkDestroyDevice(ext_only, nullptr);
+        }
+    }
     return true;
 }
 

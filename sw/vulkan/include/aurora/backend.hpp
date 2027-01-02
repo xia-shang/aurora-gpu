@@ -632,7 +632,10 @@ constexpr uint32_t TEXTURE_MAX_LAYERS = 256;
 // selecting face + (sc,tc), and the layer is face + cubeIndex*6.  Cube faces
 // must be square (width == height).  Filter taps outside a face map across the
 // shared cube edge via texture_cube_seamless_tap() (seamless cross-face
-// filtering within the same cube, never across cube-array layers); zero/NaN
+// filtering within the same cube, never across cube-array layers); when
+// VK_EXT_non_seamless_cube_map set bit 29 (TEXTURE_FLAG_CUBE_NON_SEAMLESS)
+// the sampler U/V address modes apply within the selected face instead
+// (texture_cube_face_tap()).  Zero/NaN
 // directions and out-of-range cube indices deterministically fault with code
 // 3.  Bounded cube TLD gather uses the class-5 TLD opcode: direction x/y/z
 // in ra+0/1/6, tap selector 0..3 in ra+2, signed cube-array index in ra+7,
@@ -654,6 +657,15 @@ constexpr uint32_t TEXTURE_MAX_LAYERS = 256;
 constexpr uint32_t TEXTURE_FLAG_CUBE = 1u << 27;
 constexpr uint32_t TEXTURE_CUBE_FACES = 6;
 constexpr uint32_t TEXTURE_CUBE_MAX_LAYERS = 60;
+// Bit 29 on a non-volume cube descriptor: non-seamless cube map filtering
+// (VK_EXT_non_seamless_cube_map).  The reserved non-volume W address-mode
+// bit is reused only for cube descriptors (bit 30 remains reserved; bit 29
+// on a non-cube non-volume descriptor remains reserved).  When set, cube
+// filter and gather taps stay on the selected face and apply the sampler
+// U/V address modes (including CLAMP_TO_BORDER) within that face rather than
+// seamless cross-face mapping.  Volume descriptors keep bits 29..30 as the
+// 2-bit W address mode.
+constexpr uint32_t TEXTURE_FLAG_CUBE_NON_SEAMLESS = 1u << 29;
 // Bit 28: 3D (volume) descriptor (G6.6l).  The image is a single-layer volume
 // with tightly packed z-slices inside every mip level; the high 16 bits of
 // TEXTURE_MIP_COUNT carry the base depth (1..TEXTURE_MAX_DEPTH) instead of an
@@ -661,7 +673,8 @@ constexpr uint32_t TEXTURE_CUBE_MAX_LAYERS = 60;
 // normalized W coordinate is passed per lane in ra+7 (F32 for TEX/TXL/
 // TEX.GRAD, signed i32 for TLD), using the same operand slot as 2D array
 // layers.  Bits 29..30 carry the 2-bit W address mode (0 clamp, 1 repeat,
-// 2 mirrored, 3 border) and must be zero on non-volume descriptors.  BC/ASTC
+// 2 mirrored, 3 border) and must be zero on non-volume descriptors (except
+// bit 29 = TEXTURE_FLAG_CUBE_NON_SEAMLESS on cube descriptors).  BC/ASTC
 // compression is rejected loudly for volumes; G6.6p supports bounded volume
 // anisotropy through the optional TEX.GRAD rc W-gradient register pair (see
 // texture_aniso_volume below).  Mip levels
@@ -944,6 +957,63 @@ inline TextureCubeTap texture_cube_gather_tap(uint32_t face, uint32_t s_q16,
     static const int32_t dy[4] = {1, 1, 0, 0};
     const uint32_t t = tap & 3u;
     return texture_cube_seamless_tap(face, x0 + dx[t], y0 + dy[t], size);
+}
+
+// VK_EXT_non_seamless_cube_map: face-local tap addressing shared by the
+// RefBackend, Python emulator, RTL TMU and TMU testbench.  The selected face
+// never changes; REPEAT wraps the integer tap within the face, CLAMP_TO_BORDER
+// reports out-of-range taps through `border` (the index is clamped for a
+// harmless fetch) and all other address modes clamp to the face edge.  This
+// matches the bounded 2D tap contract (texture wrapping is transformed before
+// tap selection; REPEAT and border are resolved per tap).
+inline TextureCubeTap texture_cube_face_tap(uint32_t face, int64_t x,
+                                            int64_t y, uint32_t size,
+                                            uint32_t wrap_u, uint32_t wrap_v,
+                                            bool* border) {
+    auto idx = [size](int64_t v, uint32_t mode) -> uint32_t {
+        if (mode == TEXTURE_ADDRESS_REPEAT) {
+            v %= static_cast<int64_t>(size);
+            if (v < 0) v += static_cast<int64_t>(size);
+            return static_cast<uint32_t>(v);
+        }
+        if (v < 0) v = 0;
+        if (static_cast<uint64_t>(v) >= size)
+            v = static_cast<int64_t>(size) - 1;
+        return static_cast<uint32_t>(v);
+    };
+    const bool out_u = x < 0 || static_cast<uint64_t>(x) >= size;
+    const bool out_v = y < 0 || static_cast<uint64_t>(y) >= size;
+    if (border)
+        *border = (wrap_u == TEXTURE_ADDRESS_BORDER && out_u) ||
+                  (wrap_v == TEXTURE_ADDRESS_BORDER && out_v);
+    TextureCubeTap out;
+    out.face = face;
+    out.x = idx(x, wrap_u);
+    out.y = idx(y, wrap_v);
+    return out;
+}
+
+// Non-seamless cube gather tap: same linear-gather footprint origin as
+// texture_cube_gather_tap() but resolved within the selected face with the
+// caller's U/V address modes (VK_EXT_non_seamless_cube_map).
+inline TextureCubeTap texture_cube_gather_tap_face(
+    uint32_t face, uint32_t s_q16, uint32_t t_q16, uint32_t size, uint32_t tap,
+    uint32_t wrap_u, uint32_t wrap_v, bool* border) {
+    auto floor_div = [](int64_t a, int64_t b) -> int64_t {
+        int64_t q = a / b;
+        const int64_t r = a % b;
+        if (r != 0 && ((r < 0) != (b < 0))) --q;
+        return q;
+    };
+    const int64_t sx = static_cast<int64_t>(s_q16) * size;
+    const int64_t sy = static_cast<int64_t>(t_q16) * size;
+    const int64_t x0 = floor_div(sx - 32768, 65536);
+    const int64_t y0 = floor_div(sy - 32768, 65536);
+    static const int32_t dx[4] = {0, 1, 1, 0};
+    static const int32_t dy[4] = {1, 1, 0, 0};
+    const uint32_t t = tap & 3u;
+    return texture_cube_face_tap(face, x0 + dx[t], y0 + dy[t], size, wrap_u,
+                                 wrap_v, border);
 }
 
 // G6.6o exact bounded rotated elliptical anisotropy contract shared by the
