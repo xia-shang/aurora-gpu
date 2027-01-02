@@ -392,6 +392,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool shader_maximal_reconvergence_requested = false;
     bool shader_expect_assume_requested = false;
     bool shader_relaxed_extended_instruction_requested = false;
+    bool shader_replicated_composites_requested = false;
     bool workgroup_memory_explicit_layout_requested = false;
     bool workgroup_memory_explicit_layout_scalar_requested = false;
     bool line_rasterization_rectangular_requested = false;
@@ -956,6 +957,28 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         return VK_SUCCESS;
     };
+    auto capture_shader_replicated_composites =
+        [&](const VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT*
+                f) -> VkResult {
+        if (f->shaderReplicatedComposites != VK_FALSE &&
+            f->shaderReplicatedComposites != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: shaderReplicatedComposites must be a "
+                      "boolean value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->shaderReplicatedComposites) {
+            if (enabled_ext_names.count(
+                    "VK_EXT_shader_replicated_composites") == 0) {
+                ICD_ERROR("vkCreateDevice: shaderReplicatedComposites "
+                          "requires the "
+                          "VK_EXT_shader_replicated_composites extension to "
+                          "be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            shader_replicated_composites_requested = true;
+        }
+        return VK_SUCCESS;
+    };
     auto capture_workgroup_memory_explicit_layout =
         [&](const VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR*
                 f) -> VkResult {
@@ -1364,6 +1387,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                     inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT) {
+                        VkResult rr =
+                            capture_shader_replicated_composites(
+                                reinterpret_cast<const VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT*>(
+                                    inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR) {
                         VkResult rr = capture_workgroup_memory_explicit_layout(
                             reinterpret_cast<const VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR*>(
@@ -1733,6 +1763,15 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     s);
                 VkResult rr =
                     capture_shader_relaxed_extended_instruction(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT*>(
+                    s);
+                VkResult rr =
+                    capture_shader_replicated_composites(f);
                 if (rr != VK_SUCCESS) return rr;
                 break;
             }
@@ -3195,6 +3234,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->shader_expect_assume = shader_expect_assume_requested;
     dev->shader_relaxed_extended_instruction =
         shader_relaxed_extended_instruction_requested;
+    dev->shader_replicated_composites =
+        shader_replicated_composites_requested;
     dev->workgroup_memory_explicit_layout =
         workgroup_memory_explicit_layout_requested;
     dev->workgroup_memory_explicit_layout_scalar_block_layout =

@@ -3524,7 +3524,39 @@ namespace spirv_detail {
         return true;
     }
 
-
+    bool Frontend::composite_construct_replicate(const Insn& ins,
+                                                 std::string* error) {
+        if (ins.args.size() != 3)
+            return fail(error,
+                        "malformed OpCompositeConstructReplicateEXT "
+                        "(expected Result Type, Result and Value operands)");
+        if (!env_.has_capability(CapReplicatedCompositesEXT))
+            return fail(error,
+                        "OpCompositeConstructReplicateEXT requires SPIR-V "
+                        "capability ReplicatedCompositesEXT");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const uint32_t value_id = ins.args[2];
+        const uint32_t value_type = value_type_id(value_id);
+        if (value_type == 0)
+            return fail(error,
+                        "OpCompositeConstructReplicateEXT Value <id> " +
+                            std::to_string(value_id) +
+                            " has no definition or unknown type");
+        uint32_t constituents = 0;
+        if (!replicated_composite_constituents(
+                result_type, value_type, &constituents,
+                "OpCompositeConstructReplicateEXT", error))
+            return false;
+        Insn expanded;
+        expanded.op = OpCompositeConstruct;
+        expanded.args.reserve(2 + constituents);
+        expanded.args.push_back(result_type);
+        expanded.args.push_back(result_id);
+        for (uint32_t i = 0; i < constituents; ++i)
+            expanded.args.push_back(value_id);
+        return composite_construct(expanded, error);
+    }
 
     bool Frontend::composite_extract(const Insn& ins, std::string* error) {
         if (ins.args.size() < 4)

@@ -144,6 +144,10 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
     r.uses_shader_relaxed_extended_instruction_extension =
         fe.uses_shader_relaxed_extended_instruction_extension;
     r.uses_non_semantic_info = fe.uses_non_semantic_info;
+    r.uses_shader_replicated_composites =
+        fe.uses_shader_replicated_composites;
+    r.uses_shader_replicated_composites_extension =
+        fe.uses_shader_replicated_composites_extension;
     r.uses_workgroup_memory_explicit_layout =
         fe.uses_workgroup_memory_explicit_layout;
     r.uses_workgroup_memory_explicit_layout_extension =

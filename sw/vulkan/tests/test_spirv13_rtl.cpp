@@ -110,6 +110,10 @@ int main() {
         {"shader_relaxed_extended_instruction",
          aurora_spirv13_test::shader_relaxed_extended_instruction_module(),
          7u});
+    cases.push_back(
+        {"shader_replicated_composites",
+         aurora_spirv13_test::shader_replicated_composites_module(),
+         291u});
     cases.push_back({"workgroup_explicit_layout",
                      aurora_spirv13_test::workgroup_explicit_layout_module(),
                      11u});

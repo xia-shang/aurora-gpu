@@ -2504,6 +2504,9 @@ struct VkDevice_T {
     // VK_KHR_shader_relaxed_extended_instruction feature enabled at device
     // creation (gates pipelines whose shader uses OpExtInstWithForwardRefsKHR).
     bool shader_relaxed_extended_instruction = false;
+    // VK_EXT_shader_replicated_composites feature enabled at device creation
+    // (gates pipelines whose shader declares ReplicatedCompositesEXT).
+    bool shader_replicated_composites = false;
     // VK_KHR_workgroup_memory_explicit_layout enabled features.  Base and
     // scalar Block layout execute on both backends; the 8/16-bit access bits
     // are never advertised or enabled.

@@ -6815,6 +6815,141 @@ void test_shader_relaxed_extended_instruction() {
     }
 }
 
+// SPV_EXT_replicated_composites: replicated constants, spec constants and
+// runtime composite constructs lower through the LLVM pipeline with the same
+// AISA as ordinary composite spelling and record extension/feature metadata.
+void test_shader_replicated_composites() {
+    using aurora_spirv13_test::Module;
+    using aurora_spirv13_test::kVersion13;
+    const std::vector<uint8_t> pos =
+        aurora_spirv13_test::shader_replicated_composites_module(
+            true, true, true);
+    const std::vector<uint8_t> base =
+        aurora_spirv13_test::shader_replicated_composites_module(
+            false, false, false);
+    const std::vector<uint8_t> ext_only =
+        aurora_spirv13_test::shader_replicated_composites_module(
+            false, false, true);
+    aurora::LlvmCompileResult plr =
+        aurora::compile_spirv_llvm(pos.data(), pos.size(), {});
+    aurora::LlvmCompileResult blr =
+        aurora::compile_spirv_llvm(base.data(), base.size(), {});
+    aurora::LlvmCompileResult elr =
+        aurora::compile_spirv_llvm(ext_only.data(), ext_only.size(), {});
+    CHECK(plr.result.ok,
+          ("replicated composites LLVM: " + plr.result.error).c_str());
+    CHECK(blr.result.ok,
+          ("replicated baseline LLVM: " + blr.result.error).c_str());
+    CHECK(elr.result.ok,
+          ("replicated extension-only LLVM: " + elr.result.error).c_str());
+    CHECK(plr.result.ok && plr.result.uses_shader_replicated_composites &&
+              plr.result.uses_shader_replicated_composites_extension,
+          "replicated composites record capability and extension metadata");
+    CHECK(blr.result.ok &&
+              !blr.result.uses_shader_replicated_composites &&
+              !blr.result.uses_shader_replicated_composites_extension,
+          "replicated baseline leaves metadata clear");
+    CHECK(elr.result.ok &&
+              elr.result.uses_shader_replicated_composites_extension &&
+              !elr.result.uses_shader_replicated_composites,
+          "replicated extension-only module metadata");
+    CHECK(plr.result.ok && blr.result.ok &&
+              plr.result.code == blr.result.code,
+          "replicated composites preserve LLVM-pipeline AISA words");
+    {
+        const std::vector<uint8_t> frag =
+            aurora_spirv13_test::shader_replicated_composites_fragment_module();
+        aurora::LlvmCompileResult fr =
+            aurora::compile_spirv_llvm(frag.data(), frag.size(), {});
+        CHECK(fr.result.ok, ("replicated fragment LLVM: " +
+                             fr.result.error)
+                                .c_str());
+        CHECK(fr.result.ok &&
+                  fr.result.uses_shader_replicated_composites &&
+                  fr.result.uses_shader_replicated_composites_extension &&
+                  fr.result.graphics.stage ==
+                      aurora::GraphicsInfo::Fragment,
+              "replicated fragment shader metadata through LLVM pipeline");
+    }
+    {
+        const std::vector<uint8_t> noext =
+            aurora_spirv13_test::shader_replicated_composites_module(
+                true, true, false);
+        aurora::LlvmCompileResult r =
+            aurora::compile_spirv_llvm(noext.data(), noext.size(), {});
+        CHECK(!r.result.ok &&
+                  r.result.error.find("SPV_EXT_replicated_composites") !=
+                      std::string::npos,
+              "replicated capability without extension rejected");
+        const std::vector<uint8_t> nocap =
+            aurora_spirv13_test::shader_replicated_composites_module(
+                true, false, true);
+        aurora::LlvmCompileResult c =
+            aurora::compile_spirv_llvm(nocap.data(), nocap.size(), {});
+        CHECK(!c.result.ok &&
+                  c.result.error.find("ReplicatedCompositesEXT") !=
+                      std::string::npos,
+              "replicated instructions without capability rejected");
+    }
+    // Invalid Result Type / Value shapes stay loud through the LLVM pipeline.
+    {
+        Module m(kVersion13);
+        m.ins(17, {1});
+        m.ins(17, {6024});
+        m.ins(10, Module::str_words("SPV_EXT_replicated_composites"));
+        m.ins(14, {0, 1});
+        m.entry_point(5, 20, "main");
+        m.ins(16, {20, 17, 1, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(21, {3, 32, 0});
+        m.ins(22, {4, 32});
+        m.ins(43, {3, 5, 9});
+        m.ins(50, {3, 6, 9});
+        m.ins(30, {7, 3, 4});  // heterogeneous struct
+        m.ins(4461, {7, 8, 5});
+        m.ins(54, {1, 20, 0, 2});
+        m.ins(248, {21});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(22);
+        const std::vector<uint8_t> blob = m.bytes();
+        aurora::LlvmCompileResult r =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(!r.result.ok &&
+                  r.result.error.find("homogeneous composite") !=
+                      std::string::npos,
+              "heterogeneous replicated struct rejected by LLVM pipeline");
+    }
+    {
+        Module m(kVersion13);
+        m.ins(17, {1});
+        m.ins(17, {6024});
+        m.ins(10, Module::str_words("SPV_EXT_replicated_composites"));
+        m.ins(14, {0, 1});
+        m.entry_point(5, 20, "main");
+        m.ins(16, {20, 17, 1, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(21, {3, 32, 0});
+        m.ins(23, {4, 3, 4});
+        m.ins(50, {3, 5, 7});
+        m.ins(4461, {4, 6, 5});  // plain constant from spec constant
+        m.ins(54, {1, 20, 0, 2});
+        m.ins(248, {21});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(22);
+        const std::vector<uint8_t> blob = m.bytes();
+        aurora::LlvmCompileResult r =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(!r.result.ok &&
+                  r.result.error.find("non-specialization") !=
+                      std::string::npos,
+              "plain replicated constant with spec Value rejected");
+    }
+}
+
 // SPV_KHR_workgroup_memory_explicit_layout: explicit Workgroup Block layout
 // with Offset/ArrayStride, scalar-alignment feature, aliasing shared storage
 // and negative validation through the LLVM compiler pipeline.
@@ -16179,6 +16314,7 @@ int main() {
     test_subgroup_primitive_words();
     test_shader_expect_assume();
     test_shader_relaxed_extended_instruction();
+    test_shader_replicated_composites();
     test_workgroup_memory_explicit_layout();
     test_sparse_layout();
     test_storage_images();

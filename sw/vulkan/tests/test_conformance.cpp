@@ -169,6 +169,11 @@ struct Ctx {
         relaxed_ext_inst.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_RELAXED_EXTENDED_INSTRUCTION_FEATURES_KHR;
         relaxed_ext_inst.shaderRelaxedExtendedInstruction = VK_TRUE;
+        VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT
+            replicated_comp{};
+        replicated_comp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
+        replicated_comp.shaderReplicatedComposites = VK_TRUE;
         VkPhysicalDeviceImageViewMinLodFeaturesEXT minlod_create{};
         minlod_create.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
@@ -213,7 +218,8 @@ struct Ctx {
         sliced_feat.pNext = &image_2d_view;
         image_2d_view.pNext = &expect_assume;
         expect_assume.pNext = &relaxed_ext_inst;
-        relaxed_ext_inst.pNext = &wg_explicit;
+        relaxed_ext_inst.pNext = &replicated_comp;
+        replicated_comp.pNext = &wg_explicit;
         wg_explicit.pNext = &smi;
         smi.pNext = &maxreconv;
         maxreconv.pNext = &smf;
@@ -246,6 +252,7 @@ struct Ctx {
                               "VK_EXT_subpass_merge_feedback",
                               "VK_KHR_shader_expect_assume",
                               "VK_KHR_shader_relaxed_extended_instruction",
+                              "VK_EXT_shader_replicated_composites",
                               "VK_EXT_image_view_min_lod",
                               "VK_KHR_workgroup_memory_explicit_layout",
                               "VK_KHR_line_rasterization",
@@ -255,7 +262,7 @@ struct Ctx {
                               "VK_KHR_maintenance6",
                               "VK_EXT_image_compression_control",
                               "VK_KHR_push_descriptor"};
-        dci.enabledExtensionCount = 25;
+        dci.enabledExtensionCount = 26;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -358,6 +365,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_KHR_shader_maximal_reconvergence",
         "VK_KHR_shader_expect_assume",
         "VK_KHR_shader_relaxed_extended_instruction",
+        "VK_EXT_shader_replicated_composites",
         "VK_KHR_workgroup_memory_explicit_layout",
         "VK_KHR_driver_properties",
         "VK_KHR_shader_atomic_int64",
@@ -456,6 +464,10 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         relaxed_ext_inst_feat{};
     relaxed_ext_inst_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_RELAXED_EXTENDED_INSTRUCTION_FEATURES_KHR;
+    VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT
+        replicated_comp_feat{};
+    replicated_comp_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
     VkPhysicalDeviceImageViewMinLodFeaturesEXT minlod_feat{};
     minlod_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
@@ -494,7 +506,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     smi_feat.pNext = &smf_feat;
     smf_feat.pNext = &expect_assume_feat;
     expect_assume_feat.pNext = &relaxed_ext_inst_feat;
-    relaxed_ext_inst_feat.pNext = &wg_feat;
+    relaxed_ext_inst_feat.pNext = &replicated_comp_feat;
+    replicated_comp_feat.pNext = &wg_feat;
     wg_feat.pNext = &minlod_feat;
     minlod_feat.pNext = &pp_feat;
     pp_feat.pNext = &pipeline_exec_feat;
@@ -549,6 +562,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         smf_feat.subpassMergeFeedback,
         expect_assume_feat.shaderExpectAssume,
         relaxed_ext_inst_feat.shaderRelaxedExtendedInstruction,
+        replicated_comp_feat.shaderReplicatedComposites,
         wg_feat.workgroupMemoryExplicitLayout,
         wg_feat.workgroupMemoryExplicitLayoutScalarBlockLayout,
         wg_feat.workgroupMemoryExplicitLayout8BitAccess,
@@ -616,6 +630,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
            "VK_KHR_shader_expect_assume feature true");
     EXPECT(relaxed_ext_inst_feat.shaderRelaxedExtendedInstruction == VK_TRUE,
            "VK_KHR_shader_relaxed_extended_instruction feature true");
+    EXPECT(replicated_comp_feat.shaderReplicatedComposites == VK_TRUE,
+           "VK_EXT_shader_replicated_composites feature true");
     EXPECT(wg_feat.workgroupMemoryExplicitLayout == VK_TRUE &&
                wg_feat.workgroupMemoryExplicitLayoutScalarBlockLayout ==
                    VK_TRUE &&
@@ -3484,6 +3500,430 @@ bool test_shader_relaxed_extended_instruction(Ctx& ctx) {
     if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
     if (dsl) vkDestroyDescriptorSetLayout(ctx.device, dsl, nullptr);
     if (module) vkDestroyShaderModule(ctx.device, module, nullptr);
+    return true;
+}
+
+bool test_shader_replicated_composites(Ctx& ctx) {
+    // VK_EXT_shader_replicated_composites metadata, feature query, pipeline
+    // feature/extension gating and compute+graphics execution on both
+    // backends.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    uint32_t found = 0;
+    bool spec1 = false;
+    for (const VkExtensionProperties& e : exts)
+        if (std::strcmp(e.extensionName,
+                        "VK_EXT_shader_replicated_composites") == 0) {
+            ++found;
+            spec1 = e.specVersion == 1;
+        }
+    EXPECT(found == 1 && spec1,
+           "VK_EXT_shader_replicated_composites advertised once at spec "
+           "version 1");
+    VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT feat{};
+    feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &feat;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+    EXPECT(feat.shaderReplicatedComposites == VK_TRUE,
+           "shaderReplicatedComposites feature advertised true on both "
+           "backends");
+
+    const std::vector<uint8_t> bytes =
+        aurora_spirv13_test::shader_replicated_composites_module();
+    VkShaderModuleCreateInfo smi{};
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi.codeSize = bytes.size();
+    smi.pCode = reinterpret_cast<const uint32_t*>(bytes.data());
+    VkShaderModule module = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateShaderModule(ctx.device, &smi, nullptr, &module));
+    VkDescriptorSetLayoutBinding binding{};
+    binding.binding = 0;
+    binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binding.descriptorCount = 1;
+    binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo dli{};
+    dli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dli.bindingCount = 1;
+    dli.pBindings = &binding;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &dli, nullptr, &dsl));
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &dsl;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+    VkComputePipelineCreateInfo cpi{};
+    cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = module;
+    cpi.stage.pName = "main";
+    cpi.layout = layout;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &cpi,
+                                      nullptr, &pipeline));
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    VkDescriptorPoolCreateInfo dpi{};
+    dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpi.maxSets = 1;
+    dpi.poolSizeCount = 1;
+    dpi.pPoolSizes = &ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorPool(ctx.device, &dpi, nullptr, &pool));
+    VkDescriptorSetAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &dsl;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &set));
+    Buffer out{};
+    if (!make_buffer(ctx, 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &out))
+        return false;
+    VkDescriptorBufferInfo bi{out.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w{};
+    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w.dstSet = set;
+    w.dstBinding = 0;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w.pBufferInfo = &bi;
+    vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+    VK_CHECK(vkResetCommandBuffer(ctx.cb, 0));
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &cbbi));
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout,
+                            0, 1, &set, 0, nullptr);
+    vkCmdDispatch(ctx.cb, 1, 1, 1);
+    VK_CHECK(vkEndCommandBuffer(ctx.cb));
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &ctx.cb;
+    VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(ctx.queue));
+    const uint32_t* words = static_cast<const uint32_t*>(out.mapped);
+    EXPECT(words[0] == 291u && words[1] == 168u && words[2] == 15u &&
+               words[3] == 60u && words[4] == 28u && words[5] == 20u,
+           "replicated composite dispatch writes exact per-form values");
+    std::printf("conformance: VK_EXT_shader_replicated_composites compute "
+                "forms %u/%u/%u/%u/%u/%u\n",
+                words[0], words[1], words[2], words[3], words[4], words[5]);
+
+    // Pipeline feature/extension gating on extension-only and plain devices.
+    auto try_pipeline = [&](VkDevice dev,
+                            const std::vector<uint8_t>& blob) -> VkResult {
+        VkShaderModuleCreateInfo ms{};
+        ms.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        ms.codeSize = blob.size();
+        ms.pCode = reinterpret_cast<const uint32_t*>(blob.data());
+        VkShaderModule md = VK_NULL_HANDLE;
+        VkResult rr = vkCreateShaderModule(dev, &ms, nullptr, &md);
+        if (rr != VK_SUCCESS) return rr;
+        VkDescriptorSetLayoutCreateInfo ldi{};
+        ldi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        ldi.bindingCount = 1;
+        ldi.pBindings = &binding;
+        VkDescriptorSetLayout dl = VK_NULL_HANDLE;
+        rr = vkCreateDescriptorSetLayout(dev, &ldi, nullptr, &dl);
+        if (rr != VK_SUCCESS) {
+            vkDestroyShaderModule(dev, md, nullptr);
+            return rr;
+        }
+        VkDescriptorSetLayout local_layouts[1] = {dl};
+        VkPipelineLayoutCreateInfo lpli{};
+        lpli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        lpli.setLayoutCount = 1;
+        lpli.pSetLayouts = local_layouts;
+        VkPipelineLayout pl = VK_NULL_HANDLE;
+        rr = vkCreatePipelineLayout(dev, &lpli, nullptr, &pl);
+        if (rr != VK_SUCCESS) {
+            vkDestroyDescriptorSetLayout(dev, dl, nullptr);
+            vkDestroyShaderModule(dev, md, nullptr);
+            return rr;
+        }
+        VkComputePipelineCreateInfo c{};
+        c.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        c.stage.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        c.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        c.stage.module = md;
+        c.stage.pName = "main";
+        c.layout = pl;
+        VkPipeline p = VK_NULL_HANDLE;
+        rr = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &c, nullptr,
+                                      &p);
+        if (p) vkDestroyPipeline(dev, p, nullptr);
+        vkDestroyPipelineLayout(dev, pl, nullptr);
+        vkDestroyDescriptorSetLayout(dev, dl, nullptr);
+        vkDestroyShaderModule(dev, md, nullptr);
+        return rr;
+    };
+    const char* rep_ext[] = {"VK_EXT_shader_replicated_composites"};
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{};
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = 0;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+    auto make_probe_device = [&](bool with_ext, VkDevice* dev) {
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = with_ext ? 1u : 0u;
+        dci.ppEnabledExtensionNames = with_ext ? rep_ext : nullptr;
+        return vkCreateDevice(ctx.phys, &dci, nullptr, dev);
+    };
+    {
+        VkDevice nofeat = VK_NULL_HANDLE;
+        EXPECT(make_probe_device(true, &nofeat) == VK_SUCCESS &&
+                   nofeat != VK_NULL_HANDLE,
+               "replicated-composites extension-only device created");
+        if (nofeat) {
+            EXPECT(try_pipeline(nofeat, bytes) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                   "replicated-composites pipeline requires the enabled "
+                   "feature");
+            const std::vector<uint8_t> ext_only =
+                aurora_spirv13_test::shader_replicated_composites_module(
+                    false, false, true);
+            EXPECT(try_pipeline(nofeat, ext_only) == VK_SUCCESS,
+                   "extension-only replicated-composites module accepted "
+                   "without the feature");
+            vkDestroyDevice(nofeat, nullptr);
+        }
+        VkDevice plain = VK_NULL_HANDLE;
+        EXPECT(make_probe_device(false, &plain) == VK_SUCCESS &&
+                   plain != VK_NULL_HANDLE,
+               "plain device created for replicated-composites gating");
+        if (plain) {
+            EXPECT(try_pipeline(plain, bytes) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                   "replicated-composites pipeline requires the enabled "
+                   "extension");
+            vkDestroyDevice(plain, nullptr);
+        }
+    }
+
+    destroy_buffer(ctx, &out);
+    if (pool) vkDestroyDescriptorPool(ctx.device, pool, nullptr);
+    if (pipeline) vkDestroyPipeline(ctx.device, pipeline, nullptr);
+    if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    if (dsl) vkDestroyDescriptorSetLayout(ctx.device, dsl, nullptr);
+    if (module) vkDestroyShaderModule(ctx.device, module, nullptr);
+
+    // Graphics execution: fragment shader constructs a replicated white vec4.
+    const std::vector<uint8_t> vs_blob =
+        read_file(std::string(AURORA_SPV_DIR) + "/depth_tri.vert.spv");
+    const std::vector<uint8_t> fs_blob =
+        aurora_spirv13_test::shader_replicated_composites_fragment_module();
+    EXPECT(!vs_blob.empty() && !fs_blob.empty(),
+           "replicated-composites graphics shaders available");
+    if (vs_blob.empty() || fs_blob.empty()) return false;
+    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo smi_vs{};
+    smi_vs.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi_vs.codeSize = vs_blob.size();
+    smi_vs.pCode = reinterpret_cast<const uint32_t*>(vs_blob.data());
+    VK_CHECK(vkCreateShaderModule(ctx.device, &smi_vs, nullptr, &vs));
+    VkShaderModuleCreateInfo smi_fs = smi_vs;
+    smi_fs.codeSize = fs_blob.size();
+    smi_fs.pCode = reinterpret_cast<const uint32_t*>(fs_blob.data());
+    VK_CHECK(vkCreateShaderModule(ctx.device, &smi_fs, nullptr, &fs));
+    VkPipelineLayoutCreateInfo gpli{};
+    gpli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout glayout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &gpli, nullptr, &glayout));
+    constexpr uint32_t kGfx = 8;
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory image_mem = VK_NULL_HANDLE;
+    VkImageView image_view = VK_NULL_HANDLE;
+    VkImageCreateInfo ii{};
+    ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ii.extent = {kGfx, kGfx, 1};
+    ii.mipLevels = 1;
+    ii.arrayLayers = 1;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_LINEAR;
+    ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VK_CHECK(vkCreateImage(ctx.device, &ii, nullptr, &image));
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(ctx.device, image, &req);
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = 0;
+    VK_CHECK(vkAllocateMemory(ctx.device, &mai, nullptr, &image_mem));
+    VK_CHECK(vkBindImageMemory(ctx.device, image, image_mem, 0));
+    VkImageViewCreateInfo vi{};
+    vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vi.image = image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VK_CHECK(vkCreateImageView(ctx.device, &vi, nullptr, &image_view));
+    VkBuffer vb = VK_NULL_HANDLE;
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = 3u * 6u * sizeof(float);
+    bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VK_CHECK(vkCreateBuffer(ctx.device, &bci, nullptr, &vb));
+    VkMemoryRequirements breq{};
+    vkGetBufferMemoryRequirements(ctx.device, vb, &breq);
+    VkMemoryAllocateInfo bmai{};
+    bmai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    bmai.allocationSize = breq.size;
+    bmai.memoryTypeIndex = 0;
+    VK_CHECK(vkAllocateMemory(ctx.device, &bmai, nullptr, &vb_mem));
+    VK_CHECK(vkBindBufferMemory(ctx.device, vb, vb_mem, 0));
+    {
+        void* vbm = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vbm));
+        const float verts[18] = {
+            -0.8f, -0.8f, 0.0f, 1.0f, 0.0f, 0.0f,
+            0.8f,  -0.8f, 0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f,  0.8f,  0.0f, 1.0f, 0.0f, 0.0f};
+        std::memcpy(vbm, verts, sizeof verts);
+        vkUnmapMemory(ctx.device, vb_mem);
+    }
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs;
+    stages[1].pName = "main";
+    VkVertexInputBindingDescription vbind{
+        0, 6u * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription vattrs[2] = {
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 3u * sizeof(float)}};
+    VkPipelineVertexInputStateCreateInfo vis{};
+    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &vbind;
+    vis.vertexAttributeDescriptionCount = 2;
+    vis.pVertexAttributeDescriptions = vattrs;
+    VkPipelineInputAssemblyStateCreateInfo ias{};
+    ias.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkViewport vp{0, 0, float(kGfx), float(kGfx), 0.0f, 1.0f};
+    VkRect2D sc{{0, 0}, {kGfx, kGfx}};
+    VkPipelineViewportStateCreateInfo vps{};
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = 1;
+    vps.pViewports = &vp;
+    vps.scissorCount = 1;
+    vps.pScissors = &sc;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo cbs{};
+    cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbs.attachmentCount = 1;
+    cbs.pAttachments = &cba;
+    VkFormat cfmt = VK_FORMAT_R8G8B8A8_UNORM;
+    VkPipelineRenderingCreateInfo pri{};
+    pri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    pri.colorAttachmentCount = 1;
+    pri.pColorAttachmentFormats = &cfmt;
+    VkGraphicsPipelineCreateInfo gci{};
+    gci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gci.pNext = &pri;
+    gci.stageCount = 2;
+    gci.pStages = stages;
+    gci.pVertexInputState = &vis;
+    gci.pInputAssemblyState = &ias;
+    gci.pViewportState = &vps;
+    gci.pRasterizationState = &rs;
+    gci.pMultisampleState = &ms;
+    gci.pColorBlendState = &cbs;
+    gci.layout = glayout;
+    VkPipeline gpipeline = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &gci,
+                                       nullptr, &gpipeline));
+    VK_CHECK(vkResetCommandBuffer(ctx.cb, 0));
+    VkCommandBufferBeginInfo gcbbi{};
+    gcbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &gcbbi));
+    VkRenderingAttachmentInfo ca{};
+    ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    ca.imageView = image_view;
+    ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    ca.clearValue.color.float32[3] = 1.0f;
+    VkRenderingInfo ri{};
+    ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    ri.renderArea = {{0, 0}, {kGfx, kGfx}};
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &ca;
+    vkCmdBeginRendering(ctx.cb, &ri);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gpipeline);
+    VkDeviceSize off = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &off);
+    vkCmdDraw(ctx.cb, 3, 1, 0, 0);
+    vkCmdEndRendering(ctx.cb);
+    VK_CHECK(vkEndCommandBuffer(ctx.cb));
+    VkSubmitInfo gsi{};
+    gsi.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    gsi.commandBufferCount = 1;
+    gsi.pCommandBuffers = &ctx.cb;
+    VK_CHECK(vkQueueSubmit(ctx.queue, 1, &gsi, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(ctx.queue));
+    {
+        void* cm = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, image_mem, 0, VK_WHOLE_SIZE, 0,
+                             &cm));
+        const size_t center =
+            (static_cast<size_t>(kGfx / 2) * kGfx + kGfx / 2);
+        const uint8_t* cp = static_cast<const uint8_t*>(cm) + center * 4;
+        EXPECT(cp[0] == 255 && cp[1] == 255 && cp[2] == 255 &&
+                   cp[3] == 255,
+               "replicated composite fragment writes white");
+        vkUnmapMemory(ctx.device, image_mem);
+    }
+    std::printf("conformance: VK_EXT_shader_replicated_composites graphics "
+                "execution verified\n");
+    vkDestroyPipeline(ctx.device, gpipeline, nullptr);
+    vkDestroyBuffer(ctx.device, vb, nullptr);
+    vkFreeMemory(ctx.device, vb_mem, nullptr);
+    vkDestroyImageView(ctx.device, image_view, nullptr);
+    vkDestroyImage(ctx.device, image, nullptr);
+    vkFreeMemory(ctx.device, image_mem, nullptr);
+    vkDestroyPipelineLayout(ctx.device, glayout, nullptr);
+    vkDestroyShaderModule(ctx.device, vs, nullptr);
+    vkDestroyShaderModule(ctx.device, fs, nullptr);
     return true;
 }
 
@@ -9840,6 +10280,7 @@ int main() {
               test_depth_clip_enable(ctx) &&
               test_shader_expect_assume(ctx) &&
               test_shader_relaxed_extended_instruction(ctx) &&
+              test_shader_replicated_composites(ctx) &&
               test_workgroup_memory_explicit_layout(ctx) &&
               test_subgroup_uniform_control_flow(ctx) &&
               test_maximal_reconvergence(ctx) &&

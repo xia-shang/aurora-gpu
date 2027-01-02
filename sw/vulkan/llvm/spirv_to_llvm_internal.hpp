@@ -316,6 +316,10 @@ enum SpvOp : uint16_t {
     // SPV_KHR_expect_assume.
     OpAssumeTrueKHR = 5630,
     OpExpectKHR = 5631,
+    // SPV_EXT_replicated_composites.
+    OpConstantCompositeReplicateEXT = 4461,
+    OpSpecConstantCompositeReplicateEXT = 4462,
+    OpCompositeConstructReplicateEXT = 4463,
 };
 
 enum SpvDecoration : uint32_t {
@@ -581,6 +585,10 @@ struct Constant {
     // OpConstantNull: a null initializer (used by the Workgroup-memory
     // zero-initialization extension).
     bool null_constant = false;
+    // SPV_EXT_replicated_composites: words holds the single Value operand,
+    // which is replicated across all top-level constituents of the
+    // homogeneous composite Result Type.
+    bool replicated = false;
 };
 
 struct Decoration {
@@ -1033,6 +1041,19 @@ private:
     bool handle_constant(uint16_t op, const std::vector<uint32_t>& a,
                          std::string* error);
 
+    // SPV_EXT_replicated_composites: module-scope constant records validated
+    // in prepare() after array lengths resolve, plus every result id of the
+    // three extension instructions (used to reject duplicate definitions).
+    struct ReplicatedConstantRecord {
+        uint16_t op = 0;
+        uint32_t result_type = 0;
+        uint32_t result_id = 0;
+        uint32_t value_id = 0;
+        uint32_t word_index = 0;
+    };
+    std::vector<ReplicatedConstantRecord> replicated_constant_records_;
+    std::set<uint32_t> replicated_result_ids_;
+
     static bool known_benign_decoration(uint32_t dec);
 
     bool handle_decoration(uint16_t op, const std::vector<uint32_t>& a,
@@ -1334,6 +1355,20 @@ private:
     bool flatten_emitted_scalars(const Emitted& v,
                                  std::vector<Emitted>* out,
                                  std::string* error) const;
+    // Validate the SPV_EXT_replicated_composites Result Type / Value type
+    // relationship: Result Type must be a non-empty homogeneous composite
+    // (Vector, Matrix, Array or Struct whose top-level constituents all have
+    // exactly the same type id as Value) and the expansion must remain within
+    // the bounded 4096 scalar-component compiler limit.
+    bool replicated_composite_constituents(uint32_t result_type_id,
+                                           uint32_t value_type_id,
+                                           uint32_t* constituents,
+                                           const char* what,
+                                           std::string* error) const;
+    // Validate every parsed replicated-composite constant after array lengths
+    // are resolved (operand bounds, definition order, constant class, value
+    // type identity, duplicate result ids).
+    bool validate_replicated_composites(std::string* error);
     bool build_aggregate_view(uint32_t type_id,
                               const std::vector<Emitted>& flat, size_t offset,
                               bool uniform, Emitted* out,
@@ -1776,6 +1811,8 @@ private:
 
     // ----- composite / dot / cooperative matrix ---------------------------
     bool composite_construct(const Insn& ins, std::string* error);
+    bool composite_construct_replicate(const Insn& ins,
+                                       std::string* error);
 
     bool composite_extract(const Insn& ins, std::string* error);
     bool composite_insert(const Insn& ins, std::string* error);
@@ -2251,6 +2288,8 @@ private:
     bool uses_shader_relaxed_extended_instruction_ = false;
     bool uses_shader_relaxed_extended_instruction_extension_ = false;
     bool uses_non_semantic_info_ = false;
+    bool uses_shader_replicated_composites_ = false;
+    bool uses_shader_replicated_composites_extension_ = false;
     bool uses_workgroup_memory_explicit_layout_ = false;
     bool uses_workgroup_memory_explicit_layout_extension_ = false;
     bool uses_workgroup_memory_explicit_layout_8bit_access_ = false;

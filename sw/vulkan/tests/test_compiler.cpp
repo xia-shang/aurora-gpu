@@ -2590,6 +2590,148 @@ void test_shader_relaxed_extended_instruction() {
                 "AISA invariance and dispatch ok\n");
 }
 
+// SPV_EXT_replicated_composites: valid constants/spec constants/runtime
+// constructs lower byte-identically to equivalent ordinary composite
+// operations, record capability/extension metadata, execute on RefBackend and
+// reject unsupported/malformed forms loudly.
+void test_shader_replicated_composites() {
+    const std::vector<uint8_t> pos_blob =
+        aurora_spirv13_test::shader_replicated_composites_module(
+            true, true, true);
+    const std::vector<uint8_t> base_blob =
+        aurora_spirv13_test::shader_replicated_composites_module(
+            false, false, false);
+    const std::vector<uint8_t> ext_only_blob =
+        aurora_spirv13_test::shader_replicated_composites_module(
+            false, false, true);
+    const std::vector<uint8_t> cap_only_blob =
+        aurora_spirv13_test::shader_replicated_composites_module(
+            false, true, true);
+    aurora::CompileResult pos =
+        aurora::compile_spirv(pos_blob.data(), pos_blob.size());
+    aurora::CompileResult base =
+        aurora::compile_spirv(base_blob.data(), base_blob.size());
+    aurora::CompileResult ext_only =
+        aurora::compile_spirv(ext_only_blob.data(), ext_only_blob.size());
+    aurora::CompileResult cap_only =
+        aurora::compile_spirv(cap_only_blob.data(), cap_only_blob.size());
+    CHECK(pos.ok, ("replicated composites shader: " + pos.error).c_str());
+    CHECK(base.ok, ("replicated composites baseline: " + base.error).c_str());
+    CHECK(ext_only.ok,
+          ("replicated extension-only shader: " + ext_only.error).c_str());
+    CHECK(cap_only.ok,
+          ("replicated capability-only shader: " + cap_only.error).c_str());
+    if (!pos.ok || !base.ok) return;
+    CHECK(pos.uses_shader_replicated_composites &&
+              pos.uses_shader_replicated_composites_extension,
+          "replicated shader records capability and extension metadata");
+    CHECK(!base.uses_shader_replicated_composites &&
+              !base.uses_shader_replicated_composites_extension,
+          "baseline leaves replicated metadata clear");
+    if (ext_only.ok) {
+        CHECK(ext_only.uses_shader_replicated_composites_extension &&
+                  !ext_only.uses_shader_replicated_composites,
+              "extension-only module records only extension metadata");
+    }
+    if (cap_only.ok) {
+        CHECK(cap_only.uses_shader_replicated_composites &&
+                  cap_only.uses_shader_replicated_composites_extension,
+              "capability-only module records feature requirement");
+    }
+    CHECK(pos.code == base.code,
+          "replicated composites preserve ordinary-composite AISA words");
+    CHECK(pos.bindings.size() == 1, "replicated compute shader one buffer");
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t out = mem.allocate(64, 16, &err);
+    CHECK(out != 0, "replicated output allocation");
+    if (out) {
+        std::vector<uint8_t> zero(64, 0);
+        CHECK(mem.write(out, zero.data(), zero.size(), &err), err.c_str());
+        aurora::Kernel k = make_kernel(pos, 1, addrs({{0, out}}), {});
+        auto backend = aurora::make_ref_backend();
+        aurora::DispatchResult r = backend->dispatch(k, mem);
+        CHECK(r.ok, r.fault.message.c_str());
+        std::vector<uint8_t> result(64, 0);
+        CHECK(mem.read(out, result.data(), result.size(), &err), err.c_str());
+        CHECK(get_u32(result, 0) == 291u &&
+                  get_u32(result, 4) == 168u &&
+                  get_u32(result, 8) == 15u &&
+                  get_u32(result, 12) == 60u &&
+                  get_u32(result, 16) == 28u &&
+                  get_u32(result, 20) == 20u,
+              "replicated composite dispatch stores exact per-form values");
+    }
+    {
+        const std::vector<uint8_t> frag =
+            aurora_spirv13_test::shader_replicated_composites_fragment_module();
+        aurora::CompileResult fr =
+            aurora::compile_spirv(frag.data(), frag.size());
+        CHECK(fr.ok, ("replicated composite fragment shader: " + fr.error)
+                         .c_str());
+        if (fr.ok) {
+            CHECK(fr.uses_shader_replicated_composites &&
+                      fr.uses_shader_replicated_composites_extension &&
+                      fr.graphics.stage == aurora::GraphicsInfo::Fragment,
+                  "fragment shader records replicated metadata and stage");
+        }
+    }
+    auto compile_words = [](const std::vector<uint32_t>& w) {
+        return aurora::compile_spirv(
+            reinterpret_cast<const uint8_t*>(w.data()),
+            w.size() * sizeof(uint32_t));
+    };
+    {
+        const std::vector<uint8_t> no_ext =
+            aurora_spirv13_test::shader_replicated_composites_module(
+                true, true, false);
+        aurora::CompileResult r =
+            aurora::compile_spirv(no_ext.data(), no_ext.size());
+        CHECK(!r.ok &&
+                  r.error.find("SPV_EXT_replicated_composites") !=
+                      std::string::npos,
+              "replicated capability without OpExtension rejected");
+    }
+    {
+        const std::vector<uint8_t> no_cap =
+            aurora_spirv13_test::shader_replicated_composites_module(
+                true, false, true);
+        aurora::CompileResult r =
+            aurora::compile_spirv(no_cap.data(), no_cap.size());
+        CHECK(!r.ok && r.error.find("ReplicatedCompositesEXT") !=
+                           std::string::npos,
+              "replicated instructions without capability rejected");
+    }
+    {
+        using aurora_spirv13_test::Module;
+        Module m(aurora_spirv13_test::kVersion13);
+        m.ins(17, {1});
+        m.ins(17, {6024});
+        m.ins(10, Module::str_words("SPV_EXT_replicated_composites"));
+        m.ins(14, {0, 1});
+        m.entry_point(5, 20, "main");
+        m.ins(16, {20, 17, 1, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(21, {3, 32, 0});
+        m.ins(22, {4, 32});  // float
+        m.ins(43, {3, 5, 2});
+        m.ins(30, {6, 3, 4});  // heterogeneous struct { uint, float }
+        m.ins(54, {1, 20, 0, 2});
+        m.ins(248, {21});
+        m.ins(4463, {6, 8, 5});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(22);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(!r.ok && r.error.find("homogeneous composite") !=
+                           std::string::npos,
+              "runtime replicate heterogeneous struct rejected");
+    }
+    std::printf("  shader_replicated_composites: lowering, metadata, AISA "
+                "invariance, dispatch and negatives ok\n");
+}
+
 void test_workgroup_memory_explicit_layout() {
     auto run_words = [](const aurora::CompileResult& cr,
                         std::vector<uint32_t>* words) -> bool {
@@ -2702,6 +2844,7 @@ int main() {
     test_atomic_float_meta();
     test_shader_expect_assume();
     test_shader_relaxed_extended_instruction();
+    test_shader_replicated_composites();
     test_workgroup_memory_explicit_layout();
     test_storage_image_1d();
     test_texel_buffers();

@@ -529,6 +529,176 @@ inline std::vector<uint8_t> shader_relaxed_extended_instruction_module(
     return m.bytes();
 }
 
+// Compute shader exercising SPV_EXT_replicated_composites on every supported
+// composite shape: OpConstantCompositeReplicateEXT (vector), an
+// OpSpecConstantCompositeReplicateEXT over an OpTypeArray whose length is an
+// OpSpecConstant, and runtime OpCompositeConstructReplicateEXT for a
+// homogeneous struct, a vector and a fixed-length array.  Six output words
+// hold the total sum (291 at defaults) followed by the five per-form sums
+// (168, 15, 60, 28, 20).  With replicated=false the semantic operations use
+// the equivalent ordinary OpConstantComposite/OpSpecConstantComposite/
+// OpCompositeConstruct spelling while keeping identical result ids, so the
+// lowered AISA stream must be byte-identical.  Flags synthesize missing
+// capability/extension negative modules.  The spec constants carry SpecId 0
+// (%spec_len default 4) and SpecId 1 (%spec15 default 15).
+inline std::vector<uint8_t> shader_replicated_composites_module(
+    bool replicated = true, bool with_capability = true,
+    bool with_extension = true, uint32_t version = kVersion13) {
+    Module m(version);
+    m.ins(17, {1});  // OpCapability Shader
+    if (with_capability) m.ins(17, {6024});  // ReplicatedCompositesEXT
+    if (with_extension)
+        m.ins(10, Module::str_words("SPV_EXT_replicated_composites"));
+    m.ins(14, {0, 1});  // Logical GLSL450
+    // SPIR-V <=1.3 entry-point interfaces list only Input/Output variables;
+    // SPIR-V 1.4+ requires all statically used global variables.
+    if (version >= kVersion14)
+        m.entry_point(5, 24, "main", {23});  // GLCompute, out
+    else
+        m.entry_point(5, 24, "main");
+    m.ins(16, {24, 17, 1, 1, 1});  // LocalSize 1 1 1
+    m.ins(71, {18, 2});  // %out_struct Block
+    for (uint32_t i = 0; i < 6; ++i)
+        m.ins(72, {18, i, 35, 4u * i});  // member Offset
+    m.ins(71, {23, 34, 0});  // DescriptorSet 0
+    m.ins(71, {23, 33, 0});  // Binding 0
+    m.ins(71, {14, 1, 0});   // %spec_len SpecId 0
+    m.ins(71, {15, 1, 1});   // %spec15 SpecId 1
+    m.ins(19, {1});          // void
+    m.ins(33, {2, 1});       // fn type
+    m.ins(21, {3, 32, 0});   // uint
+    m.ins(43, {3, 4, 0});    // u0
+    m.ins(43, {3, 5, 1});    // u1
+    m.ins(43, {3, 6, 2});    // u2
+    m.ins(43, {3, 7, 3});    // u3
+    m.ins(43, {3, 8, 4});    // u4
+    m.ins(43, {3, 9, 5});    // u5
+    m.ins(43, {3, 10, 15});  // u15
+    m.ins(43, {3, 11, 42});  // u42
+    m.ins(23, {12, 3, 4});   // vec4 uint
+    m.ins(30, {13, 3, 3, 3});  // homogeneous struct3
+    m.ins(50, {3, 14, 4});   // %spec_len = OpSpecConstant uint 4
+    m.ins(50, {3, 15, 15});  // %spec15 = OpSpecConstant uint 15
+    m.ins(28, {16, 3, 14});  // arr_spec = uint[spec_len]
+    m.ins(28, {17, 3, 8});   // arr_fixed = uint[4]
+    m.ins(30, {18, 3, 3, 3, 3, 3, 3});  // out struct { 6 x uint }
+    m.ins(32, {19, 12, 18});  // ptr StorageBuffer out_struct
+    m.ins(32, {20, 12, 3});   // ptr StorageBuffer uint
+    m.ins(59, {19, 23, 12});  // out variable
+    if (replicated) {
+        m.ins(4461, {12, 21, 11});  // vec4 replicate u42
+        m.ins(4462, {16, 22, 15});  // arr_spec replicate spec15
+    } else {
+        m.ins(44, {12, 21, 11, 11, 11, 11});
+        m.ins(51, {16, 22, 15, 15, 15, 15});
+    }
+    m.ins(54, {1, 24, 0, 2});  // main
+    m.ins(248, {25});          // label
+    // Const vector replicate: extract 0..3 and sum -> 168.
+    m.ins(81, {3, 26, 21, 0});
+    m.ins(81, {3, 27, 21, 1});
+    m.ins(81, {3, 28, 21, 2});
+    m.ins(81, {3, 29, 21, 3});
+    m.ins(128, {3, 30, 26, 27});
+    m.ins(128, {3, 31, 30, 28});
+    m.ins(128, {3, 32, 31, 29});
+    m.ins(65, {20, 33, 23, 5});
+    m.ins(62, {33, 32});
+    // Runtime homogeneous struct replicate of u5: sum -> 15.
+    if (replicated)
+        m.ins(4463, {13, 34, 9});
+    else
+        m.ins(80, {13, 34, 9, 9, 9});
+    m.ins(81, {3, 35, 34, 0});
+    m.ins(81, {3, 36, 34, 1});
+    m.ins(81, {3, 37, 34, 2});
+    m.ins(128, {3, 38, 35, 36});
+    m.ins(128, {3, 39, 38, 37});
+    m.ins(65, {20, 40, 23, 6});
+    m.ins(62, {40, 39});
+    // Spec array replicate (spec length 4): extract 0..3 and sum -> 60.
+    m.ins(81, {3, 41, 22, 0});
+    m.ins(81, {3, 42, 22, 1});
+    m.ins(81, {3, 43, 22, 2});
+    m.ins(81, {3, 44, 22, 3});
+    m.ins(128, {3, 45, 41, 42});
+    m.ins(128, {3, 46, 45, 43});
+    m.ins(128, {3, 47, 46, 44});
+    m.ins(65, {20, 48, 23, 7});
+    m.ins(62, {48, 47});
+    // Runtime vector replicate from SSA value 3 + 4 = 7: sum -> 28.
+    m.ins(128, {3, 49, 7, 8});
+    if (replicated)
+        m.ins(4463, {12, 50, 49});
+    else
+        m.ins(80, {12, 50, 49, 49, 49, 49});
+    m.ins(81, {3, 51, 50, 0});
+    m.ins(81, {3, 52, 50, 1});
+    m.ins(81, {3, 53, 50, 2});
+    m.ins(81, {3, 54, 50, 3});
+    m.ins(128, {3, 55, 51, 52});
+    m.ins(128, {3, 56, 55, 53});
+    m.ins(128, {3, 57, 56, 54});
+    m.ins(65, {20, 58, 23, 8});
+    m.ins(62, {58, 57});
+    // Runtime array replicate of u5 over uint[4]: sum -> 20.
+    if (replicated)
+        m.ins(4463, {17, 59, 9});
+    else
+        m.ins(80, {17, 59, 9, 9, 9, 9});
+    m.ins(81, {3, 60, 59, 0});
+    m.ins(81, {3, 61, 59, 1});
+    m.ins(81, {3, 62, 59, 2});
+    m.ins(81, {3, 63, 59, 3});
+    m.ins(128, {3, 64, 60, 61});
+    m.ins(128, {3, 65, 64, 62});
+    m.ins(128, {3, 66, 65, 63});
+    m.ins(65, {20, 67, 23, 9});
+    m.ins(62, {67, 66});
+    // Total of all five per-form sums -> 291 at defaults.
+    m.ins(128, {3, 68, 32, 39});
+    m.ins(128, {3, 69, 68, 47});
+    m.ins(128, {3, 70, 69, 57});
+    m.ins(128, {3, 71, 70, 66});
+    m.ins(65, {20, 72, 23, 4});
+    m.ins(62, {72, 71});
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(73);
+    return m.bytes();
+}
+
+// Minimal fragment shader using OpCompositeConstructReplicateEXT to write a
+// replicated white vec4 to Location 0.
+inline std::vector<uint8_t> shader_replicated_composites_fragment_module(
+    bool with_capability = true, bool with_extension = true,
+    uint32_t version = kVersion13) {
+    Module m(version);
+    m.ins(17, {1});
+    if (with_capability) m.ins(17, {6024});
+    if (with_extension)
+        m.ins(10, Module::str_words("SPV_EXT_replicated_composites"));
+    m.ins(14, {0, 1});
+    m.entry_point(4, 8, "main", {7});  // Fragment
+    m.ins(16, {8, 7});                 // OriginUpperLeft
+    m.ins(71, {7, 30, 0});             // Location 0
+    m.ins(19, {1});
+    m.ins(33, {2, 1});
+    m.ins(22, {3, 32});
+    m.ins(23, {4, 3, 4});
+    m.ins(43, {3, 5, 0x3F800000u});  // 1.0f
+    m.ins(32, {6, 3, 4});            // ptr Output vec4
+    m.ins(59, {6, 7, 3});            // out variable
+    m.ins(54, {1, 8, 0, 2});
+    m.ins(248, {9});
+    m.ins(4463, {4, 10, 5});  // vec4 replicate 1.0f
+    m.ins(62, {7, 10});
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(11);
+    return m.bytes();
+}
+
 // Minimal valid vertex shader with dead SPV_KHR_expect_assume hints before
 // writing gl_Position.  Used to check graphics-stage lowering and AISA
 // invariance; the hints do not affect the output value.

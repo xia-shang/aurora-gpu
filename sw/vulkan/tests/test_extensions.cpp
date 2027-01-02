@@ -278,6 +278,7 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_shader_maximal_reconvergence",
     "VK_KHR_shader_expect_assume",
     "VK_KHR_shader_relaxed_extended_instruction",
+    "VK_EXT_shader_replicated_composites",
     "VK_KHR_workgroup_memory_explicit_layout",
     "VK_KHR_line_rasterization",
     "VK_EXT_line_rasterization",
@@ -482,6 +483,56 @@ int main(int argc, char** argv) {
                 ++failures;
             } else {
                 vkDestroyDevice(rd, nullptr);
+            }
+        }
+        if (!has_extension(exts, "VK_EXT_shader_replicated_composites")) {
+            std::fprintf(stderr,
+                         "FAIL: shader-replicated-composites extension "
+                         "missing at Vulkan 1.0 with properties2\n");
+            ++failures;
+        }
+        {
+            const char* rep_ext[] = {
+                "VK_EXT_shader_replicated_composites"};
+            float rprio = 1.0f;
+            VkDeviceQueueCreateInfo rqci{};
+            rqci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            rqci.queueFamilyIndex = 0;
+            rqci.queueCount = 1;
+            rqci.pQueuePriorities = &rprio;
+            VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT rf{};
+            rf.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
+            rf.shaderReplicatedComposites = VK_TRUE;
+            VkDeviceCreateInfo rdci{};
+            rdci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            rdci.queueCreateInfoCount = 1;
+            rdci.pQueueCreateInfos = &rqci;
+            rdci.enabledExtensionCount = 1;
+            rdci.ppEnabledExtensionNames = rep_ext;
+            rdci.pNext = &rf;
+            VkDevice rd = VK_NULL_HANDLE;
+            if (vkCreateDevice(phys, &rdci, nullptr, &rd) != VK_SUCCESS ||
+                !rd) {
+                std::fprintf(stderr,
+                             "FAIL: 1.0 properties2 replicated-composites "
+                             "extension+feature device creation failed\n");
+                ++failures;
+            } else {
+                vkDestroyDevice(rd, nullptr);
+            }
+            VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT qf{};
+            qf.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
+            VkPhysicalDeviceFeatures2 qf2{};
+            qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            qf2.pNext = &qf;
+            vkGetPhysicalDeviceFeatures2(phys, &qf2);
+            if (qf.shaderReplicatedComposites != VK_TRUE) {
+                std::fprintf(stderr,
+                             "FAIL: shaderReplicatedComposites feature not "
+                             "true at Vulkan 1.0 with properties2\n");
+                ++failures;
             }
         }
         {
@@ -841,6 +892,8 @@ int main(int argc, char** argv) {
         uint32_t shader_expect_assume_count = 0;
         bool relaxed_ext_inst_v1 = false;
         uint32_t relaxed_ext_inst_count = 0;
+        bool replicated_composites_v1 = false;
+        uint32_t replicated_composites_count = 0;
         bool workgroup_explicit_layout_v1 = false;
         uint32_t workgroup_explicit_layout_count = 0;
         bool sliced_v1 = false;
@@ -945,6 +998,11 @@ int main(int argc, char** argv) {
                 ++relaxed_ext_inst_count;
             }
             if (std::strcmp(e.extensionName,
+                            "VK_EXT_shader_replicated_composites") == 0) {
+                replicated_composites_v1 = e.specVersion == 1;
+                ++replicated_composites_count;
+            }
+            if (std::strcmp(e.extensionName,
                             "VK_KHR_workgroup_memory_explicit_layout") ==
                 0) {
                 workgroup_explicit_layout_v1 = e.specVersion == 1;
@@ -1018,6 +1076,9 @@ int main(int argc, char** argv) {
         EXPECT(relaxed_ext_inst_v1 && relaxed_ext_inst_count == 1,
                "VK_KHR_shader_relaxed_extended_instruction advertised once at "
                "spec version 1");
+        EXPECT(replicated_composites_v1 && replicated_composites_count == 1,
+               "VK_EXT_shader_replicated_composites advertised once at spec "
+               "version 1");
         EXPECT(workgroup_explicit_layout_v1 &&
                    workgroup_explicit_layout_count == 1,
                "VK_KHR_workgroup_memory_explicit_layout advertised once at "
@@ -1122,6 +1183,10 @@ int main(int argc, char** argv) {
             relaxed_feat{};
         relaxed_feat.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_RELAXED_EXTENDED_INSTRUCTION_FEATURES_KHR;
+        VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT
+            replicated_feat{};
+        replicated_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
         VkPhysicalDeviceImageViewMinLodFeaturesEXT minlod_feat{};
         minlod_feat.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
@@ -1157,7 +1222,8 @@ int main(int argc, char** argv) {
         mdt.pNext = &ir;
         ir.pNext = &expect_assume;
         expect_assume.pNext = &relaxed_feat;
-        relaxed_feat.pNext = &wg_explicit;
+        relaxed_feat.pNext = &replicated_feat;
+        replicated_feat.pNext = &wg_explicit;
         wg_explicit.pNext = &smi;
         smi.pNext = &smf_feat;
         smf_feat.pNext = &minlod_feat;
@@ -1257,6 +1323,8 @@ int main(int argc, char** argv) {
         EXPECT(relaxed_feat.shaderRelaxedExtendedInstruction == VK_TRUE,
                "VK_KHR_shader_relaxed_extended_instruction feature advertised "
                "true");
+        EXPECT(replicated_feat.shaderReplicatedComposites == VK_TRUE,
+               "VK_EXT_shader_replicated_composites feature advertised true");
         EXPECT(minlod_feat.minLod == VK_TRUE,
                "VK_EXT_image_view_min_lod feature advertised true");
         EXPECT(pp_feat.pipelinePropertiesIdentifier == VK_TRUE,
@@ -2216,6 +2284,11 @@ int main(int argc, char** argv) {
     relaxed_create.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_RELAXED_EXTENDED_INSTRUCTION_FEATURES_KHR;
     relaxed_create.shaderRelaxedExtendedInstruction = VK_TRUE;
+    VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT
+        replicated_create{};
+    replicated_create.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
+    replicated_create.shaderReplicatedComposites = VK_TRUE;
     VkPhysicalDeviceImageViewMinLodFeaturesEXT minlod_create{};
     minlod_create.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
@@ -2269,7 +2342,8 @@ int main(int argc, char** argv) {
     sliced_dev.pNext = &ir_create;
     ir_create.pNext = &expect_assume_create;
     expect_assume_create.pNext = &relaxed_create;
-    relaxed_create.pNext = &wg_create;
+    relaxed_create.pNext = &replicated_create;
+    replicated_create.pNext = &wg_create;
     wg_create.pNext = &smi_create;
     smi_create.pNext = &minlod_create;
     minlod_create.pNext = &line_create;
@@ -4140,6 +4214,195 @@ int main(int argc, char** argv) {
                            VK_SUCCESS &&
                        ext_dev != VK_NULL_HANDLE,
                    "VK_KHR_shader_relaxed_extended_instruction extension-only "
+                   "device created");
+            if (ext_dev) vkDestroyDevice(ext_dev, nullptr);
+        }
+    }
+
+    // VK_EXT_shader_replicated_composites feature/extension gating: device
+    // creation validates the boolean and requires the extension; direct and
+    // nested VkPhysicalDeviceFeatures2 chains behave identically; extension-
+    // only devices are valid; pipelines declaring the capability require the
+    // enabled feature while extension-only modules require only the extension,
+    // and a device without the extension rejects a shader that declares it.
+    {
+        auto to_spv = [](const std::vector<uint8_t>& blob) {
+            std::vector<uint32_t> spv(blob.size() / sizeof(uint32_t));
+            if (!blob.empty())
+                std::memcpy(spv.data(), blob.data(), blob.size());
+            return spv;
+        };
+        const std::vector<uint32_t> spv = to_spv(
+            aurora_spirv13_test::shader_replicated_composites_module(
+                true, true, true));
+        EXPECT(!spv.empty(),
+               "replicated-composites SPIR-V module available");
+        VkPipeline p_ok = VK_NULL_HANDLE;
+        VkResult rr = create_typed_compute_pipeline(
+            dev, spv, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, &p_ok);
+        EXPECT(rr == VK_SUCCESS && p_ok != VK_NULL_HANDLE,
+               "replicated-composites pipeline accepted when feature enabled");
+        if (p_ok) vkDestroyPipeline(dev, p_ok, nullptr);
+
+        const std::vector<uint32_t> ext_only_spv = to_spv(
+            aurora_spirv13_test::shader_replicated_composites_module(
+                false, false, true));
+        const std::vector<uint32_t> cap_only_spv = to_spv(
+            aurora_spirv13_test::shader_replicated_composites_module(
+                false, true, true));
+        const std::vector<uint32_t> base_spv = to_spv(
+            aurora_spirv13_test::shader_replicated_composites_module(
+                false, false, false));
+        {
+            VkPipeline p_ext_only = VK_NULL_HANDLE;
+            const VkResult er = create_typed_compute_pipeline(
+                dev, ext_only_spv, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                &p_ext_only);
+            EXPECT(er == VK_SUCCESS && p_ext_only != VK_NULL_HANDLE,
+                   "extension-only replicated-composites module accepted "
+                   "without feature on feature-enabled device");
+            if (p_ext_only)
+                vkDestroyPipeline(dev, p_ext_only, nullptr);
+        }
+
+        const char* rep_ext[] = {
+            "VK_EXT_shader_replicated_composites"};
+        VkDevice no_feature = VK_NULL_HANDLE;
+        VkDeviceCreateInfo d_no = dci;
+        d_no.pNext = nullptr;
+        d_no.enabledExtensionCount = 1;
+        d_no.ppEnabledExtensionNames = rep_ext;
+        EXPECT(vkCreateDevice(phys, &d_no, nullptr, &no_feature) ==
+                   VK_SUCCESS,
+               "replicated-composites extension-only device created");
+        if (no_feature) {
+            VkPipeline p_bad = VK_NULL_HANDLE;
+            const VkResult badr = create_typed_compute_pipeline(
+                no_feature, spv, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                &p_bad);
+            EXPECT(badr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p_bad == VK_NULL_HANDLE,
+                   "ReplicatedCompositesEXT pipeline rejected without "
+                   "shaderReplicatedComposites");
+            VkPipeline p_cap_only = VK_NULL_HANDLE;
+            const VkResult cr = create_typed_compute_pipeline(
+                no_feature, cap_only_spv,
+                {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, &p_cap_only);
+            EXPECT(cr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p_cap_only == VK_NULL_HANDLE,
+                   "ReplicatedCompositesEXT capability-only pipeline rejected "
+                   "without shaderReplicatedComposites");
+            VkPipeline p_ext_only = VK_NULL_HANDLE;
+            const VkResult er = create_typed_compute_pipeline(
+                no_feature, ext_only_spv,
+                {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, &p_ext_only);
+            EXPECT(er == VK_SUCCESS && p_ext_only != VK_NULL_HANDLE,
+                   "extension-only SPIR-V module pipeline does not require "
+                   "shaderReplicatedComposites");
+            if (p_ext_only)
+                vkDestroyPipeline(no_feature, p_ext_only, nullptr);
+            vkDestroyDevice(no_feature, nullptr);
+        }
+
+        VkDevice plain = VK_NULL_HANDLE;
+        VkDeviceCreateInfo d_plain = dci;
+        d_plain.pNext = nullptr;
+        d_plain.enabledExtensionCount = 0;
+        d_plain.ppEnabledExtensionNames = nullptr;
+        EXPECT(vkCreateDevice(phys, &d_plain, nullptr, &plain) ==
+                       VK_SUCCESS &&
+                   plain != VK_NULL_HANDLE,
+               "plain device created for replicated-composites gating");
+        if (plain) {
+            VkPipeline p_noext = VK_NULL_HANDLE;
+            const VkResult nr = create_typed_compute_pipeline(
+                plain, spv, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, &p_noext);
+            EXPECT(nr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p_noext == VK_NULL_HANDLE,
+                   "shader declaring SPV_EXT_replicated_composites requires "
+                   "the Vulkan extension enabled");
+            VkPipeline p_extdecl = VK_NULL_HANDLE;
+            const VkResult er = create_typed_compute_pipeline(
+                plain, ext_only_spv,
+                {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, &p_extdecl);
+            EXPECT(er == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p_extdecl == VK_NULL_HANDLE,
+                   "extension-declaration-only module still requires the "
+                   "Vulkan extension enabled");
+            VkPipeline p_base = VK_NULL_HANDLE;
+            const VkResult br = create_typed_compute_pipeline(
+                plain, base_spv, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                &p_base);
+            EXPECT(br == VK_SUCCESS && p_base != VK_NULL_HANDLE,
+                   "ordinary-composite baseline pipeline accepted without "
+                   "the extension");
+            if (p_base) vkDestroyPipeline(plain, p_base, nullptr);
+            vkDestroyDevice(plain, nullptr);
+        }
+
+        VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
+        f.shaderReplicatedComposites = VK_TRUE;
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested shaderReplicatedComposites feature "
+                            "requires the extension"
+                          : "direct shaderReplicatedComposites feature "
+                            "requires the extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = rep_ext;
+            bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) == VK_SUCCESS &&
+                       bad != VK_NULL_HANDLE,
+                   nested ? "nested extension+shaderReplicatedComposites "
+                            "device created"
+                          : "direct extension+shaderReplicatedComposites "
+                            "device created");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        f.shaderReplicatedComposites = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = rep_ext;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean shaderReplicatedComposites "
+                            "refused"
+                          : "direct non-boolean shaderReplicatedComposites "
+                            "refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        {
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = rep_ext;
+            probe.pNext = nullptr;
+            VkDevice ext_dev = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &ext_dev) ==
+                           VK_SUCCESS &&
+                       ext_dev != VK_NULL_HANDLE,
+                   "VK_EXT_shader_replicated_composites extension-only "
                    "device created");
             if (ext_dev) vkDestroyDevice(ext_dev, nullptr);
         }

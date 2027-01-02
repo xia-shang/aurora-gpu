@@ -49,6 +49,86 @@ namespace spirv_detail {
         return t->kind == Type::Void ? 0 : 1;
     }
 
+    bool Frontend::replicated_composite_constituents(
+        uint32_t result_type_id, uint32_t value_type_id,
+        uint32_t* constituents, const char* what, std::string* error) const {
+        const Type* rt = type_of(result_type_id);
+        if (!rt)
+            return fail(error,
+                        std::string(what) + " Result Type is unknown");
+        const Type* vt = type_of(value_type_id);
+        if (!vt)
+            return fail(error,
+                        std::string(what) + " Value type is unknown");
+        uint32_t n = 0;
+        switch (rt->kind) {
+            case Type::Vector:
+            case Type::Matrix:
+                if (rt->elem != value_type_id)
+                    return fail(error,
+                                std::string(what) +
+                                    " Value type must equal the result's "
+                                    "element type");
+                n = rt->count;
+                break;
+            case Type::Array: {
+                if (rt->elem != value_type_id)
+                    return fail(error,
+                                std::string(what) +
+                                    " Value type must equal the result's "
+                                    "element type");
+                n = rt->count;
+                if (n == 0) {
+                    // Before prepare() resolves array types, read the
+                    // (possibly specialization-default) length constant.
+                    auto lit = constants_.find(rt->length_id);
+                    if (lit != constants_.end() &&
+                        !lit->second.words.empty())
+                        n = lit->second.words[0];
+                }
+                break;
+            }
+            case Type::Struct:
+                if (rt->members.empty())
+                    return fail(error,
+                                std::string(what) +
+                                    " requires a non-empty struct; an empty "
+                                    "struct has no constituent type");
+                for (uint32_t member : rt->members)
+                    if (member != value_type_id)
+                        return fail(error,
+                                    std::string(what) +
+                                        " requires a homogeneous composite: "
+                                        "Value type must equal every struct "
+                                        "member type");
+                n = static_cast<uint32_t>(rt->members.size());
+                break;
+            case Type::Coop:
+                return fail(error,
+                            std::string(what) +
+                                " does not support cooperative matrix result "
+                                "types");
+            default:
+                return fail(error,
+                            std::string(what) +
+                                " Result Type must be a homogeneous composite "
+                                "type (Vector, Matrix, Array or Struct)");
+        }
+        if (n == 0)
+            return fail(error,
+                        std::string(what) +
+                            " result type has no constituents (empty struct "
+                            "or zero/unknown array length)");
+        const uint32_t per = value_scalars(vt);
+        if (per == 0 || n > 4096 || per > 4096 || n > 4096 / per)
+            return fail(error,
+                        std::string(what) +
+                            " expansion exceeds 4096 scalar components or has "
+                            "an empty constituent type");
+        if (constituents) *constituents = n;
+        return true;
+    }
+
     const Type* Frontend::scalar_of(const Type* t) const {
         if (!t) return nullptr;
         if (t->kind == Type::Vector) return type_of(t->elem);
@@ -1118,6 +1198,28 @@ namespace spirv_detail {
         if (!t) return fail(error, "aggregate initializer has unknown type");
         if (t->kind == Type::Array || t->kind == Type::Struct) {
             if (c.composite) {
+                if (c.replicated) {
+                    if (c.words.size() != 1)
+                        return fail(error,
+                                    "replicated composite constant has a "
+                                    "malformed Value operand");
+                    auto vit = constants_.find(c.words[0]);
+                    if (vit == constants_.end())
+                        return fail(error,
+                                    "replicated composite constant Value %" +
+                                        std::to_string(c.words[0]) +
+                                        " is not a constant or OpUndef");
+                    uint32_t count = 0;
+                    if (!replicated_composite_constituents(
+                            c.type, vit->second.type, &count,
+                            "Replicated composite constant", error))
+                        return false;
+                    for (uint32_t i = 0; i < count; ++i)
+                        if (!flatten_constant_scalars(c.words[0], out,
+                                                      error))
+                            return false;
+                    return true;
+                }
                 for (uint32_t w : c.words)
                     if (!flatten_constant_scalars(w, out, error)) return false;
                 return true;
@@ -1835,6 +1937,7 @@ namespace spirv_detail {
             case OpCopyLogical:
             case OpExpectKHR:
             case OpCompositeConstruct:
+            case OpCompositeConstructReplicateEXT:
             case OpCompositeExtract:
             case OpCompositeInsert:
             case OpVectorShuffle:

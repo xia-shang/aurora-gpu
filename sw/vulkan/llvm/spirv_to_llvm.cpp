@@ -162,6 +162,10 @@ namespace spirv_detail {
         r.uses_shader_relaxed_extended_instruction_extension =
             uses_shader_relaxed_extended_instruction_extension_;
         r.uses_non_semantic_info = uses_non_semantic_info_;
+        r.uses_shader_replicated_composites =
+            uses_shader_replicated_composites_;
+        r.uses_shader_replicated_composites_extension =
+            uses_shader_replicated_composites_extension_;
         r.uses_workgroup_memory_explicit_layout =
             uses_workgroup_memory_explicit_layout_;
         r.uses_workgroup_memory_explicit_layout_extension =
@@ -741,6 +745,8 @@ namespace spirv_detail {
                     uses_subgroup_rotate_ = true;
                 if (a[0] == CapExpectAssumeKHR)
                     uses_shader_expect_assume_ = true;
+                if (a[0] == CapReplicatedCompositesEXT)
+                    uses_shader_replicated_composites_ = true;
                 if (a[0] == CapWorkgroupMemoryExplicitLayoutKHR) {
                     uses_workgroup_memory_explicit_layout_ = true;
                 } else if (a[0] ==
@@ -1057,6 +1063,8 @@ namespace spirv_detail {
                     uses_vulkan_memory_model_ = true;
                 if (ext == "SPV_KHR_expect_assume")
                     uses_shader_expect_assume_extension_ = true;
+                if (ext == "SPV_EXT_replicated_composites")
+                    uses_shader_replicated_composites_extension_ = true;
                 if (ext == "SPV_KHR_relaxed_extended_instruction")
                     uses_shader_relaxed_extended_instruction_extension_ =
                         true;
@@ -1265,6 +1273,57 @@ namespace spirv_detail {
             case OpSpecConstantComposite:
             case OpSpecConstantOp:
                 return handle_constant(op, a, error);
+            case OpConstantCompositeReplicateEXT:
+            case OpSpecConstantCompositeReplicateEXT: {
+                const char* name =
+                    op == OpConstantCompositeReplicateEXT
+                        ? "OpConstantCompositeReplicateEXT"
+                        : "OpSpecConstantCompositeReplicateEXT";
+                if (in_function_)
+                    return fail(error, std::string(name) +
+                                           " must appear at module scope");
+                if (!env_.has_capability(CapReplicatedCompositesEXT))
+                    return fail(error, std::string(name) +
+                                           " requires SPIR-V capability "
+                                           "ReplicatedCompositesEXT");
+                if (a.size() != 3)
+                    return fail(error,
+                                "malformed " + std::string(name) +
+                                    " (expected Result Type, Result and "
+                                    "Value operands)");
+                return handle_constant(op, a, error);
+            }
+            case OpCompositeConstructReplicateEXT: {
+                if (!env_.has_capability(CapReplicatedCompositesEXT))
+                    return fail(error,
+                                "OpCompositeConstructReplicateEXT requires "
+                                "SPIR-V capability ReplicatedCompositesEXT");
+                if (a.size() != 3)
+                    return fail(error,
+                                "malformed OpCompositeConstructReplicateEXT "
+                                "(expected Result Type, Result and Value "
+                                "operands)");
+                if (!in_function_ || !cur_fn_ || cur_fn_->blocks.empty())
+                    return fail(error,
+                                "OpCompositeConstructReplicateEXT appears "
+                                "outside a basic block");
+                const uint32_t bound = env_.header().bound;
+                if (a[0] == 0 || a[0] >= bound || a[1] == 0 ||
+                    a[1] >= bound || a[2] == 0 || a[2] >= bound)
+                    return fail(error,
+                                "OpCompositeConstructReplicateEXT "
+                                "type/result/value <id> is outside the "
+                                "module bound");
+                if (defined_at_.count(a[1]) != 0 ||
+                    constants_.count(a[1]) != 0)
+                    return fail(error,
+                                "OpCompositeConstructReplicateEXT result id " +
+                                    std::to_string(a[1]) +
+                                    " duplicates an existing SPIR-V result "
+                                    "id");
+                replicated_result_ids_.insert(a[1]);
+                return append(op, a);
+            }
             case OpUndef: {
                 if (a.size() != 2)
                     return fail(error, "malformed OpUndef");
@@ -1965,16 +2024,39 @@ namespace spirv_detail {
                 uint32_t cur = a[3];
                 for (size_t k = 4; k < a.size(); ++k) {
                     auto cit = constants_.find(cur);
-                    if (cit == constants_.end() || !cit->second.composite)
+                    if (cit == constants_.end() || !cit->second.composite ||
+                        cit->second.words.empty())
                         return fail(error,
                                     "OpSpecConstantOp CompositeExtract "
                                     "operand is not a composite constant");
+                    const Constant& cc = cit->second;
                     const uint32_t idx = a[k];
-                    if (idx >= cit->second.words.size())
-                        return fail(error,
-                                    "OpSpecConstantOp CompositeExtract index "
-                                    "out of range");
-                    cur = cit->second.words[idx];
+                    if (cc.replicated) {
+                        auto vit = constants_.find(cc.words[0]);
+                        if (vit == constants_.end())
+                            return fail(
+                                error,
+                                "OpSpecConstantOp CompositeExtract replicated "
+                                "constant Value is not a constant or OpUndef");
+                        uint32_t count = 0;
+                        if (!replicated_composite_constituents(
+                                cc.type, vit->second.type, &count,
+                                "OpSpecConstantOp CompositeExtract replicated "
+                                "constant",
+                                error))
+                            return false;
+                        if (idx >= count)
+                            return fail(error,
+                                        "OpSpecConstantOp CompositeExtract "
+                                        "index out of range");
+                        cur = cc.words[0];
+                    } else {
+                        if (idx >= cc.words.size())
+                            return fail(error,
+                                        "OpSpecConstantOp CompositeExtract "
+                                        "index out of range");
+                        cur = cc.words[idx];
+                    }
                 }
                 uint64_t value = 0;
                 const Type* cty = nullptr;
@@ -2000,6 +2082,45 @@ namespace spirv_detail {
     bool Frontend::handle_constant(uint16_t op, const std::vector<uint32_t>& a,
                          std::string* error) {
         if (a.size() < 2) return fail(error, "malformed constant");
+        if (op == OpConstantCompositeReplicateEXT ||
+            op == OpSpecConstantCompositeReplicateEXT) {
+            const char* name =
+                op == OpConstantCompositeReplicateEXT
+                    ? "OpConstantCompositeReplicateEXT"
+                    : "OpSpecConstantCompositeReplicateEXT";
+            if (a.size() != 3)
+                return fail(error,
+                            "malformed " + std::string(name) +
+                                " (expected Result Type, Result and Value "
+                                "operands)");
+            const uint32_t bound = env_.header().bound;
+            if (a[0] == 0 || a[0] >= bound || a[1] == 0 ||
+                a[1] >= bound || a[2] == 0 || a[2] >= bound)
+                return fail(error,
+                            std::string(name) +
+                                " type/result/value <id> is outside the "
+                                "module bound");
+            if (defined_at_.count(a[1]) != 0 ||
+                constants_.count(a[1]) != 0)
+                return fail(error,
+                            std::string(name) + " result id " +
+                                std::to_string(a[1]) +
+                                " duplicates an existing SPIR-V result id");
+            Constant c;
+            c.type = a[0];
+            c.composite = true;
+            c.replicated = true;
+            c.words = {a[2]};
+            if (op == OpSpecConstantCompositeReplicateEXT) {
+                spec_constant_ids_.insert(a[1]);
+                spec_composite_ids_.insert(a[1]);
+            }
+            constants_[a[1]] = c;
+            replicated_result_ids_.insert(a[1]);
+            replicated_constant_records_.push_back(
+                {op, a[0], a[1], a[2], current_word_index_});
+            return true;
+        }
         if (op == OpSpecConstantOp) {
             spec_constant_ids_.insert(a[1]);
             spec_op_results_.insert(a[1]);

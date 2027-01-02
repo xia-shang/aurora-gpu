@@ -234,6 +234,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     VkPhysicalDeviceShaderRelaxedExtendedInstructionFeaturesKHR relaxed_feat{};
     relaxed_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_RELAXED_EXTENDED_INSTRUCTION_FEATURES_KHR;
+    VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT replicated_feat{};
+    replicated_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
     VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg_explicit{};
     wg_explicit.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
@@ -279,7 +282,8 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     pageable_feat.pNext = &maxreconv;
     smi.pNext = &expect_assume;
     expect_assume.pNext = &relaxed_feat;
-    relaxed_feat.pNext = &wg_explicit;
+    relaxed_feat.pNext = &replicated_feat;
+    replicated_feat.pNext = &wg_explicit;
     wg_explicit.pNext = &astc_decode_feat;
     maxreconv.pNext = &minlod;
     minlod.pNext = &line_feat;
@@ -400,6 +404,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     EXPECT(relaxed_feat.shaderRelaxedExtendedInstruction == VK_TRUE,
            "VK_KHR_shader_relaxed_extended_instruction feature reports true "
            "in this profile");
+    EXPECT(replicated_feat.shaderReplicatedComposites == VK_TRUE,
+           "VK_EXT_shader_replicated_composites feature reports true in this "
+           "profile");
     EXPECT(minlod.minLod == VK_TRUE,
            "VK_EXT_image_view_min_lod feature reports true in this profile");
     EXPECT(wg_explicit.workgroupMemoryExplicitLayout == VK_TRUE &&
@@ -948,6 +955,7 @@ void test_default_api13() {
              "VK_EXT_subpass_merge_feedback",
              "VK_KHR_shader_expect_assume",
              "VK_KHR_shader_relaxed_extended_instruction",
+             "VK_EXT_shader_replicated_composites",
              "VK_KHR_workgroup_memory_explicit_layout",
              "VK_KHR_line_rasterization",
              "VK_EXT_line_rasterization",
@@ -1070,6 +1078,11 @@ void test_default_api13() {
                relaxed_ext_inst_ver == 1,
            "VK_KHR_shader_relaxed_extended_instruction advertised at spec "
            "version 1");
+    uint32_t replicated_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_shader_replicated_composites",
+                   &replicated_ver) &&
+               replicated_ver == 1,
+           "VK_EXT_shader_replicated_composites advertised at spec version 1");
     uint32_t workgroup_explicit_ver = 0;
     EXPECT(has_ext(dexts, "VK_KHR_workgroup_memory_explicit_layout",
                    &workgroup_explicit_ver) &&
@@ -1346,6 +1359,17 @@ void test_default_api13() {
         EXPECT(relaxed.shaderRelaxedExtendedInstruction == VK_TRUE,
                "VK_KHR_shader_relaxed_extended_instruction feature queried "
                "true on 1.3");
+        VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT replicated{};
+        replicated.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
+        replicated.shaderReplicatedComposites = VK_FALSE;
+        VkPhysicalDeviceFeatures2 replicatedf2{};
+        replicatedf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        replicatedf2.pNext = &replicated;
+        vkGetPhysicalDeviceFeatures2(phys, &replicatedf2);
+        EXPECT(replicated.shaderReplicatedComposites == VK_TRUE,
+               "VK_EXT_shader_replicated_composites feature queried true on "
+               "1.3");
         VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg{};
         wg.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
@@ -2023,6 +2047,77 @@ void test_default_api13() {
                     &dbad),
                 VK_ERROR_FEATURE_NOT_PRESENT,
                 "non-boolean shaderRelaxedExtendedInstruction rejected");
+            if (dbad) vkDestroyDevice(dbad, nullptr);
+            vkDestroyInstance(i10p, nullptr);
+        }
+    }
+    // VK_EXT_shader_replicated_composites dependency: properties2 or Vulkan
+    // 1.1.  A 1.0 instance without properties2 rejects the extension; with
+    // properties2 extension-only and extension+feature devices are created
+    // while missing extension and non-boolean values are refused.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(
+                    p10, {"VK_EXT_shader_replicated_composites"}, nullptr,
+                    &dmiss),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "1.0 shader-replicated-composites extension requires "
+                "properties2 or Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10p));
+        if (i10p) {
+            VkPhysicalDevice p10 = get_single_phys(i10p);
+            const auto rep_exts = enumerate_device_exts(p10);
+            EXPECT(has_ext(rep_exts, "VK_EXT_shader_replicated_composites"),
+                   "1.0 with properties2 advertises "
+                   "VK_EXT_shader_replicated_composites");
+            VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT rq{};
+            rq.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
+            VkPhysicalDeviceFeatures2 rq2{};
+            rq2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            rq2.pNext = &rq;
+            vkGetPhysicalDeviceFeatures2(p10, &rq2);
+            EXPECT(rq.shaderReplicatedComposites == VK_TRUE,
+                   "1.0 with properties2 reports shaderReplicatedComposites "
+                   "true");
+            VkDevice dextonly = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_EXT_shader_replicated_composites"}, nullptr,
+                &dextonly));
+            if (dextonly) vkDestroyDevice(dextonly, nullptr);
+            VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT rc{};
+            rc.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
+            rc.shaderReplicatedComposites = VK_TRUE;
+            VkDevice dfull = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_EXT_shader_replicated_composites"}, &rc, &dfull));
+            if (dfull) vkDestroyDevice(dfull, nullptr);
+            VkDevice dnoext = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(p10, {}, &rc, &dnoext),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "shaderReplicatedComposites feature requires the "
+                          "extension");
+            if (dnoext) vkDestroyDevice(dnoext, nullptr);
+            rc.shaderReplicatedComposites = static_cast<VkBool32>(2);
+            VkDevice dbad = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(
+                    p10, {"VK_EXT_shader_replicated_composites"}, &rc,
+                    &dbad),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "non-boolean shaderReplicatedComposites rejected");
             if (dbad) vkDestroyDevice(dbad, nullptr);
             vkDestroyInstance(i10p, nullptr);
         }
@@ -3332,6 +3427,7 @@ void test_profile11() {
                has_ext(dexts, "VK_KHR_shader_expect_assume") &&
                has_ext(dexts,
                        "VK_KHR_shader_relaxed_extended_instruction") &&
+               has_ext(dexts, "VK_EXT_shader_replicated_composites") &&
                has_ext(dexts, "VK_KHR_maintenance6") &&
                has_ext(dexts, "VK_KHR_workgroup_memory_explicit_layout") &&
                has_ext(dexts, "VK_KHR_line_rasterization") &&
@@ -3767,6 +3863,12 @@ void test_profile11() {
                relaxed_ext_inst11_ver == 1,
            "1.1 profile advertises VK_KHR_shader_relaxed_extended_instruction "
            "at spec version 1");
+    uint32_t replicated11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_shader_replicated_composites",
+                   &replicated11_ver) &&
+               replicated11_ver == 1,
+           "1.1 profile advertises VK_EXT_shader_replicated_composites at "
+           "spec version 1");
     uint32_t workgroup_explicit11_ver = 0;
     EXPECT(has_ext(dexts, "VK_KHR_workgroup_memory_explicit_layout",
                    &workgroup_explicit11_ver) &&
@@ -4011,6 +4113,41 @@ void test_profile11() {
                 &dbad),
             VK_ERROR_FEATURE_NOT_PRESENT,
             "1.1 non-boolean shaderRelaxedExtendedInstruction rejected");
+        if (dbad) vkDestroyDevice(dbad, nullptr);
+    }
+    {
+        VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT rc{};
+        rc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 rf2{};
+        rf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        rf2.pNext = &rc;
+        vkGetPhysicalDeviceFeatures2(phys, &rf2);
+        EXPECT(rc.shaderReplicatedComposites == VK_TRUE,
+               "1.1 profile reports shaderReplicatedComposites true");
+        VkDevice dextonly = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_EXT_shader_replicated_composites"}, nullptr,
+            &dextonly));
+        if (dextonly) vkDestroyDevice(dextonly, nullptr);
+        rc.shaderReplicatedComposites = VK_TRUE;
+        VkDevice dfull = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_EXT_shader_replicated_composites"}, &rc, &dfull));
+        if (dfull) vkDestroyDevice(dfull, nullptr);
+        VkDevice dnoext = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {}, &rc, &dnoext),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "1.1 shaderReplicatedComposites feature requires "
+                      "extension");
+        if (dnoext) vkDestroyDevice(dnoext, nullptr);
+        rc.shaderReplicatedComposites = static_cast<VkBool32>(2);
+        VkDevice dbad = VK_NULL_HANDLE;
+        EXPECT_RESULT(
+            create_device(
+                phys, {"VK_EXT_shader_replicated_composites"}, &rc, &dbad),
+            VK_ERROR_FEATURE_NOT_PRESENT,
+            "1.1 non-boolean shaderReplicatedComposites rejected");
         if (dbad) vkDestroyDevice(dbad, nullptr);
     }
     {

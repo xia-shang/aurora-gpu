@@ -78,8 +78,30 @@ namespace spirv_detail {
             return true;
         }
         if (c.composite) {
+            std::vector<uint32_t> expanded_words;
+            const std::vector<uint32_t>* words_ptr = &c.words;
+            if (c.replicated) {
+                if (c.words.size() != 1)
+                    return fail(error,
+                                "replicated composite constant has a "
+                                "malformed Value operand");
+                auto vit = constants_.find(c.words[0]);
+                if (vit == constants_.end())
+                    return fail(error,
+                                "replicated composite constant Value %" +
+                                    std::to_string(c.words[0]) +
+                                    " is not a constant or OpUndef");
+                uint32_t count = 0;
+                if (!replicated_composite_constituents(
+                        c.type, vit->second.type, &count,
+                        "Replicated composite constant", error))
+                    return false;
+                expanded_words.assign(count, c.words[0]);
+                words_ptr = &expanded_words;
+            }
+            const std::vector<uint32_t>& words = *words_ptr;
             if (t->kind == Type::Struct) {
-                if (c.words.size() != t->members.size())
+                if (words.size() != t->members.size())
                     return fail(error, "struct constant member count "
                                        "mismatch");
                 e.struct_value = true;
@@ -100,7 +122,7 @@ namespace spirv_detail {
                     e.uniform = e.uniform && part.uniform;
                     return true;
                 };
-                for (uint32_t word : c.words) {
+                for (uint32_t word : words) {
                     Emitted ce;
                     if (!operand(word, &ce, error)) return false;
                     if (!flatten(ce)) return false;
@@ -122,7 +144,7 @@ namespace spirv_detail {
             }
             if (t->kind == Type::Vector) {
                 e.ty = promoted_ty(*type_of(t->elem));
-                for (uint32_t word : c.words) {
+                for (uint32_t word : words) {
                     Emitted ce;
                     if (!operand(word, &ce, error)) return false;
                     e.comps.push_back(ce);
@@ -141,7 +163,7 @@ namespace spirv_detail {
                 e.matrix = true;
                 e.rows = col->count;
                 e.ty = promoted_ty(*type_of(col->elem));
-                for (uint32_t word : c.words) {
+                for (uint32_t word : words) {
                     Emitted ce;
                     if (!operand(word, &ce, error)) return false;
                     if (!ce.is_vector() || ce.count() != e.rows)
@@ -158,7 +180,7 @@ namespace spirv_detail {
                 return true;
             }
             if (t->kind == Type::Array) {
-                if (c.words.size() != t->count)
+                if (words.size() != t->count)
                     return fail(error, "array constant element count "
                                        "mismatch");
                 const Type* st = scalar_of(t);
@@ -172,7 +194,7 @@ namespace spirv_detail {
                 e.array_count = t->count;
                 e.ty = sty;
                 e.uniform = true;
-                for (uint32_t word : c.words) {
+                for (uint32_t word : words) {
                     Emitted ce;
                     if (!operand(word, &ce, error)) return false;
                     if (!flatten_emitted_scalars(ce, &e.comps, error))
@@ -189,7 +211,7 @@ namespace spirv_detail {
             if (t->kind == Type::Struct) {
                 e.struct_value = true;
                 e.uniform = true;
-                for (uint32_t word : c.words) {
+                for (uint32_t word : words) {
                     Emitted ce;
                     if (!operand(word, &ce, error)) return false;
                     if (!flatten_emitted_scalars(ce, &e.comps, error))

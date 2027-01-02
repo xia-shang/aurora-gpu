@@ -89,6 +89,13 @@ struct FrontendResult {
     // Module uses non-semantic instruction sets / SPV_KHR_non_semantic_info;
     // pipeline creation requires Vulkan 1.3 or VK_KHR_shader_non_semantic_info.
     bool uses_non_semantic_info = false;
+    // VK_EXT_shader_replicated_composites feature gating: the module declares
+    // the SPIR-V ReplicatedCompositesEXT capability (or uses its instructions).
+    // Pipeline creation requires the shaderReplicatedComposites feature.
+    bool uses_shader_replicated_composites = false;
+    // Module declares OpExtension "SPV_EXT_replicated_composites"; pipeline
+    // creation requires VK_EXT_shader_replicated_composites to be enabled.
+    bool uses_shader_replicated_composites_extension = false;
     // VK_KHR_workgroup_memory_explicit_layout metadata (base capability,
     // extension declaration, optional 8/16-bit capability declarations and
     // whether a Workgroup Block actually needs scalar alignment).

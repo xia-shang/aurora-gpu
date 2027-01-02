@@ -7,6 +7,82 @@ namespace aurora {
 namespace llvm_backend {
 namespace spirv_detail {
 
+    bool Frontend::validate_replicated_composites(std::string* error) {
+        const uint32_t bound = env_.header().bound;
+        auto id_in_range = [&](uint32_t id) {
+            return id != 0 && id < bound;
+        };
+        for (uint32_t id : replicated_result_ids_) {
+            if (duplicate_defined_ids_.count(id) != 0)
+                return fail(error,
+                            "SPV_EXT_replicated_composites result id " +
+                                std::to_string(id) +
+                                " duplicates an existing SPIR-V result id");
+        }
+        for (const ReplicatedConstantRecord& rec :
+             replicated_constant_records_) {
+            const char* name =
+                rec.op == OpConstantCompositeReplicateEXT
+                    ? "OpConstantCompositeReplicateEXT"
+                    : "OpSpecConstantCompositeReplicateEXT";
+            if (!id_in_range(rec.result_type) ||
+                !id_in_range(rec.result_id) || !id_in_range(rec.value_id))
+                return fail(error,
+                            std::string(name) +
+                                " type/result/value <id> is outside the "
+                                "module bound");
+            if (duplicate_defined_ids_.count(rec.result_id) != 0)
+                return fail(error,
+                            std::string(name) + " result id " +
+                                std::to_string(rec.result_id) +
+                                " duplicates an existing SPIR-V result id");
+            auto rtit = defined_at_.find(rec.result_type);
+            if (types_.find(rec.result_type) == types_.end() ||
+                rtit == defined_at_.end() ||
+                rtit->second >= rec.word_index)
+                return fail(error,
+                            std::string(name) + " Result Type <id> " +
+                                std::to_string(rec.result_type) +
+                                " is not a type defined before the "
+                                "instruction");
+            auto vit = constants_.find(rec.value_id);
+            if (vit == constants_.end())
+                return fail(error,
+                            std::string(name) + " Value <id> " +
+                                std::to_string(rec.value_id) +
+                                " is not a constant declaration or OpUndef");
+            auto vdit = defined_at_.find(rec.value_id);
+            if (vdit == defined_at_.end() ||
+                vdit->second >= rec.word_index)
+                return fail(error,
+                            std::string(name) + " Value <id> " +
+                                std::to_string(rec.value_id) +
+                                " is not defined before the instruction");
+            if (duplicate_defined_ids_.count(rec.value_id) != 0)
+                return fail(error,
+                            std::string(name) + " Value <id> " +
+                                std::to_string(rec.value_id) +
+                                " names a duplicate SPIR-V result id");
+            if (rec.op == OpConstantCompositeReplicateEXT &&
+                spec_constant_ids_.count(rec.value_id) != 0)
+                return fail(error,
+                            "OpConstantCompositeReplicateEXT Value <id> " +
+                                std::to_string(rec.value_id) +
+                                " must be a non-specialization constant or "
+                                "OpUndef");
+            const Constant& vc = vit->second;
+            if (!type_of(vc.type))
+                return fail(error,
+                            std::string(name) +
+                                " Value has an unknown type");
+            uint32_t constituents = 0;
+            if (!replicated_composite_constituents(
+                    rec.result_type, vc.type, &constituents, name, error))
+                return false;
+        }
+        return true;
+    }
+
     bool Frontend::prepare(std::string* error) {
         for (const Function& f : functions_) {
             if (f.id != entry_id_) continue;
@@ -185,8 +261,36 @@ namespace spirv_detail {
                     continue;
                 has_workgroup_size_builtin_ = true;
                 auto cit = constants_.find(kv.first);
-                if (cit == constants_.end() || !cit->second.composite ||
-                    cit->second.words.size() != 3)
+                if (cit == constants_.end() || !cit->second.composite)
+                    return fail(error,
+                                "WorkgroupSize built-in must be a "
+                                "three-component constant composite");
+                if (cit->second.replicated) {
+                    const Type* wt = type_of(cit->second.type);
+                    if (!wt || wt->kind != Type::Vector ||
+                        wt->count != 3 || cit->second.words.size() != 1)
+                        return fail(error,
+                                    "WorkgroupSize built-in replicated "
+                                    "constant must have a three-component "
+                                    "vector type");
+                    auto comp =
+                        constants_.find(cit->second.words[0]);
+                    if (comp == constants_.end() ||
+                        comp->second.words.empty())
+                        return fail(error,
+                                    "WorkgroupSize replicated constant "
+                                    "Value has no constant value");
+                    const Type* ct = type_of(comp->second.type);
+                    if (!ct || ct->kind != Type::Int || ct->width != 32)
+                        return fail(error,
+                                    "WorkgroupSize replicated constant "
+                                    "Value must be a 32-bit integer "
+                                    "constant");
+                    for (int k = 0; k < 3; ++k)
+                        local_size_[k] = comp->second.words[0];
+                    continue;
+                }
+                if (cit->second.words.size() != 3)
                     return fail(error,
                                 "WorkgroupSize built-in must be a "
                                 "three-component constant composite");
@@ -281,6 +385,7 @@ namespace spirv_detail {
             array_lengths_[kv.first] = n;
             types_[kv.first].count = n;
         }
+        if (!validate_replicated_composites(error)) return false;
         if (!resolve_coop_types(error)) return false;
         pointer_phi_operands_.clear();
         for (const Function& f : functions_) {

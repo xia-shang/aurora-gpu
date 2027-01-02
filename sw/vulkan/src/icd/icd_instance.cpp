@@ -677,6 +677,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
         !find_device_extension("VK_KHR_shader_expect_assume");
     const bool shader_relaxed_extended_instruction_hidden =
         !find_device_extension("VK_KHR_shader_relaxed_extended_instruction");
+    const bool shader_replicated_composites_hidden =
+        !find_device_extension("VK_EXT_shader_replicated_composites");
     const bool workgroup_explicit_layout_hidden =
         !find_device_extension("VK_KHR_workgroup_memory_explicit_layout");
     const bool line_rasterization_hidden =
@@ -892,6 +894,17 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->shaderRelaxedExtendedInstruction =
                     shader_relaxed_extended_instruction_hidden ? VK_FALSE
                                                                : VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT*>(
+                    s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
+                f->shaderReplicatedComposites =
+                    shader_replicated_composites_hidden ? VK_FALSE : VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR: {

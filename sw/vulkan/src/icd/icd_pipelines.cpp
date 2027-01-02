@@ -295,6 +295,25 @@ bool validate_vulkan12_shader_features(VkDevice_T* d,
         *error = VK_ERROR_FEATURE_NOT_PRESENT;
         return false;
     }
+    if (cr.uses_shader_replicated_composites_extension &&
+        d->enabled_extensions.count(
+            "VK_EXT_shader_replicated_composites") == 0) {
+        ICD_ERROR("%s: %s stage '%s' declares "
+                  "SPV_EXT_replicated_composites but the "
+                  "VK_EXT_shader_replicated_composites extension is not "
+                  "enabled", api, stage, entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
+    if (cr.uses_shader_replicated_composites &&
+        !d->shader_replicated_composites) {
+        ICD_ERROR("%s: %s stage '%s' declares the SPIR-V "
+                  "ReplicatedCompositesEXT capability but the "
+                  "shaderReplicatedComposites feature is not enabled", api,
+                  stage, entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
     if (cr.uses_non_semantic_info &&
         d->instance_api_version < VK_API_VERSION_1_3 &&
         d->enabled_extensions.count("VK_KHR_shader_non_semantic_info") == 0) {

@@ -4259,6 +4259,8 @@ namespace spirv_detail {
                 return convert(ins, error);
             case OpCompositeConstruct:
                 return composite_construct(ins, error);
+            case OpCompositeConstructReplicateEXT:
+                return composite_construct_replicate(ins, error);
             case OpCompositeExtract:
                 return composite_extract(ins, error);
             case OpCompositeInsert:

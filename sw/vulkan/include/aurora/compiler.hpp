@@ -679,6 +679,16 @@ struct CompileResult {
     // SPV_KHR_non_semantic_info; pipeline creation requires Vulkan 1.3 or the
     // VK_KHR_shader_non_semantic_info extension to be enabled.
     bool uses_non_semantic_info = false;
+    // VK_EXT_shader_replicated_composites feature gating: the module declares
+    // the SPIR-V ReplicatedCompositesEXT capability (SPV_EXT_replicated_
+    // composites). Pipeline creation requires the shaderReplicatedComposites
+    // feature; the instructions lower to existing scalar/vector/composite
+    // operations with no new AISA/RTL/ABI.
+    bool uses_shader_replicated_composites = false;
+    // The module declares OpExtension "SPV_EXT_replicated_composites";
+    // pipeline creation requires VK_EXT_shader_replicated_composites to be
+    // enabled.
+    bool uses_shader_replicated_composites_extension = false;
     // VK_KHR_workgroup_memory_explicit_layout shader metadata.  The base
     // capability covers the extension's explicit Workgroup Block layout;
     // scalar layout is tracked separately when a block's offsets/strides

@@ -2076,6 +2076,398 @@ void test_relaxed_extended_instruction() {
     }
 }
 
+void test_replicated_composites() {
+    // SPV_EXT_replicated_composites: valid constants/spec constants/runtime
+    // constructs lower byte-identically to the equivalent ordinary composite
+    // spelling, record capability/extension metadata, execute the replicated
+    // values and enforce the homogeneous-composite validation matrix.
+    const std::vector<uint8_t> pos_blob =
+        aurora_spirv13_test::shader_replicated_composites_module(
+            true, true, true);
+    const std::vector<uint8_t> base_blob =
+        aurora_spirv13_test::shader_replicated_composites_module(
+            false, false, false);
+    aurora::CompileResult pos = compile_bytes(pos_blob);
+    aurora::CompileResult base = compile_bytes(base_blob);
+    CHECK(pos.ok, ("replicated composite shader accepted: " + pos.error)
+                      .c_str());
+    CHECK(base.ok, ("ordinary composite baseline accepted: " + base.error)
+                       .c_str());
+    if (pos.ok && base.ok) {
+        CHECK(pos.uses_shader_replicated_composites,
+              "ReplicatedCompositesEXT capability metadata recorded");
+        CHECK(pos.uses_shader_replicated_composites_extension,
+              "SPV_EXT_replicated_composites extension metadata recorded");
+        CHECK(!base.uses_shader_replicated_composites &&
+                  !base.uses_shader_replicated_composites_extension,
+              "baseline leaves replicated-composite metadata clear");
+        CHECK(pos.code == base.code,
+              "replicated composites lower byte-identically to equivalent "
+              "ordinary composite operations");
+        uint32_t word = 0;
+        CHECK(run_compute_word(pos, &word) && word == 291u,
+              "replicated composite compute total (291) executes exactly");
+    }
+    // Specialization override of the replicated spec-constant Value updates
+    // the whole replicated array (12 instead of 60; total 243).
+    {
+        aurora::CompileOptions over;
+        over.spec_constant_u32[1] = 3;
+        aurora::CompileResult ov = compile_bytes(pos_blob, over);
+        CHECK(ov.ok, ("replicated spec-constant override accepted: " +
+                      ov.error)
+                         .c_str());
+        if (ov.ok) {
+            uint32_t word = 0;
+            CHECK(run_compute_word(ov, &word) && word == 243u,
+                  "replicated spec-constant override updates replication "
+                  "value");
+        }
+    }
+    for (uint32_t v : {kVersion10, kVersion13, 0x00010600u}) {
+        aurora::CompileResult r = compile_bytes(
+            aurora_spirv13_test::shader_replicated_composites_module(
+                true, true, true, v));
+        CHECK(r.ok, ("replicated composites SPIR-V version accepted: " +
+                     r.error)
+                        .c_str());
+        CHECK(r.uses_shader_replicated_composites &&
+                  r.uses_shader_replicated_composites_extension,
+              "replicated-composite metadata across SPIR-V versions");
+    }
+    {
+        aurora::CompileResult r = compile_bytes(
+            aurora_spirv13_test::shader_replicated_composites_module(
+                false, false, true));
+        CHECK(r.ok, ("SPV_EXT_replicated_composites declaration-only "
+                     "accepted: " +
+                     r.error)
+                        .c_str());
+        CHECK(r.uses_shader_replicated_composites_extension &&
+                  !r.uses_shader_replicated_composites,
+              "extension declaration alone requires only the Vulkan "
+              "extension");
+    }
+    {
+        aurora::CompileResult r = compile_bytes(
+            aurora_spirv13_test::shader_replicated_composites_module(
+                false, true, true));
+        CHECK(r.ok, ("ReplicatedCompositesEXT capability declaration "
+                     "accepted: " +
+                     r.error)
+                        .c_str());
+        CHECK(r.uses_shader_replicated_composites &&
+                  r.uses_shader_replicated_composites_extension,
+              "capability declaration requires shaderReplicatedComposites "
+              "feature");
+    }
+    {
+        aurora::CompileResult r = compile_bytes(
+            aurora_spirv13_test::shader_replicated_composites_module(
+                true, true, false));
+        CHECK(error_has(r, "SPV_EXT_replicated_composites"),
+              "ReplicatedCompositesEXT without extension declaration "
+              "rejected");
+    }
+    {
+        aurora::CompileResult r = compile_bytes(
+            aurora_spirv13_test::shader_replicated_composites_module(
+                true, false, true));
+        CHECK(error_has(r, "ReplicatedCompositesEXT") &&
+                  error_has(r, "capability"),
+              "replicated-composite opcodes without capability rejected");
+    }
+    // Graphics-stage lowering: the extension has no stage restriction.
+    {
+        auto valid_probe = [&](std::function<void(Module&)> types) {
+            Module m(kVersion13);
+            m.ins(17, {1});
+            m.ins(17, {6024});
+            m.ins(10, Module::str_words("SPV_EXT_replicated_composites"));
+            m.ins(14, {0, 1});
+            m.entry_point(5, 20, "main");
+            m.ins(16, {20, 17, 1, 1, 1});
+            m.ins(19, {1});
+            m.ins(33, {2, 1});
+            m.ins(21, {3, 32, 0});
+            m.ins(43, {3, 6, 9});
+            types(m);
+            m.ins(54, {1, 20, 0, 2});
+            m.ins(248, {21});
+            m.ins(253, {});
+            m.ins(56, {});
+            m.set_bound(30);
+            return m.w;
+        };
+        // OpSpecConstantCompositeReplicateEXT accepts a non-spec constant.
+        aurora::CompileResult plain_value = compile_words(valid_probe(
+            [](Module& m) {
+                m.ins(23, {9, 3, 4});        // vec4 uint
+                m.ins(4462, {9, 10, 6});     // spec replicate plain constant
+            }));
+        CHECK(plain_value.ok,
+              ("OpSpecConstantCompositeReplicateEXT with plain constant "
+               "accepted: " +
+               plain_value.error)
+                  .c_str());
+        // OpConstantCompositeReplicateEXT accepts OpUndef.
+        aurora::CompileResult undef_value = compile_words(valid_probe(
+            [](Module& m) {
+                m.ins(23, {9, 3, 4});
+                m.ins(1, {3, 11});           // OpUndef uint
+                m.ins(4461, {9, 10, 11});    // constant replicate undef
+            }));
+        CHECK(undef_value.ok,
+              ("OpConstantCompositeReplicateEXT with OpUndef accepted: " +
+               undef_value.error)
+                  .c_str());
+    }
+    // Matrix results are legal homogeneous composites: Value is one column
+    // vector and is replicated across all columns for constants and runtime
+    // constructs.
+    {
+        Module m(kVersion13);
+        m.ins(17, {1});
+        m.ins(17, {6024});
+        m.ins(10, Module::str_words("SPV_EXT_replicated_composites"));
+        m.ins(14, {0, 1});
+        m.entry_point(5, 20, "main");
+        m.ins(16, {20, 17, 1, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(22, {3, 32});            // float
+        m.ins(43, {3, 4, 0x3F800000u});  // 1.0f
+        m.ins(23, {5, 3, 2});          // vec2 float
+        m.ins(24, {6, 5, 2});          // mat2x2
+        m.ins(44, {5, 7, 4, 4});       // column vector
+        m.ins(4461, {6, 8, 7});        // matrix constant replicate
+        m.ins(54, {1, 20, 0, 2});
+        m.ins(248, {21});
+        m.ins(4463, {6, 9, 7});        // matrix runtime replicate
+        m.ins(81, {3, 10, 8, 0, 1});   // extract replicated const column/row
+        m.ins(81, {3, 11, 9, 1, 0});   // extract replicated runtime element
+        m.ins(129, {3, 12, 10, 11});   // OpFAdd
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(22);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(r.ok, ("matrix replicated composite lowering accepted: " +
+                     r.error)
+                        .c_str());
+    }
+    {
+        aurora::CompileResult r = compile_bytes(
+            aurora_spirv13_test::shader_replicated_composites_fragment_module());
+        CHECK(r.ok, ("replicated composite fragment shader accepted: " +
+                     r.error)
+                        .c_str());
+        if (r.ok) {
+            CHECK(r.uses_shader_replicated_composites &&
+                      r.uses_shader_replicated_composites_extension,
+                  "fragment shader records replicated-composite metadata");
+            CHECK(r.graphics.stage == aurora::GraphicsInfo::Fragment,
+                  "fragment stage preserved for replicated composite");
+        }
+    }
+    // Negative validation matrix synthesized directly.
+    auto probe = [&](std::function<void(Module&)> types,
+                     std::function<void(Module&)> body = {},
+                     uint32_t bound = 80) {
+        Module m(kVersion13);
+        m.ins(17, {1});
+        m.ins(17, {6024});
+        m.ins(10, Module::str_words("SPV_EXT_replicated_composites"));
+        m.ins(14, {0, 1});
+        m.entry_point(5, 50, "main");
+        m.ins(16, {50, 17, 1, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(21, {3, 32, 0});
+        m.ins(22, {4, 32});
+        m.ins(20, {5});
+        m.ins(43, {3, 6, 0});
+        m.ins(43, {3, 7, 1});
+        m.ins(43, {3, 8, 4});
+        types(m);
+        m.ins(54, {1, 50, 0, 2});
+        m.ins(248, {51});
+        if (body) body(m);
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(bound);
+        return m.w;
+    };
+    {
+        auto r = compile_words(probe([&](Module& m) {
+            m.ins(23, {9, 3, 4});   // vec4 uint
+            m.ins(43, {3, 10, 1});  // uint 1
+            m.ins(4461, {3, 11, 10});  // scalar result
+        }));
+        CHECK(error_has(r, "homogeneous composite"),
+              "constant replicate scalar Result Type rejected");
+    }
+    {
+        auto r = compile_words(probe([&](Module& m) {
+            m.ins(23, {9, 3, 4});
+            m.ins(43, {4, 10, 0x3F800000u});  // float 1.0
+            m.ins(4461, {9, 11, 10});
+        }));
+        CHECK(error_has(r, "element type"),
+              "constant replicate mismatched Value type rejected");
+    }
+    {
+        auto r = compile_words(probe([&](Module& m) {
+            m.ins(30, {9, 3, 4});  // heterogeneous struct
+            m.ins(43, {3, 10, 2});
+            m.ins(4461, {9, 11, 10});
+        }));
+        CHECK(error_has(r, "homogeneous composite") ||
+                  error_has(r, "member type"),
+              "constant replicate heterogeneous struct rejected");
+    }
+    {
+        auto r = compile_words(probe([&](Module& m) {
+            m.ins(28, {12, 3, 8});  // uint[4]
+            m.ins(28, {13, 3, 8});  // distinct identical aggregate type
+            m.ins(30, {14, 12, 13});
+            m.ins(46, {12, 15});  // OpConstantNull uint[4]
+            m.ins(4461, {14, 16, 15});
+        }));
+        CHECK(error_has(r, "homogeneous composite") ||
+                  error_has(r, "member type"),
+              "struct members with distinct identical type ids rejected");
+    }
+    {
+        auto r = compile_words(probe([&](Module& m) {
+            m.ins(23, {9, 3, 4});
+            m.ins(50, {3, 10, 1});  // OpSpecConstantValue
+            m.ins(4461, {9, 11, 10});
+        }));
+        CHECK(error_has(r, "non-specialization"),
+              "OpConstantCompositeReplicateEXT with spec-constant Value "
+              "rejected");
+    }
+    {
+        auto r = compile_words(probe([&](Module& m) {
+            m.ins(23, {9, 3, 4});
+            m.ins(4462, {9, 11, 3});  // Value is a type id, not a constant
+        }));
+        CHECK(error_has(r, "constant") || error_has(r, "OpUndef"),
+              "OpSpecConstantCompositeReplicateEXT with non-constant Value "
+              "rejected");
+    }
+    {
+        auto r = compile_words(probe([&](Module& m) {
+            m.ins(23, {9, 3, 4});
+            m.ins(4461, {9, 11, 99});  // outside module bound
+        }));
+        CHECK(error_has(r, "bound"),
+              "replicated constant out-of-range Value rejected");
+    }
+    {
+        auto r = compile_words(probe([&](Module& m) {
+            m.ins(30, {9});  // empty struct
+            m.ins(43, {3, 10, 5});
+            m.ins(4461, {9, 11, 10});
+        }));
+        CHECK(error_has(r, "empty") || error_has(r, "non-empty"),
+              "empty struct replicated composite rejected loudly");
+    }
+    {
+        auto r = compile_words(probe([&](Module& m) {
+            m.ins(28, {9, 3, 6});  // uint[0]
+            m.ins(43, {3, 10, 5});
+            m.ins(4461, {9, 11, 10});
+        }));
+        CHECK(error_has(r, "constituent") || error_has(r, "length"),
+              "zero-length array replicated composite rejected loudly");
+    }
+    {
+        auto r = compile_words(probe([&](Module& m) {
+            m.ins(23, {9, 3, 4});
+            m.ins(43, {3, 10, 1});
+            m.ins(4461, {9, 11});  // malformed: missing Value
+        }));
+        CHECK(error_has(r, "malformed"),
+              "truncated OpConstantCompositeReplicateEXT rejected");
+    }
+    {
+        auto r = compile_words(probe([&](Module& m) {
+            m.ins(23, {9, 3, 4});
+            m.ins(43, {3, 10, 1});
+            m.ins(4461, {9, 11, 10});
+            m.ins(4461, {9, 11, 10});  // duplicate result id
+        }));
+        CHECK(error_has(r, "duplicat"),
+              "duplicate replicated constant result id rejected");
+    }
+    {
+        auto r = compile_words(probe([&](Module& m) {
+            m.ins(23, {9, 3, 4});
+        }, [&](Module& m) {
+            m.ins(4463, {3, 52, 6});  // runtime scalar result
+        }));
+        CHECK(error_has(r, "homogeneous composite"),
+              "runtime replicate scalar Result Type rejected");
+    }
+    {
+        auto r = compile_words(probe([&](Module& m) {
+            m.ins(23, {9, 3, 4});
+        }, [&](Module& m) {
+            m.ins(4463, {9, 52, 6});  // vec4 uint from uint value is valid
+            m.ins(4463, {9, 53, 3});  // Value is a type id, not a value
+        }));
+        CHECK(error_has(r, "definition") || error_has(r, "type"),
+              "runtime replicate unknown Value rejected");
+    }
+    {
+        auto r = compile_words(probe([&](Module& m) {
+            m.ins(23, {9, 4, 4});  // vec4 float
+        }, [&](Module& m) {
+            m.ins(4463, {9, 52, 6});  // float vector from uint value
+        }));
+        CHECK(error_has(r, "element type"),
+              "runtime replicate mismatched Value type rejected");
+    }
+    {
+        auto r = compile_words(probe([&](Module& m) {
+            m.ins(30, {9, 3, 4});
+        }, [&](Module& m) {
+            m.ins(4463, {9, 52, 6});
+        }));
+        CHECK(error_has(r, "homogeneous composite") ||
+                  error_has(r, "member type"),
+              "runtime replicate heterogeneous struct rejected");
+    }
+    {
+        auto r = compile_words(probe([&](Module& m) {
+            m.ins(23, {9, 3, 4});
+        }, [&](Module& m) {
+            m.ins(4463, {9, 52});  // malformed: missing Value
+        }));
+        CHECK(error_has(r, "malformed"),
+              "truncated OpCompositeConstructReplicateEXT rejected");
+    }
+    {
+        auto r = compile_words(probe([&](Module& m) {
+            m.ins(23, {9, 3, 4});
+            m.ins(4463, {3, 52, 6});  // module scope misuse
+        }));
+        CHECK(error_has(r, "outside a basic block") ||
+                  error_has(r, "function"),
+              "module-scope OpCompositeConstructReplicateEXT rejected");
+    }
+    {
+        auto r = compile_words(probe([&](Module& m) {
+            m.ins(23, {9, 3, 4});
+        }, [&](Module& m) {
+            m.ins(4461, {9, 52, 6});  // function-scope constant
+        }));
+        CHECK(error_has(r, "module scope"),
+              "function-scope OpConstantCompositeReplicateEXT rejected");
+    }
+}
+
 }  // namespace
 
 
@@ -2270,6 +2662,7 @@ int main() {
     test_float_controls_modes();
     test_nonsemantic_info();
     test_relaxed_extended_instruction();
+    test_replicated_composites();
     if (g_failures) {
         std::fprintf(stderr, "test_spirv13: FAIL (%d failures)\n",
                      g_failures);
