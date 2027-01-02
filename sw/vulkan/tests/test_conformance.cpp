@@ -141,6 +141,10 @@ struct Ctx {
         smi.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
         smi.shaderModuleIdentifier = VK_TRUE;
+        VkPhysicalDevicePipelinePropertiesFeaturesEXT pp_create{};
+        pp_create.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROPERTIES_FEATURES_EXT;
+        pp_create.pipelinePropertiesIdentifier = VK_TRUE;
         VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maxreconv{};
         maxreconv.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
@@ -182,6 +186,7 @@ struct Ctx {
         maxreconv.pNext = &smf;
         smf.pNext = &minlod_create;
         minlod_create.pNext = &line_feat_create;
+        line_feat_create.pNext = &pp_create;
         f2.pNext = &di;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -202,8 +207,9 @@ struct Ctx {
                               "VK_KHR_shader_expect_assume",
                               "VK_EXT_image_view_min_lod",
                               "VK_KHR_workgroup_memory_explicit_layout",
-                              "VK_KHR_line_rasterization"};
-        dci.enabledExtensionCount = 15;
+                              "VK_KHR_line_rasterization",
+                              "VK_EXT_pipeline_properties"};
+        dci.enabledExtensionCount = 16;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -290,6 +296,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_robustness2",
         "VK_EXT_image_robustness",
         "VK_EXT_shader_module_identifier",
+        "VK_EXT_pipeline_properties",
         "VK_EXT_subpass_merge_feedback",
         "VK_KHR_line_rasterization",
         "VK_EXT_line_rasterization",
@@ -377,6 +384,9 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT smi_feat{};
     smi_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
+    VkPhysicalDevicePipelinePropertiesFeaturesEXT pp_feat{};
+    pp_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROPERTIES_FEATURES_EXT;
     VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT smf_feat{};
     smf_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT;
@@ -409,6 +419,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     smf_feat.pNext = &expect_assume_feat;
     expect_assume_feat.pNext = &wg_feat;
     wg_feat.pNext = &minlod_feat;
+    minlod_feat.pNext = &pp_feat;
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext = &f16i8;
@@ -451,6 +462,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         mutf.mutableDescriptorType,
         image_rob.robustImageAccess,
         smi_feat.shaderModuleIdentifier,
+        pp_feat.pipelinePropertiesIdentifier,
         smf_feat.subpassMergeFeedback,
         expect_assume_feat.shaderExpectAssume,
         wg_feat.workgroupMemoryExplicitLayout,
@@ -506,6 +518,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
            "VK_EXT_image_robustness robustImageAccess feature true");
     EXPECT(smi_feat.shaderModuleIdentifier == VK_TRUE,
            "VK_EXT_shader_module_identifier feature true");
+    EXPECT(pp_feat.pipelinePropertiesIdentifier == VK_TRUE,
+           "VK_EXT_pipeline_properties feature true");
     EXPECT(smf_feat.subpassMergeFeedback == VK_TRUE,
            "VK_EXT_subpass_merge_feedback feature true");
     EXPECT(expect_assume_feat.shaderExpectAssume == VK_TRUE,
@@ -5416,6 +5430,222 @@ bool test_shader_module_identifier(Ctx& ctx) {
     return true;
 }
 
+bool test_pipeline_properties(Ctx& ctx) {
+    // VK_EXT_pipeline_properties contract shared by RefBackend and RTL:
+    // spec 1 advertisement and feature query, deterministic per-pipeline
+    // 16-byte identifier, distinct identifiers for distinct pipeline objects
+    // (including identical create infos), and loud validation of input/output
+    // structure chains with output untouched on failure.  Per the registry
+    // VUIDs, pPipelineProperties is a required output pointer (NULL is not a
+    // validation-only query mode) and VkPipelinePropertiesIdentifierEXT has
+    // pNext == NULL.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    bool found = false;
+    bool spec1 = false;
+    uint32_t matches = 0;
+    for (const VkExtensionProperties& e : exts) {
+        if (std::strcmp(e.extensionName, "VK_EXT_pipeline_properties") == 0) {
+            found = true;
+            spec1 = e.specVersion == 1;
+            ++matches;
+        }
+    }
+    EXPECT(found && spec1 && matches == 1,
+           "VK_EXT_pipeline_properties advertised once at spec version 1");
+
+    VkPhysicalDevicePipelinePropertiesFeaturesEXT feat{};
+    feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROPERTIES_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &feat;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+    EXPECT(feat.pipelinePropertiesIdentifier == VK_TRUE,
+           "VK_EXT_pipeline_properties feature queried true");
+
+    auto make_spirv = [](uint32_t local_x) {
+        std::vector<uint32_t> w;
+        auto ins = [&](uint16_t op, std::initializer_list<uint32_t> args) {
+            w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+            w.insert(w.end(), args.begin(), args.end());
+        };
+        w = {0x07230203u, 0x00010000u, 0u, 9u, 0u};
+        ins(17, {1});                 // OpCapability Shader
+        ins(14, {0, 1});              // OpMemoryModel Logical GLSL450
+        ins(15, {5, 4, 0x6e69616du}); // OpEntryPoint GLCompute %main
+        ins(16, {4, 17, local_x, 1u, 1u});  // OpExecutionMode LocalSize
+        ins(19, {1});                 // OpTypeVoid
+        ins(33, {2, 1});              // OpTypeFunction
+        ins(54, {1, 4, 0, 2});        // OpFunction %void %main
+        ins(248, {5});                // OpLabel
+        ins(253, {});                 // OpReturn
+        ins(56, {});                  // OpFunctionEnd
+        return w;
+    };
+    auto make_module = [&](VkDevice dev, const std::vector<uint32_t>& spv) {
+        VkShaderModuleCreateInfo smi{};
+        smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        smi.codeSize = spv.size() * sizeof(uint32_t);
+        smi.pCode = spv.data();
+        VkShaderModule mod = VK_NULL_HANDLE;
+        EXPECT(vkCreateShaderModule(dev, &smi, nullptr, &mod) == VK_SUCCESS &&
+                   mod != VK_NULL_HANDLE,
+               "pipeline-properties shader module created");
+        return mod;
+    };
+    auto make_pipeline = [&](VkDevice dev, VkShaderModule mod,
+                             VkPipelineLayout layout) {
+        VkComputePipelineCreateInfo cpi{};
+        cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpi.stage.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpi.stage.module = mod;
+        cpi.stage.pName = "main";
+        cpi.layout = layout;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        EXPECT(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, nullptr,
+                                        &pipe) == VK_SUCCESS &&
+                   pipe != VK_NULL_HANDLE,
+               "pipeline-properties compute pipeline created");
+        return pipe;
+    };
+
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+    VkShaderModule mod_a =
+        make_module(ctx.device, make_spirv(1));
+    VkShaderModule mod_b =
+        make_module(ctx.device, make_spirv(2));
+    VkPipeline pipe_a = make_pipeline(ctx.device, mod_a, layout);
+    VkPipeline pipe_a_repeat = make_pipeline(ctx.device, mod_a, layout);
+    VkPipeline pipe_b = make_pipeline(ctx.device, mod_b, layout);
+
+    VkPipelineInfoEXT info{};
+    info.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_EXT;
+    info.pipeline = pipe_a;
+    auto make_out = []() {
+        VkPipelinePropertiesIdentifierEXT out{};
+        out.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_PROPERTIES_IDENTIFIER_EXT;
+        return out;
+    };
+    auto unchanged = [](const VkPipelinePropertiesIdentifierEXT& out) {
+        for (uint32_t i = 0; i < VK_UUID_SIZE; ++i)
+            if (out.pipelineIdentifier[i] != 0xA5u) return false;
+        return true;
+    };
+    auto sentinel_out = [&]() {
+        VkPipelinePropertiesIdentifierEXT out = make_out();
+        std::memset(out.pipelineIdentifier, 0xA5, sizeof out.pipelineIdentifier);
+        return out;
+    };
+    auto query = [&](VkDevice dev, const VkPipelineInfoEXT* pinfo,
+                     VkPipelinePropertiesIdentifierEXT* out) {
+        return vkGetPipelinePropertiesEXT(
+            dev, pinfo, reinterpret_cast<VkBaseOutStructure*>(out));
+    };
+
+    VkPipelinePropertiesIdentifierEXT id_a = sentinel_out();
+    EXPECT(query(ctx.device, &info, &id_a) == VK_SUCCESS,
+           "valid pipeline property query succeeds");
+    bool nonzero = false;
+    for (uint32_t i = 0; i < VK_UUID_SIZE; ++i)
+        if (id_a.pipelineIdentifier[i] != 0) nonzero = true;
+    EXPECT(nonzero, "pipeline identifier is populated");
+    VkPipelinePropertiesIdentifierEXT id_a_repeat = sentinel_out();
+    EXPECT(query(ctx.device, &info, &id_a_repeat) == VK_SUCCESS &&
+               std::memcmp(id_a.pipelineIdentifier,
+                           id_a_repeat.pipelineIdentifier, VK_UUID_SIZE) == 0,
+           "repeated pipeline identifier query is deterministic");
+    info.pipeline = pipe_a_repeat;
+    VkPipelinePropertiesIdentifierEXT id_a2 = sentinel_out();
+    EXPECT(query(ctx.device, &info, &id_a2) == VK_SUCCESS &&
+               std::memcmp(id_a.pipelineIdentifier,
+                           id_a2.pipelineIdentifier, VK_UUID_SIZE) != 0,
+           "identical create-info pipeline objects have distinct "
+           "identifiers");
+    info.pipeline = pipe_b;
+    VkPipelinePropertiesIdentifierEXT id_b = sentinel_out();
+    EXPECT(query(ctx.device, &info, &id_b) == VK_SUCCESS &&
+               std::memcmp(id_a.pipelineIdentifier,
+                           id_b.pipelineIdentifier, VK_UUID_SIZE) != 0,
+           "different shader pipeline has a distinct identifier");
+    info.pipeline = pipe_a;
+
+    // Invalid input and output chain forms must fail without writing output.
+    {
+        VkPipelinePropertiesIdentifierEXT out = sentinel_out();
+        VkPipelineInfoEXT bad_info = info;
+        bad_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        EXPECT(query(ctx.device, &bad_info, &out) != VK_SUCCESS &&
+                   unchanged(out),
+               "bad input sType rejected without output write");
+        VkBaseInStructure dummy{};
+        dummy.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_EXT;
+        bad_info = info;
+        bad_info.pNext = &dummy;
+        out = sentinel_out();
+        EXPECT(query(ctx.device, &bad_info, &out) != VK_SUCCESS &&
+                   unchanged(out),
+               "non-null pipeline info pNext rejected without output write");
+        out = sentinel_out();
+        EXPECT(query(ctx.device, nullptr, &out) != VK_SUCCESS &&
+                   unchanged(out),
+               "null pipeline info rejected without output write");
+        out = sentinel_out();
+        EXPECT(vkGetPipelinePropertiesEXT(ctx.device, &info, nullptr) !=
+                   VK_SUCCESS,
+               "null output rejected (not a validation-only query)");
+        out = sentinel_out();
+        out.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_EXT;
+        EXPECT(query(ctx.device, &info, &out) != VK_SUCCESS &&
+                   out.pipelineIdentifier[0] == 0xA5u &&
+                   out.pipelineIdentifier[VK_UUID_SIZE - 1] == 0xA5u,
+               "bad output sType rejected without output write");
+        VkPipelinePropertiesIdentifierEXT duplicate = make_out();
+        out = sentinel_out();
+        out.pNext = &duplicate;
+        EXPECT(query(ctx.device, &info, &out) != VK_SUCCESS &&
+                   unchanged(out),
+               "duplicate identifier in output pNext rejected");
+        VkBaseOutStructure unknown{};
+        unknown.sType = static_cast<VkStructureType>(0x7fff0101);
+        out = sentinel_out();
+        out.pNext = &unknown;
+        EXPECT(query(ctx.device, &info, &out) != VK_SUCCESS &&
+                   unchanged(out),
+               "unknown output pNext structure rejected");
+        bad_info = info;
+        bad_info.pipeline = VK_NULL_HANDLE;
+        out = sentinel_out();
+        EXPECT(query(ctx.device, &bad_info, &out) != VK_SUCCESS &&
+                   unchanged(out),
+               "null pipeline handle rejected without output write");
+        bad_info.pipeline = reinterpret_cast<VkPipeline>(mod_a);
+        out = sentinel_out();
+        EXPECT(query(ctx.device, &bad_info, &out) != VK_SUCCESS &&
+                   unchanged(out),
+               "non-pipeline handle rejected without output write");
+    }
+
+    if (pipe_b) vkDestroyPipeline(ctx.device, pipe_b, nullptr);
+    if (pipe_a_repeat) vkDestroyPipeline(ctx.device, pipe_a_repeat, nullptr);
+    if (pipe_a) vkDestroyPipeline(ctx.device, pipe_a, nullptr);
+    if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    if (mod_b) vkDestroyShaderModule(ctx.device, mod_b, nullptr);
+    if (mod_a) vkDestroyShaderModule(ctx.device, mod_a, nullptr);
+    std::printf("conformance: VK_EXT_pipeline_properties contract verified\n");
+    return true;
+}
+
 bool test_subpass_merge_feedback(Ctx& ctx, std::vector<uint32_t>* dump) {
     // VK_EXT_subpass_merge_feedback shared RefBackend/RTL contract: spec
     // version 2 advertisement and feature query, truthful unmerged feedback
@@ -7128,6 +7358,7 @@ int main() {
     if (!test_memory_budget(ctx)) ++g_failures;
     if (!query_matrix(ctx, &dump)) ++g_failures;
     if (!test_shader_module_identifier(ctx)) ++g_failures;
+    if (!test_pipeline_properties(ctx)) ++g_failures;
     if (!test_subpass_merge_feedback(ctx, &dump)) ++g_failures;
     if (!test_line_rasterization(ctx, &dump)) ++g_failures;
     if (!test_global_priority(ctx, &dump)) ++g_failures;

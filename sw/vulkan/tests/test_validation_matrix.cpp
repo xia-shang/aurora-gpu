@@ -93,6 +93,10 @@ struct Ctx {
         smi.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
         smi.shaderModuleIdentifier = VK_TRUE;
+        VkPhysicalDevicePipelinePropertiesFeaturesEXT pp{};
+        pp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROPERTIES_FEATURES_EXT;
+        pp.pipelinePropertiesIdentifier = VK_TRUE;
         VkPhysicalDeviceLineRasterizationFeaturesKHR line_feat{};
         line_feat.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR;
@@ -100,18 +104,20 @@ struct Ctx {
         sync2.pNext = &di;
         di.pNext = &pccc;
         pccc.pNext = &smi;
-        smi.pNext = &line_feat;
+        smi.pNext = &pp;
+        pp.pNext = &line_feat;
         const char* exts[] = {"VK_EXT_descriptor_indexing",
                               "VK_EXT_shader_module_identifier",
                               "VK_EXT_pipeline_creation_cache_control",
-                              "VK_KHR_line_rasterization"};
+                              "VK_KHR_line_rasterization",
+                              "VK_EXT_pipeline_properties"};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.pEnabledFeatures = &f;
         dci.pNext = &sync2;
-        dci.enabledExtensionCount = 4;
+        dci.enabledExtensionCount = 5;
         dci.ppEnabledExtensionNames = exts;
         EXPECT_RESULT(vkCreateDevice(phys, &dci, nullptr, &device),
                       VK_SUCCESS, "vkCreateDevice");
@@ -4400,6 +4406,386 @@ bool test_clear_raw_and_d16_aspects(Ctx& ctx) {
     return g_failures == failures_before;
 }
 
+bool test_pipeline_properties(Ctx& ctx) {
+    // VK_EXT_pipeline_properties validation matrix: metadata/feature query,
+    // pPipelineInfo/pPipelineProperties negative inputs, required null-output
+    // rejection (VUID-vkGetPipelinePropertiesEXT-pPipelineProperties-06739
+    // has no NULL validation-only form), output pNext termination rules,
+    // extension/feature gating and device ownership, identifier stability
+    // and per-pipeline uniqueness across repeated/identical create infos.
+    const int failures_before = g_failures;
+    uint32_t n = 0;
+    EXPECT(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                nullptr) == VK_SUCCESS && n > 0,
+           "pipeline-properties extension enumeration count");
+    std::vector<VkExtensionProperties> exts(n);
+    EXPECT(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                exts.data()) == VK_SUCCESS,
+           "pipeline-properties extension enumeration");
+    uint32_t pp_count = 0;
+    bool pp_spec1 = false;
+    for (const VkExtensionProperties& e : exts) {
+        if (std::strcmp(e.extensionName, "VK_EXT_pipeline_properties") == 0) {
+            ++pp_count;
+            pp_spec1 = e.specVersion == 1;
+        }
+    }
+    EXPECT(pp_count == 1 && pp_spec1,
+           "VK_EXT_pipeline_properties advertised once at spec version 1");
+    {
+        VkPhysicalDevicePipelinePropertiesFeaturesEXT feat{};
+        feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROPERTIES_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &feat;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+        EXPECT(feat.pipelinePropertiesIdentifier == VK_TRUE,
+               "pipelinePropertiesIdentifier queried true");
+    }
+
+    auto make_spirv = [](uint32_t local_x) {
+        std::vector<uint32_t> w;
+        auto ins = [&](uint16_t op, std::initializer_list<uint32_t> args) {
+            w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+            w.insert(w.end(), args.begin(), args.end());
+        };
+        w = {0x07230203u, 0x00010000u, 0u, 9u, 0u};
+        ins(17, {1});                 // OpCapability Shader
+        ins(14, {0, 1});              // OpMemoryModel Logical GLSL450
+        ins(15, {5, 4, 0x6e69616du}); // OpEntryPoint GLCompute %main
+        ins(16, {4, 17, local_x, 1u, 1u});  // OpExecutionMode LocalSize
+        ins(19, {1});                 // OpTypeVoid
+        ins(33, {2, 1});              // OpTypeFunction
+        ins(54, {1, 4, 0, 2});        // OpFunction %void %main
+        ins(248, {5});                // OpLabel
+        ins(253, {});                 // OpReturn
+        ins(56, {});                  // OpFunctionEnd
+        return w;
+    };
+    auto create_pipeline = [&](VkDevice dev, uint32_t local_x,
+                               VkPipeline* out) {
+        *out = VK_NULL_HANDLE;
+        const std::vector<uint32_t> spv = make_spirv(local_x);
+        VkShaderModuleCreateInfo smi{};
+        smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        smi.codeSize = spv.size() * sizeof(uint32_t);
+        smi.pCode = spv.data();
+        VkShaderModule mod = VK_NULL_HANDLE;
+        if (vkCreateShaderModule(dev, &smi, nullptr, &mod) != VK_SUCCESS ||
+            !mod)
+            return false;
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        if (vkCreatePipelineLayout(dev, &pli, nullptr, &layout) !=
+                VK_SUCCESS ||
+            !layout) {
+            vkDestroyShaderModule(dev, mod, nullptr);
+            return false;
+        }
+        VkComputePipelineCreateInfo cpi{};
+        cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpi.stage.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpi.stage.module = mod;
+        cpi.stage.pName = "main";
+        cpi.layout = layout;
+        const VkResult rr = vkCreateComputePipelines(
+            dev, VK_NULL_HANDLE, 1, &cpi, nullptr, out);
+        vkDestroyPipelineLayout(dev, layout, nullptr);
+        vkDestroyShaderModule(dev, mod, nullptr);
+        return rr == VK_SUCCESS && *out != VK_NULL_HANDLE;
+    };
+
+    VkPipeline pipe1 = VK_NULL_HANDLE;
+    VkPipeline pipe2 = VK_NULL_HANDLE;
+    VkPipeline pipe3 = VK_NULL_HANDLE;
+    EXPECT(create_pipeline(ctx.device, 1, &pipe1),
+           "pipeline-properties baseline pipeline 1 created");
+    EXPECT(create_pipeline(ctx.device, 1, &pipe2),
+           "pipeline-properties baseline pipeline 2 (same create info) "
+           "created");
+    EXPECT(create_pipeline(ctx.device, 2, &pipe3),
+           "pipeline-properties baseline pipeline 3 (different shader) "
+           "created");
+
+    VkPipelineInfoEXT info{};
+    info.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_EXT;
+    info.pipeline = pipe1;
+    auto make_out = []() {
+        VkPipelinePropertiesIdentifierEXT out{};
+        out.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_PROPERTIES_IDENTIFIER_EXT;
+        return out;
+    };
+    auto sentinel_out = [&]() {
+        VkPipelinePropertiesIdentifierEXT out = make_out();
+        std::memset(out.pipelineIdentifier, 0xA5, sizeof out.pipelineIdentifier);
+        return out;
+    };
+    auto unchanged = [](const VkPipelinePropertiesIdentifierEXT& out) {
+        for (uint32_t i = 0; i < VK_UUID_SIZE; ++i)
+            if (out.pipelineIdentifier[i] != 0xA5u) return false;
+        return true;
+    };
+    auto query = [&](VkDevice dev, const VkPipelineInfoEXT* pinfo,
+                     VkPipelinePropertiesIdentifierEXT* out) {
+        return vkGetPipelinePropertiesEXT(
+            dev, pinfo, reinterpret_cast<VkBaseOutStructure*>(out));
+    };
+
+    VkPipelinePropertiesIdentifierEXT id1 = sentinel_out();
+    EXPECT(query(ctx.device, &info, &id1) == VK_SUCCESS,
+           "valid pipeline properties query succeeds");
+    bool nonzero = false;
+    for (uint32_t i = 0; i < VK_UUID_SIZE; ++i)
+        if (id1.pipelineIdentifier[i] != 0) nonzero = true;
+    EXPECT(nonzero, "pipeline identifier has non-zero bytes");
+    VkPipelinePropertiesIdentifierEXT id1_repeat = sentinel_out();
+    EXPECT(query(ctx.device, &info, &id1_repeat) == VK_SUCCESS &&
+               std::memcmp(id1.pipelineIdentifier,
+                           id1_repeat.pipelineIdentifier, VK_UUID_SIZE) == 0,
+           "repeated identifier query for same pipeline is stable");
+    info.pipeline = pipe2;
+    VkPipelinePropertiesIdentifierEXT id2 = sentinel_out();
+    EXPECT(query(ctx.device, &info, &id2) == VK_SUCCESS &&
+               std::memcmp(id1.pipelineIdentifier, id2.pipelineIdentifier,
+                           VK_UUID_SIZE) != 0,
+           "identical create-info pipelines have distinct identifiers");
+    info.pipeline = pipe3;
+    VkPipelinePropertiesIdentifierEXT id3 = sentinel_out();
+    EXPECT(query(ctx.device, &info, &id3) == VK_SUCCESS &&
+               std::memcmp(id1.pipelineIdentifier, id3.pipelineIdentifier,
+                           VK_UUID_SIZE) != 0 &&
+               std::memcmp(id2.pipelineIdentifier, id3.pipelineIdentifier,
+                           VK_UUID_SIZE) != 0,
+           "different shader pipeline has distinct identifier");
+    info.pipeline = pipe1;
+
+    // Input pPipelineInfo validation.
+    {
+        VkPipelinePropertiesIdentifierEXT out = sentinel_out();
+        EXPECT(query(ctx.device, nullptr, &out) ==
+                       VK_ERROR_INITIALIZATION_FAILED &&
+                   unchanged(out),
+               "null pPipelineInfo rejected without output write");
+        VkPipelineInfoEXT bad = info;
+        bad.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        out = sentinel_out();
+        EXPECT(query(ctx.device, &bad, &out) ==
+                       VK_ERROR_INITIALIZATION_FAILED &&
+                   unchanged(out),
+               "bad pPipelineInfo sType rejected without output write");
+        VkBaseInStructure dummy{};
+        dummy.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_EXT;
+        bad = info;
+        bad.pNext = &dummy;
+        out = sentinel_out();
+        EXPECT(query(ctx.device, &bad, &out) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   unchanged(out),
+               "non-null pPipelineInfo pNext rejected without output write");
+        bad = info;
+        bad.pipeline = VK_NULL_HANDLE;
+        out = sentinel_out();
+        EXPECT(query(ctx.device, &bad, &out) ==
+                       VK_ERROR_INITIALIZATION_FAILED &&
+                   unchanged(out),
+               "null pipeline rejected without output write");
+        bad = info;
+        bad.pipeline = reinterpret_cast<VkPipeline>(ctx.queue);
+        out = sentinel_out();
+        EXPECT(query(ctx.device, &bad, &out) ==
+                       VK_ERROR_INITIALIZATION_FAILED &&
+                   unchanged(out),
+               "non-pipeline handle rejected without output write");
+        VkPipeline destroyed = pipe3;
+        vkDestroyPipeline(ctx.device, destroyed, nullptr);
+        pipe3 = VK_NULL_HANDLE;
+        bad = info;
+        bad.pipeline = destroyed;
+        out = sentinel_out();
+        EXPECT(query(ctx.device, &bad, &out) ==
+                       VK_ERROR_INITIALIZATION_FAILED &&
+                   unchanged(out),
+               "destroyed pipeline handle rejected without output write");
+    }
+
+    // Output pPipelineProperties validation: NULL is not accepted, caller
+    // must supply sType=VK_STRUCTURE_TYPE_PIPELINE_PROPERTIES_IDENTIFIER_EXT
+    // and pNext=NULL, and failures never write the identifier bytes.
+    {
+        EXPECT(vkGetPipelinePropertiesEXT(ctx.device, &info, nullptr) ==
+                   VK_ERROR_INITIALIZATION_FAILED,
+               "null pPipelineProperties rejected (no validation-only mode)");
+        VkPipelinePropertiesIdentifierEXT out = sentinel_out();
+        out.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_EXT;
+        EXPECT(query(ctx.device, &info, &out) ==
+                       VK_ERROR_INITIALIZATION_FAILED &&
+                   unchanged(out),
+               "bad output sType rejected without writing identifier");
+        VkPipelinePropertiesIdentifierEXT duplicate = make_out();
+        out = sentinel_out();
+        out.pNext = &duplicate;
+        EXPECT(query(ctx.device, &info, &out) ==
+                       VK_ERROR_INITIALIZATION_FAILED &&
+                   unchanged(out),
+               "duplicate identifier in output pNext rejected");
+        VkBaseOutStructure unknown{};
+        unknown.sType = static_cast<VkStructureType>(0x7fff0101);
+        out = sentinel_out();
+        out.pNext = &unknown;
+        EXPECT(query(ctx.device, &info, &out) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   unchanged(out),
+               "unknown output pNext structure rejected");
+        out = sentinel_out();
+        out.pNext = reinterpret_cast<VkBaseOutStructure*>(&out);
+        EXPECT(query(ctx.device, &info, &out) ==
+                       VK_ERROR_INITIALIZATION_FAILED &&
+                   unchanged(out),
+               "cyclic output pNext chain rejected");
+    }
+
+    // Feature/extension gating and extension-only device behavior.
+    {
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo base{};
+        base.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        base.queueCreateInfoCount = 1;
+        base.pQueueCreateInfos = &qci;
+        const char* ext[] = {"VK_EXT_pipeline_properties"};
+        VkPhysicalDevicePipelinePropertiesFeaturesEXT feat{};
+        feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROPERTIES_FEATURES_EXT;
+        feat.pipelinePropertiesIdentifier = VK_TRUE;
+
+        VkDeviceCreateInfo probe = base;
+        probe.pNext = &feat;
+        VkDevice bad = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDevice(ctx.phys, &probe, nullptr, &bad),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "feature true without extension rejected");
+        if (bad) vkDestroyDevice(bad, nullptr);
+        feat.pipelinePropertiesIdentifier = static_cast<VkBool32>(2);
+        probe = base;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = ext;
+        probe.pNext = &feat;
+        bad = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDevice(ctx.phys, &probe, nullptr, &bad),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "non-boolean pipelinePropertiesIdentifier rejected");
+        if (bad) vkDestroyDevice(bad, nullptr);
+        feat.pipelinePropertiesIdentifier = VK_TRUE;
+
+        // Extension-only device: command resolves but queries require feature.
+        probe = base;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = ext;
+        probe.pNext = nullptr;
+        VkDevice ext_only = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDevice(ctx.phys, &probe, nullptr, &ext_only),
+                      VK_SUCCESS, "extension-only pipeline-properties device");
+        if (ext_only) {
+            EXPECT(vkGetDeviceProcAddr(ext_only,
+                                       "vkGetPipelinePropertiesEXT") !=
+                       nullptr,
+                   "pipeline-properties command resolves with extension");
+            VkPipeline p = VK_NULL_HANDLE;
+            EXPECT(create_pipeline(ext_only, 1, &p),
+                   "extension-only device pipeline created");
+            VkPipelineInfoEXT ei{};
+            ei.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_EXT;
+            ei.pipeline = p;
+            VkPipelinePropertiesIdentifierEXT out = sentinel_out();
+            EXPECT(query(ext_only, &ei, &out) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       unchanged(out),
+                   "extension-only device query requires "
+                   "pipelinePropertiesIdentifier feature");
+            if (p) vkDestroyPipeline(ext_only, p, nullptr);
+            vkDestroyDevice(ext_only, nullptr);
+        }
+
+        // Device without extension: command not resolvable through proc addr
+        // and direct calls fail extension gating without writing output.
+        VkDevice noext = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDevice(ctx.phys, &base, nullptr, &noext),
+                      VK_SUCCESS, "plain device for pipeline-properties "
+                      "gating");
+        if (noext) {
+            EXPECT(vkGetDeviceProcAddr(noext,
+                                       "vkGetPipelinePropertiesEXT") ==
+                       nullptr,
+                   "pipeline-properties command does not resolve without "
+                   "extension");
+            VkPipeline p = VK_NULL_HANDLE;
+            EXPECT(create_pipeline(noext, 1, &p),
+                   "plain device pipeline created");
+            VkPipelineInfoEXT ni{};
+            ni.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_EXT;
+            ni.pipeline = p;
+            VkPipelinePropertiesIdentifierEXT out = sentinel_out();
+            EXPECT(query(noext, &ni, &out) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       unchanged(out),
+                   "query without extension rejected without output write");
+            if (p) vkDestroyPipeline(noext, p, nullptr);
+            vkDestroyDevice(noext, nullptr);
+        }
+
+        // Wrong device ownership with extension and feature enabled.
+        probe = base;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = ext;
+        probe.pNext = &feat;
+        VkDevice other = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDevice(ctx.phys, &probe, nullptr, &other),
+                      VK_SUCCESS,
+                      "second feature-enabled pipeline-properties device");
+        if (other) {
+            VkPipelinePropertiesIdentifierEXT out = sentinel_out();
+            EXPECT(query(other, &info, &out) ==
+                           VK_ERROR_INITIALIZATION_FAILED &&
+                       unchanged(out),
+                   "pipeline created with another device rejected without "
+                   "output write");
+            vkDestroyDevice(other, nullptr);
+        }
+    }
+
+    // A newly created pipeline after destroying an earlier one must not reuse
+    // the destroyed pipeline's identifier (monotonic pipeline identity).
+    {
+        VkPipeline pipe_new = VK_NULL_HANDLE;
+        EXPECT(create_pipeline(ctx.device, 1, &pipe_new),
+               "replacement pipeline created after destroy");
+        VkPipelineInfoEXT ni{};
+        ni.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_EXT;
+        ni.pipeline = pipe_new;
+        VkPipelinePropertiesIdentifierEXT id_new = sentinel_out();
+        EXPECT(query(ctx.device, &ni, &id_new) == VK_SUCCESS &&
+                   std::memcmp(id3.pipelineIdentifier,
+                               id_new.pipelineIdentifier, VK_UUID_SIZE) != 0,
+               "replacement pipeline identifier differs from destroyed "
+               "pipeline identifier");
+        if (pipe_new) vkDestroyPipeline(ctx.device, pipe_new, nullptr);
+    }
+
+    if (pipe3) vkDestroyPipeline(ctx.device, pipe3, nullptr);
+    if (pipe2) vkDestroyPipeline(ctx.device, pipe2, nullptr);
+    if (pipe1) vkDestroyPipeline(ctx.device, pipe1, nullptr);
+    return g_failures == failures_before;
+}
+
 }  // namespace
 
 int main() {
@@ -4411,6 +4797,7 @@ int main() {
     ok = test_pipeline_barrier_queue_families(ctx) && ok;
     ok = test_layout_descriptors(ctx) && ok;
     ok = test_pipelines(ctx) && ok;
+    ok = test_pipeline_properties(ctx) && ok;
     ok = test_compute_specialization(ctx) && ok;
     ok = test_bgra8_alias_rendering_and_transfers(ctx) && ok;
     ok = test_clear_raw_and_d16_aspects(ctx) && ok;

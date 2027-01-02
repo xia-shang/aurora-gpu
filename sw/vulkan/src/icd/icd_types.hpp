@@ -2304,6 +2304,9 @@ struct VkDevice_T {
     // Gates identifier queries and identifier-only pipeline stages; the
     // command entry points also require the extension to be enabled.
     bool shader_module_identifier = false;
+    // VK_EXT_pipeline_properties feature enabled at device creation.  Gates
+    // vkGetPipelinePropertiesEXT in addition to the enabled extension.
+    bool pipeline_properties_identifier = false;
     // VK_EXT_subpass_merge_feedback: extension enabled and the
     // subpassMergeFeedback feature enabled at device creation.  Gate for
     // VkRenderPassCreationControlEXT and the render-pass/subpass feedback

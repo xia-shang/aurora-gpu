@@ -237,6 +237,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     VkPhysicalDeviceLineRasterizationFeaturesKHR line_feat{};
     line_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR;
+    VkPhysicalDevicePipelinePropertiesFeaturesEXT pp_feat{};
+    pp_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROPERTIES_FEATURES_EXT;
 
     VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maxreconv{};
     maxreconv.sType =
@@ -249,6 +252,7 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     wg_explicit.pNext = &maxreconv;
     maxreconv.pNext = &minlod;
     minlod.pNext = &line_feat;
+    line_feat.pNext = &pp_feat;
     v11.pNext = &s16;
     s16.pNext = &mv;
     mv.pNext = &vp;
@@ -341,6 +345,8 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     EXPECT(smi.shaderModuleIdentifier == VK_TRUE,
            "VK_EXT_shader_module_identifier feature reports true in this "
            "profile");
+    EXPECT(pp_feat.pipelinePropertiesIdentifier == VK_TRUE,
+           "VK_EXT_pipeline_properties feature reports true in this profile");
     EXPECT(expect_assume.shaderExpectAssume == VK_TRUE,
            "VK_KHR_shader_expect_assume feature reports true in this "
            "profile");
@@ -820,6 +826,7 @@ void test_default_api13() {
              "VK_EXT_pipeline_protected_access",
              "VK_EXT_image_robustness",
              "VK_EXT_shader_module_identifier",
+             "VK_EXT_pipeline_properties",
              "VK_EXT_subpass_merge_feedback",
              "VK_KHR_shader_expect_assume",
              "VK_KHR_workgroup_memory_explicit_layout",
@@ -886,6 +893,11 @@ void test_default_api13() {
                    &shader_identifier_ver) &&
                shader_identifier_ver == 1,
            "VK_EXT_shader_module_identifier advertised at spec version 1");
+    uint32_t pipeline_properties_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_pipeline_properties",
+                   &pipeline_properties_ver) &&
+               pipeline_properties_ver == 1,
+           "VK_EXT_pipeline_properties advertised at spec version 1");
     uint32_t subpass_feedback_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_subpass_merge_feedback",
                    &subpass_feedback_ver) &&
@@ -1043,6 +1055,18 @@ void test_default_api13() {
         vkGetPhysicalDeviceFeatures2(phys, &smif2);
         EXPECT(smi.shaderModuleIdentifier == VK_TRUE,
                "VK_EXT_shader_module_identifier feature queried true on 1.3");
+    }
+    {
+        VkPhysicalDevicePipelinePropertiesFeaturesEXT pp{};
+        pp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROPERTIES_FEATURES_EXT;
+        pp.pipelinePropertiesIdentifier = VK_FALSE;
+        VkPhysicalDeviceFeatures2 ppf2{};
+        ppf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        ppf2.pNext = &pp;
+        vkGetPhysicalDeviceFeatures2(phys, &ppf2);
+        EXPECT(pp.pipelinePropertiesIdentifier == VK_TRUE,
+               "VK_EXT_pipeline_properties feature queried true on 1.3");
     }
     {
         VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT smf{};
@@ -1799,6 +1823,63 @@ void test_default_api13() {
             EXPECT_RESULT(create_device(p10, both, &smi, &dbad),
                           VK_ERROR_FEATURE_NOT_PRESENT,
                           "non-boolean shaderModuleIdentifier rejected");
+            if (dbad) vkDestroyDevice(dbad, nullptr);
+            vkDestroyInstance(i10p, nullptr);
+        }
+    }
+    // VK_EXT_pipeline_properties dependency:
+    // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1).
+    // A 1.0 instance without properties2 rejects the extension; with
+    // properties2 both extension-only and extension+feature devices are
+    // accepted, while the feature without the extension and non-boolean
+    // values are refused.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(
+                    p10, {"VK_EXT_pipeline_properties"}, nullptr, &dmiss),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "1.0 pipeline-properties extension requires properties2 or "
+                "Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10p));
+        if (i10p) {
+            VkPhysicalDevice p10 = get_single_phys(i10p);
+            VkDevice dextonly = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_EXT_pipeline_properties"}, nullptr, &dextonly));
+            if (dextonly) vkDestroyDevice(dextonly, nullptr);
+            VkPhysicalDevicePipelinePropertiesFeaturesEXT pp{};
+            pp.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROPERTIES_FEATURES_EXT;
+            pp.pipelinePropertiesIdentifier = VK_TRUE;
+            VkDevice dfull = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_EXT_pipeline_properties"}, &pp, &dfull));
+            if (dfull) vkDestroyDevice(dfull, nullptr);
+            VkDevice dnoext = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(p10, {}, &pp, &dnoext),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "pipelinePropertiesIdentifier without the extension is "
+                "rejected");
+            if (dnoext) vkDestroyDevice(dnoext, nullptr);
+            pp.pipelinePropertiesIdentifier = static_cast<VkBool32>(2);
+            VkDevice dbad = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(
+                    p10, {"VK_EXT_pipeline_properties"}, &pp, &dbad),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "non-boolean pipelinePropertiesIdentifier rejected");
             if (dbad) vkDestroyDevice(dbad, nullptr);
             vkDestroyInstance(i10p, nullptr);
         }
@@ -2612,6 +2693,7 @@ void test_profile11() {
                has_ext(dexts, "VK_EXT_texel_buffer_alignment") &&
                has_ext(dexts, "VK_EXT_image_robustness") &&
                has_ext(dexts, "VK_EXT_shader_module_identifier") &&
+               has_ext(dexts, "VK_EXT_pipeline_properties") &&
                has_ext(dexts, "VK_EXT_subpass_merge_feedback") &&
                has_ext(dexts, "VK_KHR_shader_expect_assume") &&
                has_ext(dexts, "VK_KHR_workgroup_memory_explicit_layout") &&
@@ -2680,6 +2762,47 @@ void test_profile11() {
                shader_identifier11_ver == 1,
            "1.1 profile advertises VK_EXT_shader_module_identifier at spec "
            "version 1");
+    uint32_t pp11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_pipeline_properties", &pp11_ver) &&
+               pp11_ver == 1,
+           "1.1 profile advertises VK_EXT_pipeline_properties at spec "
+           "version 1");
+    {
+        VkPhysicalDevicePipelinePropertiesFeaturesEXT pp{};
+        pp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROPERTIES_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 pf2{};
+        pf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        pf2.pNext = &pp;
+        vkGetPhysicalDeviceFeatures2(phys, &pf2);
+        EXPECT(pp.pipelinePropertiesIdentifier == VK_TRUE,
+               "1.1 profile reports pipelinePropertiesIdentifier feature "
+               "true");
+        VkDevice dextonly = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_EXT_pipeline_properties"}, nullptr, &dextonly));
+        if (dextonly) vkDestroyDevice(dextonly, nullptr);
+        pp.pipelinePropertiesIdentifier = VK_TRUE;
+        VkDevice dfull = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_EXT_pipeline_properties"}, &pp, &dfull));
+        if (dfull) vkDestroyDevice(dfull, nullptr);
+        VkDevice dnoext = VK_NULL_HANDLE;
+        EXPECT_RESULT(
+            create_device(phys, {}, &pp, &dnoext),
+            VK_ERROR_FEATURE_NOT_PRESENT,
+            "1.1 pipelinePropertiesIdentifier feature requires the "
+            "extension");
+        if (dnoext) vkDestroyDevice(dnoext, nullptr);
+        pp.pipelinePropertiesIdentifier = static_cast<VkBool32>(2);
+        VkDevice dbad = VK_NULL_HANDLE;
+        EXPECT_RESULT(
+            create_device(
+                phys, {"VK_EXT_pipeline_properties"}, &pp, &dbad),
+            VK_ERROR_FEATURE_NOT_PRESENT,
+            "1.1 non-boolean pipelinePropertiesIdentifier rejected");
+        if (dbad) vkDestroyDevice(dbad, nullptr);
+    }
     uint32_t minlod11_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_image_view_min_lod", &minlod11_ver) &&
                minlod11_ver == 1,

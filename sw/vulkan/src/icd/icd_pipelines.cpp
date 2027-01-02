@@ -3,6 +3,7 @@
 #include "icd_internal.hpp"
 
 #include <chrono>
+#include <type_traits>
 
 namespace {
 
@@ -4454,6 +4455,411 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         pPipelines[i] = reinterpret_cast<VkPipeline>(p);
     }
     return overall;
+}
+
+namespace {
+
+// Clean-room deterministic identifier derivation for VK_EXT_pipeline_properties.
+// The identifier is a domain-separated SHA-256 digest (first 16 bytes) over
+// the pipeline object's durable monotonic identity plus its immutable bounded
+// pipeline state: creation flags/kind, pipeline-layout binding declarations,
+// compiled kernel metadata/code, and captured fixed-function state.  Including
+// the monotonic object_id makes identifiers unique per pipeline object even
+// when two pipelines are created from identical create infos, while the same
+// live pipeline always returns the same identifier.  No randomness, pointer
+// values, or uninitialized bytes are hashed.
+constexpr char kPipelineIdentifierDomain[] =
+    "aurora-gpu/VK_EXT_pipeline_properties/SHA-256/v1";
+
+void hash_bytes(Sha256& sha, const void* data, size_t size) {
+    if (size != 0)
+        sha.update(static_cast<const uint8_t*>(data), size);
+}
+
+void hash_u32(Sha256& sha, uint32_t value) {
+    uint8_t bytes[4] = {
+        static_cast<uint8_t>(value),
+        static_cast<uint8_t>(value >> 8),
+        static_cast<uint8_t>(value >> 16),
+        static_cast<uint8_t>(value >> 24),
+    };
+    sha.update(bytes, sizeof bytes);
+}
+
+void hash_u64(Sha256& sha, uint64_t value) {
+    uint8_t bytes[8];
+    for (uint32_t i = 0; i < 8; ++i)
+        bytes[i] = static_cast<uint8_t>(value >> (i * 8u));
+    sha.update(bytes, sizeof bytes);
+}
+
+void hash_bool(Sha256& sha, bool value) {
+    const uint8_t byte = value ? 1u : 0u;
+    sha.update(&byte, 1);
+}
+
+void hash_float(Sha256& sha, float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof bits);
+    hash_u32(sha, bits);
+}
+
+void hash_string(Sha256& sha, const std::string& value) {
+    hash_u64(sha, static_cast<uint64_t>(value.size()));
+    if (!value.empty())
+        sha.update(reinterpret_cast<const uint8_t*>(value.data()),
+                   value.size());
+}
+
+void hash_kernel(Sha256& sha, const aurora::Kernel& kernel) {
+    hash_string(sha, kernel.name);
+    hash_u64(sha, static_cast<uint64_t>(kernel.code.size()));
+    for (uint64_t word : kernel.code) hash_u64(sha, word);
+    hash_u32(sha, kernel.entry_pc);
+    hash_u64(sha, static_cast<uint64_t>(kernel.constants.size()));
+    if (!kernel.constants.empty())
+        sha.update(kernel.constants.data(), kernel.constants.size());
+    hash_u32(sha, kernel.smem_bytes);
+    hash_u32(sha, kernel.num_gprs);
+    hash_u32(sha, kernel.lanes);
+    hash_u64(sha, kernel.max_instructions);
+    for (uint32_t i = 0; i < 3; ++i) hash_u32(sha, kernel.launch.grid[i]);
+    for (uint32_t i = 0; i < 3; ++i) hash_u32(sha, kernel.launch.block[i]);
+}
+
+void hash_layout(Sha256& sha, const VkPipelineLayout_T* layout) {
+    hash_u32(sha, layout ? static_cast<uint32_t>(layout->set_layouts.size())
+                          : 0u);
+    if (!layout) return;
+    for (const VkDescriptorSetLayout_T* sl : layout->set_layouts) {
+        if (!sl) {
+            hash_bool(sha, false);
+            continue;
+        }
+        hash_bool(sha, true);
+        hash_u32(sha, static_cast<uint32_t>(sl->bindings.size()));
+        for (const LayoutBinding& lb : sl->bindings) {
+            hash_u32(sha, lb.binding);
+            hash_u32(sha, static_cast<uint32_t>(lb.type));
+            hash_u32(sha, lb.count);
+            hash_u32(sha, lb.stages);
+            hash_u32(sha, lb.flags);
+            hash_bool(sha, lb.variable_count);
+            hash_u32(sha,
+                     static_cast<uint32_t>(lb.mutable_types.size()));
+            for (VkDescriptorType t : lb.mutable_types)
+                hash_u32(sha, static_cast<uint32_t>(t));
+            hash_u32(sha,
+                     static_cast<uint32_t>(lb.immutable_samplers.size()));
+        }
+    }
+    hash_u32(sha, layout->push_size);
+    hash_u32(sha, static_cast<uint32_t>(layout->push_ranges.size()));
+    for (const VkPushConstantRange& r : layout->push_ranges) {
+        hash_u32(sha, r.stageFlags);
+        hash_u32(sha, r.offset);
+        hash_u32(sha, r.size);
+    }
+}
+
+void hash_graphics_state(Sha256& sha,
+                         const GraphicsPipelineState& gs) {
+    hash_u32(sha, static_cast<uint32_t>(gs.bindings.size()));
+    for (const VkVertexInputBindingDescription& b : gs.bindings) {
+        hash_u32(sha, b.binding);
+        hash_u32(sha, b.stride);
+        hash_u32(sha, static_cast<uint32_t>(b.inputRate));
+    }
+    hash_u32(sha, static_cast<uint32_t>(gs.attributes.size()));
+    for (const VkVertexInputAttributeDescription& a : gs.attributes) {
+        hash_u32(sha, a.location);
+        hash_u32(sha, a.binding);
+        hash_u32(sha, static_cast<uint32_t>(a.format));
+        hash_u32(sha, a.offset);
+    }
+    hash_u32(sha, static_cast<uint32_t>(gs.divisors.size()));
+    for (const auto& d : gs.divisors) {
+        hash_u32(sha, d.first);
+        hash_u32(sha, d.second);
+    }
+    hash_u32(sha, static_cast<uint32_t>(gs.topology));
+    hash_bool(sha, gs.primitive_restart);
+    auto hash_viewport = [&](const VkViewport& v) {
+        hash_float(sha, v.x);
+        hash_float(sha, v.y);
+        hash_float(sha, v.width);
+        hash_float(sha, v.height);
+        hash_float(sha, v.minDepth);
+        hash_float(sha, v.maxDepth);
+    };
+    auto hash_scissor = [&](const VkRect2D& r) {
+        hash_u32(sha, static_cast<uint32_t>(r.offset.x));
+        hash_u32(sha, static_cast<uint32_t>(r.offset.y));
+        hash_u32(sha, r.extent.width);
+        hash_u32(sha, r.extent.height);
+    };
+    hash_viewport(gs.viewport);
+    hash_scissor(gs.scissor);
+    hash_u32(sha, static_cast<uint32_t>(gs.viewports.size()));
+    for (const VkViewport& v : gs.viewports) hash_viewport(v);
+    hash_u32(sha, static_cast<uint32_t>(gs.scissors.size()));
+    for (const VkRect2D& r : gs.scissors) hash_scissor(r);
+    hash_u32(sha, static_cast<uint32_t>(gs.polygon_mode));
+    hash_bool(sha, gs.rasterizer_discard);
+    hash_u32(sha, gs.cull_mode);
+    hash_u32(sha, static_cast<uint32_t>(gs.front_face));
+    hash_bool(sha, gs.provoking_last);
+    hash_float(sha, gs.line_width);
+    hash_u32(sha, gs.line_width_fixed);
+    hash_u32(sha, static_cast<uint32_t>(gs.line_rasterization_mode));
+    hash_u32(sha, static_cast<uint32_t>(gs.color_write_masks.size()));
+    for (VkColorComponentFlags m : gs.color_write_masks) hash_u32(sha, m);
+    hash_u32(sha, static_cast<uint32_t>(gs.color_write_enables.size()));
+    for (bool b : gs.color_write_enables) hash_bool(sha, b);
+    hash_u32(sha, static_cast<uint32_t>(gs.blend_enables.size()));
+    for (bool b : gs.blend_enables) hash_bool(sha, b);
+    hash_u32(sha, static_cast<uint32_t>(gs.blend_modes.size()));
+    for (uint32_t m : gs.blend_modes) hash_u32(sha, m);
+    hash_u32(sha, static_cast<uint32_t>(gs.blend_attachments.size()));
+    for (const VkPipelineColorBlendAttachmentState& a :
+         gs.blend_attachments) {
+        hash_bool(sha, a.blendEnable != VK_FALSE);
+        hash_u32(sha, static_cast<uint32_t>(a.srcColorBlendFactor));
+        hash_u32(sha, static_cast<uint32_t>(a.dstColorBlendFactor));
+        hash_u32(sha, static_cast<uint32_t>(a.colorBlendOp));
+        hash_u32(sha, static_cast<uint32_t>(a.srcAlphaBlendFactor));
+        hash_u32(sha, static_cast<uint32_t>(a.dstAlphaBlendFactor));
+        hash_u32(sha, static_cast<uint32_t>(a.alphaBlendOp));
+        hash_u32(sha, a.colorWriteMask);
+    }
+    hash_u32(sha, static_cast<uint32_t>(gs.blend_generic.size()));
+    for (bool b : gs.blend_generic) hash_bool(sha, b);
+    hash_bool(sha, gs.logic_op_enable);
+    hash_u32(sha, static_cast<uint32_t>(gs.logic_op));
+    for (uint32_t i = 0; i < 4; ++i)
+        hash_float(sha, gs.blend_constants[i]);
+    hash_u32(sha, gs.color_write_mask);
+    hash_bool(sha, gs.depth_test_enable);
+    hash_bool(sha, gs.depth_write_enable);
+    hash_u32(sha, static_cast<uint32_t>(gs.depth_compare_op));
+    hash_bool(sha, gs.depth_bounds_enable);
+    hash_float(sha, gs.depth_bounds_min);
+    hash_float(sha, gs.depth_bounds_max);
+    hash_bool(sha, gs.depth_clamp_enable);
+    hash_bool(sha, gs.negative_one_to_one);
+    hash_bool(sha, gs.depth_clip_state_present);
+    hash_bool(sha, gs.depth_clip_enable);
+    hash_float(sha, gs.depth_bias_constant);
+    hash_float(sha, gs.depth_bias_clamp);
+    hash_float(sha, gs.depth_bias_slope);
+    hash_u32(sha, static_cast<uint32_t>(gs.depth_bias_representation));
+    hash_bool(sha, gs.depth_bias_exact);
+    hash_bool(sha, gs.blend_enable);
+    hash_u32(sha, gs.blend_mode);
+    hash_bool(sha, gs.stencil_test_enable);
+    hash_u32(sha, static_cast<uint32_t>(gs.stencil.failOp));
+    hash_u32(sha, static_cast<uint32_t>(gs.stencil.passOp));
+    hash_u32(sha, static_cast<uint32_t>(gs.stencil.depthFailOp));
+    hash_u32(sha, static_cast<uint32_t>(gs.stencil.compareOp));
+    hash_u32(sha, gs.stencil.compareMask);
+    hash_u32(sha, gs.stencil.writeMask);
+    hash_u32(sha, gs.stencil.reference);
+    hash_u32(sha, gs.sample_mask);
+    hash_bool(sha, gs.sample_shading);
+    hash_float(sha, gs.min_sample_shading);
+    hash_bool(sha, gs.alpha_to_coverage);
+    hash_bool(sha, gs.alpha_to_one);
+    hash_bool(sha, gs.dyn_viewport);
+    hash_bool(sha, gs.dyn_scissor);
+    hash_bool(sha, gs.dyn_line_width);
+    hash_bool(sha, gs.dyn_blend_constants);
+    hash_bool(sha, gs.dyn_cull_mode);
+    hash_bool(sha, gs.dyn_front_face);
+    hash_bool(sha, gs.dyn_depth_test);
+    hash_bool(sha, gs.dyn_depth_write);
+    hash_bool(sha, gs.dyn_depth_compare);
+    hash_bool(sha, gs.dyn_stencil_test);
+    hash_bool(sha, gs.dyn_stencil_ops);
+    hash_bool(sha, gs.dyn_stencil_compare_mask);
+    hash_bool(sha, gs.dyn_stencil_write_mask);
+    hash_bool(sha, gs.dyn_stencil_reference);
+    hash_bool(sha, gs.dyn_depth_bounds_test);
+    hash_bool(sha, gs.dyn_depth_bounds);
+    hash_bool(sha, gs.dyn_depth_bias_enable);
+    hash_bool(sha, gs.dyn_depth_bias);
+    hash_bool(sha, gs.dyn_topology);
+    hash_bool(sha, gs.dyn_primitive_restart);
+    hash_bool(sha, gs.dyn_vertex_stride);
+    hash_bool(sha, gs.dyn_vertex_input);
+    hash_bool(sha, gs.dyn_viewport_count);
+    hash_bool(sha, gs.dyn_scissor_count);
+    hash_bool(sha, gs.dyn_rasterizer_discard);
+    hash_bool(sha, gs.dyn_depth_clamp);
+    hash_bool(sha, gs.dyn_polygon_mode);
+    hash_bool(sha, gs.dyn_logic_op);
+    hash_bool(sha, gs.dyn_logic_op_enable);
+    hash_bool(sha, gs.dyn_provoking_vertex_mode);
+    hash_bool(sha, gs.dyn_sample_mask);
+    hash_bool(sha, gs.dyn_alpha_to_coverage);
+    hash_bool(sha, gs.dyn_alpha_to_one);
+    hash_bool(sha, gs.dyn_color_blend_enable);
+    hash_bool(sha, gs.dyn_color_blend_equation);
+    hash_bool(sha, gs.dyn_color_write_mask);
+    hash_bool(sha, gs.dyn_color_write_enable);
+    hash_bool(sha, gs.dyn_depth_clip_enable);
+    hash_bool(sha, gs.dyn_negative_one_to_one);
+    hash_bool(sha, gs.depth_bias_enable);
+    hash_u32(sha, static_cast<uint32_t>(gs.rasterization_samples));
+    hash_bool(sha, gs.dynamic_viewport);
+    hash_bool(sha, gs.dynamic_scissor);
+    hash_bool(sha, gs.dynamic_line_width);
+}
+
+void compute_pipeline_identifier(const VkPipeline_T* p,
+                                 uint8_t out[VK_UUID_SIZE]) {
+    Sha256 sha;
+    sha.reset();
+    hash_bytes(sha, kPipelineIdentifierDomain,
+               sizeof(kPipelineIdentifierDomain) - 1);
+    hash_u32(sha, 1u);  // identifier scheme version
+    hash_u64(sha, p->h.object_id);
+    hash_u32(sha, static_cast<uint32_t>(p->kind));
+    hash_bool(sha, p->dispatch_base);
+    hash_bool(sha, p->no_protected_access);
+    hash_bool(sha, p->protected_access_only);
+    hash_layout(sha, p->layout);
+    if (p->kind == PipelineKind::Compute) {
+        for (uint32_t i = 0; i < 3; ++i) hash_u32(sha, p->local_size[i]);
+        hash_kernel(sha, p->kernel);
+    } else {
+        hash_bool(sha, p->has_fragment);
+        hash_bool(sha, p->dynamic_rendering);
+        hash_u32(sha, p->subpass);
+        hash_u32(sha, static_cast<uint32_t>(p->dynamic_color_formats.size()));
+        for (VkFormat f : p->dynamic_color_formats)
+            hash_u32(sha, static_cast<uint32_t>(f));
+        hash_u32(sha, static_cast<uint32_t>(p->dynamic_depth_format));
+        hash_u32(sha, static_cast<uint32_t>(p->dynamic_stencil_format));
+        hash_u32(sha, static_cast<uint32_t>(p->dynamic_samples));
+        hash_u32(sha, p->dynamic_view_mask);
+        hash_bool(sha, p->uses_dual_source);
+        hash_kernel(sha, p->vertex_kernel);
+        hash_kernel(sha, p->fragment_kernel);
+        hash_graphics_state(sha, p->graphics);
+    }
+    uint8_t digest[32];
+    sha.finish(digest);
+    std::memcpy(out, digest, VK_UUID_SIZE);
+}
+
+}  // namespace
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelinePropertiesEXT(
+    VkDevice device, const VkPipelineInfoEXT* pPipelineInfo,
+    VkBaseOutStructure* pPipelineProperties) {
+    if (!valid_device(device)) {
+        ICD_ERROR("vkGetPipelinePropertiesEXT: invalid device");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (d->enabled_extensions.count("VK_EXT_pipeline_properties") == 0) {
+        ICD_ERROR("vkGetPipelinePropertiesEXT: requires the "
+                  "VK_EXT_pipeline_properties extension to be enabled");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!d->pipeline_properties_identifier) {
+        ICD_ERROR("vkGetPipelinePropertiesEXT: requires the "
+                  "pipelinePropertiesIdentifier feature to be enabled");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!pPipelineInfo) {
+        ICD_ERROR("vkGetPipelinePropertiesEXT: pPipelineInfo must not be "
+                  "null");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pPipelineInfo->sType != VK_STRUCTURE_TYPE_PIPELINE_INFO_EXT) {
+        ICD_ERROR("vkGetPipelinePropertiesEXT: pPipelineInfo->sType must be "
+                  "VK_STRUCTURE_TYPE_PIPELINE_INFO_EXT");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pPipelineInfo->pNext != nullptr) {
+        ICD_ERROR("vkGetPipelinePropertiesEXT: VkPipelineInfoEXT pNext must "
+                  "be NULL");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!pPipelineProperties) {
+        // VUID-vkGetPipelinePropertiesEXT-pPipelineProperties-06739 requires
+        // a valid pointer to VkPipelinePropertiesIdentifierEXT; NULL is not a
+        // validation-only query mode.
+        ICD_ERROR("vkGetPipelinePropertiesEXT: pPipelineProperties must not "
+                  "be null");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pPipelineProperties->sType !=
+        VK_STRUCTURE_TYPE_PIPELINE_PROPERTIES_IDENTIFIER_EXT) {
+        ICD_ERROR("vkGetPipelinePropertiesEXT: pPipelineProperties->sType "
+                  "must be VK_STRUCTURE_TYPE_PIPELINE_PROPERTIES_IDENTIFIER_"
+                  "EXT");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pPipelineProperties->pNext != nullptr) {
+        // VUID-VkPipelinePropertiesIdentifierEXT-pNext-pNext requires pNext
+        // to be NULL.  Walk the chain defensively to classify duplicate vs
+        // unsupported nodes and reject cycles without writing output.
+        const VkBaseOutStructure* extra =
+            reinterpret_cast<const VkBaseOutStructure*>(
+                pPipelineProperties->pNext);
+        bool duplicate = false;
+        bool unknown = false;
+        uint32_t guard = 0;
+        while (extra && guard < 64) {
+            if (extra->sType ==
+                VK_STRUCTURE_TYPE_PIPELINE_PROPERTIES_IDENTIFIER_EXT)
+                duplicate = true;
+            else
+                unknown = true;
+            extra = extra->pNext;
+            ++guard;
+        }
+        if (extra != nullptr) {
+            ICD_ERROR("vkGetPipelinePropertiesEXT: cyclic or malformed "
+                      "output pNext chain");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (duplicate) {
+            ICD_ERROR("vkGetPipelinePropertiesEXT: duplicate "
+                      "VkPipelinePropertiesIdentifierEXT in output pNext "
+                      "chain");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (unknown) {
+            ICD_ERROR("vkGetPipelinePropertiesEXT: unsupported structure in "
+                      "output pNext chain (VkPipelinePropertiesIdentifierEXT "
+                      "pNext must be NULL)");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        ICD_ERROR("vkGetPipelinePropertiesEXT: output pNext must be NULL");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!pPipelineInfo->pipeline) {
+        ICD_ERROR("vkGetPipelinePropertiesEXT: pipeline must not be "
+                  "VK_NULL_HANDLE");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkPipeline_T* p =
+        reinterpret_cast<VkPipeline_T*>(pPipelineInfo->pipeline);
+    if (!is_obj(&p->h, ObjType::Pipeline) || p->device != d) {
+        ICD_ERROR("vkGetPipelinePropertiesEXT: invalid pipeline handle or "
+                  "pipeline was not created with device");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    uint8_t identifier[VK_UUID_SIZE];
+    compute_pipeline_identifier(p, identifier);
+    auto* out =
+        reinterpret_cast<VkPipelinePropertiesIdentifierEXT*>(
+            pPipelineProperties);
+    std::memcpy(out->pipelineIdentifier, identifier, VK_UUID_SIZE);
+    return VK_SUCCESS;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL

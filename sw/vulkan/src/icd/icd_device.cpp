@@ -274,6 +274,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool robust_buffer_access2_requested = false;
     bool pipeline_robustness_requested = false;
     bool shader_module_identifier_requested = false;
+    bool pipeline_properties_identifier_requested = false;
     bool subpass_merge_feedback_requested = false;
     bool robust_image_access_requested = false;
     bool robust_image_access2_requested = false;
@@ -937,6 +938,26 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         return VK_SUCCESS;
     };
+    auto capture_pipeline_properties =
+        [&](const VkPhysicalDevicePipelinePropertiesFeaturesEXT* f)
+        -> VkResult {
+        if (f->pipelinePropertiesIdentifier != VK_FALSE &&
+            f->pipelinePropertiesIdentifier != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: pipelinePropertiesIdentifier must be "
+                      "a boolean value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->pipelinePropertiesIdentifier == VK_TRUE) {
+            if (enabled_ext_names.count("VK_EXT_pipeline_properties") == 0) {
+                ICD_ERROR("vkCreateDevice: pipelinePropertiesIdentifier "
+                          "requires the VK_EXT_pipeline_properties extension "
+                          "to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            pipeline_properties_identifier_requested = true;
+        }
+        return VK_SUCCESS;
+    };
     auto capture_subpass_merge_feedback =
         [&](const VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT* f)
         -> VkResult {
@@ -1152,6 +1173,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT) {
                         VkResult rr = capture_shader_module_identifier(
                             reinterpret_cast<const VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROPERTIES_FEATURES_EXT) {
+                        VkResult rr = capture_pipeline_properties(
+                            reinterpret_cast<const VkPhysicalDevicePipelinePropertiesFeaturesEXT*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
@@ -2264,6 +2291,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 if (rr != VK_SUCCESS) return rr;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROPERTIES_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDevicePipelinePropertiesFeaturesEXT*>(s);
+                VkResult rr = capture_pipeline_properties(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT*>(s);
@@ -2769,6 +2803,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->private_data = private_data_requested;
     dev->pipeline_creation_cache_control = pipeline_cache_control_requested;
     dev->shader_module_identifier = shader_module_identifier_requested;
+    dev->pipeline_properties_identifier =
+        pipeline_properties_identifier_requested;
     dev->subpass_merge_feedback = subpass_merge_feedback_requested;
     dev->private_data_reserved_slots =
         static_cast<uint32_t>(private_data_reserved);

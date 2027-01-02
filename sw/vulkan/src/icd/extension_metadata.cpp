@@ -107,6 +107,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_image_sliced_view_of_3d", 1},
     {"VK_EXT_image_view_min_lod", 1},
     {"VK_EXT_pipeline_protected_access", 1},
+    {"VK_EXT_pipeline_properties", 1},
     {"VK_EXT_primitive_topology_list_restart", 1},
     {"VK_EXT_shader_atomic_float", 1},
     {"VK_EXT_shader_atomic_float2", 1},
@@ -552,6 +553,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_KHR_shader_atomic_int64", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_spirv_1_4", 103, 2},  // (VK_VERSION_1_1 AND VK_KHR_shader_float_controls) OR (VK_VERSION_1_2)
     {"VK_EXT_pipeline_protected_access", 105, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_EXT_pipeline_properties", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_primitive_topology_list_restart", 107, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_shader_atomic_float", 109, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_shader_atomic_float2", 111, 1},  // VK_EXT_shader_atomic_float
@@ -807,6 +809,8 @@ const char* const kOwners_320[] = {"VK_EXT_shader_module_identifier"};
 const bool kOwnerIsInstance_320[] = {false};
 const char* const kOwners_321[] = {"VK_KHR_line_rasterization", "VK_EXT_line_rasterization"};
 const bool kOwnerIsInstance_321[] = {false, false};
+const char* const kOwners_322[] = {"VK_EXT_pipeline_properties"};
+const bool kOwnerIsInstance_322[] = {false};
 
 const CommandEntry kCommands[] = {
     {"vkAllocateCommandBuffers", 0x00400000u, nullptr, nullptr, 0},
@@ -1094,6 +1098,7 @@ const CommandEntry kCommands[] = {
     {"vkGetPhysicalDeviceSparseImageFormatProperties2KHR", 0u, kOwners_275, kOwnerIsInstance_275, 1},
     {"vkGetPhysicalDeviceToolProperties", 0x00403000u, nullptr, nullptr, 0},
     {"vkGetPipelineCacheData", 0x00400000u, nullptr, nullptr, 0},
+    {"vkGetPipelinePropertiesEXT", 0u, kOwners_322, kOwnerIsInstance_322, 1},
     {"vkGetPrivateData", 0x00403000u, nullptr, nullptr, 0},
     {"vkGetPrivateDataEXT", 0u, kOwners_279, kOwnerIsInstance_279, 1},
     {"vkGetQueryPoolResults", 0x00400000u, nullptr, nullptr, 0},

@@ -99,6 +99,34 @@ int main() {
             vkDestroyDevice(ext_dev, nullptr);
         }
     }
+    // Loader-level resolution of the VK_EXT_pipeline_properties device
+    // command through the ICD dispatch table.
+    {
+        const char* exts[] = {"VK_EXT_pipeline_properties"};
+        VkDeviceCreateInfo pp_dci = dci;
+        pp_dci.enabledExtensionCount = 1;
+        pp_dci.ppEnabledExtensionNames = exts;
+        VkDevice pp_dev = VK_NULL_HANDLE;
+        r = vkCreateDevice(phys, &pp_dci, nullptr, &pp_dev);
+        EXPECT(r == VK_SUCCESS && pp_dev != VK_NULL_HANDLE,
+               "loader creates device with VK_EXT_pipeline_properties");
+        if (pp_dev) {
+            EXPECT(vkGetDeviceProcAddr(pp_dev, "vkGetPipelinePropertiesEXT") !=
+                       nullptr,
+                   "loader resolves pipeline properties command");
+            vkDestroyDevice(pp_dev, nullptr);
+        }
+        VkDevice plain = VK_NULL_HANDLE;
+        VkDeviceCreateInfo plain_dci = dci;
+        r = vkCreateDevice(phys, &plain_dci, nullptr, &plain);
+        if (r == VK_SUCCESS && plain) {
+            EXPECT(vkGetDeviceProcAddr(plain, "vkGetPipelinePropertiesEXT") ==
+                       nullptr,
+                   "loader does not resolve pipeline properties command "
+                   "without the extension");
+            vkDestroyDevice(plain, nullptr);
+        }
+    }
     // Loader-level resolution of the VK_KHR_line_rasterization (and
     // VK_EXT_line_rasterization alias) stipple command through the ICD
     // dispatch table; the command must not resolve without an extension.
