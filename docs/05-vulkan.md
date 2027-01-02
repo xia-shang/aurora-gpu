@@ -2185,6 +2185,39 @@ the actual compiled AISA stream. No optimization-pass or specialization
 splitting, disassembly IR, ray-tracing executable kinds or runtime performance
 counters are claimed; no RTL/ISA/TMU/MMIO/ABI change is added.
 
+**ASTC decode mode.** `VK_EXT_astc_decode_mode` (spec version 1; dependency
+metadata `(VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)`) is
+advertised (`docs/06` §144) with truthful
+`decodeModeSharedExponent = FALSE`; requests for that optional feature or
+non-boolean values reject loudly, while extension-only devices are accepted.
+`VkImageViewASTCDecodeModeEXT` on `VkImageViewCreateInfo` validates
+extension gating, duplicate/unknown pNext, the decode-mode enum
+(`R16G16B16A16_SFLOAT`, `R8G8B8A8_UNORM`, or `E5B9G9R9_UFLOAT_PACK32`), the
+shared-exponent feature gate for E5B9G9R9, ASTC-only view formats and the
+HDR-SFLOAT plus R8G8B8A8 combination. Existing RefBackend/RTL TMU ASTC decode
+paths are reused for LDR unorm/sRGB and HDR SFLOAT views; `R8G8B8A8_UNORM`
+LDR views match CPU decode and HDR `R16G16B16A16_SFLOAT` decode-mode draws
+are covered on RTL. No RTL/ISA/descriptor/MMIO/ABI change is added.
+
+**Maintenance6.** `VK_KHR_maintenance6` (spec version 1; dependency metadata
+`VK_VERSION_1_1`, hidden below Vulkan 1.1; promoted only to later Vulkan 1.4
+beyond this bounded 1.3 profile) is advertised (`docs/06` §145) with
+standalone `maintenance6 = TRUE` query and direct/nested feature gating.
+Properties truthfully report `blockTexelViewCompatibleMultipleLayers = FALSE`,
+`maxCombinedImageSamplerDescriptorCount = 1` and
+`fragmentShadingRateClampCombinerInputs = FALSE`. `VkBindMemoryStatusKHR` is
+supported on `VkBindBufferMemoryInfo`/`VkBindImageMemoryInfo` chains with
+sType/duplicate/unknown/cycle/`pResult` validation, feature/extension gating
+and continue-all-binds per-bind result reporting. `vkCmdBindDescriptorSets2KHR`
+and `vkCmdPushConstants2KHR` share the bounded descriptor/push-constant state
+paths with the legacy commands under strict structure/pNext/layout/stage/
+pointer/firstSet/count/dynamic-offset and push-constant overlap validation.
+Optional `vkCmdPushDescriptorSet2KHR`/`WithTemplate2KHR` are implemented and
+AND-gated on `VK_KHR_push_descriptor`; `VK_EXT_descriptor_buffer` is not
+advertised, so its maintenance6 commands are unregistered and direct calls
+reject loudly. Null index-buffer binding and zero-index draws work through
+existing RefBackend/RTL ICD glue; no RTL/ISA/TMU/MMIO/ABI change is added.
+
 **8-bit stage interface gating.** Vulkan `VUID-RuntimeSpirv-None-10980`
 unconditionally forbids 8-bit integer (and floating-point) elements in SPIR-V
 `Input`/`Output` storage classes; declaring the `Int8` capability or enabling
@@ -2285,7 +2318,7 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_global_priority`/`VK_EXT_global_priority`/`VK_EXT_global_priority_query`, `VK_EXT_pipeline_properties`, `VK_EXT_subgroup_size_control`, `VK_KHR_pipeline_executable_properties`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_global_priority`/`VK_EXT_global_priority`/`VK_EXT_global_priority_query`, `VK_EXT_pipeline_properties`, `VK_EXT_subgroup_size_control`, `VK_KHR_pipeline_executable_properties`, `VK_EXT_astc_decode_mode`, `VK_KHR_maintenance6`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
 `VK_EXT_mesh_shader`, `VK_KHR_variable_pointers` and
