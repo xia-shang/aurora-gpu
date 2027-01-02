@@ -2063,6 +2063,44 @@ gather bindings whose `minLodInteger` exceeds `baseMipLevel` are rejected
 loudly because the shared TLD path cannot encode the spec zero/poison result
 on both backends.
 
+**Workgroup memory explicit layout.** `VK_KHR_workgroup_memory_explicit_layout`
+(spec version 1; dependency metadata
+`(VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)`) is advertised
+(`docs/06` §138) with `workgroupMemoryExplicitLayout = TRUE` and
+`workgroupMemoryExplicitLayoutScalarBlockLayout = TRUE` (8/16-bit access bits
+FALSE and rejected if requested), plus direct/nested feature gating. The
+SPIR-V front end accepts `SPV_KHR_workgroup_memory_explicit_layout` and the
+`WorkgroupMemoryExplicitLayoutKHR` (4428) capability on SPIR-V 1.4+ (8/16-bit
+capabilities 4429/4430 are parsed and gated then rejected), validating
+Workgroup Block `Offset`/`ArrayStride`/`MatrixStride` decorations, alignment,
+stride minimums, overlap/tail-padding and scalar-vs-relaxed layout rules,
+all-or-none Workgroup interface Block variables and `Aliased` multi-block
+storage. Explicit Workgroup Blocks alias at shared-memory offset 0 sized to
+the largest block and lower through the existing AISA `LDS`/`STS` path on
+RefBackend and RTL SimBackend; legacy Workgroup allocation and AISA output are
+unchanged. Unsupported 8/16-bit members, runtime arrays, arrays of Blocks and
+`OpPtrAccessChain` on Workgroup pointers reject loudly; no ISA/RTL/MMIO/ABI
+change is added.
+
+**Line rasterization.** `VK_KHR_line_rasterization` and its
+`VK_EXT_line_rasterization` alias (both spec version 1; dependency metadata
+`(VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)`) are advertised
+(`docs/06` §139) with `rectangularLines = TRUE`,
+`lineSubPixelPrecisionBits = 4`, and `bresenhamLines`, `smoothLines` and all
+stippled bits FALSE. `VkPipelineRasterizationLineStateCreateInfoKHR/EXT` is
+validated on the rasterization pNext with extension/feature gating,
+duplicate/unknown/enum/boolean/factor checks; `DEFAULT` and `RECTANGULAR` map
+to the existing RefBackend/RTL width-1 diamond-exit and 1..8 fixed-point
+butt-capped rectangular line coverage contract, while `BRESENHAM`,
+`RECTANGULAR_SMOOTH`, `stippledLineEnable = TRUE` and
+`VK_DYNAMIC_STATE_LINE_STIPPLE_KHR/EXT` reject loudly.
+`vkCmdSetLineStippleKHR/EXT` is registered in dispatch/metadata and validates
+recording state, extension enablement and factor `[1,256]` while storing a
+non-observable reset-on-begin state because stippling is unsupported. Width-1
+explicit `RECTANGULAR` retains the existing width-1 diamond-exit contract;
+widths >1 keep the exact butt-capped rectangle contract; no RTL/ISA/MMIO/ABI
+change is added.
+
 **8-bit stage interface gating.** Vulkan `VUID-RuntimeSpirv-None-10980`
 unconditionally forbids 8-bit integer (and floating-point) elements in SPIR-V
 `Input`/`Output` storage classes; declaring the `Int8` capability or enabling
@@ -2163,7 +2201,7 @@ the extended storage formats (`RGBA8_UINT`/`RGBA8_SINT` storage/transfer/
 sampled bits with no atomics, unsupported RGBA32F reporting all-zero
 features, storage+sampled combination rejection), `VK_EXT_multi_draw`
 (feature true, `maxMultiDrawCount=64`), `VK_EXT_robustness2`,
-`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
+`VK_EXT_pipeline_robustness`, `VK_EXT_pipeline_creation_feedback`, `VK_EXT_image_robustness`, `VK_EXT_load_store_op_none`, `VK_EXT_shader_module_identifier`, `VK_EXT_image_sliced_view_of_3d`, `VK_EXT_image_2d_view_of_3d`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_maximal_reconvergence`, `VK_EXT_subpass_merge_feedback`, `VK_KHR_shader_expect_assume`, `VK_EXT_image_view_min_lod`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_line_rasterization`/`VK_EXT_line_rasterization`, `VK_KHR_buffer_device_address` and the advertised limits.  Unsupported
 shader/extension combinations stay unadvertised and are rejected at
 `vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` (tested for
 `VK_EXT_mesh_shader`,

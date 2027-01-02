@@ -628,6 +628,19 @@ so the ICD rejects fetch/gather bindings whose view `minLodInteger` exceeds
 `baseMipLevel` loudly while ordinary sampling folds the view clamp into the
 existing descriptor `[minLod,maxLod]` fields.
 
+`VK_KHR_workgroup_memory_explicit_layout` (spec 1, properties2/1.1
+dependency) supports SPIR-V 1.4+ `SPV_KHR_workgroup_memory_explicit_layout`
+with `WorkgroupMemoryExplicitLayoutKHR` (4428) and explicit Workgroup `Block`
+layout (`Offset`/`ArrayStride`/`MatrixStride`), validating alignment, stride
+minimums, overlap/tail-padding, scalar-vs-relaxed layout selection,
+all-or-none Workgroup Block interface variables and `Aliased` multi-block
+storage. Explicit Blocks alias at shared-memory offset 0 sized to the largest
+block and lower through the existing AISA `LDS`/`STS` path; legacy Workgroup
+allocation and AISA words are unchanged. `workgroupMemoryExplicitLayout8BitAccess`/
+`workgroupMemoryExplicitLayout16BitAccess` remain false and their
+capabilities/members reject loudly, as do runtime arrays, arrays of Blocks
+and `OpPtrAccessChain` on Workgroup pointers.
+
 Clustered/partitioned subgroup operations (`OpCapability
 GroupNonUniformClustered`, `ClusteredReduce`, partitioned forms), non-Subgroup
 scopes, subgroup use in vertex/fragment shaders, and 64-bit subgroup
