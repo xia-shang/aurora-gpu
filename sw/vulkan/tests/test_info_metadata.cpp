@@ -260,6 +260,10 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     pageable_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT;
     pageable_feat.pageableDeviceLocalMemory = VK_TRUE;
+    VkPhysicalDeviceImageCompressionControlFeaturesEXT
+        image_compression_feat{};
+    image_compression_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
 
     VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maxreconv{};
     maxreconv.sType =
@@ -279,6 +283,7 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     pp_feat.pNext = &ssc_feat;
     ssc_feat.pNext = &pipeline_exec_feat;
     pipeline_exec_feat.pNext = &m6_feat;
+    m6_feat.pNext = &image_compression_feat;
     v11.pNext = &s16;
     s16.pNext = &mv;
     mv.pNext = &vp;
@@ -382,6 +387,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     EXPECT(m6_feat.maintenance6 == VK_TRUE,
            "VK_KHR_maintenance6 maintenance6 feature reports true in this "
            "profile");
+    EXPECT(image_compression_feat.imageCompressionControl == VK_TRUE,
+           "VK_EXT_image_compression_control imageCompressionControl feature "
+           "reports true in this profile");
     EXPECT(expect_assume.shaderExpectAssume == VK_TRUE,
            "VK_KHR_shader_expect_assume feature reports true in this "
            "profile");
@@ -955,6 +963,7 @@ void test_default_api13() {
              "VK_EXT_mutable_descriptor_type",
              "VK_EXT_rgba10x6_formats",
              "VK_EXT_astc_decode_mode",
+             "VK_EXT_image_compression_control",
              "VK_EXT_load_store_op_none"})
         EXPECT(has_ext(dexts, name), name);
     uint32_t rotate_ver = 0;
@@ -1095,6 +1104,11 @@ void test_default_api13() {
     EXPECT(has_ext(dexts, "VK_EXT_astc_decode_mode", &astc_decode_ver) &&
                astc_decode_ver == 1,
            "VK_EXT_astc_decode_mode advertised at spec version 1");
+    uint32_t image_compression_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_image_compression_control",
+                   &image_compression_ver) &&
+               image_compression_ver == 1,
+           "VK_EXT_image_compression_control advertised at spec version 1");
     {
         VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg{};
         wg.sType =
@@ -2467,6 +2481,61 @@ void test_default_api13() {
             vkDestroyInstance(i10p, nullptr);
         }
     }
+    // VK_EXT_image_compression_control dependency: properties2 or Vulkan 1.1,
+    // with the mandatory imageCompressionControl feature gated on the enabled
+    // extension and boolean-validated.
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(
+                    p10, {"VK_EXT_image_compression_control"}, nullptr,
+                    &dmiss),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "1.0 image-compression-control extension requires properties2 "
+                "or Vulkan 1.1");
+            if (dmiss) vkDestroyDevice(dmiss, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+        VkInstance i10p = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10p));
+        if (i10p) {
+            VkPhysicalDevice p10 = get_single_phys(i10p);
+            VkDevice dextonly = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_EXT_image_compression_control"}, nullptr,
+                &dextonly));
+            if (dextonly) vkDestroyDevice(dextonly, nullptr);
+            VkPhysicalDeviceImageCompressionControlFeaturesEXT icc{};
+            icc.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
+            icc.imageCompressionControl = VK_TRUE;
+            VkDevice dfull = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_EXT_image_compression_control"}, &icc, &dfull));
+            if (dfull) vkDestroyDevice(dfull, nullptr);
+            VkDevice dnoext = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(p10, {}, &icc, &dnoext),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "imageCompressionControl without extension "
+                          "rejected");
+            if (dnoext) vkDestroyDevice(dnoext, nullptr);
+            icc.imageCompressionControl = static_cast<VkBool32>(2);
+            VkDevice dbad = VK_NULL_HANDLE;
+            EXPECT_RESULT(
+                create_device(
+                    p10, {"VK_EXT_image_compression_control"}, &icc, &dbad),
+                VK_ERROR_FEATURE_NOT_PRESENT,
+                "non-boolean imageCompressionControl rejected");
+            if (dbad) vkDestroyDevice(dbad, nullptr);
+            vkDestroyInstance(i10p, nullptr);
+        }
+    }
     // VK_EXT_depth_bias_control dependency: properties2 or Vulkan 1.1 is
     // required, and its feature bits require the extension.
     {
@@ -3157,6 +3226,7 @@ void test_profile11() {
                has_ext(dexts, "VK_EXT_image_2d_view_of_3d") &&
                has_ext(dexts, "VK_EXT_mutable_descriptor_type") &&
                has_ext(dexts, "VK_EXT_astc_decode_mode") &&
+               has_ext(dexts, "VK_EXT_image_compression_control") &&
                has_ext(dexts, "VK_EXT_load_store_op_none"),
            "1.1 profile advertises pre-1.2 EXT extensions and promoted KHR "
            "extensions plus subgroup rotate");
@@ -3209,6 +3279,47 @@ void test_profile11() {
     EXPECT(has_ext(dexts, "VK_EXT_astc_decode_mode", &astc_decode11_ver) &&
                astc_decode11_ver == 1,
            "1.1 profile advertises VK_EXT_astc_decode_mode at spec version 1");
+    uint32_t image_compression11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_image_compression_control",
+                   &image_compression11_ver) &&
+               image_compression11_ver == 1,
+           "1.1 profile advertises VK_EXT_image_compression_control at spec "
+           "version 1");
+    {
+        VkPhysicalDeviceImageCompressionControlFeaturesEXT icc{};
+        icc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
+        icc.imageCompressionControl = VK_FALSE;
+        VkPhysicalDeviceFeatures2 iccf2{};
+        iccf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        iccf2.pNext = &icc;
+        vkGetPhysicalDeviceFeatures2(phys, &iccf2);
+        EXPECT(icc.imageCompressionControl == VK_TRUE,
+               "1.1 profile reports imageCompressionControl feature true");
+        VkDevice d_ext_only = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_EXT_image_compression_control"}, nullptr, &d_ext_only));
+        if (d_ext_only) vkDestroyDevice(d_ext_only, nullptr);
+        icc.imageCompressionControl = VK_TRUE;
+        VkDevice d_feat = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_EXT_image_compression_control"}, &icc, &d_feat));
+        if (d_feat) vkDestroyDevice(d_feat, nullptr);
+        VkDevice d_noext = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {}, &icc, &d_noext),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "1.1 imageCompressionControl without extension "
+                      "rejected");
+        if (d_noext) vkDestroyDevice(d_noext, nullptr);
+        icc.imageCompressionControl = static_cast<VkBool32>(2);
+        VkDevice d_bad = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(
+                          phys, {"VK_EXT_image_compression_control"}, &icc,
+                          &d_bad),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "1.1 non-boolean imageCompressionControl rejected");
+        if (d_bad) vkDestroyDevice(d_bad, nullptr);
+    }
     {
         VkPhysicalDeviceASTCDecodeFeaturesEXT ad{};
         ad.sType =

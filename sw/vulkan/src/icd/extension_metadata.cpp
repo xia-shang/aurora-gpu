@@ -76,6 +76,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_host_query_reset", 1},
     {"VK_EXT_texture_compression_astc_hdr", 1},
     {"VK_EXT_astc_decode_mode", 1},
+    {"VK_EXT_image_compression_control", 1},
     {"VK_EXT_texel_buffer_alignment", 1},
     {"VK_EXT_sampler_filter_minmax", 2},
     {"VK_KHR_sampler_mirror_clamp_to_edge", 3},
@@ -357,6 +358,10 @@ const DepAtom kDepAtoms[] = {
     // VK_EXT_memory_priority: (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_get_physical_device_properties2", 0u, true},
     {"VK_VERSION_1_1", 0x00401000u, false},
+    // VK_EXT_image_compression_control:
+    // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_KHR_get_physical_device_properties2", 0u, true},
+    {"VK_VERSION_1_1", 0x00401000u, false},
 };
 const DepTerm kDepTerms[] = {
     {0, 1},  // VK_KHR_get_physical_device_properties2
@@ -508,6 +513,8 @@ const DepTerm kDepTerms[] = {
     {166, 1},  // VK_KHR_maintenance6: VK_VERSION_1_1
     {167, 1},  // VK_EXT_memory_priority: VK_KHR_get_physical_device_properties2
     {168, 1},  // VK_EXT_memory_priority: VK_VERSION_1_1
+    {169, 1},  // VK_EXT_image_compression_control: VK_KHR_get_physical_device_properties2
+    {170, 1},  // VK_EXT_image_compression_control: VK_VERSION_1_1
 };
 const DepExtension kDepExtensions[] = {
     {"VK_EXT_color_write_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
@@ -601,6 +608,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_EXT_astc_decode_mode", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_maintenance6", 146, 1},  // VK_VERSION_1_1
     {"VK_EXT_memory_priority", 147, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_EXT_image_compression_control", 149, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
 };
 
 struct CommandEntry {
@@ -839,6 +847,10 @@ const char* const kOwners_323[] = {"VK_KHR_pipeline_executable_properties"};
 const bool kOwnerIsInstance_323[] = {false};
 const char* const kOwners_324[] = {"VK_KHR_maintenance6"};
 const bool kOwnerIsInstance_324[] = {false};
+const char* const kOwners_325[] = {"VK_EXT_image_compression_control"};
+const bool kOwnerIsInstance_325[] = {false};
+const char* const kOwners_326[] = {"VK_KHR_maintenance5"};
+const bool kOwnerIsInstance_326[] = {false};
 
 const CommandEntry kCommands[] = {
     {"vkAllocateCommandBuffers", 0x00400000u, nullptr, nullptr, 0},
@@ -1099,6 +1111,8 @@ const CommandEntry kCommands[] = {
     {"vkGetImageSparseMemoryRequirements2", 0x00401000u, nullptr, nullptr, 0},
     {"vkGetImageSparseMemoryRequirements2KHR", 0u, kOwners_244, kOwnerIsInstance_244, 1},
     {"vkGetImageSubresourceLayout", 0x00400000u, nullptr, nullptr, 0},
+    {"vkGetImageSubresourceLayout2EXT", 0u, kOwners_325, kOwnerIsInstance_325, 1},
+    {"vkGetImageSubresourceLayout2KHR", 0u, kOwners_326, kOwnerIsInstance_326, 1},
     {"vkGetMemoryFdKHR", 0u, kOwners_246, kOwnerIsInstance_246, 1},
     {"vkGetMemoryFdPropertiesKHR", 0u, kOwners_247, kOwnerIsInstance_247, 1},
     {"vkGetPhysicalDeviceExternalBufferProperties", 0x00401000u, nullptr, nullptr, 0},

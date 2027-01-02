@@ -582,6 +582,13 @@ struct VkImage_T {
     VkDeviceSize memory_offset = 0;
     uint64_t device_address = 0;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    // VK_EXT_image_compression_control image-create metadata.  The UMA
+    // backing is one flat uncompressed layout and never enables lossless or
+    // fixed-rate compression, so the accepted request flags are retained only
+    // for bookkeeping while layout2 always reports DISABLED/NONE truthfully.
+    bool compression_control_requested = false;
+    VkImageCompressionFlagsEXT compression_control_flags =
+        VK_IMAGE_COMPRESSION_DEFAULT_EXT;
 };
 
 struct VkImageView_T {
@@ -2343,6 +2350,10 @@ struct VkDevice_T {
     // separate host-local heap, so vkSetDeviceMemoryPriorityEXT and the
     // pageableDeviceLocalMemory feature would not be truthful.
     bool memory_priority = false;
+    // VK_EXT_image_compression_control feature enabled at device creation.
+    // Gates VkImageCompressionControlEXT on image create and the
+    // vkGetImageSubresourceLayout2EXT query (extension enable also required).
+    bool image_compression_control = false;
     bool private_data = false;
     bool pipeline_creation_cache_control = false;
     // VK_EXT_shader_module_identifier feature enabled at device creation.

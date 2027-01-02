@@ -115,6 +115,7 @@ struct Ctx {
             "VK_KHR_maintenance2",
             "VK_EXT_rgba10x6_formats",
             "VK_EXT_astc_decode_mode",
+            "VK_EXT_image_compression_control",
         };
         bool all_exts = true;
         for (const char* w : wanted)
@@ -134,6 +135,11 @@ struct Ctx {
         rgba10x6.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RGBA10X6_FORMATS_FEATURES_EXT;
         rgba10x6.formatRgba10x6WithoutYCbCrSampler = VK_TRUE;
+        VkPhysicalDeviceImageCompressionControlFeaturesEXT icc_feature{};
+        icc_feature.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
+        icc_feature.imageCompressionControl = VK_TRUE;
+        rgba10x6.pNext = &icc_feature;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.pNext = &rgba10x6;
@@ -1118,6 +1124,143 @@ int main() {
         info.pNext = nullptr;
     }
     std::printf("formats_layout extension/feature contract PASS\n");
+
+    // ---- VK_EXT_image_compression_control query/layout2 contract ---------
+    {
+        VkImageFormatProperties2 ifp2{};
+        ifp2.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+        VkPhysicalDeviceImageFormatInfo2 info{};
+        info.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+        info.format = VK_FORMAT_R8G8B8A8_UNORM;
+        info.type = VK_IMAGE_TYPE_2D;
+        info.tiling = VK_IMAGE_TILING_LINEAR;
+        info.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        VkImageCompressionFixedRateFlagsEXT none_rate =
+            VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT;
+        VkImageCompressionControlEXT ctl{};
+        ctl.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT;
+        ctl.flags = VK_IMAGE_COMPRESSION_FIXED_RATE_EXPLICIT_EXT;
+        ctl.compressionControlPlaneCount = 1;
+        ctl.pFixedRateFlags = &none_rate;
+        VkImageCompressionPropertiesEXT cprop{};
+        cprop.sType =
+            VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT;
+        info.pNext = &ctl;
+        ifp2.pNext = &cprop;
+        CHECK(vkGetPhysicalDeviceImageFormatProperties2(
+                  c.phys, &info, &ifp2) == VK_SUCCESS,
+              "compression-control format query accepted");
+        CHECK(cprop.imageCompressionFlags ==
+                      VK_IMAGE_COMPRESSION_DEFAULT_EXT &&
+                  cprop.imageCompressionFixedRateFlags ==
+                      VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT,
+              "format query reports no fixed-rate compression support");
+        for (VkImageCompressionFlagsEXT flag :
+             {VK_IMAGE_COMPRESSION_DEFAULT_EXT,
+              VK_IMAGE_COMPRESSION_DISABLED_EXT,
+              VK_IMAGE_COMPRESSION_FIXED_RATE_DEFAULT_EXT}) {
+            ctl.flags = flag;
+            ctl.compressionControlPlaneCount = 0;
+            ctl.pFixedRateFlags = nullptr;
+            cprop.imageCompressionFlags =
+                VK_IMAGE_COMPRESSION_FIXED_RATE_EXPLICIT_EXT;
+            cprop.imageCompressionFixedRateFlags =
+                VK_IMAGE_COMPRESSION_FIXED_RATE_4BPC_BIT_EXT;
+            CHECK(vkGetPhysicalDeviceImageFormatProperties2(
+                      c.phys, &info, &ifp2) == VK_SUCCESS,
+                  "compression-control format query flag accepted");
+            CHECK(cprop.imageCompressionFlags ==
+                          VK_IMAGE_COMPRESSION_DEFAULT_EXT &&
+                      cprop.imageCompressionFixedRateFlags ==
+                          VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT,
+                  "no fixed-rate rates reported for every query mode");
+        }
+
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {4, 2, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ctl.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+        ctl.compressionControlPlaneCount = 0;
+        ctl.pFixedRateFlags = nullptr;
+        ii.pNext = &ctl;
+        VkImage img = VK_NULL_HANDLE;
+        CHECK(vkCreateImage(c.device, &ii, nullptr, &img) == VK_SUCCESS,
+              "compression-control DISABLED image created");
+        if (img) {
+            VkImageSubresource plain{};
+            plain.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            VkSubresourceLayout layout{};
+            vkGetImageSubresourceLayout(c.device, img, &plain, &layout);
+            VkImageSubresource2EXT sr{};
+            sr.sType = VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2_EXT;
+            sr.imageSubresource = plain;
+            VkImageCompressionPropertiesEXT applied{};
+            applied.sType =
+                VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT;
+            applied.imageCompressionFlags =
+                VK_IMAGE_COMPRESSION_FIXED_RATE_EXPLICIT_EXT;
+            applied.imageCompressionFixedRateFlags =
+                VK_IMAGE_COMPRESSION_FIXED_RATE_8BPC_BIT_EXT;
+            VkSubresourceLayout2EXT l2{};
+            l2.sType = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_EXT;
+            l2.pNext = &applied;
+            vkGetImageSubresourceLayout2EXT(c.device, img, &sr, &l2);
+            CHECK(l2.subresourceLayout.offset == layout.offset &&
+                      l2.subresourceLayout.size == layout.size &&
+                      l2.subresourceLayout.rowPitch == layout.rowPitch &&
+                      l2.subresourceLayout.arrayPitch == layout.arrayPitch &&
+                      l2.subresourceLayout.depthPitch ==
+                          layout.depthPitch,
+                  "layout2 layout fields match legacy layout");
+            CHECK(applied.imageCompressionFlags ==
+                          VK_IMAGE_COMPRESSION_DISABLED_EXT &&
+                      applied.imageCompressionFixedRateFlags ==
+                          VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT,
+                  "layout2 reports uncompressed DISABLED/NONE properties");
+            vkDestroyImage(c.device, img, nullptr);
+        }
+        // Explicit FIXED_RATE_NONE is spec-valid and must still succeed.
+        ctl.flags = VK_IMAGE_COMPRESSION_FIXED_RATE_EXPLICIT_EXT;
+        ctl.compressionControlPlaneCount = 1;
+        ctl.pFixedRateFlags = &none_rate;
+        ii.pNext = &ctl;
+        img = VK_NULL_HANDLE;
+        CHECK(vkCreateImage(c.device, &ii, nullptr, &img) == VK_SUCCESS,
+              "explicit NONE fixed-rate request creates uncompressed image");
+        if (img) vkDestroyImage(c.device, img, nullptr);
+        // Fixed-rate requests cannot be honored and fail loudly.
+        ctl.flags = VK_IMAGE_COMPRESSION_FIXED_RATE_DEFAULT_EXT;
+        ctl.compressionControlPlaneCount = 0;
+        ctl.pFixedRateFlags = nullptr;
+        img = VK_NULL_HANDLE;
+        CHECK(vkCreateImage(c.device, &ii, nullptr, &img) ==
+                      VK_ERROR_COMPRESSION_EXHAUSTED_EXT &&
+                  img == VK_NULL_HANDLE,
+              "FIXED_RATE_DEFAULT request rejected as exhausted");
+        VkImageCompressionFixedRateFlagsEXT rate =
+            VK_IMAGE_COMPRESSION_FIXED_RATE_4BPC_BIT_EXT;
+        ctl.flags = VK_IMAGE_COMPRESSION_FIXED_RATE_EXPLICIT_EXT;
+        ctl.compressionControlPlaneCount = 1;
+        ctl.pFixedRateFlags = &rate;
+        img = VK_NULL_HANDLE;
+        CHECK(vkCreateImage(c.device, &ii, nullptr, &img) ==
+                      VK_ERROR_COMPRESSION_EXHAUSTED_EXT &&
+                  img == VK_NULL_HANDLE,
+              "explicit fixed-rate request rejected as exhausted");
+    }
+    std::printf("formats_layout image compression control contract PASS\n");
 
     // ---- VK_EXT_rgba10x6_formats packed 10-bit RGBA layout/transfer ----
     {

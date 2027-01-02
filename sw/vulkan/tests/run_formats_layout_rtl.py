@@ -39,6 +39,7 @@ CASES = {
 }
 MARKERS = (
     "formats_layout extension/feature contract PASS",
+    "formats_layout image compression control contract PASS",
     "formats_layout image format list/query validation PASS",
     "formats_layout mutable view/extended usage validation PASS",
     "formats_layout clear format matrix PASS",

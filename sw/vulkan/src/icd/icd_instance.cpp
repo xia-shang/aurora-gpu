@@ -1624,6 +1624,21 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                         : VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceImageCompressionControlFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
+                // The extension feature is mandatory when the extension is
+                // supported; this ICD accepts compression-control requests
+                // and reports the actual uncompressed layout via layout2.
+                f->imageCompressionControl =
+                    find_device_extension("VK_EXT_image_compression_control")
+                        ? VK_TRUE
+                        : VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT: {
                 auto* f = reinterpret_cast<VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT*>(s);
                 std::memset(f, 0, sizeof *f);
@@ -2428,6 +2443,7 @@ vkGetPhysicalDeviceImageFormatProperties2(
         static_cast<VkExternalMemoryHandleTypeFlagBits>(0);
     std::vector<VkFormat> format_list;
     bool seen_format_list = false;
+    bool seen_compression_control = false;
     int chain_count = 0;
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(
@@ -2475,6 +2491,32 @@ vkGetPhysicalDeviceImageFormatProperties2(
             s = next;
             continue;
         }
+        if (s->sType == VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT) {
+            if (seen_compression_control) {
+                ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: "
+                          "duplicate VkImageCompressionControlEXT in pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (!find_device_extension(
+                    "VK_EXT_image_compression_control")) {
+                ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: "
+                          "VkImageCompressionControlEXT requires "
+                          "VK_EXT_image_compression_control");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            seen_compression_control = true;
+            const auto* cc = reinterpret_cast<
+                const VkImageCompressionControlEXT*>(s);
+            bool fixed_rate_requested = false;
+            VkResult vr = validate_image_compression_control_fields(
+                cc, pImageFormatInfo->format,
+                "vkGetPhysicalDeviceImageFormatProperties2",
+                &fixed_rate_requested);
+            (void)fixed_rate_requested;
+            if (vr != VK_SUCCESS) return vr;
+            s = next;
+            continue;
+        }
         ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: unsupported "
                   "pImageFormatInfo pNext structure sType %u",
                   static_cast<unsigned>(s->sType));
@@ -2488,10 +2530,17 @@ vkGetPhysicalDeviceImageFormatProperties2(
     }
     VkExternalImageFormatProperties* external_out = nullptr;
     VkSamplerYcbcrConversionImageFormatProperties* ycbcr_out = nullptr;
+    VkImageCompressionPropertiesEXT* compression_out = nullptr;
+    int output_chain_count = 0;
     for (VkBaseOutStructure* s = reinterpret_cast<VkBaseOutStructure*>(
              pImageFormatProperties->pNext);
          s;) {
         VkBaseOutStructure* next = s->pNext;
+        if (++output_chain_count > 64) {
+            ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: malformed "
+                      "or cyclic output pNext chain");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         if (s->sType == VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES) {
             if (external_out) {
                 ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: "
@@ -2513,6 +2562,24 @@ vkGetPhysicalDeviceImageFormatProperties2(
             }
             ycbcr_out = reinterpret_cast<
                 VkSamplerYcbcrConversionImageFormatProperties*>(s);
+            s = next;
+            continue;
+        }
+        if (s->sType == VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT) {
+            if (compression_out) {
+                ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: "
+                          "duplicate VkImageCompressionPropertiesEXT output");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (!find_device_extension(
+                    "VK_EXT_image_compression_control")) {
+                ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: "
+                          "VkImageCompressionPropertiesEXT requires "
+                          "VK_EXT_image_compression_control");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            auto* cp = reinterpret_cast<VkImageCompressionPropertiesEXT*>(s);
+            compression_out = cp;
             s = next;
             continue;
         }
@@ -2565,6 +2632,15 @@ vkGetPhysicalDeviceImageFormatProperties2(
         if (base_result == VK_SUCCESS && external_query)
             fill_external_memory_properties(
                 &external_out->externalMemoryProperties, external_handle_type);
+    }
+    if (compression_out && base_result == VK_SUCCESS) {
+        // This implementation has one uncompressed UMA backing and supports no
+        // fixed-rate compression rates; the format query truthfully reports no
+        // fixed-rate support (DEFAULT/NONE), matching the extension contract.
+        compression_out->imageCompressionFlags =
+            VK_IMAGE_COMPRESSION_DEFAULT_EXT;
+        compression_out->imageCompressionFixedRateFlags =
+            VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT;
     }
     return base_result;
 }

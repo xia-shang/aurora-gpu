@@ -902,6 +902,10 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     bool has_format_list_struct = false;
     VkExternalMemoryHandleTypeFlags external_handle_types = 0;
     bool external_info_seen = false;
+    bool compression_control_seen = false;
+    bool chain_has_non_compression_struct = false;
+    VkImageCompressionFlagsEXT compression_control_flags =
+        VK_IMAGE_COMPRESSION_DEFAULT_EXT;
     int chain_count = 0;
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
@@ -912,6 +916,7 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         if (s->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+            chain_has_non_compression_struct = true;
             if (!dev->image_format_list_available) {
                 ICD_ERROR("vkCreateImage: VkImageFormatListCreateInfo requires "
                           "Vulkan 1.1 or the VK_KHR_image_format_list "
@@ -944,7 +949,45 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                       "in this ICD");
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
+        if (s->sType == VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT) {
+            if (!image_compression_control_feature_enabled(dev)) {
+                ICD_ERROR("vkCreateImage: VkImageCompressionControlEXT "
+                          "requires the enabled VK_EXT_image_compression_control "
+                          "extension and imageCompressionControl feature");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (compression_control_seen) {
+                ICD_ERROR("vkCreateImage: duplicate "
+                          "VkImageCompressionControlEXT in pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            compression_control_seen = true;
+            const auto* cc =
+                reinterpret_cast<const VkImageCompressionControlEXT*>(s);
+            bool fixed_rate_requested = false;
+            VkResult vr = validate_image_compression_control_fields(
+                cc, pCreateInfo->format, "vkCreateImage",
+                &fixed_rate_requested);
+            if (vr != VK_SUCCESS) return vr;
+            if (fixed_rate_requested) {
+                // No compressed backing exists in this single flat UMA
+                // implementation.  Requests that ask for actual fixed-rate
+                // compression fail loudly with the extension's image-create
+                // error (usable only when fixed-rate compression is requested)
+                // instead of silently claiming compressed storage; flags
+                // requesting no fixed-rate (DEFAULT/DISABLED or explicit NONE)
+                // are accepted and reported as uncompressed by layout2.
+                ICD_ERROR("vkCreateImage: fixed-rate compression was "
+                          "requested but this implementation supports only "
+                          "uncompressed images");
+                return VK_ERROR_COMPRESSION_EXHAUSTED_EXT;
+            }
+            compression_control_flags = cc->flags;
+            s = next;
+            continue;
+        }
         if (s->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) {
+            chain_has_non_compression_struct = true;
             if (external_info_seen) {
                 ICD_ERROR("vkCreateImage: duplicate "
                           "VkExternalMemoryImageCreateInfo");
@@ -1112,10 +1155,11 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
              ~(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
                VK_IMAGE_CREATE_ALIAS_BIT)) != 0 ||
             pCreateInfo->extent.depth != 1 ||
-            pCreateInfo->pNext != nullptr || !ycbcr_initial_layout_ok) {
+            chain_has_non_compression_struct || !ycbcr_initial_layout_ok) {
             ICD_ERROR("vkCreateImage: YCbCr format %d requires a 2D, "
                       "mipLevels=1, arrayLayers=1, 1x, flags=MUTABLE_FORMAT "
-                      "or 0, pNext=null, supported-initial-layout image "
+                      "or 0, pNext=null or compression-control only, "
+                      "supported-initial-layout image "
                       "(got type %d/%u mips/"
                       "%u layers/samples=%d/flags=0x%x/depth=%u/layout=%d)",
                       static_cast<int>(pCreateInfo->format),
@@ -1691,6 +1735,8 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     img->external_handle_types = external_handle_types;
     img->protected_resource = protected_image;
     img->view_formats = format_list;
+    img->compression_control_requested = compression_control_seen;
+    img->compression_control_flags = compression_control_flags;
     const uint32_t samples = multisampled
         ? static_cast<uint32_t>(pCreateInfo->samples)
         : 1u;
@@ -2589,13 +2635,14 @@ vkDestroyImageView(VkDevice device, VkImageView imageView,
     if (is_obj(&v->h, ObjType::ImageView)) free_obj(v);
 }
 
-extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout(
-    VkDevice device, VkImage image, const VkImageSubresource* pSubresource,
-    VkSubresourceLayout* pLayout) {
-    if (!valid_device(device) || !pLayout) return;
-    std::memset(pLayout, 0, sizeof *pLayout);
-    VkImage_T* img = reinterpret_cast<VkImage_T*>(image);
-    if (!is_obj(&img->h, ObjType::Image) || !pSubresource) return;
+// Shared layout computation used by both vkGetImageSubresourceLayout and the
+// extensible vkGetImageSubresourceLayout2EXT/KHR entry points.  Writes only to
+// *out on success so callers can preserve no-write-on-failure semantics.
+static bool compute_image_subresource_layout(
+    const VkImage_T* img, const VkImageSubresource* pSubresource,
+    VkSubresourceLayout* out, const char* api) {
+    if (!img || !pSubresource || !out) return false;
+    VkSubresourceLayout layout{};
     const VkImageAspectFlags allowed_aspect = image_allowed_aspect_mask(img);
     const uint32_t mips = img->info.mipLevels ? img->info.mipLevels : 1;
     const uint32_t layers = image_array_layers(img);
@@ -2607,10 +2654,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout(
             (pSubresource->aspectMask != VK_IMAGE_ASPECT_PLANE_0_BIT &&
              pSubresource->aspectMask != VK_IMAGE_ASPECT_PLANE_1_BIT &&
              !plane2_ok)) {
-            ICD_ERROR("vkGetImageSubresourceLayout: YCbCr images require "
+            ICD_ERROR("%s: YCbCr images require "
                       "PLANE_0_BIT/PLANE_1_BIT (or PLANE_2_BIT for 3-plane) "
-                      "aspect and mip 0/layer 0");
-            return;
+                      "aspect and mip 0/layer 0", api);
+            return false;
         }
         const uint32_t plane =
             pSubresource->aspectMask == VK_IMAGE_ASPECT_PLANE_1_BIT
@@ -2618,39 +2665,159 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout(
                 : (plane2_ok ? 2u : 0u);
         const uint32_t w = img->info.extent.width;
         const uint32_t h = img->info.extent.height;
-        pLayout->offset =
+        layout.offset =
             ycbcr_plane_internal_offset(img->info.format, w, h, plane);
-        pLayout->rowPitch = ycbcr_plane_row_pitch(img->info.format, plane, w);
-        pLayout->size = ycbcr_plane_size(img, plane);
-        pLayout->arrayPitch = image_layer_size(img);
-        pLayout->depthPitch = ycbcr_plane_size(img, plane);
-        return;
+        layout.rowPitch = ycbcr_plane_row_pitch(img->info.format, plane, w);
+        layout.size = ycbcr_plane_size(img, plane);
+        layout.arrayPitch = image_layer_size(img);
+        layout.depthPitch = ycbcr_plane_size(img, plane);
+        *out = layout;
+        return true;
     }
     if (pSubresource->aspectMask == 0 ||
         (pSubresource->aspectMask & ~allowed_aspect) != 0 ||
         pSubresource->mipLevel >= mips ||
         pSubresource->arrayLayer >= layers) {
-        ICD_ERROR("vkGetImageSubresourceLayout: mip level must be 0..%u and "
+        ICD_ERROR("%s: mip level must be 0..%u and "
                   "layer 0..%u of the image's aspect",
-                  mips - 1, layers - 1);
-        return;
+                  api, mips - 1, layers - 1);
+        return false;
     }
     const uint32_t mip = pSubresource->mipLevel;
-    const uint64_t off = image_subresource_offset(img,
-                                                  pSubresource->arrayLayer,
-                                                  mip);
-    pLayout->offset = off;
-    pLayout->rowPitch = image_mip_pitch(img, mip);
+    const uint64_t off = image_subresource_offset(
+        img, pSubresource->arrayLayer, mip);
+    layout.offset = off;
+    layout.rowPitch = image_mip_pitch(img, mip);
     if (img->info.imageType == VK_IMAGE_TYPE_3D) {
         // Volume contract: each mip packs its depth_i z-slices tightly; a
         // slice is rowPitch * blockRows bytes and depthPitch is that stride.
         // arrayPitch is unused for 3D images (0).
-        pLayout->size = image_mip_size(img, mip);
-        pLayout->arrayPitch = 0;
-        pLayout->depthPitch = image_mip_slice_size(img, mip);
+        layout.size = image_mip_size(img, mip);
+        layout.arrayPitch = 0;
+        layout.depthPitch = image_mip_slice_size(img, mip);
     } else {
-        pLayout->size = image_mip_slice_size(img, mip);
-        pLayout->arrayPitch = image_layer_size(img);
-        pLayout->depthPitch = image_layer_size(img);
+        layout.size = image_mip_slice_size(img, mip);
+        layout.arrayPitch = image_layer_size(img);
+        layout.depthPitch = image_layer_size(img);
     }
+    *out = layout;
+    return true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout(
+    VkDevice device, VkImage image, const VkImageSubresource* pSubresource,
+    VkSubresourceLayout* pLayout) {
+    if (!valid_device(device) || !pLayout) return;
+    std::memset(pLayout, 0, sizeof *pLayout);
+    VkImage_T* img = reinterpret_cast<VkImage_T*>(image);
+    if (!is_obj(&img->h, ObjType::Image) || !pSubresource) return;
+    VkSubresourceLayout layout{};
+    if (!compute_image_subresource_layout(
+            img, pSubresource, &layout, "vkGetImageSubresourceLayout"))
+        return;
+    *pLayout = layout;
+}
+
+static void get_image_subresource_layout2_impl(
+    VkDevice device, VkImage image,
+    const VkImageSubresource2KHR* pSubresource,
+    VkSubresourceLayout2KHR* pLayout, const char* api) {
+    if (!valid_device(device) || !image || !pSubresource || !pLayout) {
+        ICD_ERROR("%s: invalid or null argument", api);
+        return;
+    }
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
+    if (!image_compression_control_feature_enabled(dev)) {
+        ICD_ERROR("%s: requires the enabled VK_EXT_image_compression_control "
+                  "extension and imageCompressionControl feature", api);
+        return;
+    }
+    if (pSubresource->sType !=
+        VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2_KHR) {
+        ICD_ERROR("%s: bad VkImageSubresource2EXT sType", api);
+        return;
+    }
+    // VUID-VkImageSubresource2KHR-pNext-pNext requires pNext to be NULL.
+    if (pSubresource->pNext != nullptr) {
+        ICD_ERROR("%s: VkImageSubresource2EXT pNext must be NULL", api);
+        return;
+    }
+    if (pLayout->sType != VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_KHR) {
+        ICD_ERROR("%s: bad VkSubresourceLayout2EXT sType", api);
+        return;
+    }
+    VkImageCompressionPropertiesEXT* compression_props = nullptr;
+    int chain_count = 0;
+    for (VkBaseOutStructure* s =
+             reinterpret_cast<VkBaseOutStructure*>(pLayout->pNext);
+         s;) {
+        VkBaseOutStructure* next = s->pNext;
+        if (++chain_count > 64) {
+            ICD_ERROR("%s: malformed or cyclic output pNext chain", api);
+            return;
+        }
+        if (s->sType ==
+            VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT) {
+            if (compression_props) {
+                ICD_ERROR("%s: duplicate VkImageCompressionPropertiesEXT in "
+                          "pNext", api);
+                return;
+            }
+            compression_props =
+                reinterpret_cast<VkImageCompressionPropertiesEXT*>(s);
+            s = next;
+            continue;
+        }
+        // Host image copy (VkSubresourceHostMemcpySizeEXT) is not advertised;
+        // reject unknown/unavailable output structures loudly.
+        ICD_ERROR("%s: unsupported output pNext structure sType %u", api,
+                  static_cast<unsigned>(s->sType));
+        return;
+    }
+    VkImage_T* img = reinterpret_cast<VkImage_T*>(image);
+    if (!is_obj(&img->h, ObjType::Image) || img->device != dev) {
+        ICD_ERROR("%s: invalid image or image is not owned by device", api);
+        return;
+    }
+    const VkImageAspectFlags aspect =
+        pSubresource->imageSubresource.aspectMask;
+    if (aspect != 0 && (aspect & (aspect - 1u)) != 0) {
+        ICD_ERROR("%s: aspectMask must only have a single bit set "
+                  "(VUID-vkGetImageSubresourceLayout2KHR-aspectMask-00997)",
+                  api);
+        return;
+    }
+    VkSubresourceLayout computed{};
+    if (!compute_image_subresource_layout(
+            img, &pSubresource->imageSubresource, &computed, api))
+        return;
+    // Commit only after every check and layout computation succeeds.
+    pLayout->subresourceLayout = computed;
+    if (compression_props) {
+        // The image backing is flat/uncompressed: both lossless and fixed-rate
+        // compression are absent, so the spec value is DISABLED (no
+        // compression) with NONE fixed-rate bits.
+        compression_props->imageCompressionFlags =
+            VK_IMAGE_COMPRESSION_DISABLED_EXT;
+        compression_props->imageCompressionFixedRateFlags =
+            VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT;
+    }
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout2EXT(
+    VkDevice device, VkImage image,
+    const VkImageSubresource2KHR* pSubresource,
+    VkSubresourceLayout2KHR* pLayout) {
+    get_image_subresource_layout2_impl(
+        device, image, pSubresource, pLayout,
+        "vkGetImageSubresourceLayout2EXT");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout2KHR(
+    VkDevice device, VkImage image,
+    const VkImageSubresource2KHR* pSubresource,
+    VkSubresourceLayout2KHR* pLayout) {
+    get_image_subresource_layout2_impl(
+        device, image, pSubresource, pLayout,
+        "vkGetImageSubresourceLayout2KHR");
 }

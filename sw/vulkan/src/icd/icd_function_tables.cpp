@@ -209,6 +209,8 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCreateImageView),
     AURORA_FN(vkDestroyImageView),
     AURORA_FN(vkGetImageSubresourceLayout),
+    AURORA_FN(vkGetImageSubresourceLayout2EXT),
+    AURORA_FN(vkGetImageSubresourceLayout2KHR),
     AURORA_FN(vkCreateRenderPass),
     AURORA_FN(vkDestroyRenderPass),
     AURORA_FN(vkCreateFramebuffer),

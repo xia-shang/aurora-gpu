@@ -118,25 +118,31 @@ struct Ctx {
         line_feat.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR;
         line_feat.rectangularLines = VK_TRUE;
+        VkPhysicalDeviceImageCompressionControlFeaturesEXT icc_feat{};
+        icc_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
+        icc_feat.imageCompressionControl = VK_TRUE;
         sync2.pNext = &di;
         di.pNext = &pccc;
         pccc.pNext = &smi;
         smi.pNext = &pp;
         pp.pNext = &pe;
         pe.pNext = &line_feat;
+        line_feat.pNext = &icc_feat;
         const char* exts[] = {"VK_EXT_descriptor_indexing",
                               "VK_EXT_shader_module_identifier",
                               "VK_EXT_pipeline_creation_cache_control",
                               "VK_KHR_line_rasterization",
                               "VK_EXT_pipeline_properties",
-                              "VK_KHR_pipeline_executable_properties"};
+                              "VK_KHR_pipeline_executable_properties",
+                              "VK_EXT_image_compression_control"};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.pEnabledFeatures = &f;
         dci.pNext = &sync2;
-        dci.enabledExtensionCount = 6;
+        dci.enabledExtensionCount = 7;
         dci.ppEnabledExtensionNames = exts;
         EXPECT_RESULT(vkCreateDevice(phys, &dci, nullptr, &device),
                       VK_SUCCESS, "vkCreateDevice");
@@ -7636,6 +7642,576 @@ bool test_maintenance6(Ctx& ctx) {
     return g_failures == failures_before;
 }
 
+bool test_image_compression_control(Ctx& ctx) {
+    const int failures_before = g_failures;
+
+    // Feature query and extension metadata.
+    {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> exts(n);
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                             exts.data());
+        uint32_t matches = 0;
+        bool spec1 = false;
+        for (const auto& e : exts) {
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_image_compression_control") == 0) {
+                ++matches;
+                spec1 = e.specVersion == 1;
+            }
+        }
+        EXPECT(matches == 1 && spec1,
+               "image compression control advertised once at spec version 1");
+        VkPhysicalDeviceImageCompressionControlFeaturesEXT f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
+        f.imageCompressionControl = VK_FALSE;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &f;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+        EXPECT(f.imageCompressionControl == VK_TRUE,
+               "imageCompressionControl feature queried true");
+    }
+
+    auto make_dev = [&](bool use_ext, bool use_feature,
+                        VkDevice* out) -> VkResult {
+        *out = VK_NULL_HANDLE;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkPhysicalDeviceImageCompressionControlFeaturesEXT feat{};
+        feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
+        feat.imageCompressionControl = VK_TRUE;
+        const char* exts[] = {"VK_EXT_image_compression_control"};
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        if (use_ext) {
+            dci.enabledExtensionCount = 1;
+            dci.ppEnabledExtensionNames = exts;
+        }
+        if (use_feature) dci.pNext = &feat;
+        return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+    };
+
+    auto base_create_info = [&](VkFormat fmt, uint32_t mips,
+                                uint32_t layers, const void* pnext) {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.pNext = pnext;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = fmt;
+        ii.extent = {4, 4, 1};
+        ii.mipLevels = mips;
+        ii.arrayLayers = layers;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        return ii;
+    };
+    auto destroy_img = [](VkDevice dev, VkImage* img) {
+        if (*img) vkDestroyImage(dev, *img, nullptr);
+        *img = VK_NULL_HANDLE;
+    };
+
+    // ---- VkImageCompressionControlEXT image-create validation -----------
+    {
+        VkImageCompressionControlEXT ctl{};
+        ctl.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT;
+        VkImageCompressionFixedRateFlagsEXT none =
+            VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT;
+        VkImageCompressionFixedRateFlagsEXT rate =
+            VK_IMAGE_COMPRESSION_FIXED_RATE_4BPC_BIT_EXT;
+        const VkImageCreateInfo base =
+            base_create_info(VK_FORMAT_R8G8B8A8_UNORM, 1, 1, &ctl);
+
+        // DEFAULT / DISABLED / explicit NONE accepted.
+        ctl.flags = VK_IMAGE_COMPRESSION_DEFAULT_EXT;
+        ctl.compressionControlPlaneCount = 0;
+        ctl.pFixedRateFlags = nullptr;
+        VkImageCreateInfo ii = base;
+        VkImage img = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateImage(ctx.device, &ii, nullptr, &img),
+                      VK_SUCCESS,
+                      "compression DEFAULT image accepted");
+        destroy_img(ctx.device, &img);
+        ctl.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+        ctl.compressionControlPlaneCount = 99;  // ignored when not explicit
+        ctl.pFixedRateFlags = nullptr;
+        EXPECT_RESULT(vkCreateImage(ctx.device, &ii, nullptr, &img),
+                      VK_SUCCESS,
+                      "compression DISABLED image accepted");
+        destroy_img(ctx.device, &img);
+        ctl.flags = VK_IMAGE_COMPRESSION_FIXED_RATE_EXPLICIT_EXT;
+        ctl.compressionControlPlaneCount = 1;
+        ctl.pFixedRateFlags = &none;
+        EXPECT_RESULT(vkCreateImage(ctx.device, &ii, nullptr, &img),
+                      VK_SUCCESS,
+                      "explicit NONE fixed-rate request accepted");
+        destroy_img(ctx.device, &img);
+
+        // Sibling pNext structures continue the inner create chain normally.
+        {
+            VkImageFormatListCreateInfo fl{};
+            fl.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+            VkFormat views[2] = {VK_FORMAT_R8G8B8A8_UNORM,
+                                 VK_FORMAT_R8G8B8A8_SRGB};
+            fl.viewFormatCount = 2;
+            fl.pViewFormats = views;
+            ctl.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+            ctl.compressionControlPlaneCount = 0;
+            ctl.pFixedRateFlags = nullptr;
+            ctl.pNext = &fl;
+            VkImageCreateInfo chained = base;
+            chained.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            EXPECT_RESULT(vkCreateImage(ctx.device, &chained, nullptr, &img),
+                          VK_SUCCESS,
+                          "compression control chained with format list "
+                          "accepted");
+            destroy_img(ctx.device, &img);
+            ctl.pNext = nullptr;
+        }
+
+        // Multi-planar plane counts: valid explicit plane counts succeed and
+        // wrong counts fail VUID 06743/06744.
+        {
+            VkImageCompressionFixedRateFlagsEXT planes2[2] = {none, none};
+            ctl.flags = VK_IMAGE_COMPRESSION_FIXED_RATE_EXPLICIT_EXT;
+            ctl.compressionControlPlaneCount = 2;
+            ctl.pFixedRateFlags = planes2;
+            VkImageCreateInfo ycbcr = base_create_info(
+                VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, 1, 1, &ctl);
+            ycbcr.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            EXPECT_RESULT(vkCreateImage(ctx.device, &ycbcr, nullptr, &img),
+                          VK_SUCCESS,
+                          "2-plane explicit compression plane count accepted");
+            destroy_img(ctx.device, &img);
+            ctl.compressionControlPlaneCount = 1;
+            EXPECT_RESULT(vkCreateImage(ctx.device, &ycbcr, nullptr, &img),
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "2-plane format rejects plane count 1");
+            EXPECT(img == VK_NULL_HANDLE, "failed image create leaves null "
+                   "handle");
+            ctl.compressionControlPlaneCount = 3;
+            EXPECT_RESULT(vkCreateImage(ctx.device, &ycbcr, nullptr, &img),
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "2-plane format rejects plane count 3");
+            VkImageCompressionFixedRateFlagsEXT planes3[3] = {none, none,
+                                                              none};
+            ctl.compressionControlPlaneCount = 3;
+            ctl.pFixedRateFlags = planes3;
+            VkImageCreateInfo ycbcr3 = base_create_info(
+                VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM, 1, 1, &ctl);
+            ycbcr3.usage = ycbcr.usage;
+            EXPECT_RESULT(vkCreateImage(ctx.device, &ycbcr3, nullptr, &img),
+                          VK_SUCCESS,
+                          "3-plane explicit compression plane count accepted");
+            destroy_img(ctx.device, &img);
+            ctl.compressionControlPlaneCount = 2;
+            ctl.pFixedRateFlags = planes2;
+            EXPECT_RESULT(vkCreateImage(ctx.device, &ycbcr3, nullptr, &img),
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "3-plane format rejects plane count 2");
+            ctl.pFixedRateFlags = &none;
+        }
+
+        // Explicit fixed-rate rates cannot be honored -> exhausted; default
+        // fixed-rate also fails loudly.
+        ctl.flags = VK_IMAGE_COMPRESSION_FIXED_RATE_EXPLICIT_EXT;
+        ctl.compressionControlPlaneCount = 1;
+        ctl.pFixedRateFlags = &rate;
+        EXPECT_RESULT(vkCreateImage(ctx.device, &ii, nullptr, &img),
+                      VK_ERROR_COMPRESSION_EXHAUSTED_EXT,
+                      "explicit fixed-rate request returns "
+                      "VK_ERROR_COMPRESSION_EXHAUSTED_EXT");
+        EXPECT(img == VK_NULL_HANDLE, "exhausted request leaves null image");
+        ctl.flags = VK_IMAGE_COMPRESSION_FIXED_RATE_DEFAULT_EXT;
+        ctl.compressionControlPlaneCount = 3;
+        ctl.pFixedRateFlags = nullptr;
+        EXPECT_RESULT(vkCreateImage(ctx.device, &ii, nullptr, &img),
+                      VK_ERROR_COMPRESSION_EXHAUSTED_EXT,
+                      "FIXED_RATE_DEFAULT request fails loudly");
+        EXPECT(img == VK_NULL_HANDLE, "default exhausted leaves null image");
+
+        // Invalid flags (VUID 06747) and explicit pointer/count rules.
+        for (VkImageCompressionFlagsEXT bad :
+             {static_cast<VkImageCompressionFlagsEXT>(3),
+              static_cast<VkImageCompressionFlagsEXT>(5),
+              static_cast<VkImageCompressionFlagsEXT>(8),
+              static_cast<VkImageCompressionFlagsEXT>(0x7fffffffu)}) {
+            ctl.flags = bad;
+            ctl.compressionControlPlaneCount = 0;
+            ctl.pFixedRateFlags = nullptr;
+            EXPECT_RESULT(vkCreateImage(ctx.device, &ii, nullptr, &img),
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "invalid compression flags rejected (VUID 06747)");
+            EXPECT(img == VK_NULL_HANDLE, "invalid flags leave null image");
+        }
+        ctl.flags = VK_IMAGE_COMPRESSION_FIXED_RATE_EXPLICIT_EXT;
+        ctl.compressionControlPlaneCount = 1;
+        ctl.pFixedRateFlags = nullptr;
+        EXPECT_RESULT(vkCreateImage(ctx.device, &ii, nullptr, &img),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "explicit fixed-rate null pFixedRateFlags rejected "
+                      "(VUID 06748)");
+        ctl.compressionControlPlaneCount = 0;
+        ctl.pFixedRateFlags = &none;
+        EXPECT_RESULT(vkCreateImage(ctx.device, &ii, nullptr, &img),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "non-multi-planar explicit plane count 0 rejected "
+                      "(VUID 06744)");
+        ctl.compressionControlPlaneCount = 2;
+        EXPECT_RESULT(vkCreateImage(ctx.device, &ii, nullptr, &img),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "non-multi-planar explicit plane count 2 rejected "
+                      "(VUID 06744)");
+        ctl.compressionControlPlaneCount = 1;
+        VkImageCompressionFixedRateFlagsEXT bad_rate =
+            static_cast<VkImageCompressionFixedRateFlagsEXT>(0x80000000u);
+        ctl.pFixedRateFlags = &bad_rate;
+        EXPECT_RESULT(vkCreateImage(ctx.device, &ii, nullptr, &img),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "unknown fixed-rate flag bits rejected");
+        ctl.pFixedRateFlags = &none;
+
+        // Duplicate / unknown / cyclic pNext chain validation.
+        {
+            VkImageCompressionControlEXT dup{};
+            dup.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT;
+            dup.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+            ctl.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+            ctl.compressionControlPlaneCount = 0;
+            ctl.pFixedRateFlags = nullptr;
+            ctl.pNext = &dup;
+            EXPECT_RESULT(vkCreateImage(ctx.device, &ii, nullptr, &img),
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "duplicate VkImageCompressionControlEXT rejected");
+            ctl.pNext = &ctl;
+            EXPECT_RESULT(vkCreateImage(ctx.device, &ii, nullptr, &img),
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "cyclic VkImageCompressionControlEXT pNext "
+                          "rejected");
+            VkBaseInStructure unknown{};
+            unknown.sType = static_cast<VkStructureType>(0x7fff0102);
+            ctl.pNext = &unknown;
+            EXPECT_RESULT(vkCreateImage(ctx.device, &ii, nullptr, &img),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "unknown pNext structure in compression chain "
+                          "rejected");
+            ctl.pNext = nullptr;
+            VkImageCreateInfo bad_stype = base;
+            ctl.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            EXPECT(vkCreateImage(ctx.device, &bad_stype, nullptr, &img) !=
+                           VK_SUCCESS &&
+                       img == VK_NULL_HANDLE,
+                   "bad compression-control sType rejected");
+            ctl.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT;
+        }
+    }
+
+    // ---- format query compression properties/control validation ---------
+    {
+        VkImageCompressionControlEXT ctl{};
+        ctl.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT;
+        ctl.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+        VkImageCompressionPropertiesEXT prop{};
+        prop.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT;
+        VkPhysicalDeviceImageFormatInfo2 info{};
+        info.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+        info.pNext = &ctl;
+        info.format = VK_FORMAT_R8G8B8A8_UNORM;
+        info.type = VK_IMAGE_TYPE_2D;
+        info.tiling = VK_IMAGE_TILING_LINEAR;
+        info.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        VkImageFormatProperties2 out{};
+        out.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+        out.pNext = &prop;
+        prop.imageCompressionFlags =
+            static_cast<VkImageCompressionFlagsEXT>(0x40);
+        prop.imageCompressionFixedRateFlags =
+            static_cast<VkImageCompressionFixedRateFlagsEXT>(0x40);
+        EXPECT_RESULT(vkGetPhysicalDeviceImageFormatProperties2(
+                          ctx.phys, &info, &out),
+                      VK_SUCCESS,
+                      "format query with compression control/properties "
+                      "accepted");
+        EXPECT(prop.imageCompressionFlags ==
+                       VK_IMAGE_COMPRESSION_DEFAULT_EXT &&
+                   prop.imageCompressionFixedRateFlags ==
+                       VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT,
+               "format query reports DEFAULT/NONE without fixed-rate "
+               "support");
+        ctl.flags = VK_IMAGE_COMPRESSION_FIXED_RATE_DEFAULT_EXT;
+        EXPECT_RESULT(vkGetPhysicalDeviceImageFormatProperties2(
+                          ctx.phys, &info, &out),
+                      VK_SUCCESS,
+                      "format query fixed-rate-default mode accepted");
+        VkImageCompressionFixedRateFlagsEXT rate =
+            VK_IMAGE_COMPRESSION_FIXED_RATE_4BPC_BIT_EXT;
+        ctl.flags = VK_IMAGE_COMPRESSION_FIXED_RATE_EXPLICIT_EXT;
+        ctl.compressionControlPlaneCount = 1;
+        ctl.pFixedRateFlags = &rate;
+        EXPECT_RESULT(vkGetPhysicalDeviceImageFormatProperties2(
+                          ctx.phys, &info, &out),
+                      VK_SUCCESS,
+                      "format query explicit fixed-rate mode accepted");
+        EXPECT(prop.imageCompressionFlags ==
+                       VK_IMAGE_COMPRESSION_DEFAULT_EXT &&
+                   prop.imageCompressionFixedRateFlags ==
+                       VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT,
+               "format query still reports no fixed-rate rates");
+        ctl.pFixedRateFlags = nullptr;
+        EXPECT_RESULT(vkGetPhysicalDeviceImageFormatProperties2(
+                          ctx.phys, &info, &out),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "format query explicit null pointer rejected");
+        VkImageCompressionControlEXT dup{};
+        dup.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT;
+        dup.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+        ctl.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+        ctl.pFixedRateFlags = nullptr;
+        ctl.compressionControlPlaneCount = 0;
+        ctl.pNext = &dup;
+        EXPECT_RESULT(vkGetPhysicalDeviceImageFormatProperties2(
+                          ctx.phys, &info, &out),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "format query duplicate compression control rejected");
+        ctl.pNext = nullptr;
+        VkImageCompressionPropertiesEXT prop2{};
+        prop2.sType =
+            VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT;
+        prop.pNext = &prop2;
+        prop.imageCompressionFlags =
+            static_cast<VkImageCompressionFlagsEXT>(0x40);
+        prop.imageCompressionFixedRateFlags =
+            static_cast<VkImageCompressionFixedRateFlagsEXT>(0x40);
+        EXPECT_RESULT(vkGetPhysicalDeviceImageFormatProperties2(
+                          ctx.phys, &info, &out),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "format query duplicate compression properties "
+                      "rejected");
+        EXPECT(static_cast<uint32_t>(prop.imageCompressionFlags) == 0x40u &&
+                   static_cast<uint32_t>(
+                       prop.imageCompressionFixedRateFlags) == 0x40u,
+               "failed format query leaves compression properties untouched");
+        VkBaseOutStructure unknown{};
+        unknown.sType = static_cast<VkStructureType>(0x7fff0103);
+        prop.pNext = &unknown;
+        EXPECT_RESULT(vkGetPhysicalDeviceImageFormatProperties2(
+                          ctx.phys, &info, &out),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "format query unknown output pNext rejected");
+        EXPECT(static_cast<uint32_t>(prop.imageCompressionFlags) == 0x40u,
+               "unknown output pNext leaves properties untouched");
+        prop.pNext = nullptr;
+    }
+
+    // ---- vkGetImageSubresourceLayout2EXT contract ------------------------
+    {
+        VkImageCompressionControlEXT ctl{};
+        ctl.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT;
+        ctl.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+        VkImageCreateInfo ii =
+            base_create_info(VK_FORMAT_R8G8B8A8_UNORM, 2, 2, &ctl);
+        VkImage img = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateImage(ctx.device, &ii, nullptr, &img));
+
+        VkImageSubresource2EXT sr{};
+        sr.sType = VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2_EXT;
+        sr.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 1};
+        VkSubresourceLayout2EXT l2{};
+        l2.sType = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_EXT;
+        VkImageCompressionPropertiesEXT comp{};
+        comp.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT;
+        l2.pNext = &comp;
+        vkGetImageSubresourceLayout2EXT(ctx.device, img, &sr, &l2);
+        VkSubresourceLayout legacy{};
+        VkImageSubresource sr_plain{VK_IMAGE_ASPECT_COLOR_BIT, 1, 1};
+        vkGetImageSubresourceLayout(ctx.device, img, &sr_plain, &legacy);
+        EXPECT(l2.subresourceLayout.offset == legacy.offset &&
+                   l2.subresourceLayout.size == legacy.size &&
+                   l2.subresourceLayout.rowPitch == legacy.rowPitch &&
+                   l2.subresourceLayout.arrayPitch == legacy.arrayPitch &&
+                   l2.subresourceLayout.depthPitch == legacy.depthPitch,
+               "layout2 fields match legacy layout");
+        EXPECT(comp.imageCompressionFlags ==
+                       VK_IMAGE_COMPRESSION_DISABLED_EXT &&
+                   comp.imageCompressionFixedRateFlags ==
+                       VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT,
+               "layout2 reports DISABLED/NONE for uncompressed image");
+
+        auto send_l2 = [&]() {
+            l2 = VkSubresourceLayout2EXT{};
+            l2.sType = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_EXT;
+            l2.pNext = &comp;
+            l2.subresourceLayout.offset = 0x11111111ull;
+            l2.subresourceLayout.size = 0x22222222ull;
+            l2.subresourceLayout.rowPitch = 0x33ull;
+            l2.subresourceLayout.arrayPitch = 0x44ull;
+            l2.subresourceLayout.depthPitch = 0x55ull;
+            comp = VkImageCompressionPropertiesEXT{};
+            comp.sType =
+                VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT;
+            comp.imageCompressionFlags =
+                VK_IMAGE_COMPRESSION_FIXED_RATE_DEFAULT_EXT;
+            comp.imageCompressionFixedRateFlags =
+                VK_IMAGE_COMPRESSION_FIXED_RATE_4BPC_BIT_EXT;
+        };
+        auto no_write = [&](const char* label) {
+            EXPECT(l2.subresourceLayout.offset == 0x11111111ull &&
+                       l2.subresourceLayout.size == 0x22222222ull &&
+                       l2.subresourceLayout.rowPitch == 0x33ull &&
+                       l2.subresourceLayout.arrayPitch == 0x44ull &&
+                       l2.subresourceLayout.depthPitch == 0x55ull &&
+                       comp.imageCompressionFlags ==
+                           VK_IMAGE_COMPRESSION_FIXED_RATE_DEFAULT_EXT &&
+                       comp.imageCompressionFixedRateFlags ==
+                           VK_IMAGE_COMPRESSION_FIXED_RATE_4BPC_BIT_EXT,
+                   label);
+        };
+
+        // Argument / ownership / structure validation; no output writes.
+        send_l2();
+        vkGetImageSubresourceLayout2EXT(VK_NULL_HANDLE, img, &sr, &l2);
+        no_write("layout2 null device rejected without output write");
+        send_l2();
+        vkGetImageSubresourceLayout2EXT(ctx.device, VK_NULL_HANDLE, &sr, &l2);
+        no_write("layout2 null image rejected without output write");
+        send_l2();
+        vkGetImageSubresourceLayout2EXT(ctx.device, img, nullptr, &l2);
+        no_write("layout2 null subresource rejected without output write");
+        send_l2();
+        VkImageSubresource2EXT bad_sr = sr;
+        bad_sr.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        vkGetImageSubresourceLayout2EXT(ctx.device, img, &bad_sr, &l2);
+        no_write("layout2 bad subresource sType rejected without write");
+        send_l2();
+        VkBaseInStructure input_ext{};
+        input_ext.sType = static_cast<VkStructureType>(0x7fff0104);
+        bad_sr = sr;
+        bad_sr.pNext = &input_ext;
+        vkGetImageSubresourceLayout2EXT(ctx.device, img, &bad_sr, &l2);
+        no_write("layout2 non-null subresource pNext rejected");
+        send_l2();
+        l2.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        vkGetImageSubresourceLayout2EXT(ctx.device, img, &sr, &l2);
+        no_write("layout2 bad output sType rejected without write");
+        send_l2();
+        VkBaseOutStructure unknown_out{};
+        unknown_out.sType = static_cast<VkStructureType>(0x7fff0105);
+        l2.pNext = &unknown_out;
+        vkGetImageSubresourceLayout2EXT(ctx.device, img, &sr, &l2);
+        no_write("layout2 unknown output pNext rejected without write");
+        send_l2();
+        VkImageCompressionPropertiesEXT comp2{};
+        comp2.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT;
+        comp2.imageCompressionFlags =
+            VK_IMAGE_COMPRESSION_FIXED_RATE_DEFAULT_EXT;
+        comp2.imageCompressionFixedRateFlags =
+            VK_IMAGE_COMPRESSION_FIXED_RATE_4BPC_BIT_EXT;
+        comp.pNext = &comp2;
+        vkGetImageSubresourceLayout2EXT(ctx.device, img, &sr, &l2);
+        EXPECT(l2.subresourceLayout.offset == 0x11111111ull &&
+                   comp.imageCompressionFlags ==
+                       VK_IMAGE_COMPRESSION_FIXED_RATE_DEFAULT_EXT &&
+                   comp2.imageCompressionFlags ==
+                       VK_IMAGE_COMPRESSION_FIXED_RATE_DEFAULT_EXT,
+               "layout2 duplicate compression properties rejected without "
+               "write");
+        send_l2();
+        comp.pNext = &comp;
+        vkGetImageSubresourceLayout2EXT(ctx.device, img, &sr, &l2);
+        no_write("layout2 cyclic compression properties rejected");
+        send_l2();
+        VkImageSubresource2EXT bad_aspect = sr;
+        bad_aspect.imageSubresource.aspectMask = 0;
+        vkGetImageSubresourceLayout2EXT(ctx.device, img, &bad_aspect, &l2);
+        no_write("layout2 zero aspect rejected without write");
+        bad_aspect = sr;
+        bad_aspect.imageSubresource.aspectMask =
+            VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT;
+        vkGetImageSubresourceLayout2EXT(ctx.device, img, &bad_aspect, &l2);
+        no_write("layout2 multiple aspects rejected without write");
+        bad_aspect = sr;
+        bad_aspect.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        vkGetImageSubresourceLayout2EXT(ctx.device, img, &bad_aspect, &l2);
+        no_write("layout2 wrong color aspect rejected without write");
+        bad_aspect = sr;
+        bad_aspect.imageSubresource.mipLevel = 2;
+        vkGetImageSubresourceLayout2EXT(ctx.device, img, &bad_aspect, &l2);
+        no_write("layout2 mip out of range rejected without write");
+        bad_aspect = sr;
+        bad_aspect.imageSubresource.arrayLayer = 2;
+        vkGetImageSubresourceLayout2EXT(ctx.device, img, &bad_aspect, &l2);
+        no_write("layout2 layer out of range rejected without write");
+
+        // Feature/extension gating and cross-device image ownership.
+        VkDevice ext_only = VK_NULL_HANDLE;
+        VK_CHECK(make_dev(true, false, &ext_only));
+        EXPECT(vkGetDeviceProcAddr(ext_only,
+                                   "vkGetImageSubresourceLayout2EXT") !=
+                   nullptr,
+               "layout2 EXT resolves on extension-only device");
+        send_l2();
+        vkGetImageSubresourceLayout2EXT(ext_only, img, &sr, &l2);
+        no_write("layout2 without feature rejected without write");
+        VkDevice plain = VK_NULL_HANDLE;
+        VK_CHECK(make_dev(false, false, &plain));
+        EXPECT(vkGetDeviceProcAddr(plain,
+                                   "vkGetImageSubresourceLayout2EXT") ==
+                   nullptr,
+               "layout2 EXT does not resolve without extension");
+        send_l2();
+        vkGetImageSubresourceLayout2EXT(plain, img, &sr, &l2);
+        no_write("layout2 without extension rejected without write");
+        // Image create control structure requires feature+extension gating.
+        VkImageCompressionControlEXT gate_ctl{};
+        gate_ctl.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT;
+        gate_ctl.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+        VkImageCreateInfo gated =
+            base_create_info(VK_FORMAT_R8G8B8A8_UNORM, 1, 1, &gate_ctl);
+        VkImage gated_img = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateImage(ext_only, &gated, nullptr, &gated_img),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "compression control rejected without feature");
+        EXPECT(gated_img == VK_NULL_HANDLE, "no image on feature rejection");
+        EXPECT_RESULT(vkCreateImage(plain, &gated, nullptr, &gated_img),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "compression control rejected without extension");
+        EXPECT(gated_img == VK_NULL_HANDLE, "no image on ext rejection");
+        VkDevice dev2 = VK_NULL_HANDLE;
+        VK_CHECK(make_dev(true, true, &dev2));
+        VkImage other_img = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateImage(dev2, &ii, nullptr, &other_img));
+        send_l2();
+        vkGetImageSubresourceLayout2EXT(ctx.device, other_img, &sr, &l2);
+        no_write("layout2 foreign image rejected without write");
+        destroy_img(dev2, &other_img);
+        vkDestroyDevice(dev2, nullptr);
+        vkDestroyDevice(plain, nullptr);
+        vkDestroyDevice(ext_only, nullptr);
+
+        destroy_img(ctx.device, &img);
+    }
+
+    return g_failures == failures_before;
+}
+
 
 }  // namespace
 
@@ -7656,6 +8232,7 @@ int main() {
     ok = test_clear_raw_and_d16_aspects(ctx) && ok;
     ok = test_memory_priority(ctx) && ok;
     ok = test_maintenance6(ctx) && ok;
+    ok = test_image_compression_control(ctx) && ok;
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD has no live objects");
     if (g_failures || !ok) {

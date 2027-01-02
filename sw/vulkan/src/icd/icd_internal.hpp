@@ -50,6 +50,93 @@ inline bool memory_priority_extension_enabled(const VkDevice_T* dev) {
     return dev && dev->enabled_extensions.count("VK_EXT_memory_priority") != 0;
 }
 
+// VK_EXT_image_compression_control availability.  The extension command and
+// VkImageCompressionControlEXT require the extension enabled at device create;
+// controls and layout2 queries additionally require the imageCompressionControl
+// feature bit enabled at device create.
+inline bool image_compression_control_extension_enabled(
+    const VkDevice_T* dev) {
+    return dev &&
+           dev->enabled_extensions.count("VK_EXT_image_compression_control") !=
+               0;
+}
+inline bool image_compression_control_feature_enabled(
+    const VkDevice_T* dev) {
+    return image_compression_control_extension_enabled(dev) &&
+           dev->image_compression_control;
+}
+
+// Shared VkImageCompressionControlEXT field validation (sType, pNext, flags,
+// explicit plane count/pointer, fixed-rate flag bits) against the registry
+// VUIDs 06747/06748 and 06743/06744.  Sets *fixed_rate_requested when the
+// request asks for an actual fixed-rate mode (FIXED_RATE_DEFAULT or any
+// non-NONE explicit plane rate): this ICD has only an uncompressed backing,
+// so vkCreateImage rejects such requests with VK_ERROR_COMPRESSION_EXHAUSTED_EXT
+// while format queries still report no supported fixed-rate rates.
+inline VkResult validate_image_compression_control_fields(
+    const VkImageCompressionControlEXT* cc, VkFormat format, const char* api,
+    bool* fixed_rate_requested) {
+    if (fixed_rate_requested) *fixed_rate_requested = false;
+    if (!cc) return VK_ERROR_INITIALIZATION_FAILED;
+    if (cc->sType != VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT) {
+        ICD_ERROR("%s: bad VkImageCompressionControlEXT sType", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // cc->pNext continues the enclosing VkImageCreateInfo /
+    // VkPhysicalDeviceImageFormatInfo2 chain; the caller validates that chain
+    // for unknown, duplicate and cyclic structures.
+    const VkImageCompressionFlagsEXT flags = cc->flags;
+    if (flags != VK_IMAGE_COMPRESSION_DEFAULT_EXT &&
+        flags != VK_IMAGE_COMPRESSION_FIXED_RATE_DEFAULT_EXT &&
+        flags != VK_IMAGE_COMPRESSION_FIXED_RATE_EXPLICIT_EXT &&
+        flags != VK_IMAGE_COMPRESSION_DISABLED_EXT) {
+        ICD_ERROR("%s: VkImageCompressionControlEXT flags 0x%x must be one "
+                  "of DEFAULT/FIXED_RATE_DEFAULT/FIXED_RATE_EXPLICIT/"
+                  "DISABLED (VUID-VkImageCompressionControlEXT-flags-06747)",
+                  api, static_cast<unsigned>(flags));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (flags == VK_IMAGE_COMPRESSION_FIXED_RATE_EXPLICIT_EXT) {
+        const uint32_t planes =
+            is_ycbcr_planar_format(format) ? ycbcr_plane_count(format) : 1u;
+        if (cc->compressionControlPlaneCount != planes) {
+            ICD_ERROR("%s: VkImageCompressionControlEXT "
+                      "compressionControlPlaneCount %u must equal the "
+                      "format's %u plane(s) for FIXED_RATE_EXPLICIT "
+                      "(VUID-VkImageCreateInfo-pNext-06743/06744)",
+                      api, cc->compressionControlPlaneCount, planes);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (!cc->pFixedRateFlags) {
+            ICD_ERROR("%s: VkImageCompressionControlEXT pFixedRateFlags must "
+                      "not be NULL with FIXED_RATE_EXPLICIT "
+                      "(VUID-VkImageCompressionControlEXT-flags-06748)",
+                      api);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        // Bitmask enum defines NONE=0 plus 1BPC..24BPC bits 0..23.
+        constexpr VkImageCompressionFixedRateFlagsEXT kFixedRateMask =
+            0x00FFFFFFu;
+        bool any_rate = false;
+        for (uint32_t i = 0; i < planes; ++i) {
+            const VkImageCompressionFixedRateFlagsEXT rate =
+                cc->pFixedRateFlags[i];
+            if ((rate & ~kFixedRateMask) != 0) {
+                ICD_ERROR("%s: VkImageCompressionControlEXT "
+                          "pFixedRateFlags[%u]=0x%x has unknown bits",
+                          api, i, static_cast<unsigned>(rate));
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (rate != VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT)
+                any_rate = true;
+        }
+        if (fixed_rate_requested) *fixed_rate_requested = any_rate;
+    } else if (flags == VK_IMAGE_COMPRESSION_FIXED_RATE_DEFAULT_EXT) {
+        if (fixed_rate_requested) *fixed_rate_requested = true;
+    }
+    return VK_SUCCESS;
+}
+
 // 2-plane 4:4:4 formats are optional core Vulkan 1.3 formats; before 1.3 they
 // require the VK_EXT_ycbcr_2plane_444_formats extension and its
 // ycbcr2plane444Formats feature (VUID-VkImageCreateInfo-None-12279).
@@ -586,6 +673,12 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyFramebuffer(VkDevice, VkFramebuffer,
                                                 const VkAllocationCallbacks*);
 VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout(
     VkDevice, VkImage, const VkImageSubresource*, VkSubresourceLayout*);
+VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout2EXT(
+    VkDevice, VkImage, const VkImageSubresource2KHR*,
+    VkSubresourceLayout2KHR*);
+VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout2KHR(
+    VkDevice, VkImage, const VkImageSubresource2KHR*,
+    VkSubresourceLayout2KHR*);
 VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
     VkCommandBuffer, const VkRenderPassBeginInfo*, VkSubpassContents);
 VKAPI_ATTR void VKAPI_CALL vkCmdEndRenderPass(VkCommandBuffer);

@@ -490,6 +490,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool maintenance4_requested = false;
     bool maintenance6_requested = false;
     bool memory_priority_requested = false;
+    bool image_compression_control_requested = false;
     bool private_data_requested = false;
     bool pipeline_cache_control_requested = false;
     uint64_t private_data_reserved = 0;
@@ -564,6 +565,27 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
             memory_priority_requested = true;
+        }
+        return VK_SUCCESS;
+    };
+    auto capture_image_compression_control =
+        [&](const VkPhysicalDeviceImageCompressionControlFeaturesEXT* f)
+        -> VkResult {
+        if (f->imageCompressionControl != VK_FALSE &&
+            f->imageCompressionControl != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: imageCompressionControl must be a "
+                      "boolean value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->imageCompressionControl == VK_TRUE) {
+            if (enabled_ext_names.count(
+                    "VK_EXT_image_compression_control") == 0) {
+                ICD_ERROR("vkCreateDevice: imageCompressionControl requires "
+                          "the VK_EXT_image_compression_control extension to "
+                          "be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            image_compression_control_requested = true;
         }
         return VK_SUCCESS;
     };
@@ -1370,6 +1392,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR) {
                         VkResult rr = capture_maintenance6(
                             reinterpret_cast<const VkPhysicalDeviceMaintenance6FeaturesKHR*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT) {
+                        VkResult rr = capture_image_compression_control(
+                            reinterpret_cast<const VkPhysicalDeviceImageCompressionControlFeaturesEXT*>(
                                 inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
@@ -2409,6 +2437,14 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 if (rr != VK_SUCCESS) return rr;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceImageCompressionControlFeaturesEXT*>(
+                    s);
+                VkResult rr = capture_image_compression_control(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT*>(s);
                 VkResult rr = capture_texel_buffer_alignment(f);
@@ -2977,6 +3013,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->maintenance4 = maintenance4_requested;
     dev->maintenance6 = maintenance6_requested;
     dev->memory_priority = memory_priority_requested;
+    dev->image_compression_control = image_compression_control_requested;
     dev->private_data = private_data_requested;
     dev->pipeline_creation_cache_control = pipeline_cache_control_requested;
     dev->shader_module_identifier = shader_module_identifier_requested;

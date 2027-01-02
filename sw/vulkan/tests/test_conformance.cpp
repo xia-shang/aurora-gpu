@@ -191,6 +191,12 @@ struct Ctx {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
         memory_priority.memoryPriority = VK_TRUE;
         maintenance6.pNext = &memory_priority;
+        VkPhysicalDeviceImageCompressionControlFeaturesEXT
+            image_compression_control{};
+        image_compression_control.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
+        image_compression_control.imageCompressionControl = VK_TRUE;
+        memory_priority.pNext = &image_compression_control;
         di.pNext = &m4;
         m4.pNext = &pd;
         pd.pNext = &pccc;
@@ -211,6 +217,7 @@ struct Ctx {
         pp_create.pNext = &subgroup_size_control;
         subgroup_size_control.pNext = &pipeline_exec_create;
         pipeline_exec_create.pNext = &maintenance6;
+        maintenance6.pNext = &image_compression_control;
         f2.pNext = &di;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -237,6 +244,7 @@ struct Ctx {
                               "VK_KHR_pipeline_executable_properties",
                               "VK_EXT_astc_decode_mode",
                               "VK_KHR_maintenance6",
+                              "VK_EXT_image_compression_control",
                               "VK_KHR_push_descriptor"};
         dci.enabledExtensionCount = 21;
         dci.ppEnabledExtensionNames = exts;
@@ -355,6 +363,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_pipeline_creation_feedback",
         "VK_EXT_astc_decode_mode",
         "VK_KHR_maintenance6",
+        "VK_EXT_image_compression_control",
     };
     for (const char* name : required) {
         const bool found = has_extension(exts, name);
@@ -447,6 +456,9 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     pageable_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT;
     pageable_feat.pageableDeviceLocalMemory = VK_TRUE;
+    VkPhysicalDeviceImageCompressionControlFeaturesEXT image_comp_feat{};
+    image_comp_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
     f16i8.pNext = &s16;
     s16.pNext = &s8;
     s8.pNext = &subsg;
@@ -472,6 +484,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     pipeline_exec_feat.pNext = &astc_decode_feat;
     astc_decode_feat.pNext = &memory_priority_feat;
     memory_priority_feat.pNext = &pageable_feat;
+    pageable_feat.pNext = &image_comp_feat;
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext = &f16i8;
@@ -526,6 +539,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         astc_decode_feat.decodeModeSharedExponent,
         memory_priority_feat.memoryPriority,
         pageable_feat.pageableDeviceLocalMemory,
+        image_comp_feat.imageCompressionControl,
     };
     for (uint32_t v : feat_checks) dump_word(dump, v ? 1u : 0u);
     EXPECT(f2.features.shaderInt16 == VK_TRUE,
@@ -597,6 +611,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
            "VK_EXT_memory_priority feature true");
     EXPECT(pageable_feat.pageableDeviceLocalMemory == VK_FALSE,
            "VK_EXT_pageable_device_local_memory feature false");
+    EXPECT(image_comp_feat.imageCompressionControl == VK_TRUE,
+           "VK_EXT_image_compression_control mandatory feature true");
 
     VkPhysicalDeviceSubgroupProperties sg{};
     sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
@@ -6093,6 +6109,154 @@ bool test_pipeline_properties(Ctx& ctx) {
     return true;
 }
 
+bool test_image_compression_control(Ctx& ctx, std::vector<uint32_t>* dump) {
+    // VK_EXT_image_compression_control shared RefBackend/RTL contract: spec
+    // version 1 metadata, mandatory feature true, truthful format-query
+    // support reporting, and layout2 layout/compression property parity with
+    // the legacy layout query for the uncompressed UMA backing.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    uint32_t matches = 0;
+    bool spec1 = false;
+    for (const VkExtensionProperties& e : exts) {
+        if (std::strcmp(e.extensionName,
+                        "VK_EXT_image_compression_control") == 0) {
+            ++matches;
+            spec1 = e.specVersion == 1;
+        }
+    }
+    EXPECT(matches == 1 && spec1,
+           "VK_EXT_image_compression_control advertised once at spec "
+           "version 1");
+    VkPhysicalDeviceImageCompressionControlFeaturesEXT feat{};
+    feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
+    feat.imageCompressionControl = VK_FALSE;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &feat;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+    EXPECT(feat.imageCompressionControl == VK_TRUE,
+           "VK_EXT_image_compression_control feature queried true");
+    if (dump) {
+        dump->push_back(matches == 1 && spec1 ? 1u : 0u);
+        dump->push_back(feat.imageCompressionControl == VK_TRUE ? 1u : 0u);
+    }
+
+    VkImageCompressionControlEXT ctl{};
+    ctl.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT;
+    ctl.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+    VkImageCompressionPropertiesEXT props{};
+    props.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT;
+    props.imageCompressionFlags =
+        VK_IMAGE_COMPRESSION_FIXED_RATE_EXPLICIT_EXT;
+    props.imageCompressionFixedRateFlags =
+        VK_IMAGE_COMPRESSION_FIXED_RATE_8BPC_BIT_EXT;
+    VkPhysicalDeviceImageFormatInfo2 info{};
+    info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+    info.pNext = &ctl;
+    info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    info.type = VK_IMAGE_TYPE_2D;
+    info.tiling = VK_IMAGE_TILING_LINEAR;
+    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VkImageFormatProperties2 ifp2{};
+    ifp2.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+    ifp2.pNext = &props;
+    const VkResult qr = vkGetPhysicalDeviceImageFormatProperties2(
+        ctx.phys, &info, &ifp2);
+    EXPECT(qr == VK_SUCCESS &&
+               props.imageCompressionFlags ==
+                   VK_IMAGE_COMPRESSION_DEFAULT_EXT &&
+               props.imageCompressionFixedRateFlags ==
+                   VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT,
+           "format query reports no fixed-rate compression support");
+    if (dump) {
+        dump->push_back(qr == VK_SUCCESS ? 1u : 0u);
+        dump->push_back(static_cast<uint32_t>(props.imageCompressionFlags));
+        dump->push_back(
+            static_cast<uint32_t>(props.imageCompressionFixedRateFlags));
+    }
+
+    VkImageCreateInfo ii{};
+    ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ii.pNext = &ctl;
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ii.extent = {8, 8, 1};
+    ii.mipLevels = 1;
+    ii.arrayLayers = 1;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_LINEAR;
+    ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+               VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage img = VK_NULL_HANDLE;
+    const VkResult cr = vkCreateImage(ctx.device, &ii, nullptr, &img);
+    EXPECT(cr == VK_SUCCESS && img != VK_NULL_HANDLE,
+           "compression-control image created");
+    if (dump) dump->push_back(cr == VK_SUCCESS ? 1u : 0u);
+    if (cr == VK_SUCCESS && img) {
+        VkImageSubresource sr{};
+        sr.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        VkSubresourceLayout legacy{};
+        vkGetImageSubresourceLayout(ctx.device, img, &sr, &legacy);
+        VkImageSubresource2EXT sr2{};
+        sr2.sType = VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2_EXT;
+        sr2.imageSubresource = sr;
+        props.imageCompressionFlags = VK_IMAGE_COMPRESSION_DEFAULT_EXT;
+        props.imageCompressionFixedRateFlags =
+            VK_IMAGE_COMPRESSION_FIXED_RATE_4BPC_BIT_EXT;
+        VkSubresourceLayout2EXT layout2{};
+        layout2.sType = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_EXT;
+        layout2.pNext = &props;
+        vkGetImageSubresourceLayout2EXT(ctx.device, img, &sr2, &layout2);
+        const bool layout_match =
+            layout2.subresourceLayout.offset == legacy.offset &&
+            layout2.subresourceLayout.size == legacy.size &&
+            layout2.subresourceLayout.rowPitch == legacy.rowPitch &&
+            layout2.subresourceLayout.arrayPitch == legacy.arrayPitch &&
+            layout2.subresourceLayout.depthPitch == legacy.depthPitch;
+        EXPECT(layout_match,
+               "layout2 layout fields match vkGetImageSubresourceLayout");
+        EXPECT(props.imageCompressionFlags ==
+                       VK_IMAGE_COMPRESSION_DISABLED_EXT &&
+                   props.imageCompressionFixedRateFlags ==
+                       VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT,
+               "layout2 truthfully reports uncompressed DISABLED/NONE");
+        if (dump) {
+            dump_word(dump, layout_match ? 1u : 0u);
+            dump->push_back(static_cast<uint32_t>(
+                layout2.subresourceLayout.rowPitch));
+            dump->push_back(
+                static_cast<uint32_t>(props.imageCompressionFlags));
+            dump->push_back(static_cast<uint32_t>(
+                props.imageCompressionFixedRateFlags));
+        }
+        // Explicit NONE is accepted (no fixed-rate use requested).
+        VkImageCompressionFixedRateFlagsEXT none_rate =
+            VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT;
+        ctl.flags = VK_IMAGE_COMPRESSION_FIXED_RATE_EXPLICIT_EXT;
+        ctl.compressionControlPlaneCount = 1;
+        ctl.pFixedRateFlags = &none_rate;
+        VkImage img2 = VK_NULL_HANDLE;
+        const VkResult cr2 = vkCreateImage(ctx.device, &ii, nullptr, &img2);
+        EXPECT(cr2 == VK_SUCCESS && img2 != VK_NULL_HANDLE,
+               "explicit NONE compression request accepted");
+        if (dump) dump->push_back(cr2 == VK_SUCCESS ? 1u : 0u);
+        if (img2) vkDestroyImage(ctx.device, img2, nullptr);
+        vkDestroyImage(ctx.device, img, nullptr);
+    }
+    std::printf("conformance: VK_EXT_image_compression_control contract "
+                "verified\n");
+    return true;
+}
+
 bool test_maintenance6(Ctx& ctx, std::vector<uint32_t>* dump) {
     const int failures_before = g_failures;
     // VK_KHR_maintenance6 shared RefBackend/RTL contract: spec 1 metadata,
@@ -8888,6 +9052,7 @@ int main() {
     if (!test_subgroup_size_control(ctx)) ++g_failures;
     if (!test_pipeline_executable_properties(ctx)) ++g_failures;
     if (!test_maintenance6(ctx, &dump)) ++g_failures;
+    if (!test_image_compression_control(ctx, &dump)) ++g_failures;
     if (!test_subpass_merge_feedback(ctx, &dump)) ++g_failures;
     if (!test_astc_decode_mode(ctx, &dump)) ++g_failures;
     if (!test_line_rasterization(ctx, &dump)) ++g_failures;

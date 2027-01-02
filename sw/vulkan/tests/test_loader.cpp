@@ -374,6 +374,65 @@ int main() {
             vkDestroyDevice(plain_dev, nullptr);
         }
     }
+    // Loader-level VK_EXT_image_compression_control metadata and layout2
+    // command resolution through the ICD dispatch table.
+    {
+        uint32_t en = 0;
+        r = vkEnumerateDeviceExtensionProperties(phys, nullptr, &en, nullptr);
+        EXPECT(r == VK_SUCCESS && en > 0,
+               "loader enumerates device extensions for image compression "
+               "control");
+        VkExtensionProperties eprops[256]{};
+        if (en > 256) en = 256;
+        r = vkEnumerateDeviceExtensionProperties(phys, nullptr, &en, eprops);
+        bool found = false, spec1 = false;
+        if (r == VK_SUCCESS) {
+            for (uint32_t i = 0; i < en; ++i) {
+                if (std::strcmp(eprops[i].extensionName,
+                                "VK_EXT_image_compression_control") == 0) {
+                    found = true;
+                    spec1 = eprops[i].specVersion == 1;
+                }
+            }
+        }
+        EXPECT(found && spec1,
+               "loader exposes VK_EXT_image_compression_control at spec "
+               "version 1");
+        VkPhysicalDeviceImageCompressionControlFeaturesEXT icc{};
+        icc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
+        icc.imageCompressionControl = VK_TRUE;
+        const char* icc_ext[] = {"VK_EXT_image_compression_control"};
+        VkDeviceCreateInfo icc_dci = dci;
+        icc_dci.pNext = &icc;
+        icc_dci.enabledExtensionCount = 1;
+        icc_dci.ppEnabledExtensionNames = icc_ext;
+        VkDevice icc_dev = VK_NULL_HANDLE;
+        r = vkCreateDevice(phys, &icc_dci, nullptr, &icc_dev);
+        EXPECT(r == VK_SUCCESS && icc_dev != VK_NULL_HANDLE,
+               "loader creates device with VK_EXT_image_compression_control "
+               "feature");
+        if (icc_dev) {
+            EXPECT(vkGetDeviceProcAddr(
+                       icc_dev, "vkGetImageSubresourceLayout2EXT") != nullptr,
+                   "loader resolves vkGetImageSubresourceLayout2EXT");
+            EXPECT(vkGetDeviceProcAddr(
+                       icc_dev, "vkGetImageSubresourceLayout2KHR") == nullptr,
+                   "loader does not resolve maintenance5 layout2 alias "
+                   "without VK_KHR_maintenance5");
+            vkDestroyDevice(icc_dev, nullptr);
+        }
+        VkDevice plain_dev = VK_NULL_HANDLE;
+        VkDeviceCreateInfo plain_dci = dci;
+        r = vkCreateDevice(phys, &plain_dci, nullptr, &plain_dev);
+        if (r == VK_SUCCESS && plain_dev) {
+            EXPECT(vkGetDeviceProcAddr(
+                       plain_dev, "vkGetImageSubresourceLayout2EXT") == nullptr,
+                   "loader does not resolve layout2 EXT without the "
+                   "extension");
+            vkDestroyDevice(plain_dev, nullptr);
+        }
+    }
     vkDestroyInstance(inst, nullptr);
 
     if (g_failures) {

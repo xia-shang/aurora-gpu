@@ -318,6 +318,7 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_image_2d_view_of_3d",
     "VK_EXT_load_store_op_none",
     "VK_EXT_astc_decode_mode",
+    "VK_EXT_image_compression_control",
 };
 
 }  // namespace
@@ -633,6 +634,8 @@ int main(int argc, char** argv) {
         uint32_t load_store_none_count = 0;
         bool astc_decode_mode_v1 = false;
         uint32_t astc_decode_mode_count = 0;
+        bool image_compression_control_v1 = false;
+        uint32_t image_compression_control_count = 0;
         for (const auto& e : exts) {
             if (std::strcmp(e.extensionName,
                             "VK_EXT_depth_bias_control") == 0)
@@ -722,6 +725,11 @@ int main(int argc, char** argv) {
                 astc_decode_mode_v1 = e.specVersion == 1;
                 ++astc_decode_mode_count;
             }
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_image_compression_control") == 0) {
+                image_compression_control_v1 = e.specVersion == 1;
+                ++image_compression_control_count;
+            }
         }
         EXPECT(dbc_v1,
                "VK_EXT_depth_bias_control advertised at spec version 1");
@@ -773,6 +781,10 @@ int main(int argc, char** argv) {
                "spec version 1");
         EXPECT(astc_decode_mode_v1 && astc_decode_mode_count == 1,
                "VK_EXT_astc_decode_mode advertised once at spec version 1");
+        EXPECT(image_compression_control_v1 &&
+                   image_compression_control_count == 1,
+               "VK_EXT_image_compression_control advertised once at spec "
+               "version 1");
         EXPECT(n == exts.size(),
                "device extension count matches enumerated entries");
         EXPECT(!has_extension(exts, "VK_EXT_transform_feedback"),
@@ -4993,6 +5005,109 @@ int main(int argc, char** argv) {
                    pagedev == VK_NULL_HANDLE,
                "VK_EXT_pageable_device_local_memory enable refused");
         if (pagedev) vkDestroyDevice(pagedev, nullptr);
+    }
+
+    // VK_EXT_image_compression_control feature query, direct/nested feature
+    // gating, boolean validation, extension-only device creation and command
+    // resolution (EXT alias only; KHR maintenance5/core aliases stay hidden).
+    {
+        VkPhysicalDeviceImageCompressionControlFeaturesEXT icc{};
+        icc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
+        icc.imageCompressionControl = VK_FALSE;  // query must overwrite
+        VkPhysicalDeviceFeatures2 iccf2{};
+        iccf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        iccf2.pNext = &icc;
+        vkGetPhysicalDeviceFeatures2(phys, &iccf2);
+        EXPECT(icc.imageCompressionControl == VK_TRUE,
+               "VK_EXT_image_compression_control imageCompressionControl "
+               "reports true");
+        const char* icc_ext[] = {"VK_EXT_image_compression_control"};
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 wrap{};
+            wrap.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            icc.imageCompressionControl = VK_TRUE;
+            wrap.pNext = &icc;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&wrap)
+                                 : static_cast<void*>(&icc);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested imageCompressionControl requires the "
+                            "extension"
+                          : "direct imageCompressionControl requires the "
+                            "extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = icc_ext;
+            VkDevice ok = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &ok) == VK_SUCCESS &&
+                       ok != VK_NULL_HANDLE,
+                   nested ? "nested extension+imageCompressionControl device "
+                            "created"
+                          : "direct extension+imageCompressionControl device "
+                            "created");
+            if (ok) {
+                EXPECT(vkGetDeviceProcAddr(
+                           ok, "vkGetImageSubresourceLayout2EXT") != nullptr,
+                       "vkGetImageSubresourceLayout2EXT resolves with the "
+                       "extension enabled");
+                EXPECT(vkGetDeviceProcAddr(
+                           ok, "vkGetImageSubresourceLayout2KHR") == nullptr &&
+                           vkGetDeviceProcAddr(
+                               ok, "vkGetImageSubresourceLayout2") == nullptr,
+                       "KHR maintenance5/core layout2 aliases stay hidden");
+                vkDestroyDevice(ok, nullptr);
+            }
+            icc.imageCompressionControl = static_cast<VkBool32>(2);
+            bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean imageCompressionControl "
+                            "rejected"
+                          : "direct non-boolean imageCompressionControl "
+                            "rejected");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        icc.imageCompressionControl = VK_TRUE;
+        VkDeviceCreateInfo probe = dci;
+        probe.enabledExtensionCount = 1;
+        probe.ppEnabledExtensionNames = icc_ext;
+        probe.pNext = nullptr;
+        VkDevice ext_only = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &probe, nullptr, &ext_only) ==
+                       VK_SUCCESS &&
+                   ext_only != VK_NULL_HANDLE,
+               "VK_EXT_image_compression_control extension-only device "
+               "created");
+        if (ext_only) {
+            EXPECT(vkGetDeviceProcAddr(
+                       ext_only, "vkGetImageSubresourceLayout2EXT") != nullptr,
+                   "layout2 EXT command resolves on extension-only device");
+            EXPECT(vkGetDeviceProcAddr(
+                       ext_only, "vkGetImageSubresourceLayout2KHR") == nullptr,
+                   "layout2 KHR alias does not resolve on extension-only "
+                   "device");
+            vkDestroyDevice(ext_only, nullptr);
+        }
+        VkDeviceCreateInfo no_ext = dci;
+        no_ext.enabledExtensionCount = 0;
+        no_ext.ppEnabledExtensionNames = nullptr;
+        no_ext.pNext = nullptr;
+        VkDevice plain = VK_NULL_HANDLE;
+        if (vkCreateDevice(phys, &no_ext, nullptr, &plain) == VK_SUCCESS &&
+            plain) {
+            EXPECT(vkGetDeviceProcAddr(
+                       plain, "vkGetImageSubresourceLayout2EXT") == nullptr,
+                   "layout2 EXT command does not resolve without the "
+                   "extension");
+            vkDestroyDevice(plain, nullptr);
+        }
     }
 
     // Unsupported extension is refused loudly.
