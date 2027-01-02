@@ -1018,6 +1018,12 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
         *error = "vkCmdDraw: pipeline stage metadata is missing";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if (!depth_clamp_zero_one_draw_supported(
+            device, p->graphics, depth_fmt, depth_image != nullptr,
+            fi.has_frag_depth, fi.early_fragment_tests,
+            vi.has_viewport_index && effective_viewports(cmd).size() > 1,
+            "vkCmdDraw"))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     if (!validate_16bit_varyings(vi, fi, error))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     std::string err;
@@ -1776,12 +1782,9 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                     if (fi.has_frag_depth) {
                         std::memcpy(&depth,
                                     out_rec + fi.frag_depth_offset, 4);
-                        if (p->graphics.depth_clamp_enable) {
-                            if (depth < 0.0f) depth = 0.0f;
-                            if (depth > 1.0f) depth = 1.0f;
-                        } else if (depth < 0.0f || depth > 1.0f) {
+                        if (!clamp_frag_depth_value(device, p->graphics, vp,
+                                                    &depth))
                             continue;
-                        }
                     } else {
                         // Rasterized viewport depth saturates to the bounded
                         // 24-bit [0,1] storage domain on both backends.
@@ -1845,7 +1848,12 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                                 out_rec + fi.stencil_ref_offset, 4);
                     stencil_ref &= 0xFFu;
                 }
-                const int32_t frag_bias_units = fragment_bias_units(i);
+                const bool frag_depth_late =
+                    fi.has_frag_depth && !fi.early_fragment_tests;
+                const int32_t frag_bias_units =
+                    (depth_clamp_zero_one_enabled(device) && frag_depth_late)
+                        ? 0
+                        : fragment_bias_units(i);
                 const bool passed = host_rop_1x(
                     target.colors, color_ptrs, color_formats, bmodes, masks,
                     word0s, word1s, color_f32,
@@ -1957,7 +1965,12 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                                 out_rec + fi.stencil_ref_offset, 4);
                     stencil_ref &= 0xFFu;
                 }
-                const int32_t frag_bias_units = fragment_bias_units(i);
+                const bool frag_depth_late =
+                    fi.has_frag_depth && !fi.early_fragment_tests;
+                const int32_t frag_bias_units =
+                    (depth_clamp_zero_one_enabled(device) && frag_depth_late)
+                        ? 0
+                        : fragment_bias_units(i);
                 for (uint32_t s = 0; s < samples; ++s) {
                     if ((coverage & (1u << s)) == 0) continue;
                     float depth = info.depth[s];
@@ -1997,16 +2010,15 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                     }
                     if (depth_active) {
                         // The same rule applies per sample: a shader
-                        // FragDepth replacement keeps its legacy clamp/drop
-                        // behavior, while rasterized viewport depth saturates
-                        // to the bounded 24-bit [0,1] storage domain.
+                        // FragDepth replacement uses the legacy clamp/drop
+                        // contract when the zero-one feature is disabled and
+                        // clamps to the depth clamp/zero-one range when enabled,
+                        // while rasterized viewport depth saturates to the
+                        // bounded 24-bit [0,1] storage domain.
                         if (fi.has_frag_depth && !fi.early_fragment_tests) {
-                            if (p->graphics.depth_clamp_enable) {
-                                if (depth < 0.0f) depth = 0.0f;
-                                if (depth > 1.0f) depth = 1.0f;
-                            } else if (depth < 0.0f || depth > 1.0f) {
+                            if (!clamp_frag_depth_value(device, p->graphics,
+                                                        vp, &depth))
                                 continue;
-                            }
                         } else {
                             if (!(depth >= 0.0f)) depth = 0.0f;
                             if (depth > 1.0f) depth = 1.0f;

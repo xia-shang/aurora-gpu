@@ -10115,6 +10115,484 @@ bool test_depth_range_unrestricted(Ctx& ctx) {
 }
 
 
+bool test_depth_clamp_zero_one(Ctx& ctx) {
+    const int failures_before = g_failures;
+    {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> exts(n);
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                             exts.data());
+        uint32_t ext_count = 0, khr_count = 0;
+        bool ext_v1 = false, khr_v1 = false;
+        for (const auto& e : exts) {
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_depth_clamp_zero_one") == 0) {
+                ++ext_count;
+                ext_v1 = e.specVersion == 1;
+            }
+            if (std::strcmp(e.extensionName,
+                            "VK_KHR_depth_clamp_zero_one") == 0) {
+                ++khr_count;
+                khr_v1 = e.specVersion == 1;
+            }
+        }
+        EXPECT(ext_count == 1 && ext_v1,
+               "VK_EXT_depth_clamp_zero_one advertised once at spec version 1");
+        EXPECT(khr_count == 1 && khr_v1,
+               "VK_KHR_depth_clamp_zero_one alias advertised once at spec "
+               "version 1");
+    }
+    {
+        VkPhysicalDeviceDepthClampZeroOneFeaturesEXT q{};
+        q.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_ZERO_ONE_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &q;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+        EXPECT(q.depthClampZeroOne == VK_TRUE,
+               "depthClampZeroOne feature queried true");
+    }
+    struct TempDev {
+        VkDevice device = VK_NULL_HANDLE;
+        VkQueue queue = VK_NULL_HANDLE;
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+    };
+    auto make_dev = [&](bool enable_dczo, bool enable_unrestricted,
+                        bool enable_dclip, TempDev* out) -> VkResult {
+        *out = TempDev{};
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        VkPhysicalDeviceDepthClampZeroOneFeaturesEXT dczo{};
+        dczo.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_ZERO_ONE_FEATURES_EXT;
+        dczo.depthClampZeroOne = enable_dczo ? VK_TRUE : VK_FALSE;
+        VkPhysicalDeviceDepthClipEnableFeaturesEXT dce{};
+        dce.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
+        dce.depthClipEnable = enable_dclip ? VK_TRUE : VK_FALSE;
+        const void* pnext = nullptr;
+        if (enable_dczo) {
+            dczo.pNext = enable_dclip ? static_cast<void*>(&dce) : nullptr;
+            f2.pNext = &dczo;
+            pnext = &f2;
+        } else if (enable_dclip) {
+            f2.pNext = &dce;
+            pnext = &f2;
+        }
+        std::vector<const char*> exts;
+        if (enable_dczo) exts.push_back("VK_EXT_depth_clamp_zero_one");
+        if (enable_unrestricted)
+            exts.push_back("VK_EXT_depth_range_unrestricted");
+        if (enable_dclip) exts.push_back("VK_EXT_depth_clip_enable");
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+        dci.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
+        dci.pNext = const_cast<void*>(pnext);
+        VkResult r = vkCreateDevice(ctx.phys, &dci, nullptr, &out->device);
+        if (r != VK_SUCCESS) return r;
+        vkGetDeviceQueue(out->device, 0, 0, &out->queue);
+        VkCommandPoolCreateInfo pci{};
+        pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pci.queueFamilyIndex = 0;
+        r = vkCreateCommandPool(out->device, &pci, nullptr, &out->pool);
+        if (r != VK_SUCCESS) return r;
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = out->pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        return vkAllocateCommandBuffers(out->device, &ai, &out->cb);
+    };
+    auto destroy_dev = [&](TempDev* d) {
+        if (d->pool) vkDestroyCommandPool(d->device, d->pool, nullptr);
+        if (d->device) vkDestroyDevice(d->device, nullptr);
+        *d = TempDev{};
+    };
+    struct Target {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        size_t bytes = 0;
+    };
+    auto make_target = [&](VkDevice dev, VkFormat fmt,
+                           VkImageUsageFlags usage, VkImageAspectFlags aspect,
+                           Target* out) -> bool {
+        *out = Target{};
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = fmt;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = usage;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(dev, &ii, nullptr, &out->image) != VK_SUCCESS)
+            return false;
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(dev, out->image, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        if (vkAllocateMemory(dev, &mai, nullptr, &out->memory) !=
+                VK_SUCCESS ||
+            vkBindImageMemory(dev, out->image, out->memory, 0) != VK_SUCCESS)
+            return false;
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = out->image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = fmt;
+        vi.subresourceRange = {aspect, 0, 1, 0, 1};
+        if (vkCreateImageView(dev, &vi, nullptr, &out->view) != VK_SUCCESS)
+            return false;
+        out->bytes = static_cast<size_t>(req.size);
+        return true;
+    };
+    auto destroy_target = [&](VkDevice dev, Target* t) {
+        if (t->view) vkDestroyImageView(dev, t->view, nullptr);
+        if (t->image) vkDestroyImage(dev, t->image, nullptr);
+        if (t->memory) vkFreeMemory(dev, t->memory, nullptr);
+        *t = Target{};
+    };
+    auto make_pipe = [&](VkDevice dev, VkFormat dfmt, bool depth_clamp,
+                         bool depth_clip_state, bool depth_clip_enable,
+                         bool bias_enable, VkViewport vp,
+                         VkResult* out_res) -> VkPipeline {
+        if (out_res) *out_res = VK_ERROR_INITIALIZATION_FAILED;
+        const std::vector<uint8_t> vs_blob = read_file(
+            std::string(AURORA_SPV_DIR) + "/depth_tri.vert.spv");
+        const std::vector<uint8_t> fs_blob = read_file(
+            std::string(AURORA_SPV_DIR) + "/depth_tri.frag.spv");
+        if (vs_blob.empty() || fs_blob.empty()) return VK_NULL_HANDLE;
+        VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo smi{};
+        smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        smi.codeSize = vs_blob.size();
+        smi.pCode = reinterpret_cast<const uint32_t*>(vs_blob.data());
+        if (vkCreateShaderModule(dev, &smi, nullptr, &vs) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+        smi.codeSize = fs_blob.size();
+        smi.pCode = reinterpret_cast<const uint32_t*>(fs_blob.data());
+        if (vkCreateShaderModule(dev, &smi, nullptr, &fs) != VK_SUCCESS) {
+            vkDestroyShaderModule(dev, vs, nullptr);
+            return VK_NULL_HANDLE;
+        }
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        if (vkCreatePipelineLayout(dev, &pli, nullptr, &layout) !=
+            VK_SUCCESS) {
+            vkDestroyShaderModule(dev, vs, nullptr);
+            vkDestroyShaderModule(dev, fs, nullptr);
+            return VK_NULL_HANDLE;
+        }
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0].sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vs;
+        stages[0].pName = "main";
+        stages[1].sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = fs;
+        stages[1].pName = "main";
+        VkVertexInputBindingDescription bind{
+            0, 6u * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription attrs[2] = {
+            {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+            {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 3u * sizeof(float)}};
+        VkPipelineVertexInputStateCreateInfo vis{};
+        vis.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        vis.vertexBindingDescriptionCount = 1;
+        vis.pVertexBindingDescriptions = &bind;
+        vis.vertexAttributeDescriptionCount = 2;
+        vis.pVertexAttributeDescriptions = attrs;
+        VkPipelineInputAssemblyStateCreateInfo ias{};
+        ias.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkRect2D sc{{0, 0}, {8, 8}};
+        VkPipelineViewportStateCreateInfo vps{};
+        vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vps.viewportCount = 1;
+        vps.pViewports = &vp;
+        vps.scissorCount = 1;
+        vps.pScissors = &sc;
+        VkPipelineRasterizationDepthClipStateCreateInfoEXT dcs{};
+        dcs.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT;
+        dcs.depthClipEnable = depth_clip_enable ? VK_TRUE : VK_FALSE;
+        VkPipelineRasterizationStateCreateInfo rs{};
+        rs.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rs.pNext = depth_clip_state ? &dcs : nullptr;
+        rs.depthClampEnable = depth_clamp ? VK_TRUE : VK_FALSE;
+        rs.depthBiasEnable = bias_enable ? VK_TRUE : VK_FALSE;
+        rs.depthBiasConstantFactor = bias_enable ? 1.0f : 0.0f;
+        rs.depthBiasSlopeFactor = 0.0f;
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{};
+        ms.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo ds{};
+        ds.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+        ds.depthTestEnable = VK_TRUE;
+        ds.depthWriteEnable = VK_TRUE;
+        ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+        VkPipelineColorBlendAttachmentState cba{};
+        cba.colorWriteMask = 0xF;
+        VkPipelineColorBlendStateCreateInfo cbs{};
+        cbs.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cbs.attachmentCount = 1;
+        cbs.pAttachments = &cba;
+        VkFormat cfmt = VK_FORMAT_R8G8B8A8_UNORM;
+        VkPipelineRenderingCreateInfo pri{};
+        pri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        pri.colorAttachmentCount = 1;
+        pri.pColorAttachmentFormats = &cfmt;
+        pri.depthAttachmentFormat = dfmt;
+        if (dfmt == VK_FORMAT_D24_UNORM_S8_UINT ||
+            dfmt == VK_FORMAT_D32_SFLOAT_S8_UINT)
+            pri.stencilAttachmentFormat = dfmt;
+        VkGraphicsPipelineCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        ci.pNext = &pri;
+        ci.stageCount = 2;
+        ci.pStages = stages;
+        ci.pVertexInputState = &vis;
+        ci.pInputAssemblyState = &ias;
+        ci.pViewportState = &vps;
+        ci.pRasterizationState = &rs;
+        ci.pMultisampleState = &ms;
+        ci.pDepthStencilState = &ds;
+        ci.pColorBlendState = &cbs;
+        ci.layout = layout;
+        VkPipeline p = VK_NULL_HANDLE;
+        VkResult r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci,
+                                               nullptr, &p);
+        if (out_res) *out_res = r;
+        vkDestroyShaderModule(dev, vs, nullptr);
+        vkDestroyShaderModule(dev, fs, nullptr);
+        vkDestroyPipelineLayout(dev, layout, nullptr);
+        if (r != VK_SUCCESS && p) {
+            vkDestroyPipeline(dev, p, nullptr);
+            p = VK_NULL_HANDLE;
+        }
+        return p;
+    };
+    auto run_draw = [&](TempDev& d, VkFormat dfmt, bool depth_clamp,
+                        bool depth_clip_state, bool depth_clip_enable,
+                        bool bias_enable, VkViewport vp, bool expect_ok,
+                        float z, float expect_depth, const char* what) {
+        Target color{}, depth{};
+        EXPECT(make_target(d.device, VK_FORMAT_R8G8B8A8_UNORM,
+                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                           VK_IMAGE_ASPECT_COLOR_BIT, &color) &&
+                   make_target(d.device, dfmt,
+                               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                               VK_IMAGE_ASPECT_DEPTH_BIT, &depth),
+               (std::string("depth clamp zero one targets ") + what).c_str());
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = 3u * 6u * sizeof(float);
+        bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkBuffer vb = VK_NULL_HANDLE;
+        VkDeviceMemory vbm = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateBuffer(d.device, &bci, nullptr, &vb));
+        VkMemoryRequirements breq{};
+        vkGetBufferMemoryRequirements(d.device, vb, &breq);
+        VkMemoryAllocateInfo bmai{};
+        bmai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        bmai.allocationSize = breq.size;
+        bmai.memoryTypeIndex = 0;
+        VK_CHECK(vkAllocateMemory(d.device, &bmai, nullptr, &vbm));
+        VK_CHECK(vkBindBufferMemory(d.device, vb, vbm, 0));
+        void* vmap = nullptr;
+        VK_CHECK(vkMapMemory(d.device, vbm, 0, VK_WHOLE_SIZE, 0, &vmap));
+        const float v[18] = {-0.8f, -0.8f, z, 1, 0, 0,
+                             0.8f,  -0.8f, z, 1, 0, 0,
+                             0.0f,  0.8f,  z, 1, 0, 0};
+        std::memcpy(vmap, v, sizeof v);
+        vkUnmapMemory(d.device, vbm);
+        VkResult pr = VK_SUCCESS;
+        VkPipeline p = make_pipe(d.device, dfmt, depth_clamp,
+                                 depth_clip_state, depth_clip_enable,
+                                 bias_enable, vp, &pr);
+        EXPECT(pr == VK_SUCCESS && p != VK_NULL_HANDLE,
+               (std::string("depth clamp zero one pipeline ") + what).c_str());
+        if (p) {
+            vkResetCommandBuffer(d.cb, 0);
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            VK_CHECK(vkBeginCommandBuffer(d.cb, &bi));
+            VkRenderingAttachmentInfo ca{};
+            ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            ca.imageView = color.view;
+            ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            ca.clearValue.color.float32[3] = 1.0f;
+            VkRenderingAttachmentInfo da{};
+            da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            da.imageView = depth.view;
+            da.imageLayout =
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            da.clearValue.depthStencil.depth = 1.0f;
+            VkRenderingInfo ri{};
+            ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+            ri.renderArea = {{0, 0}, {8, 8}};
+            ri.layerCount = 1;
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &ca;
+            ri.pDepthAttachment = &da;
+            vkCmdBeginRendering(d.cb, &ri);
+            vkCmdBindPipeline(d.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+            VkDeviceSize off = 0;
+            vkCmdBindVertexBuffers(d.cb, 0, 1, &vb, &off);
+            vkCmdDraw(d.cb, 3, 1, 0, 0);
+            vkCmdEndRendering(d.cb);
+            VkResult er = vkEndCommandBuffer(d.cb);
+            VkResult sr = er;
+            if (er == VK_SUCCESS) {
+                VkSubmitInfo si{};
+                si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &d.cb;
+                sr = vkQueueSubmit(d.queue, 1, &si, VK_NULL_HANDLE);
+                if (sr == VK_SUCCESS) sr = vkQueueWaitIdle(d.queue);
+            }
+            if (expect_ok) {
+                EXPECT(sr == VK_SUCCESS,
+                       (std::string("depth clamp zero one draw ") + what)
+                           .c_str());
+                if (sr == VK_SUCCESS) {
+                    void* cm = nullptr;
+                    vkMapMemory(d.device, color.memory, 0, VK_WHOLE_SIZE, 0,
+                                &cm);
+                    const uint8_t* px =
+                        static_cast<const uint8_t*>(cm) +
+                        (4u * 8u + 4u) * 4u;
+                    EXPECT(px[0] == 255,
+                           (std::string("depth clamp zero one colour ") +
+                            what)
+                               .c_str());
+                    vkUnmapMemory(d.device, color.memory);
+                    void* dm = nullptr;
+                    vkMapMemory(d.device, depth.memory, 0, VK_WHOLE_SIZE, 0,
+                                &dm);
+                    const size_t off = (4u * 8u + 4u) * 4u;
+                    double got = 0.0;
+                    if (dfmt == VK_FORMAT_D32_SFLOAT ||
+                        dfmt == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+                        float f = 0.0f;
+                        std::memcpy(&f,
+                                    static_cast<const uint8_t*>(dm) + off,
+                                    4);
+                        got = f;
+                    } else {
+                        uint32_t w = 0;
+                        std::memcpy(&w,
+                                    static_cast<const uint8_t*>(dm) + off,
+                                    4);
+                        got = (w & 0xFFFFFFu) / 16777215.0;
+                    }
+                    EXPECT(std::fabs(got - expect_depth) < 2e-4,
+                           (std::string("depth clamp zero one depth ") +
+                            what)
+                               .c_str());
+                    vkUnmapMemory(d.device, depth.memory);
+                }
+            } else {
+                EXPECT(sr != VK_SUCCESS,
+                       (std::string("depth clamp zero one loud reject ") +
+                        what)
+                           .c_str());
+            }
+            vkDestroyPipeline(d.device, p, nullptr);
+        }
+        vkDestroyBuffer(d.device, vb, nullptr);
+        vkFreeMemory(d.device, vbm, nullptr);
+        destroy_target(d.device, &color);
+        destroy_target(d.device, &depth);
+    };
+    const VkViewport vp_in{0, 0, 8, 8, 0, 1};
+    const VkViewport vp_out{0, 0, 8, 8, -1, 2};
+    // Feature-off + unrestricted + D32 keeps the pre-existing bounded path
+    // (only the depth_clamp_zero_one "unchanged" combination is rejected).
+    {
+        TempDev d{};
+        VK_CHECK(make_dev(false, true, false, &d));
+        run_draw(d, VK_FORMAT_D32_SFLOAT, false, false, true, false, vp_in,
+                 true, 0.5f, 0.5f, "feature-off d32+unrestricted");
+        destroy_dev(&d);
+    }
+    // Feature-on fixed-point D24 + unrestricted (no bias) clamps to [0,1].
+    {
+        TempDev d{};
+        VK_CHECK(make_dev(true, true, false, &d));
+        run_draw(d, VK_FORMAT_D24_UNORM_S8_UINT, false, false, true, false,
+                 vp_out, true, 0.8f, 1.0f,
+                 "feature-on fixed+unrestricted clamp");
+        destroy_dev(&d);
+    }
+    // Feature-on + float D32 + unrestricted is rejected loudly.
+    {
+        TempDev d{};
+        VK_CHECK(make_dev(true, true, false, &d));
+        run_draw(d, VK_FORMAT_D32_SFLOAT, false, false, true, false, vp_in,
+                 false, 0.5f, 0.0f,
+                 "feature-on float+unrestricted rejected");
+        destroy_dev(&d);
+    }
+    // Feature-on + fixed-point + unrestricted + active depth bias rejects.
+    {
+        TempDev d{};
+        VK_CHECK(make_dev(true, true, false, &d));
+        run_draw(d, VK_FORMAT_D24_UNORM_S8_UINT, false, false, true, true,
+                 vp_in, false, 0.5f, 0.0f,
+                 "feature-on unrestricted+bias rejected");
+        destroy_dev(&d);
+    }
+    // Feature-on + depthClipEnable=false with depthClampEnable=false rejects.
+    {
+        TempDev d{};
+        VK_CHECK(make_dev(true, false, true, &d));
+        run_draw(d, VK_FORMAT_D24_UNORM_S8_UINT, false, true, false, false,
+                 vp_in, false, 0.5f, 0.0f,
+                 "feature-on depth-clip-only rejected");
+        destroy_dev(&d);
+    }
+    return g_failures == failures_before;
+}
+
 bool test_shader_float_controls2(Ctx& ctx) {
     // Advertisement/feature metadata.
     uint32_t n = 0;
@@ -10365,6 +10843,7 @@ int main() {
     ok = test_image_compression_control(ctx) && ok;
     ok = test_separate_stencil_usage(ctx) && ok;
     ok = test_depth_range_unrestricted(ctx) && ok;
+    ok = test_depth_clamp_zero_one(ctx) && ok;
     ok = test_shader_float_controls2(ctx) && ok;
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD has no live objects");

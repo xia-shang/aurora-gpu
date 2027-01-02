@@ -1244,6 +1244,7 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
     // depth clipping as in core Vulkan.  Both backends consume the effective
     // depth_clamp flag (clipping skipped and depth clamped to [0,1]).
     {
+        gs->depth_clamp_requested = gs->depth_clamp_enable;
         const bool clip_enabled = gs->depth_clip_state_present
                                       ? gs->depth_clip_enable
                                       : !gs->depth_clamp_enable;

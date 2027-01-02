@@ -62,6 +62,77 @@ float depth_from_32(uint32_t depth) {
     return static_cast<float>(static_cast<double>(depth) / 4294967295.0);
 }
 
+bool depth_clamp_zero_one_draw_supported(
+    const VkDevice_T* dev, const GraphicsPipelineState& gs,
+    VkFormat depth_format, bool has_depth_attachment, bool has_frag_depth,
+    bool early_fragment_tests, bool shader_multiviewport, const char* what) {
+    if (!depth_clamp_zero_one_enabled(dev)) return true;
+    if (!has_depth_attachment || !format_has_depth_aspect(depth_format))
+        return true;
+    const aurora::depthfmt::DepthFormatInfo* di =
+        aurora::depthfmt::info(depth_format);
+    if (!di || !di->has_depth) return true;
+    const bool unrestricted = depth_range_unrestricted_enabled(dev);
+    if (unrestricted && di->depth_is_float) {
+        ICD_ERROR("%s: VK_EXT_depth_clamp_zero_one with floating-point depth "
+                  "format %d and VK_EXT_depth_range_unrestricted would leave "
+                  "out-of-[0,1] zf unchanged, which the bounded 24-bit depth "
+                  "pipeline cannot represent", what,
+                  static_cast<int>(depth_format));
+        return false;
+    }
+    const bool bias_effective =
+        gs.depth_bias_enable &&
+        (gs.depth_bias_constant != 0.0f || gs.depth_bias_slope != 0.0f);
+    if (unrestricted && bias_effective) {
+        ICD_ERROR("%s: VK_EXT_depth_clamp_zero_one with "
+                  "VK_EXT_depth_range_unrestricted and active depth bias "
+                  "requires bias-before-clamp on potentially out-of-[0,1] "
+                  "fixed-point depth, which the bounded rasterizer cannot "
+                  "represent", what);
+        return false;
+    }
+    if (!gs.depth_clamp_requested && gs.depth_clamp_enable) {
+        ICD_ERROR("%s: VK_EXT_depth_clamp_zero_one with depth clipping "
+                  "disabled by depthClipEnable=false while depthClampEnable "
+                  "is false needs [0,1] clamping without viewport clamping; "
+                  "that depth-clip-only combination is not supported by the "
+                  "bounded path", what);
+        return false;
+    }
+    if (has_frag_depth && !early_fragment_tests &&
+        gs.depth_clamp_requested && shader_multiviewport) {
+        ICD_ERROR("%s: VK_EXT_depth_clamp_zero_one FragDepth viewport depth "
+                  "clamping with per-primitive ViewportIndex and multiple "
+                  "viewports is not supported by the bounded path", what);
+        return false;
+    }
+    return true;
+}
+
+bool clamp_frag_depth_value(const VkDevice_T* dev,
+                            const GraphicsPipelineState& gs,
+                            const VkViewport& vp, float* depth) {
+    if (!depth_clamp_zero_one_enabled(dev)) {
+        // Legacy contract preserved exactly when the feature is disabled.
+        if (gs.depth_clamp_enable) {
+            if (*depth < 0.0f) *depth = 0.0f;
+            if (*depth > 1.0f) *depth = 1.0f;
+            return true;
+        }
+        return !(*depth < 0.0f || *depth > 1.0f);
+    }
+    if (gs.depth_clamp_requested) {
+        const float lo = std::min(vp.minDepth, vp.maxDepth);
+        const float hi = std::max(vp.minDepth, vp.maxDepth);
+        if (*depth < lo) *depth = lo;
+        if (*depth > hi) *depth = hi;
+    }
+    if (*depth < 0.0f) *depth = 0.0f;
+    if (*depth > 1.0f) *depth = 1.0f;
+    return true;
+}
+
 void depth_bounds_raw_range(uint32_t depth_format, bool host_codes,
                             float min_depth, float max_depth,
                             uint32_t* min_raw, uint32_t* max_raw) {

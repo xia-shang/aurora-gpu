@@ -982,6 +982,8 @@ void test_default_api13() {
              "VK_KHR_map_memory2",
              "VK_EXT_depth_clip_control",
              "VK_EXT_depth_range_unrestricted",
+             "VK_EXT_depth_clamp_zero_one",
+             "VK_KHR_depth_clamp_zero_one",
              "VK_EXT_primitive_topology_list_restart",
              "VK_EXT_texel_buffer_alignment",
              "VK_EXT_image_sliced_view_of_3d",
@@ -1493,6 +1495,19 @@ void test_default_api13() {
                "EXT global priority property alias agrees with KHR");
     }
     {
+        VkPhysicalDeviceDepthClampZeroOneFeaturesEXT dczo{};
+        dczo.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_ZERO_ONE_FEATURES_EXT;
+        dczo.depthClampZeroOne = VK_FALSE;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &dczo;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(dczo.depthClampZeroOne == VK_TRUE,
+               "depthClampZeroOne feature queried true on 1.3 for the "
+               "EXT/KHR aliased structure");
+    }
+    {
         VkPhysicalDeviceASTCDecodeFeaturesEXT ad{};
         ad.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ASTC_DECODE_FEATURES_EXT;
@@ -1913,6 +1928,58 @@ void test_default_api13() {
                           "depthClipControl feature requires its extension");
             if (dnoext) vkDestroyDevice(dnoext, nullptr);
             vkDestroyInstance(i10p, nullptr);
+        }
+    }
+    // VK_EXT_depth_clamp_zero_one / VK_KHR_depth_clamp_zero_one dependency:
+    // properties2 or Vulkan 1.1, with direct/nested feature gating and
+    // extension-only acceptance.
+    {
+        for (const char* dczo_ext_name :
+             {"VK_EXT_depth_clamp_zero_one", "VK_KHR_depth_clamp_zero_one"}) {
+            VkInstance i10 = VK_NULL_HANDLE;
+            VK_CHECK(create_instance(VK_API_VERSION_1_0, {}, &i10));
+            if (i10) {
+                VkPhysicalDevice p10 = get_single_phys(i10);
+                VkDevice dmiss = VK_NULL_HANDLE;
+                EXPECT_RESULT(
+                    create_device(p10, {dczo_ext_name}, nullptr, &dmiss),
+                    VK_ERROR_FEATURE_NOT_PRESENT,
+                    "1.0 depth-clamp-zero-one extension requires properties2 "
+                    "or Vulkan 1.1");
+                if (dmiss) vkDestroyDevice(dmiss, nullptr);
+                vkDestroyInstance(i10, nullptr);
+            }
+            VkInstance i10p = VK_NULL_HANDLE;
+            VK_CHECK(create_instance(
+                VK_API_VERSION_1_0,
+                {"VK_KHR_get_physical_device_properties2"}, &i10p));
+            if (i10p) {
+                VkPhysicalDevice p10 = get_single_phys(i10p);
+                VkDevice dextonly = VK_NULL_HANDLE;
+                VK_CHECK(create_device(p10, {dczo_ext_name}, nullptr,
+                                       &dextonly));
+                if (dextonly) vkDestroyDevice(dextonly, nullptr);
+                VkPhysicalDeviceDepthClampZeroOneFeaturesEXT f{};
+                f.sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_ZERO_ONE_FEATURES_EXT;
+                f.depthClampZeroOne = VK_TRUE;
+                VkPhysicalDeviceFeatures2 f2{};
+                f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                f2.pNext = &f;
+                vkGetPhysicalDeviceFeatures2(p10, &f2);
+                EXPECT(f.depthClampZeroOne == VK_TRUE,
+                       "1.0 properties2 reports depthClampZeroOne true");
+                VkDevice dfull = VK_NULL_HANDLE;
+                VK_CHECK(create_device(p10, {dczo_ext_name}, &f2, &dfull));
+                if (dfull) vkDestroyDevice(dfull, nullptr);
+                VkDevice dnoext = VK_NULL_HANDLE;
+                EXPECT_RESULT(create_device(p10, {}, &f, &dnoext),
+                              VK_ERROR_FEATURE_NOT_PRESENT,
+                              "depthClampZeroOne feature requires the "
+                              "extension");
+                if (dnoext) vkDestroyDevice(dnoext, nullptr);
+                vkDestroyInstance(i10p, nullptr);
+            }
         }
     }
     // VK_EXT_image_robustness dependency: properties2 or Vulkan 1.1 is
@@ -3434,6 +3501,29 @@ void test_profile11() {
                depth_range_11_ver == 1,
            "1.1 profile advertises VK_EXT_depth_range_unrestricted at spec "
            "version 1");
+    uint32_t dczo_ext_11_ver = 0;
+    uint32_t dczo_khr_11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_EXT_depth_clamp_zero_one",
+                   &dczo_ext_11_ver) &&
+               dczo_ext_11_ver == 1,
+           "1.1 profile advertises VK_EXT_depth_clamp_zero_one at spec "
+           "version 1");
+    EXPECT(has_ext(dexts, "VK_KHR_depth_clamp_zero_one",
+                   &dczo_khr_11_ver) &&
+               dczo_khr_11_ver == 1,
+           "1.1 profile advertises VK_KHR_depth_clamp_zero_one alias at spec "
+           "version 1");
+    {
+        VkPhysicalDeviceDepthClampZeroOneFeaturesEXT dczo11{};
+        dczo11.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_ZERO_ONE_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &dczo11;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(dczo11.depthClampZeroOne == VK_TRUE,
+               "1.1 profile reports depthClampZeroOne true");
+    }
     EXPECT(!has_ext(dexts, "VK_EXT_map_memory_placed"),
            "1.1 profile does not advertise VK_EXT_map_memory_placed");
     EXPECT(!has_ext(dexts, "VK_EXT_pageable_device_local_memory"),
@@ -3477,6 +3567,8 @@ void test_profile11() {
                has_ext(dexts, "VK_EXT_image_2d_view_of_3d") &&
                has_ext(dexts, "VK_EXT_mutable_descriptor_type") &&
                has_ext(dexts, "VK_EXT_depth_range_unrestricted") &&
+               has_ext(dexts, "VK_EXT_depth_clamp_zero_one") &&
+               has_ext(dexts, "VK_KHR_depth_clamp_zero_one") &&
                has_ext(dexts, "VK_EXT_astc_decode_mode") &&
                has_ext(dexts, "VK_EXT_image_compression_control") &&
                has_ext(dexts, "VK_EXT_load_store_op_none"),

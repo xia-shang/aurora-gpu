@@ -153,6 +153,12 @@ inline bool depth_range_unrestricted_enabled(const VkDevice_T* dev) {
                0;
 }
 
+// VK_EXT_depth_clamp_zero_one feature enabled at device creation.  The KHR
+// name is the promoted alias of the same extension/feature.
+inline bool depth_clamp_zero_one_enabled(const VkDevice_T* dev) {
+    return dev && dev->depth_clamp_zero_one;
+}
+
 // 2-plane 4:4:4 formats are optional core Vulkan 1.3 formats; before 1.3 they
 // require the VK_EXT_ycbcr_2plane_444_formats extension and its
 // ycbcr2plane444Formats feature (VUID-VkImageCreateInfo-None-12279).
@@ -1504,6 +1510,27 @@ bool viewport_depth_format_supported(const VkDevice_T* dev,
                                      const std::vector<VkViewport>& viewports,
                                      VkFormat depth_format, bool has_depth,
                                      const char* what);
+
+// Validate the bounded VK_EXT_depth_clamp_zero_one slice at draw time.  When
+// the feature is disabled this always accepts (preserving the legacy path).
+// When enabled it rejects loudly combinations whose spec-mandated out-of-range
+// behavior cannot be represented by the bounded depth pipeline (floating-point
+// depth + VK_EXT_depth_range_unrestricted "unchanged" zf, depth-bias-before-
+// clamp on fixed-point out-of-range depth, explicit depth-clipping disable
+// without depthClamp with a depth attachment, and multi-viewport FragDepth
+// viewport clamping).
+bool depth_clamp_zero_one_draw_supported(
+    const VkDevice_T* dev, const GraphicsPipelineState& gs,
+    VkFormat depth_format, bool has_depth_attachment, bool has_frag_depth,
+    bool early_fragment_tests, bool shader_multiviewport, const char* what);
+
+// Apply the fragment-depth clamp/drop rule used by both backends.  Returns
+// false when a shader FragDepth outside [0,1] must be discarded (feature-off
+// legacy behavior when depth clamping is not active).  Feature-on clamps the
+// viewport depth range when depthClampEnable is active and then clamps [0,1].
+bool clamp_frag_depth_value(const VkDevice_T* dev,
+                            const GraphicsPipelineState& gs,
+                            const VkViewport& vp, float* depth);
 
 VkResult unsupported(const char* what);
 

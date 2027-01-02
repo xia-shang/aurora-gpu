@@ -424,6 +424,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     }
     if (!validate_16bit_varyings(vi, fi, error))
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (!depth_clamp_zero_one_draw_supported(
+            device, p->graphics, depth_fmt, depth_image != nullptr,
+            fi.has_frag_depth, fi.early_fragment_tests,
+            vi.has_viewport_index && effective_viewports(cmd).size() > 1,
+            "vkCmdDraw"))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     const bool shader_layer = vi.has_layer;
     uint32_t rtl_layer_count = cmd.layer_count;
     if (!cmd.dynamic_rendering && cmd.framebuffer)
@@ -2089,12 +2095,9 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         float shader_depth = 0.0f;
         if (use_frag_depth) {
             std::memcpy(&shader_depth, crec + fi.frag_depth_offset, 4);
-            if (p->graphics.depth_clamp_enable) {
-                if (shader_depth < 0.0f) shader_depth = 0.0f;
-                if (shader_depth > 1.0f) shader_depth = 1.0f;
-            } else if (shader_depth < 0.0f || shader_depth > 1.0f) {
+            if (!clamp_frag_depth_value(device, p->graphics, vp,
+                                        &shader_depth))
                 continue;
-            }
         }
         visible.resize(static_cast<size_t>(visible_count + 1) * rop_stride);
         uint8_t* dst_rec = visible.data() +
@@ -2123,7 +2126,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                 depth_format == 2 ? depth32_from_float(shader_depth)
                 : depth_format == 3 ? depth16_from_float(shader_depth)
                                     : depth24_from_float(shader_depth);
-            if (rtl_bias_active && rtl_bias_raw_max > 0) {
+            if (!depth_clamp_zero_one_enabled(device) && rtl_bias_active &&
+                rtl_bias_raw_max > 0) {
                 depth_raw = apply_depth_bias_raw(
                     depth_raw, rtl_bias_units_for_record(rec),
                     rtl_bias_raw_max);

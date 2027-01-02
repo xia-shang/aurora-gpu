@@ -1228,6 +1228,9 @@ struct GraphicsPipelineState {
     float depth_bounds_min = 0.0f;
     float depth_bounds_max = 1.0f;
     bool depth_clamp_enable = false;
+    // Actual depthClampEnable state before apply_dynamic_state folds the
+    // separate depth-clipping disable state into depth_clamp_enable.
+    bool depth_clamp_requested = false;
     // VK_EXT_depth_clip_control static pipeline state
     // (VkPipelineViewportDepthClipControlCreateInfoEXT::negativeOneToOne):
     // clip-space z in [-w, w] and NDC z in [-1, 1] mapped to window [0, 1].
@@ -2566,6 +2569,9 @@ struct VkDevice_T {
     bool vertex_attribute_zero_divisor = false;
     // Enabled core features used by pipeline/rasterizer valid usage.
     bool depth_clamp = false;
+    // VK_EXT_depth_clamp_zero_one / VK_KHR_depth_clamp_zero_one
+    // VkPhysicalDeviceDepthClampZeroOneFeatures::depthClampZeroOne.
+    bool depth_clamp_zero_one = false;
     // VK_EXT_depth_clip_control enabled feature (depthClipControl).
     bool depth_clip_control = false;
     // VK_EXT_depth_clip_enable enabled feature (depthClipEnable).

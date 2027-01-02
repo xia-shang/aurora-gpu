@@ -296,6 +296,8 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_depth_clip_control",
     "VK_EXT_depth_clip_enable",
     "VK_EXT_depth_range_unrestricted",
+    "VK_EXT_depth_clamp_zero_one",
+    "VK_KHR_depth_clamp_zero_one",
     "VK_EXT_robustness2",
     "VK_EXT_image_robustness",
     "VK_EXT_shader_module_identifier",
@@ -985,6 +987,10 @@ int main(int argc, char** argv) {
         uint32_t map_memory2_count = 0;
         bool depth_range_v1 = false;
         uint32_t depth_range_count = 0;
+        bool dczo_ext_v1 = false;
+        uint32_t dczo_ext_count = 0;
+        bool dczo_khr_v1 = false;
+        uint32_t dczo_khr_count = 0;
         for (const auto& e : exts) {
             if (std::strcmp(e.extensionName,
                             "VK_EXT_depth_bias_control") == 0)
@@ -1110,6 +1116,16 @@ int main(int argc, char** argv) {
                 depth_range_v1 = e.specVersion == 1;
                 ++depth_range_count;
             }
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_depth_clamp_zero_one") == 0) {
+                dczo_ext_v1 = e.specVersion == 1;
+                ++dczo_ext_count;
+            }
+            if (std::strcmp(e.extensionName,
+                            "VK_KHR_depth_clamp_zero_one") == 0) {
+                dczo_khr_v1 = e.specVersion == 1;
+                ++dczo_khr_count;
+            }
         }
         EXPECT(dbc_v1,
                "VK_EXT_depth_bias_control advertised at spec version 1");
@@ -1201,6 +1217,13 @@ int main(int argc, char** argv) {
                                "VK_EXT_depth_range_unrestricted") == 0,
                "VK_EXT_depth_range_unrestricted advertised once at spec "
                "version 1 with no feature struct");
+        EXPECT(dczo_ext_v1 && dczo_ext_count == 1 &&
+                   dczo_khr_v1 && dczo_khr_count == 1 &&
+                   VK_EXT_DEPTH_CLAMP_ZERO_ONE_SPEC_VERSION == 1 &&
+                   std::strcmp(VK_EXT_DEPTH_CLAMP_ZERO_ONE_EXTENSION_NAME,
+                               "VK_EXT_depth_clamp_zero_one") == 0,
+               "VK_EXT_depth_clamp_zero_one and VK_KHR_depth_clamp_zero_one "
+               "alias advertised once each at spec version 1");
         EXPECT(n == exts.size(),
                "device extension count matches enumerated entries");
         EXPECT(!has_extension(exts, "VK_EXT_transform_feedback"),
@@ -1298,6 +1321,9 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg_explicit{};
         wg_explicit.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
+        VkPhysicalDeviceDepthClampZeroOneFeaturesEXT dczo_feat{};
+        dczo_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_ZERO_ONE_FEATURES_EXT;
         f16i8.pNext = &s16;
         s16.pNext = &s8;
         s8.pNext = &dot;
@@ -1326,6 +1352,7 @@ int main(int argc, char** argv) {
         minlod_feat.pNext = &pp_feat;
         pp_feat.pNext = &ssc_feat;
         ssc_feat.pNext = &pie_feat;
+        pie_feat.pNext = &dczo_feat;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &f16i8;
@@ -1446,6 +1473,9 @@ int main(int argc, char** argv) {
                        VK_FALSE,
                "workgroup explicit layout base/scalar advertised true and "
                "8/16-bit false");
+        EXPECT(dczo_feat.depthClampZeroOne == VK_TRUE,
+               "depthClampZeroOne feature advertised true (EXT/KHR alias "
+               "structure)");
     }
     {
         VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{};
@@ -2417,6 +2447,10 @@ int main(int argc, char** argv) {
     memory_priority_create.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
     memory_priority_create.memoryPriority = VK_TRUE;
+    VkPhysicalDeviceDepthClampZeroOneFeaturesEXT dczo_create{};
+    dczo_create.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_ZERO_ONE_FEATURES_EXT;
+    dczo_create.depthClampZeroOne = VK_TRUE;
     base.features.vertexPipelineStoresAndAtomics = VK_TRUE;
     base.pNext = &f16i8;
     f16i8.pNext = &s16;
@@ -2454,6 +2488,7 @@ int main(int argc, char** argv) {
     line_create.pNext = &pp_create;
     pp_create.pNext = &pie_create;
     pie_create.pNext = &memory_priority_create;
+    memory_priority_create.pNext = &dczo_create;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
@@ -2691,6 +2726,83 @@ int main(int argc, char** argv) {
                    bad != VK_NULL_HANDLE,
                "VK_EXT_depth_clip_enable extension without feature created");
         if (bad) vkDestroyDevice(bad, nullptr);
+    }
+    // VK_EXT_depth_clamp_zero_one / VK_KHR_depth_clamp_zero_one feature
+    // gating: direct/nested feature requests require an enabled extension
+    // alias, non-boolean values are refused, and extension-only devices are
+    // accepted.
+    {
+        VkPhysicalDeviceDepthClampZeroOneFeaturesEXT f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_ZERO_ONE_FEATURES_EXT;
+        f.depthClampZeroOne = VK_TRUE;
+        const char* ext_names[] = {"VK_EXT_depth_clamp_zero_one",
+                                   "VK_KHR_depth_clamp_zero_one"};
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested depthClampZeroOne feature requires the "
+                            "extension"
+                          : "direct depthClampZeroOne feature requires the "
+                            "extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            for (const char* ext_name : ext_names) {
+                const char* one[] = {ext_name};
+                probe.enabledExtensionCount = 1;
+                probe.ppEnabledExtensionNames = one;
+                VkDevice okay = VK_NULL_HANDLE;
+                EXPECT(vkCreateDevice(phys, &probe, nullptr, &okay) ==
+                               VK_SUCCESS &&
+                           okay != VK_NULL_HANDLE,
+                       nested ? "nested extension+depthClampZeroOne device "
+                                "created"
+                              : "direct extension+depthClampZeroOne device "
+                                "created");
+                if (okay) vkDestroyDevice(okay, nullptr);
+            }
+        }
+        f.depthClampZeroOne = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            const char* kh_ext[] = {"VK_KHR_depth_clamp_zero_one"};
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = kh_ext;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean depthClampZeroOne refused"
+                          : "direct non-boolean depthClampZeroOne refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        for (const char* ext_name : ext_names) {
+            const char* one[] = {ext_name};
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = one;
+            probe.pNext = nullptr;
+            VkDevice ext_only = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &ext_only) ==
+                           VK_SUCCESS &&
+                       ext_only != VK_NULL_HANDLE,
+                   "depth-clamp-zero-one extension-only device created");
+            if (ext_only) vkDestroyDevice(ext_only, nullptr);
+        }
     }
     // VK_EXT_rgba10x6_formats extension/feature gating: the feature request
     // is accepted directly and nested inside VkPhysicalDeviceFeatures2 only

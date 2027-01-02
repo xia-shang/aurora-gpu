@@ -1189,6 +1189,23 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                         : VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_ZERO_ONE_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceDepthClampZeroOneFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_ZERO_ONE_FEATURES_EXT;
+                // Shared bounded RefBackend/RTL [0,1] depth clamping; the
+                // KHR structure/name is the promoted alias of the same
+                // feature and sType value.
+                const bool available =
+                    find_device_extension("VK_EXT_depth_clamp_zero_one") !=
+                        nullptr ||
+                    find_device_extension("VK_KHR_depth_clamp_zero_one") !=
+                        nullptr;
+                f->depthClampZeroOne = available ? VK_TRUE : VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT: {
                 auto* f = reinterpret_cast<
                     VkPhysicalDeviceDepthBiasControlFeaturesEXT*>(s);

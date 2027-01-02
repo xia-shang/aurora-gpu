@@ -99,6 +99,7 @@ uint32_t format_bpp(VkFormat f) {
         f == VK_FORMAT_D32_SFLOAT_S8_UINT)
         return 8;
     if (f == VK_FORMAT_S8_UINT) return 1;
+    if (f == VK_FORMAT_D16_UNORM) return 2;
     return 4;
 }
 VkSampleCountFlagBits sample_bits(uint32_t s) {
@@ -115,7 +116,7 @@ struct Ctx {
     VkCommandBuffer cb = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
 
-    bool init() {
+    bool init(bool enable_depth_clamp_zero_one = false) {
         EXPECT(aurora_icd_live_objects() == 0, "ICD starts with live objects");
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -138,9 +139,19 @@ struct Ctx {
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        const char* enabled[] = {"VK_EXT_shader_stencil_export"};
-        dci.enabledExtensionCount = 1;
+        VkPhysicalDeviceDepthClampZeroOneFeaturesEXT dczo{};
+        dczo.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_ZERO_ONE_FEATURES_EXT;
+        dczo.depthClampZeroOne = VK_TRUE;
+        VkPhysicalDeviceFeatures2 feat2{};
+        feat2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        feat2.features.depthClamp = VK_TRUE;
+        feat2.pNext = &dczo;
+        const char* enabled[] = {"VK_EXT_shader_stencil_export",
+                                 "VK_EXT_depth_clamp_zero_one"};
+        dci.enabledExtensionCount = 2;
         dci.ppEnabledExtensionNames = enabled;
+        if (enable_depth_clamp_zero_one) dci.pNext = &feat2;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
         VkCommandPoolCreateInfo pci{};
@@ -220,6 +231,7 @@ bool create_image(Ctx& ctx, Image* out, VkFormat format, uint32_t samples,
     if (format == VK_FORMAT_S8_UINT) {
         aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
     } else if (format == VK_FORMAT_D32_SFLOAT ||
+               format == VK_FORMAT_D16_UNORM ||
                format == VK_FORMAT_X8_D24_UNORM_PACK32) {
         aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
     } else if (format == VK_FORMAT_D24_UNORM_S8_UINT ||
@@ -365,7 +377,9 @@ bool make_pipeline(Ctx& ctx, VkRenderPass rp,
                    bool fd_vertex, bool depth_test, bool depth_write,
                    VkCompareOp compare, bool stencil_test,
                    const VkStencilOpState& stencil, VkPipeline* out,
-                   const std::vector<uint8_t>* inline_frag = nullptr) {
+                   const std::vector<uint8_t>* inline_frag = nullptr,
+                   bool depth_clamp = false,
+                   const VkViewport* override_vp = nullptr) {
     *out = VK_NULL_HANDLE;
     VkShaderModule vs = make_module(ctx, vert);
     VkShaderModule fs = inline_frag ? make_module_blob(ctx, *inline_frag)
@@ -397,7 +411,10 @@ bool make_pipeline(Ctx& ctx, VkRenderPass rp,
     VkPipelineInputAssemblyStateCreateInfo ias{};
     ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
     ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    VkViewport vp{0, 0, static_cast<float>(kW), static_cast<float>(kH), 0, 1};
+    const VkViewport vp =
+        override_vp ? *override_vp
+                    : VkViewport{0, 0, static_cast<float>(kW),
+                                 static_cast<float>(kH), 0, 1};
     VkRect2D sc{{0, 0}, {kW, kH}};
     VkPipelineViewportStateCreateInfo vps{};
     vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
@@ -411,6 +428,7 @@ bool make_pipeline(Ctx& ctx, VkRenderPass rp,
     rs.cullMode = VK_CULL_MODE_NONE;
     rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     rs.lineWidth = 1.0f;
+    rs.depthClampEnable = depth_clamp ? VK_TRUE : VK_FALSE;
     VkPipelineMultisampleStateCreateInfo ms{};
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
     ms.rasterizationSamples = sample_bits(samples);
@@ -1876,6 +1894,228 @@ bool case_stencil_export(Ctx& ctx) {
     return true;
 }
 
+// VK_EXT_depth_clamp_zero_one enabled: out-of-range FragDepth is clamped to
+// [0,1] for all bounded depth formats, and depthClampEnable's viewport clamp
+// is composed before the [0,1] clamp.
+bool case_depth_clamp_zero_one() {
+    Ctx ctx;
+    if (!ctx.init(true)) return false;
+    const VkFormat formats[] = {VK_FORMAT_D16_UNORM,
+                                VK_FORMAT_D24_UNORM_S8_UINT,
+                                VK_FORMAT_X8_D24_UNORM_PACK32,
+                                VK_FORMAT_D32_SFLOAT,
+                                VK_FORMAT_D32_SFLOAT_S8_UINT};
+    const char* tags[] = {"d16", "d24s8", "x8_d24", "d32", "d32s8"};
+    VkStencilOpState keep =
+        stencil_state(VK_COMPARE_OP_ALWAYS, 0, 0xFF, 0xFF, VK_STENCIL_OP_KEEP,
+                      VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP);
+    const uint32_t red = rgba8_word(1, 0, 0, 1);
+    const uint32_t blue = rgba8_word(0, 0, 1, 1);
+    bool ok = true;
+    for (size_t fi = 0; fi < sizeof(formats) / sizeof(formats[0]); ++fi) {
+        const VkFormat fmt = formats[fi];
+        const char* tag = tags[fi];
+        Image color{}, depth{};
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        if (!create_image(ctx, &color, VK_FORMAT_R8G8B8A8_UNORM, 1) ||
+            !create_image(ctx, &depth, fmt, 1) ||
+            !create_rp(ctx, VK_FORMAT_R8G8B8A8_UNORM, fmt,
+                       VK_ATTACHMENT_LOAD_OP_CLEAR,
+                       VK_ATTACHMENT_STORE_OP_STORE,
+                       VK_ATTACHMENT_LOAD_OP_CLEAR,
+                       VK_ATTACHMENT_STORE_OP_STORE,
+                       VK_ATTACHMENT_LOAD_OP_CLEAR,
+                       VK_ATTACHMENT_STORE_OP_STORE, &rp) ||
+            !make_framebuffer(ctx, rp, color.view, depth.view, &fb) ||
+            !make_pipeline(ctx, rp, {VK_FORMAT_R8G8B8A8_UNORM}, fmt,
+                           format_has_stencil(fmt) ? fmt
+                                                   : VK_FORMAT_UNDEFINED,
+                           1, "fd_write.vert.spv", "fd_write.frag.spv", true,
+                           true, true, VK_COMPARE_OP_ALWAYS, false, keep,
+                           &pipe)) {
+            if (pipe) vkDestroyPipeline(ctx.device, pipe, nullptr);
+            if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+            if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+            destroy_image(ctx, &color);
+            destroy_image(ctx, &depth);
+            ok = false;
+            break;
+        }
+        VkClearValue clears[2]{};
+        clears[0].color.float32[3] = 1.0f;
+        clears[1].depthStencil.depth = 0.5f;
+        clears[1].depthStencil.stencil = 0x5A;
+        const float values[2] = {1.5f, -0.5f};
+        const float expects[2] = {1.0f, 0.0f};
+        const char* signs[2] = {"p", "n"};
+        const uint32_t colors[2] = {red, blue};
+        for (int vi = 0; vi < 2 && ok; ++vi) {
+            Buffer vb{};
+            auto v = fd_vertices(0.25f, values[vi], vi ? 0.0f : 1.0f,
+                                 0.0f, vi ? 1.0f : 0.0f);
+            if (!create_buffer(ctx, v.data(), v.size() * sizeof(VertexFd),
+                               &vb) ||
+                !render_pass_draw(ctx, rp, fb, pipe, vb.buffer, clears, 2,
+                                  {{0, 0}, {kW, kH}}, 6)) {
+                ok = false;
+                destroy_buffer(ctx, &vb);
+                break;
+            }
+            auto cbytes = read_image(ctx, color);
+            auto dbytes = read_image(ctx, depth);
+            bool cok = cbytes.size() == static_cast<size_t>(kW) * kH * 4;
+            for (size_t i = 0; i < kW * kH && cok; ++i) {
+                uint32_t w = 0;
+                std::memcpy(&w, cbytes.data() + i * 4, 4);
+                if (w != colors[vi]) cok = false;
+            }
+            bool dok = false;
+            if (fmt == VK_FORMAT_D16_UNORM) {
+                dok = dbytes.size() == static_cast<size_t>(kW) * kH * 2;
+                for (size_t i = 0; i < kW * kH && dok; ++i) {
+                    uint16_t q = 0;
+                    std::memcpy(&q, dbytes.data() + i * 2, 2);
+                    if (q != (vi ? 0u : 0xFFFFu)) dok = false;
+                }
+            } else if (fmt == VK_FORMAT_D24_UNORM_S8_UINT) {
+                dok = dbytes.size() == static_cast<size_t>(kW) * kH * 4;
+                for (size_t i = 0; i < kW * kH && dok; ++i) {
+                    uint32_t q = 0;
+                    std::memcpy(&q, dbytes.data() + i * 4, 4);
+                    if ((q & 0xFFFFFFu) != (vi ? 0u : 0xFFFFFFu) ||
+                        (q >> 24) != 0x5A)
+                        dok = false;
+                }
+            } else if (fmt == VK_FORMAT_X8_D24_UNORM_PACK32) {
+                dok = dbytes.size() == static_cast<size_t>(kW) * kH * 4;
+                for (size_t i = 0; i < kW * kH && dok; ++i) {
+                    uint32_t q = 0;
+                    std::memcpy(&q, dbytes.data() + i * 4, 4);
+                    if ((q & 0xFFFFFFu) != (vi ? 0u : 0xFFFFFFu))
+                        dok = false;
+                }
+            } else if (fmt == VK_FORMAT_D32_SFLOAT) {
+                dok = dbytes.size() == static_cast<size_t>(kW) * kH * 4;
+                for (size_t i = 0; i < kW * kH && dok; ++i) {
+                    float f = 0.0f;
+                    std::memcpy(&f, dbytes.data() + i * 4, 4);
+                    if (f != expects[vi]) dok = false;
+                }
+            } else {
+                dok = dbytes.size() == static_cast<size_t>(kW) * kH * 8;
+                for (size_t i = 0; i < kW * kH && dok; ++i) {
+                    float f = 0.0f;
+                    std::memcpy(&f, dbytes.data() + i * 8, 4);
+                    if (f != expects[vi] || dbytes[i * 8 + 4] != 0x5A)
+                        dok = false;
+                }
+            }
+            EXPECT(cok, (std::string("depth_clamp_zero_one colour ") + tag +
+                         signs[vi])
+                            .c_str());
+            EXPECT(dok, (std::string("depth_clamp_zero_one depth ") + tag +
+                         signs[vi])
+                            .c_str());
+            write_dump(std::string("dczo_") + tag + "_" + signs[vi] +
+                           "_color.bin",
+                       cbytes);
+            write_dump(std::string("dczo_") + tag + "_" + signs[vi] +
+                           "_depth.bin",
+                       dbytes);
+            destroy_buffer(ctx, &vb);
+        }
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        vkDestroyRenderPass(ctx.device, rp, nullptr);
+        destroy_image(ctx, &color);
+        destroy_image(ctx, &depth);
+        if (!ok) break;
+    }
+    // depthClampEnable=true clamps FragDepth to the sorted viewport depth
+    // range before the zero-one clamp: viewport [0.25,0.75] maps +1.5 to 0.75
+    // and -0.5 to 0.25.
+    if (ok) {
+        Image color{}, depth{};
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        const VkViewport vp{0, 0, static_cast<float>(kW),
+                            static_cast<float>(kH), 0.25f, 0.75f};
+        if (!create_image(ctx, &color, VK_FORMAT_R8G8B8A8_UNORM, 1) ||
+            !create_image(ctx, &depth, VK_FORMAT_D24_UNORM_S8_UINT, 1) ||
+            !create_rp(ctx, VK_FORMAT_R8G8B8A8_UNORM,
+                       VK_FORMAT_D24_UNORM_S8_UINT,
+                       VK_ATTACHMENT_LOAD_OP_CLEAR,
+                       VK_ATTACHMENT_STORE_OP_STORE,
+                       VK_ATTACHMENT_LOAD_OP_CLEAR,
+                       VK_ATTACHMENT_STORE_OP_STORE,
+                       VK_ATTACHMENT_LOAD_OP_CLEAR,
+                       VK_ATTACHMENT_STORE_OP_STORE, &rp) ||
+            !make_framebuffer(ctx, rp, color.view, depth.view, &fb) ||
+            !make_pipeline(ctx, rp, {VK_FORMAT_R8G8B8A8_UNORM},
+                           VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_UNDEFINED,
+                           1, "fd_write.vert.spv", "fd_write.frag.spv", true,
+                           true, true, VK_COMPARE_OP_ALWAYS, false, keep,
+                           &pipe, nullptr, true, &vp)) {
+            ok = false;
+        } else {
+            VkClearValue clears[2]{};
+            clears[0].color.float32[3] = 1.0f;
+            clears[1].depthStencil.depth = 0.5f;
+            clears[1].depthStencil.stencil = 0x5A;
+            const float values[2] = {1.5f, -0.5f};
+            const uint32_t raws[2] = {0xC00000u, 0x400000u};  // 0.75, 0.25
+            for (int vi = 0; vi < 2 && ok; ++vi) {
+                Buffer vb{};
+                auto v = fd_vertices(0.25f, values[vi],
+                                     vi ? 0.0f : 1.0f, 0.0f,
+                                     vi ? 1.0f : 0.0f);
+                if (!create_buffer(ctx, v.data(), v.size() * sizeof(VertexFd),
+                                   &vb) ||
+                    !render_pass_draw(ctx, rp, fb, pipe, vb.buffer, clears,
+                                      2, {{0, 0}, {kW, kH}}, 6)) {
+                    ok = false;
+                    destroy_buffer(ctx, &vb);
+                    break;
+                }
+                auto dbytes = read_image(ctx, depth);
+                auto cbytes = read_image(ctx, color);
+                bool dok = dbytes.size() == static_cast<size_t>(kW) * kH * 4;
+                for (size_t i = 0; i < kW * kH && dok; ++i) {
+                    uint32_t q = 0;
+                    std::memcpy(&q, dbytes.data() + i * 4, 4);
+                    const int delta = static_cast<int>(q & 0xFFFFFFu) -
+                                      static_cast<int>(raws[vi]);
+                    if (delta < -1 || delta > 1 || (q >> 24) != 0x5A)
+                        dok = false;
+                }
+                EXPECT(dok, vi ? "depth_clamp_zero_one viewport clamp -0.5 "
+                                 "-> 0.25"
+                               : "depth_clamp_zero_one viewport clamp +1.5 "
+                                 "-> 0.75");
+                write_dump(std::string("dczo_vp_clamp_") +
+                               (vi ? "n" : "p") + "_color.bin",
+                           cbytes);
+                write_dump(std::string("dczo_vp_clamp_") +
+                               (vi ? "n" : "p") + "_depth.bin",
+                           dbytes);
+                destroy_buffer(ctx, &vb);
+            }
+            vkDestroyPipeline(ctx.device, pipe, nullptr);
+        }
+        if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        destroy_image(ctx, &color);
+        destroy_image(ctx, &depth);
+    }
+    ctx.destroy();
+    if (ok) EXPECT(aurora_icd_live_objects() == 0,
+                   "depth_clamp_zero_one ICD live objects zero");
+    return ok;
+}
+
 // ----------------------------------------------------------- loud negatives
 bool case_negatives(Ctx& ctx) {
     auto try_pipe = [&](const std::vector<VkFormat>& colors, VkFormat df,
@@ -2012,6 +2252,8 @@ int main() {
     if (ok && want("stencil_export")) ok = case_stencil_export(ctx);
     if (ok && want("negatives")) ok = case_negatives(ctx);
     ctx.destroy();
+    if (ok && want("depth_clamp_zero_one"))
+        ok = case_depth_clamp_zero_one();
     if (ok) EXPECT(aurora_icd_live_objects() == 0, "ICD live objects zero");
     if (!ok || g_failures) {
         std::fprintf(stderr, "fragdepth_attachments: %d failure(s)\n",

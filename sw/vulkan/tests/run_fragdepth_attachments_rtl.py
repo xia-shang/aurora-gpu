@@ -86,6 +86,32 @@ def main() -> int:
         # to match. Colour dumps remain byte-exact.
         if not name.endswith(".bin") or len(ref) % 4 != 0:
             return False
+        if name.startswith("dczo_d16_"):
+            if len(ref) % 2 != 0:
+                return False
+            for off in range(0, len(ref), 2):
+                if ref[off:off + 2] == rtl[off:off + 2]:
+                    continue
+                a = struct.unpack_from("<H", ref, off)[0]
+                b = struct.unpack_from("<H", rtl, off)[0]
+                if abs(a - b) > 1:
+                    return False
+            return True
+        if name.startswith("dczo_d32s8_"):
+            if len(ref) % 8 != 0:
+                return False
+            for off in range(0, len(ref), 8):
+                if ref[off:off + 8] == rtl[off:off + 8]:
+                    continue
+                if ref[off + 4:off + 8] != rtl[off + 4:off + 8]:
+                    return False
+                a = struct.unpack_from("<f", ref, off)[0]
+                b = struct.unpack_from("<f", rtl, off)[0]
+                qa = int(a * 16777215.0 + 0.5)
+                qb = int(b * 16777215.0 + 0.5)
+                if abs(qa - qb) > 1:
+                    return False
+            return True
         if name == "zd_dyn_d32_load.bin" or "d32" in name:
             for off in range(0, len(ref), 4):
                 if ref[off:off + 4] == rtl[off:off + 4]:

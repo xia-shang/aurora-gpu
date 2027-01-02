@@ -4455,6 +4455,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             static_rasterizer_discard && !dyn_rasterizer_discard;
         p->graphics.depth_clamp_enable =
             !dyn_depth_clamp && rs.depthClampEnable != VK_FALSE;
+        p->graphics.depth_clamp_requested = p->graphics.depth_clamp_enable;
         p->graphics.depth_clip_state_present = pipeline_depth_clip_present;
         p->graphics.depth_clip_enable = pipeline_depth_clip_enable;
         p->graphics.negative_one_to_one =
