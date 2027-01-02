@@ -14,6 +14,8 @@
 #include <unistd.h>
 #include <vector>
 
+#include "spirv13_modules.hpp"
+
 extern "C" int aurora_icd_live_objects(void);
 extern "C" VkResult aurora_icd_test_get_memory_priority(
     VkDevice device, VkDeviceMemory memory, float* pPriority);
@@ -10113,6 +10115,233 @@ bool test_depth_range_unrestricted(Ctx& ctx) {
 }
 
 
+bool test_shader_float_controls2(Ctx& ctx) {
+    // Advertisement/feature metadata.
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    uint32_t fc2_count = 0;
+    bool fc2_spec1 = false;
+    for (const auto& e : exts) {
+        if (std::strcmp(e.extensionName,
+                        "VK_KHR_shader_float_controls2") == 0) {
+            ++fc2_count;
+            fc2_spec1 = e.specVersion == 1;
+        }
+    }
+    EXPECT(fc2_count == 1 && fc2_spec1,
+           "VK_KHR_shader_float_controls2 advertised once at spec version 1");
+    VkPhysicalDeviceShaderFloatControls2FeaturesKHR feat{};
+    feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &feat;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+    EXPECT(feat.shaderFloatControls2 == VK_TRUE,
+           "shaderFloatControls2 feature queries true");
+
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{};
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = 0;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+    const char* both_ext[] = {"VK_KHR_shader_float_controls",
+                              "VK_KHR_shader_float_controls2"};
+    const char* only_fc2[] = {"VK_KHR_shader_float_controls2"};
+
+    auto create_dev = [&](const char* const* exts_in, uint32_t ext_count,
+                          const void* pnext, VkDevice* out) -> VkResult {
+        *out = VK_NULL_HANDLE;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = ext_count;
+        dci.ppEnabledExtensionNames = exts_in;
+        dci.pNext = const_cast<void*>(pnext);
+        return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+    };
+
+    // Direct/nested feature and extension dependency validation.
+    {
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_dev(both_ext, 2, nullptr, &d), VK_SUCCESS,
+                      "float-controls2 extension-only device");
+        if (d) vkDestroyDevice(d, nullptr);
+        d = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_dev(only_fc2, 1, nullptr, &d),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "float-controls2 requires shader_float_controls");
+        if (d) vkDestroyDevice(d, nullptr);
+        feat.shaderFloatControls2 = VK_TRUE;
+        d = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_dev(nullptr, 0, &feat, &d),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "shaderFloatControls2 feature requires extension");
+        if (d) vkDestroyDevice(d, nullptr);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 ff{};
+            ff.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            ff.pNext = &feat;
+            d = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_dev(both_ext, 2,
+                                     nested ? static_cast<const void*>(&ff)
+                                            : static_cast<const void*>(&feat),
+                                     &d),
+                          VK_SUCCESS,
+                          nested ? "nested extension+shaderFloatControls2 "
+                                   "device accepted"
+                                 : "direct extension+shaderFloatControls2 "
+                                   "device accepted");
+            if (d) vkDestroyDevice(d, nullptr);
+        }
+        feat.shaderFloatControls2 = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 ff{};
+            ff.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            ff.pNext = &feat;
+            d = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_dev(both_ext, 2,
+                                     nested ? static_cast<const void*>(&ff)
+                                            : static_cast<const void*>(&feat),
+                                     &d),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          nested ? "nested non-boolean shaderFloatControls2 "
+                                   "rejected"
+                                 : "direct non-boolean shaderFloatControls2 "
+                                   "rejected");
+            if (d) vkDestroyDevice(d, nullptr);
+        }
+        feat.shaderFloatControls2 = VK_TRUE;
+    }
+
+    auto create_pipeline = [&](VkDevice dev,
+                               const std::vector<uint32_t>& spv,
+                               VkPipeline* out) -> VkResult {
+        *out = VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo smi{};
+        smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        smi.codeSize = spv.size() * sizeof(uint32_t);
+        smi.pCode = spv.data();
+        VkShaderModule mod = VK_NULL_HANDLE;
+        VkResult r = vkCreateShaderModule(dev, &smi, nullptr, &mod);
+        if (r != VK_SUCCESS) return r;
+        VkDescriptorSetLayoutBinding binding{};
+        binding.binding = 0;
+        binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        binding.descriptorCount = 1;
+        binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        VkDescriptorSetLayoutCreateInfo dli{};
+        dli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dli.bindingCount = 1;
+        dli.pBindings = &binding;
+        VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+        r = vkCreateDescriptorSetLayout(dev, &dli, nullptr, &dsl);
+        if (r != VK_SUCCESS) {
+            vkDestroyShaderModule(dev, mod, nullptr);
+            return r;
+        }
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        pli.setLayoutCount = 1;
+        pli.pSetLayouts = &dsl;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        r = vkCreatePipelineLayout(dev, &pli, nullptr, &layout);
+        if (r == VK_SUCCESS) {
+            VkComputePipelineCreateInfo cpi{};
+            cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+            cpi.stage.sType =
+                VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            cpi.stage.module = mod;
+            cpi.stage.pName = "main";
+            cpi.layout = layout;
+            r = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi,
+                                         nullptr, out);
+        }
+        if (layout) vkDestroyPipelineLayout(dev, layout, nullptr);
+        vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
+        vkDestroyShaderModule(dev, mod, nullptr);
+        return r;
+    };
+
+    // Pipeline gating for full (capability) / extension-only modules and
+    // invalid SPIR-V rejection on a properly configured device.
+    {
+        VkDevice full_dev = VK_NULL_HANDLE, ext_dev = VK_NULL_HANDLE,
+                 plain_dev = VK_NULL_HANDLE;
+        VK_CHECK(create_dev(both_ext, 2, &feat, &full_dev));
+        VK_CHECK(create_dev(both_ext, 2, nullptr, &ext_dev));
+        VK_CHECK(create_dev(nullptr, 0, nullptr, &plain_dev));
+        const std::vector<uint8_t> full_blob =
+            aurora_spirv13_test::shader_float_controls2_module();
+        const std::vector<uint8_t> ext_blob =
+            aurora_spirv13_test::shader_float_controls2_module(
+                false, true, false, false);
+        std::vector<uint32_t> full_spv(full_blob.size() / 4),
+            ext_spv(ext_blob.size() / 4);
+        std::memcpy(full_spv.data(), full_blob.data(), full_blob.size());
+        std::memcpy(ext_spv.data(), ext_blob.data(), ext_blob.size());
+        VkPipeline p = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_pipeline(full_dev, full_spv, &p), VK_SUCCESS,
+                      "float-controls2 pipeline accepted");
+        if (p) vkDestroyPipeline(full_dev, p, nullptr);
+        p = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_pipeline(ext_dev, full_spv, &p),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "float-controls2 pipeline requires feature");
+        EXPECT(p == VK_NULL_HANDLE, "failed pipeline handle stays null");
+        p = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_pipeline(plain_dev, full_spv, &p),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "float-controls2 pipeline requires extension");
+        p = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_pipeline(ext_dev, ext_spv, &p), VK_SUCCESS,
+                      "extension-only shader accepted without feature");
+        if (p) vkDestroyPipeline(ext_dev, p, nullptr);
+        p = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_pipeline(plain_dev, ext_spv, &p),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "extension-only shader requires extension enabled");
+        {
+            aurora_spirv13_test::FloatControls2ProbeOptions o;
+            o.default_target = 1;  // invalid vector target
+            const auto bad_blob =
+                aurora_spirv13_test::shader_float_controls2_probe(o);
+            std::vector<uint32_t> bad_spv(bad_blob.size() / 4);
+            std::memcpy(bad_spv.data(), bad_blob.data(), bad_blob.size());
+            p = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_pipeline(full_dev, bad_spv, &p),
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "invalid FPFastMathDefault module rejected");
+            EXPECT(p == VK_NULL_HANDLE, "invalid pipeline handle stays null");
+        }
+        {
+            aurora_spirv13_test::FloatControls2ProbeOptions o;
+            o.with_default_mode = false;
+            o.with_decoration = true;
+            o.decoration_mask = 0x40000u;  // missing Contract/Reassoc
+            const auto bad_blob =
+                aurora_spirv13_test::shader_float_controls2_probe(o);
+            std::vector<uint32_t> bad_spv(bad_blob.size() / 4);
+            std::memcpy(bad_spv.data(), bad_blob.data(), bad_blob.size());
+            p = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_pipeline(full_dev, bad_spv, &p),
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "invalid FPFastMathMode mask rejected");
+        }
+        if (plain_dev) vkDestroyDevice(plain_dev, nullptr);
+        if (ext_dev) vkDestroyDevice(ext_dev, nullptr);
+        if (full_dev) vkDestroyDevice(full_dev, nullptr);
+    }
+    return g_failures == 0;
+}
+
 }  // namespace
 
 int main() {
@@ -10136,6 +10365,7 @@ int main() {
     ok = test_image_compression_control(ctx) && ok;
     ok = test_separate_stencil_usage(ctx) && ok;
     ok = test_depth_range_unrestricted(ctx) && ok;
+    ok = test_shader_float_controls2(ctx) && ok;
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD has no live objects");
     if (g_failures || !ok) {

@@ -96,6 +96,12 @@ struct FrontendResult {
     // Module declares OpExtension "SPV_EXT_replicated_composites"; pipeline
     // creation requires VK_EXT_shader_replicated_composites to be enabled.
     bool uses_shader_replicated_composites_extension = false;
+    // Module declares the FloatControls2 capability (SPV_KHR_float_controls2);
+    // pipeline creation requires the shaderFloatControls2 feature.
+    bool uses_shader_float_controls2 = false;
+    // Module declares OpExtension "SPV_KHR_float_controls2"; pipeline creation
+    // requires the VK_KHR_shader_float_controls2 extension to be enabled.
+    bool uses_shader_float_controls2_extension = false;
     // VK_KHR_workgroup_memory_explicit_layout metadata (base capability,
     // extension declaration, optional 8/16-bit capability declarations and
     // whether a Workgroup Block actually needs scalar alignment).

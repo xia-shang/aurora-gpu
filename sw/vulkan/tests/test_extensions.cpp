@@ -267,6 +267,7 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_8bit_storage",
     "VK_KHR_storage_buffer_storage_class",
     "VK_KHR_shader_float_controls",
+    "VK_KHR_shader_float_controls2",
     "VK_KHR_shader_non_semantic_info",
     "VK_KHR_shader_integer_dot_product",
     "VK_KHR_timeline_semaphore",
@@ -372,6 +373,41 @@ int main(int argc, char** argv) {
                          "FAIL: subgroup size control extension visible at "
                          "Vulkan 1.0 profile\n");
             ++failures;
+        }
+        if (has_extension(exts, "VK_KHR_shader_float_controls2")) {
+            std::fprintf(stderr,
+                         "FAIL: shader float controls 2 extension visible at "
+                         "Vulkan 1.0 profile\n");
+            ++failures;
+        }
+        VkPhysicalDeviceShaderFloatControls2FeaturesKHR fc2_10{};
+        fc2_10.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR;
+        fc2_10.shaderFloatControls2 = VK_TRUE;
+        VkDeviceCreateInfo fc2_dci10{};
+        fc2_dci10.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        fc2_dci10.pNext = &fc2_10;
+        const char* fc2_ext10[] = {"VK_KHR_shader_float_controls",
+                                   "VK_KHR_shader_float_controls2"};
+        float fc2prio = 1.0f;
+        VkDeviceQueueCreateInfo fc2_qci10{};
+        fc2_qci10.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        fc2_qci10.queueFamilyIndex = 0;
+        fc2_qci10.queueCount = 1;
+        fc2_qci10.pQueuePriorities = &fc2prio;
+        fc2_dci10.queueCreateInfoCount = 1;
+        fc2_dci10.pQueueCreateInfos = &fc2_qci10;
+        fc2_dci10.enabledExtensionCount = 2;
+        fc2_dci10.ppEnabledExtensionNames = fc2_ext10;
+        VkDevice fc2_d10 = VK_NULL_HANDLE;
+        VkResult fc2_r10 =
+            vkCreateDevice(phys, &fc2_dci10, nullptr, &fc2_d10);
+        if (fc2_r10 == VK_SUCCESS || fc2_d10) {
+            std::fprintf(stderr,
+                         "FAIL: shader float controls 2 accepted at Vulkan "
+                         "1.0 profile\n");
+            ++failures;
+            if (fc2_d10) vkDestroyDevice(fc2_d10, nullptr);
         }
         VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR f{};
         f.sType =
@@ -894,6 +930,8 @@ int main(int argc, char** argv) {
         uint32_t relaxed_ext_inst_count = 0;
         bool replicated_composites_v1 = false;
         uint32_t replicated_composites_count = 0;
+        bool float_controls2_v1 = false;
+        uint32_t float_controls2_count = 0;
         bool workgroup_explicit_layout_v1 = false;
         uint32_t workgroup_explicit_layout_count = 0;
         bool sliced_v1 = false;
@@ -1003,6 +1041,11 @@ int main(int argc, char** argv) {
                 ++replicated_composites_count;
             }
             if (std::strcmp(e.extensionName,
+                            "VK_KHR_shader_float_controls2") == 0) {
+                float_controls2_v1 = e.specVersion == 1;
+                ++float_controls2_count;
+            }
+            if (std::strcmp(e.extensionName,
                             "VK_KHR_workgroup_memory_explicit_layout") ==
                 0) {
                 workgroup_explicit_layout_v1 = e.specVersion == 1;
@@ -1078,6 +1121,9 @@ int main(int argc, char** argv) {
                "spec version 1");
         EXPECT(replicated_composites_v1 && replicated_composites_count == 1,
                "VK_EXT_shader_replicated_composites advertised once at spec "
+               "version 1");
+        EXPECT(float_controls2_v1 && float_controls2_count == 1,
+               "VK_KHR_shader_float_controls2 advertised once at spec "
                "version 1");
         EXPECT(workgroup_explicit_layout_v1 &&
                    workgroup_explicit_layout_count == 1,
@@ -1187,6 +1233,9 @@ int main(int argc, char** argv) {
             replicated_feat{};
         replicated_feat.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
+        VkPhysicalDeviceShaderFloatControls2FeaturesKHR float_controls2_feat{};
+        float_controls2_feat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR;
         VkPhysicalDeviceImageViewMinLodFeaturesEXT minlod_feat{};
         minlod_feat.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
@@ -1223,7 +1272,8 @@ int main(int argc, char** argv) {
         ir.pNext = &expect_assume;
         expect_assume.pNext = &relaxed_feat;
         relaxed_feat.pNext = &replicated_feat;
-        replicated_feat.pNext = &wg_explicit;
+        replicated_feat.pNext = &float_controls2_feat;
+        float_controls2_feat.pNext = &wg_explicit;
         wg_explicit.pNext = &smi;
         smi.pNext = &smf_feat;
         smf_feat.pNext = &minlod_feat;
@@ -1325,6 +1375,9 @@ int main(int argc, char** argv) {
                "true");
         EXPECT(replicated_feat.shaderReplicatedComposites == VK_TRUE,
                "VK_EXT_shader_replicated_composites feature advertised true");
+        EXPECT(float_controls2_feat.shaderFloatControls2 == VK_TRUE,
+               "VK_KHR_shader_float_controls2 shaderFloatControls2 feature "
+               "advertised true");
         EXPECT(minlod_feat.minLod == VK_TRUE,
                "VK_EXT_image_view_min_lod feature advertised true");
         EXPECT(pp_feat.pipelinePropertiesIdentifier == VK_TRUE,
@@ -2289,6 +2342,10 @@ int main(int argc, char** argv) {
     replicated_create.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
     replicated_create.shaderReplicatedComposites = VK_TRUE;
+    VkPhysicalDeviceShaderFloatControls2FeaturesKHR float_controls2_create{};
+    float_controls2_create.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR;
+    float_controls2_create.shaderFloatControls2 = VK_TRUE;
     VkPhysicalDeviceImageViewMinLodFeaturesEXT minlod_create{};
     minlod_create.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
@@ -2343,7 +2400,8 @@ int main(int argc, char** argv) {
     ir_create.pNext = &expect_assume_create;
     expect_assume_create.pNext = &relaxed_create;
     relaxed_create.pNext = &replicated_create;
-    replicated_create.pNext = &wg_create;
+    replicated_create.pNext = &float_controls2_create;
+    float_controls2_create.pNext = &wg_create;
     wg_create.pNext = &smi_create;
     smi_create.pNext = &minlod_create;
     minlod_create.pNext = &line_create;
@@ -4405,6 +4463,176 @@ int main(int argc, char** argv) {
                    "VK_EXT_shader_replicated_composites extension-only "
                    "device created");
             if (ext_dev) vkDestroyDevice(ext_dev, nullptr);
+        }
+    }
+
+    // VK_KHR_shader_float_controls2 metadata, dependencies, direct/nested
+    // feature gating, extension-only devices, and pipeline feature gating.
+    {
+        const std::vector<uint8_t> full_blob =
+            aurora_spirv13_test::shader_float_controls2_module();
+        const std::vector<uint8_t> ext_blob =
+            aurora_spirv13_test::shader_float_controls2_module(
+                false, true, false, false);
+        std::vector<uint32_t> full_spv(full_blob.size() / sizeof(uint32_t));
+        std::memcpy(full_spv.data(), full_blob.data(), full_blob.size());
+        std::vector<uint32_t> ext_spv(ext_blob.size() / sizeof(uint32_t));
+        std::memcpy(ext_spv.data(), ext_blob.data(), ext_blob.size());
+        VkPipeline p_ok = VK_NULL_HANDLE;
+        VkResult rr = create_typed_compute_pipeline(
+            dev, full_spv, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, &p_ok);
+        EXPECT(rr == VK_SUCCESS && p_ok != VK_NULL_HANDLE,
+               "float-controls2 pipeline accepted when feature enabled");
+        if (p_ok) vkDestroyPipeline(dev, p_ok, nullptr);
+
+        const char* fc2_ext[] = {"VK_KHR_shader_float_controls",
+                                 "VK_KHR_shader_float_controls2"};
+        VkDevice no_feature = VK_NULL_HANDLE;
+        VkDeviceCreateInfo d_no = dci;
+        d_no.pNext = nullptr;
+        d_no.enabledExtensionCount = 2;
+        d_no.ppEnabledExtensionNames = fc2_ext;
+        EXPECT(vkCreateDevice(phys, &d_no, nullptr, &no_feature) ==
+                   VK_SUCCESS,
+               "float-controls2 extension-only device created");
+        if (no_feature) {
+            VkPipeline p_bad = VK_NULL_HANDLE;
+            const VkResult badr = create_typed_compute_pipeline(
+                no_feature, full_spv, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                &p_bad);
+            EXPECT(badr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p_bad == VK_NULL_HANDLE,
+                   "FloatControls2 module pipeline rejected without "
+                   "shaderFloatControls2");
+            VkPipeline p_ext = VK_NULL_HANDLE;
+            const VkResult er = create_typed_compute_pipeline(
+                no_feature, ext_spv, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                &p_ext);
+            EXPECT(er == VK_SUCCESS && p_ext != VK_NULL_HANDLE,
+                   "extension-only SPIR-V float-controls2 module accepted "
+                   "without shaderFloatControls2");
+            if (p_ext) vkDestroyPipeline(no_feature, p_ext, nullptr);
+            vkDestroyDevice(no_feature, nullptr);
+        }
+
+        VkDevice plain = VK_NULL_HANDLE;
+        VkDeviceCreateInfo d_plain = dci;
+        d_plain.pNext = nullptr;
+        d_plain.enabledExtensionCount = 0;
+        d_plain.ppEnabledExtensionNames = nullptr;
+        EXPECT(vkCreateDevice(phys, &d_plain, nullptr, &plain) ==
+                       VK_SUCCESS &&
+                   plain != VK_NULL_HANDLE,
+               "plain device created for float-controls2 gating");
+        if (plain) {
+            VkPipeline p_noext = VK_NULL_HANDLE;
+            const VkResult nr = create_typed_compute_pipeline(
+                plain, full_spv, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                &p_noext);
+            EXPECT(nr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p_noext == VK_NULL_HANDLE,
+                   "shader declaring SPV_KHR_float_controls2 requires "
+                   "VK_KHR_shader_float_controls2 enabled");
+            vkDestroyDevice(plain, nullptr);
+        }
+
+        // Dependency: VK_KHR_shader_float_controls2 requires
+        // VK_KHR_shader_float_controls (and Vulkan 1.1).
+        {
+            const char* only_fc2[] = {"VK_KHR_shader_float_controls2"};
+            VkDevice bad = VK_NULL_HANDLE;
+            VkDeviceCreateInfo probe = dci;
+            probe.pNext = nullptr;
+            probe.enabledExtensionCount = 1;
+            probe.ppEnabledExtensionNames = only_fc2;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   "float-controls2 extension requires "
+                   "VK_KHR_shader_float_controls");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+
+        VkPhysicalDeviceShaderFloatControls2FeaturesKHR f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR;
+        f.shaderFloatControls2 = VK_TRUE;
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 0;
+            probe.ppEnabledExtensionNames = nullptr;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested shaderFloatControls2 feature requires "
+                            "the extension"
+                          : "direct shaderFloatControls2 feature requires "
+                            "the extension");
+            if (bad) vkDestroyDevice(bad, nullptr);
+            probe.enabledExtensionCount = 2;
+            probe.ppEnabledExtensionNames = fc2_ext;
+            bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) == VK_SUCCESS &&
+                       bad != VK_NULL_HANDLE,
+                   nested ? "nested extension+shaderFloatControls2 device "
+                            "created"
+                          : "direct extension+shaderFloatControls2 device "
+                            "created");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        f.shaderFloatControls2 = static_cast<VkBool32>(2);
+        for (bool nested : {false, true}) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &f;
+            VkDeviceCreateInfo probe = dci;
+            probe.enabledExtensionCount = 2;
+            probe.ppEnabledExtensionNames = fc2_ext;
+            probe.pNext = nested ? static_cast<void*>(&f2)
+                                 : static_cast<void*>(&f);
+            VkDevice bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &probe, nullptr, &bad) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad == VK_NULL_HANDLE,
+                   nested ? "nested non-boolean shaderFloatControls2 refused"
+                          : "direct non-boolean shaderFloatControls2 refused");
+            if (bad) vkDestroyDevice(bad, nullptr);
+        }
+        // Vulkan 1.0 instance cannot enable the extension (Vulkan 1.1 dep).
+        VkApplicationInfo a10{};
+        a10.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        a10.apiVersion = VK_API_VERSION_1_0;
+        VkInstanceCreateInfo iici{};
+        iici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        iici.pApplicationInfo = &a10;
+        const char* props2[] = {"VK_KHR_get_physical_device_properties2"};
+        iici.enabledExtensionCount = 1;
+        iici.ppEnabledExtensionNames = props2;
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateInstance(&iici, nullptr, &i10));
+        if (i10) {
+            uint32_t pn = 1;
+            VkPhysicalDevice p10 = VK_NULL_HANDLE;
+            VK_CHECK(vkEnumeratePhysicalDevices(i10, &pn, &p10));
+            VkDeviceCreateInfo d10 = dci;
+            d10.pNext = nullptr;
+            d10.enabledExtensionCount = 2;
+            d10.ppEnabledExtensionNames = fc2_ext;
+            VkDevice bad_fc2 = VK_NULL_HANDLE;
+            const VkResult dr =
+                vkCreateDevice(p10, &d10, nullptr, &bad_fc2);
+            EXPECT((dr == VK_ERROR_FEATURE_NOT_PRESENT ||
+                    dr == VK_ERROR_EXTENSION_NOT_PRESENT) &&
+                       bad_fc2 == VK_NULL_HANDLE,
+                   "float-controls2 extension requires Vulkan 1.1");
+            if (bad_fc2) vkDestroyDevice(bad_fc2, nullptr);
+            vkDestroyInstance(i10, nullptr);
         }
     }
 

@@ -393,6 +393,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool shader_expect_assume_requested = false;
     bool shader_relaxed_extended_instruction_requested = false;
     bool shader_replicated_composites_requested = false;
+    bool shader_float_controls2_requested = false;
     bool workgroup_memory_explicit_layout_requested = false;
     bool workgroup_memory_explicit_layout_scalar_requested = false;
     bool line_rasterization_rectangular_requested = false;
@@ -979,6 +980,26 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         return VK_SUCCESS;
     };
+    auto capture_shader_float_controls2 =
+        [&](const VkPhysicalDeviceShaderFloatControls2FeaturesKHR* f)
+        -> VkResult {
+        if (f->shaderFloatControls2 != VK_FALSE &&
+            f->shaderFloatControls2 != VK_TRUE) {
+            ICD_ERROR("vkCreateDevice: shaderFloatControls2 must be a boolean "
+                      "value");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (f->shaderFloatControls2) {
+            if (enabled_ext_names.count("VK_KHR_shader_float_controls2") == 0) {
+                ICD_ERROR("vkCreateDevice: shaderFloatControls2 requires the "
+                          "VK_KHR_shader_float_controls2 extension to be "
+                          "enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            shader_float_controls2_requested = true;
+        }
+        return VK_SUCCESS;
+    };
     auto capture_workgroup_memory_explicit_layout =
         [&](const VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR*
                 f) -> VkResult {
@@ -1394,6 +1415,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                     inner));
                         if (rr != VK_SUCCESS) return rr;
                     } else if (inner->sType ==
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR) {
+                        VkResult rr = capture_shader_float_controls2(
+                            reinterpret_cast<const VkPhysicalDeviceShaderFloatControls2FeaturesKHR*>(
+                                inner));
+                        if (rr != VK_SUCCESS) return rr;
+                    } else if (inner->sType ==
                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR) {
                         VkResult rr = capture_workgroup_memory_explicit_layout(
                             reinterpret_cast<const VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR*>(
@@ -1772,6 +1799,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     s);
                 VkResult rr =
                     capture_shader_replicated_composites(f);
+                if (rr != VK_SUCCESS) return rr;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceShaderFloatControls2FeaturesKHR*>(s);
+                VkResult rr = capture_shader_float_controls2(f);
                 if (rr != VK_SUCCESS) return rr;
                 break;
             }
@@ -3236,6 +3270,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         shader_relaxed_extended_instruction_requested;
     dev->shader_replicated_composites =
         shader_replicated_composites_requested;
+    dev->shader_float_controls2 = shader_float_controls2_requested;
     dev->workgroup_memory_explicit_layout =
         workgroup_memory_explicit_layout_requested;
     dev->workgroup_memory_explicit_layout_scalar_block_layout =

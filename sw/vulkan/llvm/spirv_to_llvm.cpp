@@ -166,6 +166,9 @@ namespace spirv_detail {
             uses_shader_replicated_composites_;
         r.uses_shader_replicated_composites_extension =
             uses_shader_replicated_composites_extension_;
+        r.uses_shader_float_controls2 = uses_shader_float_controls2_;
+        r.uses_shader_float_controls2_extension =
+            uses_shader_float_controls2_extension_;
         r.uses_workgroup_memory_explicit_layout =
             uses_workgroup_memory_explicit_layout_;
         r.uses_workgroup_memory_explicit_layout_extension =
@@ -320,6 +323,7 @@ namespace spirv_detail {
         if (in_function_) return fail(error, "SPIR-V function is not terminated");
         if (!select_entry_point(error)) return false;
         if (!apply_decorations(error)) return false;
+        if (!validate_float_controls2(error)) return false;
         if (!env_.finalize(error)) return false;
         if (!validate_entry_point_interface(error)) return false;
         return true;
@@ -372,6 +376,12 @@ namespace spirv_detail {
             if (mode.target != entry_id_) continue;
             if (!apply_execution_mode(mode, error)) return false;
         }
+        if (uses_fp_fast_math_default_ &&
+            uses_signed_zero_inf_nan_preserve_)
+            return fail(error,
+                        "FPFastMathDefault and SignedZeroInfNanPreserve "
+                        "execution modes cannot be applied to the same entry "
+                        "point");
         if (uses_maximal_reconvergence_ &&
             !validate_maximal_reconvergence(error))
             return false;
@@ -464,11 +474,64 @@ namespace spirv_detail {
     bool Frontend::apply_execution_mode(const ExecutionModeSpec& mode,
                                         std::string* error) {
         if (mode.is_id) {
+            if (mode.mode == ExecutionModeFPFastMathDefault) {
+                if (!env_.has_capability(CapFloatControls2))
+                    return fail(error,
+                                "FPFastMathDefault execution mode requires "
+                                "the FloatControls2 capability");
+                if (mode.operands.size() != 2)
+                    return fail(error,
+                                "malformed FPFastMathDefault execution mode");
+                const uint32_t target_type = mode.operands[0];
+                const Type* tt = type_of(target_type);
+                if (!tt || tt->kind != Type::Float ||
+                    (tt->width != 16u && tt->width != 32u))
+                    return fail(error,
+                                "FPFastMathDefault Target Type must be a "
+                                "scalar 16- or 32-bit floating-point type "
+                                "(Float64 is not supported)");
+                if (!fp_fast_math_default_types_.insert(target_type).second)
+                    return fail(error,
+                                "FPFastMathDefault execution mode is applied "
+                                "more than once for the same Target Type");
+                const uint32_t mode_id = mode.operands[1];
+                auto cit = constants_.find(mode_id);
+                if (cit == constants_.end() || cit->second.composite ||
+                    spec_constant_ids_.count(mode_id) != 0)
+                    return fail(error,
+                                "FPFastMathDefault Fast-Math Mode must be a "
+                                "non-specialization 32-bit integer constant");
+                const Type* mt = type_of(cit->second.type);
+                if (!mt || mt->kind != Type::Int || mt->width != 32u ||
+                    cit->second.words.size() != 1)
+                    return fail(error,
+                                "FPFastMathDefault Fast-Math Mode must be a "
+                                "32-bit integer constant");
+                const uint32_t mask = cit->second.words[0];
+                if (!validate_fp_fast_math_mask(mask, true, error))
+                    return false;
+                if (!signed_zero_inf_nan_preserve_supported(tt->width) &&
+                    (mask & (kFpFastMathNSZ | kFpFastMathNotInf |
+                             kFpFastMathNotNaN)) !=
+                        (kFpFastMathNSZ | kFpFastMathNotInf |
+                         kFpFastMathNotNaN))
+                    return fail(error,
+                                "FPFastMathDefault for " +
+                                    std::to_string(tt->width) +
+                                    "-bit float must include NSZ, NotInf and "
+                                    "NotNaN flags because "
+                                    "shaderSignedZeroInfNanPreserveFloat" +
+                                    std::to_string(tt->width) +
+                                    " is not supported");
+                uses_fp_fast_math_default_ = true;
+                return true;
+            }
             if (mode.mode != 38)
                 return fail(error,
                             "OpExecutionModeId execution mode " +
                                 std::to_string(mode.mode) +
-                                " is not supported (LocalSizeId only)");
+                                " is not supported (LocalSizeId and "
+                                "FPFastMathDefault only)");
             if (exec_model_ != ExecutionModelGLCompute)
                 return fail(error,
                             "LocalSizeId execution mode is only valid in "
@@ -540,11 +603,18 @@ namespace spirv_detail {
                 depth_relation_ = mode.mode;
                 return true;
             case 4459:
+                // DenormPreserve matches the default IEEE/FPU behavior and
+                // requires no lowering.
+                return true;
             case 4461:
+                // SignedZeroInfNanPreserve matches strict IEEE execution; it
+                // is mutually exclusive with FPFastMathDefault on the same
+                // entry point (SPV_KHR_float_controls2).
+                uses_signed_zero_inf_nan_preserve_ = true;
+                return true;
             case 4462:
-                // DenormPreserve, SignedZeroInfNanPreserve and RoundingModeRTE
-                // match the default IEEE/FPU behavior and require no lowering.
-                // Other float-controls modes are rejected at parse time.
+                // RoundingModeRTE matches the default FPU rounding and
+                // requires no lowering.
                 return true;
             case ExecutionModeSubgroupUniformControlFlowKHR:
                 // SPV_KHR_subgroup_uniform_control_flow: the declaration
@@ -747,6 +817,8 @@ namespace spirv_detail {
                     uses_shader_expect_assume_ = true;
                 if (a[0] == CapReplicatedCompositesEXT)
                     uses_shader_replicated_composites_ = true;
+                if (a[0] == CapFloatControls2)
+                    uses_shader_float_controls2_ = true;
                 if (a[0] == CapWorkgroupMemoryExplicitLayoutKHR) {
                     uses_workgroup_memory_explicit_layout_ = true;
                 } else if (a[0] ==
@@ -918,6 +990,10 @@ namespace spirv_detail {
                     return fail(error,
                                 "RoundingModeRTZ execution mode is not "
                                 "supported (rounding mode is RTE)");
+                } else if (a[1] == ExecutionModeFPFastMathDefault) {
+                    return fail(error,
+                                "FPFastMathDefault execution mode must be "
+                                "encoded with OpExecutionModeId");
                 } else if (a[1] ==
                            ExecutionModeSubgroupUniformControlFlowKHR) {
                     if (a.size() != 2)
@@ -1021,19 +1097,39 @@ namespace spirv_detail {
                                 "OpExecutionModeId targets id " +
                                     std::to_string(a[0]) +
                                     " which is not the entry point");
-                if (a[1] != 38)
+                if (a[1] == ExecutionModeFPFastMathDefault) {
+                    if (a.size() != 4)
+                        return fail(error,
+                                    "malformed FPFastMathDefault execution "
+                                    "mode");
+                    for (const ExecutionModeSpec& existing :
+                         execution_modes_) {
+                        if (existing.is_id && existing.target == a[0] &&
+                            existing.mode ==
+                                ExecutionModeFPFastMathDefault &&
+                            !existing.operands.empty() &&
+                            existing.operands[0] == a[2])
+                            return fail(error,
+                                        "FPFastMathDefault execution mode is "
+                                        "applied more than once for the same "
+                                        "Target Type");
+                    }
+                } else if (a[1] == 38) {
+                    if (entry_points_[eit->second].model !=
+                        ExecutionModelGLCompute)
+                        return fail(error,
+                                    "LocalSizeId execution mode is only "
+                                    "valid in GLCompute shaders");
+                    if (a.size() != 5)
+                        return fail(error,
+                                    "malformed LocalSizeId execution mode");
+                } else {
                     return fail(error,
                                 "OpExecutionModeId execution mode " +
                                     std::to_string(a[1]) +
-                                    " is not supported (LocalSizeId only)");
-                if (entry_points_[eit->second].model !=
-                    ExecutionModelGLCompute)
-                    return fail(error,
-                                "LocalSizeId execution mode is only valid "
-                                "in GLCompute shaders");
-                if (a.size() != 5)
-                    return fail(error,
-                                "malformed LocalSizeId execution mode");
+                                    " is not supported (LocalSizeId and "
+                                    "FPFastMathDefault only)");
+                }
                 ExecutionModeSpec spec;
                 spec.target = a[0];
                 spec.mode = a[1];
@@ -1070,6 +1166,8 @@ namespace spirv_detail {
                         true;
                 if (ext == "SPV_KHR_non_semantic_info")
                     uses_non_semantic_info_ = true;
+                if (ext == "SPV_KHR_float_controls2")
+                    uses_shader_float_controls2_extension_ = true;
                 if (ext == "SPV_KHR_workgroup_memory_explicit_layout")
                     uses_workgroup_memory_explicit_layout_extension_ = true;
                 return env_.add_extension(ext, error);
@@ -1327,6 +1425,7 @@ namespace spirv_detail {
             case OpUndef: {
                 if (a.size() != 2)
                     return fail(error, "malformed OpUndef");
+                parsed_value_types_[a[1]] = a[0];
                 if (in_function_) return append(op, a);
                 // A module-scope OpUndef is a legal constant-shaped value; its
                 // contents are undefined, so materialize it as zero.  This is
@@ -1382,6 +1481,7 @@ namespace spirv_detail {
                 v.type = a[0];
                 v.storage = a[2];
                 v.initializer = a.size() > 3 ? a[3] : 0;
+                parsed_value_types_[a[1]] = a[0];
                 v.name = names_.count(a[1]) ? names_[a[1]] : "";
                 if (in_function_) {
                     if (v.storage != StorageFunction)
@@ -1423,6 +1523,7 @@ namespace spirv_detail {
                     return fail(error, "malformed OpFunctionParameter");
                 cur_fn_->param_types.push_back(a[0]);
                 cur_fn_->param_ids.push_back(a[1]);
+                parsed_value_types_[a[1]] = a[0];
                 return true;
             }
             case OpFunctionEnd:
@@ -1455,6 +1556,9 @@ namespace spirv_detail {
 
     bool Frontend::append(uint16_t op, const std::vector<uint32_t>& args) {
         if (!cur_fn_ || cur_fn_->blocks.empty()) return false;
+        const uint32_t result_id = instruction_result_id(op, args);
+        if (result_id != 0 && args.size() >= 2)
+            parsed_value_types_[result_id] = args[0];
         Insn i;
         i.op = op;
         i.args = args;
@@ -2082,6 +2186,7 @@ namespace spirv_detail {
     bool Frontend::handle_constant(uint16_t op, const std::vector<uint32_t>& a,
                          std::string* error) {
         if (a.size() < 2) return fail(error, "malformed constant");
+        parsed_value_types_[a[1]] = a[0];
         if (op == OpConstantCompositeReplicateEXT ||
             op == OpSpecConstantCompositeReplicateEXT) {
             const char* name =
@@ -2155,6 +2260,136 @@ namespace spirv_detail {
         return true;
     }
 
+    bool Frontend::validate_fp_fast_math_mask(uint32_t mask, bool is_default,
+                                               std::string* error) const {
+        if (mask & ~kFpFastMathKnownMask) {
+            char buf[32];
+            std::snprintf(buf, sizeof buf, "0x%x", static_cast<unsigned>(mask));
+            return fail(error,
+                        std::string("FP Fast Math Mode mask ") + buf +
+                            " contains unsupported bits");
+        }
+        const uint32_t tf = kFpFastMathAllowTransform;
+        const uint32_t cr = kFpFastMathAllowContract | kFpFastMathAllowReassoc;
+        if ((mask & tf) != 0 && (mask & cr) != cr)
+            return fail(error,
+                        "AllowTransform requires AllowContract and "
+                        "AllowReassoc in FP Fast Math Mode");
+        if (is_default && (mask & kFpFastMathFast) != 0)
+            return fail(error,
+                        "FPFastMathDefault Fast-Math Mode must not include "
+                        "Fast");
+        return true;
+    }
+
+    bool Frontend::fp_type_widths(uint32_t type_id,
+                                  std::set<uint32_t>* widths,
+                                  int depth) const {
+        if (depth > 16) return false;
+        const Type* t = type_of(type_id);
+        if (!t) return false;
+        switch (t->kind) {
+            case Type::Float:
+                widths->insert(t->width);
+                return true;
+            case Type::Vector:
+            case Type::Matrix:
+            case Type::Array:
+            case Type::RuntimeArray:
+                return fp_type_widths(t->elem, widths, depth + 1);
+            case Type::Struct: {
+                bool any = false;
+                for (uint32_t m : t->members)
+                    any = fp_type_widths(m, widths, depth + 1) || any;
+                return any;
+            }
+            default:
+                return false;
+        }
+    }
+
+    bool Frontend::fp_fast_math_target_widths(
+        uint32_t target, bool* found, std::set<uint32_t>* widths) const {
+        *found = false;
+        for (const Function& f : functions_) {
+            for (const Block& b : f.blocks) {
+                for (const Insn& ins : b.insns) {
+                    if (instruction_result_id(ins.op, ins.args) != target)
+                        continue;
+                    *found = true;
+                    if (ins.args.size() < 2) return true;
+                    fp_type_widths(ins.args[0], widths);
+                    auto add_operand = [&](uint32_t id) {
+                        auto vt = parsed_value_types_.find(id);
+                        if (vt != parsed_value_types_.end())
+                            fp_type_widths(vt->second, widths);
+                    };
+                    if (ins.op == OpExtInst) {
+                        for (size_t k = 4; k < ins.args.size(); ++k)
+                            add_operand(ins.args[k]);
+                    } else if (ins.op == OpCompositeExtract) {
+                        // Composite operand, then literal component indices.
+                        if (ins.args.size() >= 3) add_operand(ins.args[2]);
+                    } else if (ins.op == OpCompositeInsert ||
+                               ins.op == OpVectorShuffle) {
+                        // Two value operands, then literal indices/components.
+                        for (size_t k = 2;
+                             k < ins.args.size() && k < 4; ++k)
+                            add_operand(ins.args[k]);
+                    } else {
+                        for (size_t k = 2; k < ins.args.size(); ++k)
+                            add_operand(ins.args[k]);
+                    }
+                    return true;
+                }
+            }
+        }
+        auto vit = parsed_value_types_.find(target);
+        if (vit != parsed_value_types_.end()) {
+            *found = true;
+            fp_type_widths(vit->second, widths);
+            return true;
+        }
+        return false;
+    }
+
+    bool Frontend::validate_float_controls2(std::string* error) {
+        if (!uses_fp_fast_math_default_) return true;
+        // SPV_KHR_float_controls2 universal validation rules for an entry point
+        // using FPFastMathDefault: reachable instructions must not be decorated
+        // with NoContraction or with an FPFastMathMode mask containing Fast.
+        // (SignedZeroInfNanPreserve/ContractionOff conflicts are checked with
+        // the execution modes; NoContraction+FPFastMathMode on one target is
+        // rejected during decoration application.)
+        std::set<uint32_t> reachable;
+        collect_reachable_functions(entry_id_, &reachable);
+        for (const Function& f : functions_) {
+            if (!reachable.count(f.id)) continue;
+            for (const Block& b : f.blocks) {
+                for (const Insn& ins : b.insns) {
+                    const uint32_t id =
+                        instruction_result_id(ins.op, ins.args);
+                    if (id == 0) continue;
+                    auto dit = decorations_.find(id);
+                    if (dit == decorations_.end()) continue;
+                    const Decoration& d = dit->second;
+                    if (d.has_no_contraction)
+                        return fail(error,
+                                    "NoContraction cannot be used by an "
+                                    "entry point with the FPFastMathDefault "
+                                    "execution mode");
+                    if (d.has_fp_fast_math_mode &&
+                        (d.fp_fast_math_mode & kFpFastMathFast) != 0)
+                        return fail(error,
+                                    "FPFastMathMode Fast cannot be used by "
+                                    "an entry point with the FPFastMathDefault "
+                                    "execution mode");
+                }
+            }
+        }
+        return true;
+    }
+
     bool Frontend::apply_decorations(std::string* error) {
         // First collect each OpDecorationGroup's templates (OpDecorate
         // instructions whose target is the group id; offsets/flat/etc. are
@@ -2179,6 +2414,7 @@ namespace spirv_detail {
                 dec == DecComponent || dec == DecIndex ||
                 dec == DecBinding || dec == DecDescriptorSet ||
                 dec == DecOffset || dec == DecNoContraction ||
+                dec == DecFPFastMathMode || dec == DecFPRoundingMode ||
                 dec == DecNoSignedWrap || dec == DecNoUnsignedWrap ||
                 dec == DecNonUniform || dec == DecRestrictPointer ||
                 dec == DecAliasedPointer;
@@ -2405,6 +2641,70 @@ namespace spirv_detail {
                 d.has_input_attachment_index = true;
                 d.input_attachment_index = a[2];
                 break;
+            case DecNoContraction:
+                if (d.has_fp_fast_math_mode)
+                    return fail(error,
+                                "FPFastMathMode and NoContraction cannot "
+                                "decorate the same target");
+                d.has_no_contraction = true;
+                break;
+            case DecFPFastMathMode: {
+                if (a.size() != 3)
+                    return fail(error,
+                                a.size() < 3
+                                    ? "malformed FPFastMathMode decoration"
+                                    : "FPFastMathMode decoration takes one "
+                                      "literal Fast-Math Mode operand");
+                const uint32_t mask = a[2];
+                if (!env_.has_capability(CapFloatControls2))
+                    return fail(error,
+                                "FPFastMathMode decoration requires the "
+                                "FloatControls2 capability");
+                if (d.has_fp_fast_math_mode)
+                    return fail(error,
+                                "duplicate FPFastMathMode decoration on "
+                                "SPIR-V id " +
+                                    std::to_string(target));
+                if (d.has_no_contraction)
+                    return fail(error,
+                                "FPFastMathMode and NoContraction cannot "
+                                "decorate the same target");
+                if (!validate_fp_fast_math_mask(mask, false, error))
+                    return false;
+                bool found = false;
+                std::set<uint32_t> widths;
+                if (!fp_fast_math_target_widths(target, &found, &widths))
+                    return fail(error,
+                                "FPFastMathMode decoration target id " +
+                                    std::to_string(target) +
+                                    " is not a defined instruction or value");
+                if (widths.empty())
+                    return fail(error,
+                                "FPFastMathMode decoration on SPIR-V id " +
+                                    std::to_string(target) +
+                                    " is only valid on an instruction that "
+                                    "uses a floating-point result or operand "
+                                    "type");
+                for (uint32_t width : widths) {
+                    if (!signed_zero_inf_nan_preserve_supported(width) &&
+                        (mask & (kFpFastMathNSZ | kFpFastMathNotInf |
+                                 kFpFastMathNotNaN)) !=
+                            (kFpFastMathNSZ | kFpFastMathNotInf |
+                             kFpFastMathNotNaN))
+                        return fail(error,
+                                    "FPFastMathMode for " +
+                                        std::to_string(width) +
+                                        "-bit float must include NSZ, NotInf "
+                                        "and NotNaN flags because "
+                                        "shaderSignedZeroInfNanPreserve"
+                                        "Float" +
+                                        std::to_string(width) +
+                                        " is not supported");
+                }
+                d.has_fp_fast_math_mode = true;
+                d.fp_fast_math_mode = mask;
+                break;
+            }
             case DecFPRoundingMode:
                 if (a.size() < 3)
                     return fail(error, "malformed FPRoundingMode decoration");

@@ -1750,6 +1750,272 @@ void test_float_controls_modes() {
     }
 }
 
+void test_float_controls2_modes() {
+    using aurora_spirv13_test::FloatControls2ProbeOptions;
+    auto probe = [&](const FloatControls2ProbeOptions& o) {
+        return aurora_spirv13_test::shader_float_controls2_probe(o);
+    };
+    auto check = [&](const std::vector<uint8_t>& blob, bool want_ok,
+                     const char* needle, const char* name) {
+        aurora::CompileResult r = compile_bytes(blob);
+        if (want_ok) {
+            CHECK(r.ok, (std::string(name) + ": " + r.error).c_str());
+        } else {
+            CHECK(!r.ok, name);
+            if (!r.ok)
+                CHECK(r.error.find(needle) != std::string::npos,
+                      (std::string(name) + " error '" + r.error +
+                       "' must mention " + needle)
+                          .c_str());
+        }
+        return r;
+    };
+
+    // Full extension module compiles, metadata is recorded, AISA is
+    // byte-identical to baseline and the RefBackend result is 3.
+    {
+        const auto pos = aurora_spirv13_test::shader_float_controls2_module();
+        const auto base =
+            aurora_spirv13_test::shader_float_controls2_module(
+                false, false, false, false);
+        const auto ext_only =
+            aurora_spirv13_test::shader_float_controls2_module(
+                false, true, false, false);
+        auto cp = compile_bytes(pos);
+        auto cb = compile_bytes(base);
+        auto ce = compile_bytes(ext_only);
+        CHECK(cp.ok, ("float-controls2 front-end: " + cp.error).c_str());
+        CHECK(cb.ok, ("float-controls2 baseline: " + cb.error).c_str());
+        CHECK(ce.ok, ("float-controls2 extension-only: " + ce.error).c_str());
+        if (cp.ok && cb.ok) {
+            CHECK(cp.uses_shader_float_controls2 &&
+                      cp.uses_shader_float_controls2_extension,
+                  "float-controls2 metadata bits recorded");
+            CHECK(!cb.uses_shader_float_controls2 &&
+                      !cb.uses_shader_float_controls2_extension,
+                  "baseline float-controls2 metadata clear");
+            CHECK(cp.code == cb.code,
+                  "float-controls2 mode/decorations keep AISA byte-identical");
+            uint32_t out = 0;
+            CHECK(run_compute_word(cp, &out) && out == 3u,
+                  "float-controls2 RefBackend result is 3");
+        }
+        if (ce.ok)
+            CHECK(ce.uses_shader_float_controls2_extension &&
+                      !ce.uses_shader_float_controls2,
+                  "extension-only module sets only extension metadata");
+    }
+
+    // Capability/extension/version and encoding rules.
+    {
+        FloatControls2ProbeOptions o;
+        o.with_default_mode = false;
+        o.with_decoration = false;
+        check(probe(o), true, "", "declaration-only float-controls2 accepted");
+        o = {};
+        o.float_controls2_capability = false;
+        check(probe(o), false, "FloatControls2",
+              "FPFastMathDefault without capability rejected");
+        o = {};
+        o.with_default_mode = false;
+        o.with_decoration = true;
+        o.decoration_mask = 0;
+        o.float_controls2_capability = false;
+        check(probe(o), false, "FloatControls2",
+              "FPFastMathMode without capability rejected");
+        o = {};
+        o.extension = false;
+        o.with_default_mode = false;
+        o.with_decoration = false;
+        check(probe(o), false, "SPV_KHR_float_controls2",
+              "FloatControls2 capability without extension rejected");
+        o = {};
+        o.with_default_mode = false;
+        o.with_decoration = false;
+        o.version = 0x00010100u;  // SPIR-V 1.1
+        check(probe(o), false, "1.2",
+              "SPV_KHR_float_controls2 on SPIR-V 1.1 rejected");
+        o = {};
+        o.literal_default_mode = true;
+        check(probe(o), false, "OpExecutionModeId",
+              "FPFastMathDefault requires OpExecutionModeId encoding");
+    }
+
+    // FPFastMathDefault numeric type/mode constant/duplicate rules.
+    {
+        FloatControls2ProbeOptions o;
+        o.float16_capability = true;
+        o.default_target = 3;
+        check(probe(o), true, "", "FPFastMathDefault float16 target accepted");
+        o = {};
+        o.default_target = 1;
+        check(probe(o), false, "scalar",
+              "FPFastMathDefault vector target rejected");
+        o = {};
+        o.default_target = 2;
+        check(probe(o), false, "scalar",
+              "FPFastMathDefault integer target rejected");
+        o = {};
+        o.mode_opcode = 50;
+        check(probe(o), false, "specialization",
+              "FPFastMathDefault spec-constant mode rejected");
+        o = {};
+        o.mode_type = 1;
+        check(probe(o), false, "32-bit integer",
+              "FPFastMathDefault float mode constant rejected");
+        o = {};
+        o.mode_opcode = 46;
+        check(probe(o), true, "",
+              "FPFastMathDefault OpConstantNull mode accepted");
+        o = {};
+        o.duplicate_default_mode = true;
+        check(probe(o), false, "more than once",
+              "duplicate FPFastMathDefault target rejected");
+        o = {};
+        o.mode_value = 0x80000u;
+        check(probe(o), false, "mask",
+              "FPFastMathDefault unknown bit rejected");
+        o = {};
+        o.mode_value = 0x40000u;
+        check(probe(o), false, "AllowTransform",
+              "FPFastMathDefault AllowTransform requires bits");
+        o = {};
+        o.mode_value = 0x10u;
+        check(probe(o), false, "Fast",
+              "FPFastMathDefault Fast bit rejected");
+        o = {};
+        o.mode_value = 0x7000Fu;
+        check(probe(o), true, "",
+              "FPFastMathDefault full relaxed mask accepted");
+    }
+
+    // Decoration target/mask rules and old-mode interactions.
+    {
+        FloatControls2ProbeOptions o;
+        o.with_default_mode = false;
+        o.with_decoration = true;
+        o.decoration_mask = 0x7001Fu;
+        check(probe(o), true, "",
+              "FPFastMathMode Fast decoration without default accepted");
+        o = {};
+        o.with_decoration = true;
+        o.decoration_mask = 0;
+        o.with_default_mode = true;
+        check(probe(o), true, "",
+              "FPFastMathMode decoration with default accepted");
+        o = {};
+        o.with_decoration = true;
+        o.decoration_mask = 0x7001Fu;
+        o.with_default_mode = false;
+        o.body_opcode = 128;  // OpIAdd
+        check(probe(o), false, "floating-point",
+              "FPFastMathMode on integer instruction rejected");
+        o = {};
+        o.with_decoration = true;
+        o.decoration_mask = 0;
+        o.with_default_mode = false;
+        o.decorate_type = true;
+        check(probe(o), false, "FPFastMathMode",
+              "FPFastMathMode on type id rejected");
+        o = {};
+        o.with_decoration = true;
+        o.decoration_mask = 0;
+        o.with_default_mode = false;
+        o.decorate_duplicate = true;
+        check(probe(o), false, "duplicate",
+              "duplicate FPFastMathMode decoration rejected");
+        o = {};
+        o.with_decoration = true;
+        o.decoration_mask = 0x40000u;
+        o.with_default_mode = false;
+        check(probe(o), false, "AllowTransform",
+              "FPFastMathMode AllowTransform requires bits");
+        o = {};
+        o.with_decoration = true;
+        o.decoration_mask = 0x80000u;
+        o.with_default_mode = false;
+        check(probe(o), false, "mask",
+              "FPFastMathMode unknown bit rejected");
+        o = {};
+        o.with_decoration = true;
+        o.decoration_mask = 0;
+        o.with_default_mode = false;
+        o.no_contraction_on_body = true;
+        check(probe(o), false, "NoContraction",
+              "FPFastMathMode + NoContraction same target rejected");
+        o = {};
+        o.with_default_mode = true;
+        o.with_decoration = false;
+        o.no_contraction_on_body = true;
+        check(probe(o), false, "NoContraction",
+              "NoContraction in FPFastMathDefault entry rejected");
+        o = {};
+        o.with_decoration = true;
+        o.decoration_mask = 0x10u;
+        check(probe(o), false, "Fast",
+              "Fast decoration in FPFastMathDefault entry rejected");
+        o = {};
+        o.with_default_mode = true;
+        o.with_decoration = false;
+        o.signed_zero_inf_nan_preserve_capability = true;
+        o.signed_zero_inf_nan_preserve_mode = true;
+        check(probe(o), false, "SignedZeroInfNanPreserve",
+              "SignedZeroInfNanPreserve with FPFastMathDefault rejected");
+        o = {};
+        o.with_default_mode = false;
+        o.with_decoration = false;
+        o.signed_zero_inf_nan_preserve_capability = true;
+        o.signed_zero_inf_nan_preserve_mode = true;
+        check(probe(o), true, "",
+              "SignedZeroInfNanPreserve without default accepted");
+        o = {};
+        o.with_unreachable_function = true;
+        o.unreachable_fast = true;
+        o.unreachable_no_contraction = true;
+        o.with_decoration = false;
+        check(probe(o), true, "",
+              "unreachable Fast/NoContraction with default accepted");
+    }
+
+    // Multiple FPFastMathDefault Target Types (float16 + float32) and a
+    // bool-result comparison instruction decorated with FPFastMathMode.
+    {
+        Module m;
+        m.ins(17, {1});
+        m.ins(17, {6029});
+        m.ins(17, {9});  // Float16
+        m.ins(10, Module::str_words("SPV_KHR_float_controls2"));
+        m.ins(14, {0, 1});
+        m.entry_point(5, 7, "main");
+        m.ins(331, {7, 6028, 4, 6});  // default float32
+        m.ins(331, {7, 6028, 5, 6});  // default float16
+        m.ins(16, {7, 17, 1, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(21, {3, 32, 0});
+        m.ins(22, {4, 32});
+        m.ins(22, {5, 16});
+        m.ins(20, {8});  // bool
+        m.ins(43, {3, 6, 0});
+        m.ins(43, {4, 9, 0x3F800000u});
+        m.ins(43, {4, 10, 0x40000000u});
+        m.ins(71, {11, 40, 0});  // FPFastMathMode on comparison
+        m.ins(54, {1, 7, 0, 2});
+        m.ins(248, {12});
+        m.ins(180, {8, 11, 9, 10});  // OpFOrdEqual
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(13);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(r.ok, ("dual default float16/float32 probe: " + r.error)
+                        .c_str());
+        CHECK(r.ok && r.uses_shader_float_controls2 &&
+                  r.uses_shader_float_controls2_extension,
+              "dual-default comparison module records float-controls2 "
+              "metadata");
+    }
+}
+
 void test_nonsemantic_info() {
     auto ns_import = [](uint32_t id, const char* name) {
         std::vector<uint32_t> a = {id};
@@ -2660,6 +2926,7 @@ int main() {
     test_decorations_and_module_scope();
     test_terminate_extension();
     test_float_controls_modes();
+    test_float_controls2_modes();
     test_nonsemantic_info();
     test_relaxed_extended_instruction();
     test_replicated_composites();

@@ -25,6 +25,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_KHR_bind_memory2", 1},
     {"VK_KHR_get_memory_requirements2", 1},
     {"VK_KHR_shader_float_controls", 1},
+    {"VK_KHR_shader_float_controls2", 1},
     {"VK_KHR_shader_non_semantic_info", 1},
     {"VK_KHR_shader_integer_dot_product", 1},
     {"VK_KHR_timeline_semaphore", 1},
@@ -375,6 +376,10 @@ const DepAtom kDepAtoms[] = {
     // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_get_physical_device_properties2", 0u, true},
     {"VK_VERSION_1_1", 0x00401000u, false},
+    // VK_KHR_shader_float_controls2:
+    // VK_VERSION_1_1 AND VK_KHR_shader_float_controls
+    {"VK_VERSION_1_1", 0x00401000u, false},
+    {"VK_KHR_shader_float_controls", 0u, false},
 };
 const DepTerm kDepTerms[] = {
     {0, 1},  // VK_KHR_get_physical_device_properties2
@@ -532,6 +537,7 @@ const DepTerm kDepTerms[] = {
     {172, 1},  // VK_KHR_shader_relaxed_extended_instruction: VK_VERSION_1_1
     {173, 1},  // VK_EXT_shader_replicated_composites: VK_KHR_get_physical_device_properties2
     {174, 1},  // VK_EXT_shader_replicated_composites: VK_VERSION_1_1
+    {175, 2},  // VK_KHR_shader_float_controls2: VK_VERSION_1_1 AND VK_KHR_shader_float_controls
 };
 const DepExtension kDepExtensions[] = {
     {"VK_EXT_color_write_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
@@ -628,6 +634,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_EXT_image_compression_control", 149, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_shader_relaxed_extended_instruction", 151, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_shader_replicated_composites", 153, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_KHR_shader_float_controls2", 155, 1},  // VK_VERSION_1_1 AND VK_KHR_shader_float_controls
 };
 
 struct CommandEntry {
@@ -1308,7 +1315,8 @@ bool extension_hidden_for_api_profile(const char* name, uint32_t api_version) {
          std::strcmp(name,
                      "VK_KHR_shader_maximal_reconvergence") == 0 ||
          std::strcmp(name, "VK_EXT_subgroup_size_control") == 0 ||
-         std::strcmp(name, "VK_KHR_maintenance6") == 0))
+         std::strcmp(name, "VK_KHR_maintenance6") == 0 ||
+         std::strcmp(name, "VK_KHR_shader_float_controls2") == 0))
         return true;  // requires the Vulkan 1.1 / SPIR-V 1.3 environment
     if (api_version == 0 || api_version >= VK_API_VERSION_1_2) return false;
     for (const char* hidden : kHiddenBelow12)

@@ -699,6 +699,176 @@ inline std::vector<uint8_t> shader_replicated_composites_fragment_module(
     return m.bytes();
 }
 
+// Minimal compute shader using SPV_KHR_float_controls2: loads a float from
+// storage-buffer member 1 (zero-initialized by the test harness), computes
+// (x + 2.25) * 1.5 with a fast-math decorated add / FPFastMathDefault, and
+// converts the result to uint into member 0 (3 for x = 0).  Flags build
+// positive/negative variants while keeping semantic instruction ids/bound
+// identical so baseline and controlled shaders emit byte-identical AISA.
+inline std::vector<uint8_t> shader_float_controls2_module(
+    bool with_capability = true, bool with_extension = true,
+    bool with_default = true, bool with_decoration = true,
+    uint32_t decoration_mask = 0x7000Fu, uint32_t default_mask = 0x7000Fu,
+    uint32_t version = kVersion13) {
+    Module m(version);
+    m.ins(17, {1});  // OpCapability Shader
+    if (with_capability) m.ins(17, {6029});  // FloatControls2
+    if (with_extension)
+        m.ins(10, Module::str_words("SPV_KHR_float_controls2"));
+    m.ins(14, {0, 1});  // Logical GLSL450
+    m.entry_point(5, 15, "main", {9});  // GLCompute, out
+    if (with_default)
+        m.ins(331, {15, 6028, 4, 14});  // OpExecutionModeId FPFastMathDefault
+    m.ins(16, {15, 17, 1, 1, 1});       // LocalSize 1 1 1
+    m.ins(71, {5, 2});                  // Block
+    m.ins(72, {5, 0, 35, 0});           // out offset 0
+    m.ins(72, {5, 1, 35, 4});           // x offset 4
+    m.ins(71, {9, 34, 0});              // DescriptorSet 0
+    m.ins(71, {9, 33, 0});              // Binding 0
+    if (with_decoration)
+        m.ins(71, {19, 40, decoration_mask});  // FPFastMathMode on add
+    m.ins(19, {1});                 // void
+    m.ins(33, {2, 1});              // fn
+    m.ins(21, {3, 32, 0});          // uint
+    m.ins(22, {4, 32});             // float
+    m.ins(30, {5, 3, 4});           // { uint out; float x; }
+    m.ins(32, {6, 12, 5});          // ptr StorageBuffer struct
+    m.ins(32, {7, 12, 3});          // ptr StorageBuffer uint
+    m.ins(32, {8, 12, 4});          // ptr StorageBuffer float
+    m.ins(43, {3, 10, 0});          // uint 0
+    m.ins(43, {3, 11, 1});          // uint 1
+    m.ins(43, {4, 12, 0x40100000u});  // float 2.25
+    m.ins(43, {4, 13, 0x3FC00000u});  // float 1.5
+    m.ins(43, {3, 14, default_mask});  // Fast-Math Mode constant
+    m.ins(59, {6, 9, 12});          // out variable
+    m.ins(54, {1, 15, 0, 2});       // main
+    m.ins(248, {16});               // label
+    m.ins(65, {8, 17, 9, 11});      // &out.x
+    m.ins(61, {4, 18, 17});         // x
+    m.ins(129, {4, 19, 18, 12});    // x + 2.25
+    m.ins(133, {4, 20, 19, 13});    // * 1.5
+    m.ins(109, {3, 21, 20});        // convert FToU -> 3
+    m.ins(65, {7, 22, 9, 10});      // &out.out
+    m.ins(62, {22, 21});            // store
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(23);
+    return m.bytes();
+}
+
+// Configurable minimal compute shader probe for SPV_KHR_float_controls2
+// validation tests.  The body is %16 = OpFAdd (or OpIAdd when body_opcode is
+// 128) over scalar constants; %20 is the entry point and %32/%33 are optional
+// unreachable helper instructions.  Fixed ids make decoration/execution-mode
+// negatives concise without changing the semantic skeleton.
+struct FloatControls2ProbeOptions {
+    uint32_t version = kVersion13;
+    bool shader_capability = true;
+    bool float_controls2_capability = true;
+    bool extension = true;
+    bool signed_zero_inf_nan_preserve_capability = false;
+    bool signed_zero_inf_nan_preserve_mode = false;
+    bool float16_capability = false;
+    bool with_default_mode = true;
+    bool literal_default_mode = false;
+    bool duplicate_default_mode = false;
+    // 0 float32, 1 vec2 float32, 2 uint32, 3 float16
+    uint32_t default_target = 0;
+    // 43 OpConstant, 50 OpSpecConstant, 46 OpConstantNull, 0 no definition
+    uint32_t mode_opcode = 43;
+    // 0 uint32, 1 float32
+    uint32_t mode_type = 0;
+    uint32_t mode_value = 0;
+    bool with_decoration = false;
+    uint32_t decoration_mask = 0;
+    bool decorate_duplicate = false;
+    bool decorate_type = false;
+    bool decorate_constant = false;
+    bool no_contraction_on_body = false;
+    // 129 OpFAdd, 128 OpIAdd
+    uint32_t body_opcode = 129;
+    bool with_unreachable_function = false;
+    bool unreachable_fast = false;
+    bool unreachable_no_contraction = false;
+};
+
+inline std::vector<uint8_t> shader_float_controls2_probe(
+    const FloatControls2ProbeOptions& o = {}) {
+    Module m(o.version);
+    if (o.shader_capability) m.ins(17, {1});
+    if (o.float_controls2_capability) m.ins(17, {6029});
+    if (o.signed_zero_inf_nan_preserve_capability) m.ins(17, {4466});
+    if (o.float16_capability) m.ins(17, {9});
+    if (o.extension)
+        m.ins(10, Module::str_words("SPV_KHR_float_controls2"));
+    m.ins(14, {0, 1});
+    m.entry_point(5, 20, "main");
+    const uint32_t target_id = o.default_target == 0   ? 4u
+                               : o.default_target == 1 ? 5u
+                               : o.default_target == 2 ? 3u
+                                                       : 6u;
+    if (o.with_default_mode) {
+        std::vector<uint32_t> args{20, 6028, target_id, 15};
+        if (o.literal_default_mode)
+            m.ins(16, args);
+        else
+            m.ins(331, args);
+        if (o.duplicate_default_mode) m.ins(331, args);
+    }
+    if (o.signed_zero_inf_nan_preserve_mode)
+        m.ins(16, {20, 4461, 32});
+    m.ins(16, {20, 17, 1, 1, 1});
+    const uint32_t deco_target =
+        o.decorate_type ? 4u : (o.decorate_constant ? 11u : 16u);
+    if (o.with_decoration) {
+        m.ins(71, {deco_target, 40, o.decoration_mask});
+        if (o.decorate_duplicate)
+            m.ins(71, {deco_target, 40, o.decoration_mask});
+    }
+    if (o.no_contraction_on_body) m.ins(71, {16, 42});
+    if (o.with_unreachable_function) {
+        if (o.unreachable_fast) m.ins(71, {32, 40, 0x10});
+        if (o.unreachable_no_contraction) m.ins(71, {33, 42});
+    }
+    m.ins(19, {1});
+    m.ins(33, {2, 1});
+    m.ins(21, {3, 32, 0});
+    m.ins(22, {4, 32});
+    m.ins(23, {5, 4, 2});
+    if (o.float16_capability) m.ins(22, {6, 16});
+    m.ins(43, {4, 11, 0x3F800000u});  // float 1.0
+    m.ins(43, {4, 12, 0x40000000u});  // float 2.0
+    m.ins(43, {3, 13, 1});            // uint 1
+    m.ins(43, {3, 14, 2});            // uint 2
+    if (o.mode_opcode != 0) {
+        const uint32_t mode_type_id = o.mode_type == 0 ? 3u : 4u;
+        if (o.mode_opcode == 46)
+            m.ins(46, {mode_type_id, 15});
+        else if (o.mode_opcode == 50)
+            m.ins(50, {mode_type_id, 15, o.mode_value});
+        else
+            m.ins(43, {mode_type_id, 15, o.mode_value});
+    }
+    m.ins(54, {1, 20, 0, 2});
+    m.ins(248, {21});
+    if (o.body_opcode == 128)
+        m.ins(128, {3, 16, 13, 14});
+    else
+        m.ins(129, {4, 16, 11, 12});
+    m.ins(253, {});
+    m.ins(56, {});
+    if (o.with_unreachable_function) {
+        m.ins(54, {1, 30, 0, 2});
+        m.ins(248, {31});
+        m.ins(129, {4, 32, 11, 12});
+        m.ins(133, {4, 33, 11, 12});
+        m.ins(253, {});
+        m.ins(56, {});
+    }
+    m.set_bound(40);
+    return m.bytes();
+}
+
 // Minimal valid vertex shader with dead SPV_KHR_expect_assume hints before
 // writing gl_Position.  Used to check graphics-stage lowering and AISA
 // invariance; the hints do not affect the output value.

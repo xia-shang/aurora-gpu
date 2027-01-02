@@ -137,6 +137,7 @@ const CapabilityName kCapabilityNames[] = {
     {6034, "AtomicFloat64AddEXT"},
     {6095, "AtomicFloat16AddEXT"},
     {5629, "ExpectAssumeKHR"},
+    {6029, "FloatControls2"},
 };
 
 // Capabilities accepted by the bounded Aurora front-end.  Capabilities that
@@ -222,6 +223,7 @@ bool capability_supported(uint32_t cap) {
         case 5612:  // AtomicFloat32MinMaxEXT
         case 6033:  // AtomicFloat32AddEXT
         case 5629:  // ExpectAssumeKHR (SPV_KHR_expect_assume)
+        case 6029:  // FloatControls2 (SPV_KHR_float_controls2)
             return true;
         default:
             return false;
@@ -239,6 +241,7 @@ const char* const kSupportedExtensions[] = {
     "SPV_KHR_integer_dot_product",
     "SPV_KHR_cooperative_matrix",
     "SPV_KHR_float_controls",
+    "SPV_KHR_float_controls2",
     "SPV_KHR_terminate_invocation",
     "SPV_KHR_vulkan_memory_model",
     "SPV_KHR_physical_storage_buffer",
@@ -436,6 +439,14 @@ bool SpirvEnvironment::finalize(std::string* error) {
         return fail("SPIR-V capability ReplicatedCompositesEXT requires the "
                     "SPV_EXT_replicated_composites extension "
                     "(OpExtension \"SPV_EXT_replicated_composites\")");
+    if (has_capability(CapFloatControls2) &&
+        !has_extension("SPV_KHR_float_controls2"))
+        return fail("SPIR-V capability FloatControls2 requires the "
+                    "SPV_KHR_float_controls2 extension "
+                    "(OpExtension \"SPV_KHR_float_controls2\")");
+    if (has_extension("SPV_KHR_float_controls2") &&
+        header_.version < kSpirvVersion12)
+        return fail("SPV_KHR_float_controls2 requires SPIR-V 1.2 or later");
     const bool explicit_layout_ext =
         has_extension("SPV_KHR_workgroup_memory_explicit_layout");
     if (explicit_layout_cap && !explicit_layout_ext)

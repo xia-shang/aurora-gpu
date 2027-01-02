@@ -349,8 +349,9 @@ enum SpvDecoration : uint32_t {
     DecBinding = 33,
     DecDescriptorSet = 34,
     DecOffset = 35,
-    DecNoContraction = 42,
     DecFPRoundingMode = 39,
+    DecFPFastMathMode = 40,
+    DecNoContraction = 42,
     DecInputAttachmentIndex = 43,
     DecNoSignedWrap = 4469,
     DecNoUnsignedWrap = 4470,
@@ -523,7 +524,22 @@ constexpr uint32_t kSemanticsOrderMask = 0x1E;  // Acquire/Release/AcqRel/SC
 enum ExecutionMode : uint32_t {
     ExecutionModeSubgroupUniformControlFlowKHR = 4421,
     ExecutionModeMaximallyReconvergesKHR = 6023,
+    ExecutionModeFPFastMathDefault = 6028,
 };
+
+// SPV_KHR_float_controls2 FP Fast Math Mode bitmask (SPIR-V 3.15).
+constexpr uint32_t kFpFastMathNotNaN = 0x1u;
+constexpr uint32_t kFpFastMathNotInf = 0x2u;
+constexpr uint32_t kFpFastMathNSZ = 0x4u;
+constexpr uint32_t kFpFastMathAllowRecip = 0x8u;
+constexpr uint32_t kFpFastMathFast = 0x10u;
+constexpr uint32_t kFpFastMathAllowContract = 0x10000u;
+constexpr uint32_t kFpFastMathAllowReassoc = 0x20000u;
+constexpr uint32_t kFpFastMathAllowTransform = 0x40000u;
+constexpr uint32_t kFpFastMathKnownMask =
+    kFpFastMathNotNaN | kFpFastMathNotInf | kFpFastMathNSZ |
+    kFpFastMathAllowRecip | kFpFastMathFast | kFpFastMathAllowContract |
+    kFpFastMathAllowReassoc | kFpFastMathAllowTransform;
 
 enum ExecutionModel : uint32_t {
     ExecutionModelVertex = 0,
@@ -628,6 +644,10 @@ struct Decoration {
     // FPRoundingMode decoration on an OpFConvert result (0 RTE, 1 RTZ).
     bool has_fp_rounding = false;
     uint32_t fp_rounding = 0;
+    // SPV_KHR_float_controls2 FPFastMathMode decoration and NoContraction.
+    bool has_fp_fast_math_mode = false;
+    uint32_t fp_fast_math_mode = 0;
+    bool has_no_contraction = false;
 };
 
 struct Variable {
@@ -1026,6 +1046,19 @@ private:
     bool validate_entry_point_interface(std::string* error);
 
     bool validate_maximal_reconvergence(std::string* error);
+
+    bool validate_float_controls2(std::string* error);
+    bool validate_fp_fast_math_mask(uint32_t mask, bool is_default,
+                                    std::string* error) const;
+    bool fp_type_widths(uint32_t type_id, std::set<uint32_t>* widths,
+                        int depth = 0) const;
+    bool fp_fast_math_target_widths(uint32_t target, bool* found,
+                                    std::set<uint32_t>* widths) const;
+    static bool signed_zero_inf_nan_preserve_supported(uint32_t width) {
+        // Mirrors VkPhysicalDeviceFloatControlsProperties in this ICD:
+        // signed zero/Inf/NaN preservation is advertised for 16/32-bit only.
+        return width == 16u || width == 32u;
+    }
 
     bool handle_instruction(uint16_t op, const std::vector<uint32_t>& a,
                             std::string* error);
@@ -2290,6 +2323,15 @@ private:
     bool uses_non_semantic_info_ = false;
     bool uses_shader_replicated_composites_ = false;
     bool uses_shader_replicated_composites_extension_ = false;
+    bool uses_shader_float_controls2_ = false;
+    bool uses_shader_float_controls2_extension_ = false;
+    bool uses_fp_fast_math_default_ = false;
+    bool uses_signed_zero_inf_nan_preserve_ = false;
+    std::set<uint32_t> fp_fast_math_default_types_;
+    // Parse-time value id -> result type id map for all constants, variables,
+    // parameters and function instructions.  Used to validate FPFastMathMode
+    // target/width rules before lowering.
+    std::map<uint32_t, uint32_t> parsed_value_types_;
     bool uses_workgroup_memory_explicit_layout_ = false;
     bool uses_workgroup_memory_explicit_layout_extension_ = false;
     bool uses_workgroup_memory_explicit_layout_8bit_access_ = false;

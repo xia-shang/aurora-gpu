@@ -689,6 +689,15 @@ struct CompileResult {
     // pipeline creation requires VK_EXT_shader_replicated_composites to be
     // enabled.
     bool uses_shader_replicated_composites_extension = false;
+    // VK_KHR_shader_float_controls2 feature gating: the module declares the
+    // SPIR-V FloatControls2 capability (SPV_KHR_float_controls2).  Pipeline
+    // creation requires the shaderFloatControls2 feature; the fast-math
+    // decorations/execution mode are permissions only and leave the strict
+    // per-operation AISA stream byte-identical.
+    bool uses_shader_float_controls2 = false;
+    // The module declares OpExtension "SPV_KHR_float_controls2"; pipeline
+    // creation requires VK_KHR_shader_float_controls2 to be enabled.
+    bool uses_shader_float_controls2_extension = false;
     // VK_KHR_workgroup_memory_explicit_layout shader metadata.  The base
     // capability covers the extension's explicit Workgroup Block layout;
     // scalar layout is tracked separately when a block's offsets/strides

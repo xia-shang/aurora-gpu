@@ -6953,6 +6953,124 @@ void test_shader_replicated_composites() {
 // SPV_KHR_workgroup_memory_explicit_layout: explicit Workgroup Block layout
 // with Offset/ArrayStride, scalar-alignment feature, aliasing shared storage
 // and negative validation through the LLVM compiler pipeline.
+
+// SPV_KHR_float_controls2 through the LLVM pipeline: metadata, AISA
+// invariance against the baseline, and representative validation negatives.
+void test_shader_float_controls2() {
+    using aurora_spirv13_test::FloatControls2ProbeOptions;
+    const std::vector<uint8_t> pos =
+        aurora_spirv13_test::shader_float_controls2_module();
+    const std::vector<uint8_t> base =
+        aurora_spirv13_test::shader_float_controls2_module(
+            false, false, false, false);
+    const std::vector<uint8_t> ext_only =
+        aurora_spirv13_test::shader_float_controls2_module(
+            false, true, false, false);
+    aurora::LlvmCompileResult plr =
+        aurora::compile_spirv_llvm(pos.data(), pos.size(), {});
+    aurora::LlvmCompileResult blr =
+        aurora::compile_spirv_llvm(base.data(), base.size(), {});
+    aurora::LlvmCompileResult elr =
+        aurora::compile_spirv_llvm(ext_only.data(), ext_only.size(), {});
+    CHECK(plr.result.ok, ("float-controls2 LLVM: " + plr.result.error)
+                             .c_str());
+    CHECK(blr.result.ok, ("float-controls2 baseline LLVM: " +
+                          blr.result.error)
+                             .c_str());
+    CHECK(elr.result.ok, ("float-controls2 extension-only LLVM: " +
+                          elr.result.error)
+                             .c_str());
+    CHECK(plr.result.ok && plr.result.uses_shader_float_controls2 &&
+              plr.result.uses_shader_float_controls2_extension,
+          "float-controls2 LLVM metadata records extension and feature");
+    CHECK(blr.result.ok && !blr.result.uses_shader_float_controls2 &&
+              !blr.result.uses_shader_float_controls2_extension,
+          "float-controls2 LLVM baseline metadata clear");
+    CHECK(elr.result.ok &&
+              elr.result.uses_shader_float_controls2_extension &&
+              !elr.result.uses_shader_float_controls2,
+          "float-controls2 LLVM extension-only metadata");
+    CHECK(plr.result.ok && blr.result.ok &&
+              plr.result.code == blr.result.code,
+          "float-controls2 mode/decorations preserve LLVM-pipeline AISA");
+
+    const auto check_probe = [&](const FloatControls2ProbeOptions& o,
+                                 bool want_ok, const char* needle,
+                                 const char* name) {
+        const std::vector<uint8_t> blob =
+            aurora_spirv13_test::shader_float_controls2_probe(o);
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        if (want_ok) {
+            CHECK(lr.result.ok, (std::string(name) + ": " +
+                                 lr.result.error)
+                                    .c_str());
+        } else {
+            CHECK(!lr.result.ok, name);
+            if (!lr.result.ok)
+                CHECK(lr.result.error.find(needle) != std::string::npos,
+                      (std::string(name) + " error '" + lr.result.error +
+                       "' must mention " + needle)
+                          .c_str());
+        }
+    };
+    {
+        FloatControls2ProbeOptions o;
+        o.with_default_mode = false;
+        o.with_decoration = false;
+        check_probe(o, true, "", "declaration-only probe compiles via LLVM");
+        o = {};
+        o.default_target = 1;
+        check_probe(o, false, "scalar",
+                    "vector FPFastMathDefault target rejected via LLVM");
+        o = {};
+        o.mode_opcode = 50;
+        check_probe(o, false, "specialization",
+                    "spec-constant FPFastMathDefault mode rejected via LLVM");
+        o = {};
+        o.duplicate_default_mode = true;
+        check_probe(o, false, "more than once",
+                    "duplicate FPFastMathDefault target rejected via LLVM");
+        o = {};
+        o.with_decoration = true;
+        o.decoration_mask = 0u;
+        o.no_contraction_on_body = true;
+        check_probe(o, false, "NoContraction",
+                    "FPFastMathMode+NoContraction rejected via LLVM");
+        o = {};
+        o.with_unreachable_function = true;
+        o.unreachable_fast = true;
+        o.unreachable_no_contraction = true;
+        o.with_decoration = false;
+        check_probe(o, true, "",
+                    "unreachable Fast/NoContraction with default ok via LLVM");
+    }
+    {
+        const auto missing_cap =
+            aurora_spirv13_test::shader_float_controls2_module(
+                false, true, true, false);
+        aurora::LlvmCompileResult r = aurora::compile_spirv_llvm(
+            missing_cap.data(), missing_cap.size(), {});
+        CHECK(!r.result.ok &&
+                  r.result.error.find("FloatControls2") !=
+                      std::string::npos,
+              "FPFastMathDefault without capability rejected via LLVM");
+        const auto bad_mask =
+            aurora_spirv13_test::shader_float_controls2_module(
+                true, true, true, false, 0u, 0x40000u);
+        r = aurora::compile_spirv_llvm(bad_mask.data(), bad_mask.size(), {});
+        CHECK(!r.result.ok &&
+                  r.result.error.find("AllowTransform") != std::string::npos,
+              "AllowTransform mask rejected via LLVM");
+    }
+    std::printf("  shader_float_controls2/LLVM: metadata, AISA parity and "
+                "validation negatives ok\n");
+}
+
+// SPV_KHR_workgroup_memory_explicit_layout: explicit Workgroup Block layout
+// with Offset/ArrayStride, scalar-alignment feature, aliasing shared storage
+// and negative validation through the LLVM compiler pipeline.
+
 void test_workgroup_memory_explicit_layout() {
     using aurora_spirv13_test::Module;
     using aurora_spirv13_test::kVersion14;
@@ -16315,6 +16433,7 @@ int main() {
     test_shader_expect_assume();
     test_shader_relaxed_extended_instruction();
     test_shader_replicated_composites();
+    test_shader_float_controls2();
     test_workgroup_memory_explicit_layout();
     test_sparse_layout();
     test_storage_images();

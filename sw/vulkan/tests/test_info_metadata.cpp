@@ -237,6 +237,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT replicated_feat{};
     replicated_feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
+    VkPhysicalDeviceShaderFloatControls2FeaturesKHR float_controls2_feat{};
+    float_controls2_feat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR;
     VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg_explicit{};
     wg_explicit.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
@@ -283,7 +286,8 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     smi.pNext = &expect_assume;
     expect_assume.pNext = &relaxed_feat;
     relaxed_feat.pNext = &replicated_feat;
-    replicated_feat.pNext = &wg_explicit;
+    replicated_feat.pNext = &float_controls2_feat;
+    float_controls2_feat.pNext = &wg_explicit;
     wg_explicit.pNext = &astc_decode_feat;
     maxreconv.pNext = &minlod;
     minlod.pNext = &line_feat;
@@ -407,6 +411,9 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     EXPECT(replicated_feat.shaderReplicatedComposites == VK_TRUE,
            "VK_EXT_shader_replicated_composites feature reports true in this "
            "profile");
+    EXPECT(float_controls2_feat.shaderFloatControls2 == VK_TRUE,
+           "VK_KHR_shader_float_controls2 shaderFloatControls2 feature "
+           "reports true in this profile");
     EXPECT(minlod.minLod == VK_TRUE,
            "VK_EXT_image_view_min_lod feature reports true in this profile");
     EXPECT(wg_explicit.workgroupMemoryExplicitLayout == VK_TRUE &&
@@ -956,6 +963,7 @@ void test_default_api13() {
              "VK_KHR_shader_expect_assume",
              "VK_KHR_shader_relaxed_extended_instruction",
              "VK_EXT_shader_replicated_composites",
+             "VK_KHR_shader_float_controls2",
              "VK_KHR_workgroup_memory_explicit_layout",
              "VK_KHR_line_rasterization",
              "VK_EXT_line_rasterization",
@@ -1083,6 +1091,11 @@ void test_default_api13() {
                    &replicated_ver) &&
                replicated_ver == 1,
            "VK_EXT_shader_replicated_composites advertised at spec version 1");
+    uint32_t float_controls2_ver = 0;
+    EXPECT(has_ext(dexts, "VK_KHR_shader_float_controls2",
+                   &float_controls2_ver) &&
+               float_controls2_ver == 1,
+           "VK_KHR_shader_float_controls2 advertised at spec version 1");
     uint32_t workgroup_explicit_ver = 0;
     EXPECT(has_ext(dexts, "VK_KHR_workgroup_memory_explicit_layout",
                    &workgroup_explicit_ver) &&
@@ -1370,6 +1383,16 @@ void test_default_api13() {
         EXPECT(replicated.shaderReplicatedComposites == VK_TRUE,
                "VK_EXT_shader_replicated_composites feature queried true on "
                "1.3");
+        VkPhysicalDeviceShaderFloatControls2FeaturesKHR fc2_query{};
+        fc2_query.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR;
+        fc2_query.shaderFloatControls2 = VK_FALSE;
+        VkPhysicalDeviceFeatures2 fc2f2{};
+        fc2f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        fc2f2.pNext = &fc2_query;
+        vkGetPhysicalDeviceFeatures2(phys, &fc2f2);
+        EXPECT(fc2_query.shaderFloatControls2 == VK_TRUE,
+               "VK_KHR_shader_float_controls2 feature queried true on 1.3");
         VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg{};
         wg.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
@@ -3428,6 +3451,7 @@ void test_profile11() {
                has_ext(dexts,
                        "VK_KHR_shader_relaxed_extended_instruction") &&
                has_ext(dexts, "VK_EXT_shader_replicated_composites") &&
+               has_ext(dexts, "VK_KHR_shader_float_controls2") &&
                has_ext(dexts, "VK_KHR_maintenance6") &&
                has_ext(dexts, "VK_KHR_workgroup_memory_explicit_layout") &&
                has_ext(dexts, "VK_KHR_line_rasterization") &&
@@ -3453,6 +3477,12 @@ void test_profile11() {
                maximal11_ver == 1,
            "1.1 profile advertises VK_KHR_shader_maximal_reconvergence at "
            "spec version 1");
+    uint32_t float_controls2_11_ver = 0;
+    EXPECT(has_ext(dexts, "VK_KHR_shader_float_controls2",
+                   &float_controls2_11_ver) &&
+               float_controls2_11_ver == 1,
+           "1.1 profile advertises VK_KHR_shader_float_controls2 at spec "
+           "version 1");
     uint32_t image_rob11_ver = 0;
     EXPECT(has_ext(dexts, "VK_EXT_image_robustness", &image_rob11_ver) &&
                image_rob11_ver == 1,
@@ -4206,6 +4236,17 @@ void test_profile11() {
         if (bad) vkDestroyDevice(bad, nullptr);
     }
     {
+        VkPhysicalDeviceShaderFloatControls2FeaturesKHR fc2{};
+        fc2.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 fc2f2{};
+        fc2f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        fc2f2.pNext = &fc2;
+        vkGetPhysicalDeviceFeatures2(phys, &fc2f2);
+        EXPECT(fc2.shaderFloatControls2 == VK_TRUE,
+               "1.1 profile reports shaderFloatControls2 feature true");
+    }
+    {
         VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR rot{};
         rot.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR;
@@ -4291,6 +4332,49 @@ void test_profile11() {
             phys, {"VK_KHR_shader_float_controls", "VK_KHR_spirv_1_4"},
             nullptr, &ok));
         if (ok) vkDestroyDevice(ok, nullptr);
+    }
+    {
+        // VK_KHR_shader_float_controls2 requires Vulkan 1.1 AND
+        // VK_KHR_shader_float_controls.  Test both missing dependency and
+        // extension-only/full feature devices at the 1.1 profile.
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT_RESULT(
+            create_device(phys, {"VK_KHR_shader_float_controls2"}, nullptr,
+                          &d),
+            VK_ERROR_FEATURE_NOT_PRESENT,
+            "VK_KHR_shader_float_controls2 requires shader_float_controls at "
+            "1.1");
+        if (d) vkDestroyDevice(d, nullptr);
+        VkDevice ok = VK_NULL_HANDLE;
+        VK_CHECK(create_device(phys, {"VK_KHR_shader_float_controls",
+                                       "VK_KHR_shader_float_controls2"},
+                               nullptr, &ok));
+        if (ok) vkDestroyDevice(ok, nullptr);
+        VkPhysicalDeviceShaderFloatControls2FeaturesKHR f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR;
+        f.shaderFloatControls2 = VK_TRUE;
+        VkDevice full = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_KHR_shader_float_controls",
+                   "VK_KHR_shader_float_controls2"},
+            &f, &full));
+        if (full) vkDestroyDevice(full, nullptr);
+        VkDevice noext = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {}, &f, &noext),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "shaderFloatControls2 feature requires the extension");
+        if (noext) vkDestroyDevice(noext, nullptr);
+        f.shaderFloatControls2 = static_cast<VkBool32>(2);
+        VkDevice bad = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(
+                          phys,
+                          {"VK_KHR_shader_float_controls",
+                           "VK_KHR_shader_float_controls2"},
+                          &f, &bad),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "non-boolean shaderFloatControls2 rejected");
+        if (bad) vkDestroyDevice(bad, nullptr);
     }
 
     // Hidden post-1.1 KHR extension cannot be enabled at 1.1.

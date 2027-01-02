@@ -2732,6 +2732,292 @@ void test_shader_replicated_composites() {
                 "invariance, dispatch and negatives ok\n");
 }
 
+void test_shader_float_controls2() {
+    using aurora_spirv13_test::FloatControls2ProbeOptions;
+    const auto run_probe = [&](const FloatControls2ProbeOptions& o,
+                               bool want_ok, const char* needle,
+                               const char* name) {
+        const std::vector<uint8_t> blob =
+            aurora_spirv13_test::shader_float_controls2_probe(o);
+        aurora::CompileResult r =
+            aurora::compile_spirv(blob.data(), blob.size());
+        if (want_ok) {
+            CHECK(r.ok, (std::string(name) + ": " + r.error).c_str());
+        } else {
+            CHECK(!r.ok, name);
+            if (!r.ok) {
+                CHECK(r.error.find(needle) != std::string::npos,
+                      (std::string(name) + " error '" + r.error +
+                       "' must mention " + needle)
+                          .c_str());
+            }
+        }
+    };
+
+    // Full fast-math module vs baseline: AISA byte identity and RefBackend
+    // execution with the fast-math flags still following strict IEEE results.
+    {
+        const std::vector<uint8_t> pos =
+            aurora_spirv13_test::shader_float_controls2_module();
+        const std::vector<uint8_t> base =
+            aurora_spirv13_test::shader_float_controls2_module(
+                false, false, false, false);
+        const std::vector<uint8_t> ext_only =
+            aurora_spirv13_test::shader_float_controls2_module(
+                false, true, false, false);
+        const std::vector<uint8_t> fast_deco =
+            aurora_spirv13_test::shader_float_controls2_module(
+                true, true, false, true, 0x7001Fu, 0u);
+        aurora::CompileResult cp =
+            aurora::compile_spirv(pos.data(), pos.size());
+        aurora::CompileResult cb =
+            aurora::compile_spirv(base.data(), base.size());
+        aurora::CompileResult ce =
+            aurora::compile_spirv(ext_only.data(), ext_only.size());
+        aurora::CompileResult cf =
+            aurora::compile_spirv(fast_deco.data(), fast_deco.size());
+        CHECK(cp.ok, ("float-controls2 shader: " + cp.error).c_str());
+        CHECK(cb.ok, ("float-controls2 baseline: " + cb.error).c_str());
+        CHECK(ce.ok, ("float-controls2 extension-only: " + ce.error).c_str());
+        CHECK(cf.ok, ("float-controls2 Fast decoration: " + cf.error).c_str());
+        if (cp.ok && cb.ok) {
+            CHECK(cp.uses_shader_float_controls2 &&
+                      cp.uses_shader_float_controls2_extension,
+                  "float-controls2 records extension and feature metadata");
+            CHECK(!cb.uses_shader_float_controls2 &&
+                      !cb.uses_shader_float_controls2_extension,
+                  "float-controls2 baseline metadata clear");
+            CHECK(cp.code == cb.code,
+                  "float-controls2 decorations/mode preserve AISA words");
+            aurora::Memory mem;
+            std::string err;
+            const uint64_t out = mem.allocate(64, 16, &err);
+            CHECK(out != 0, "float-controls2 output allocation");
+            if (out) {
+                std::vector<uint8_t> zero(64, 0);
+                CHECK(mem.write(out, zero.data(), zero.size(), &err),
+                      err.c_str());
+                aurora::Kernel k =
+                    make_kernel(cp, 1, addrs({{0, out}}), {});
+                auto backend = aurora::make_ref_backend();
+                aurora::DispatchResult dr = backend->dispatch(k, mem);
+                CHECK(dr.ok, dr.fault.message.c_str());
+                std::vector<uint8_t> result(64, 0);
+                CHECK(mem.read(out, result.data(), result.size(), &err),
+                      err.c_str());
+                CHECK(get_u32(result, 0) == 3u,
+                      "float-controls2 fadd/fmul/f2u result is 3");
+            }
+        }
+        if (ce.ok) {
+            CHECK(ce.uses_shader_float_controls2_extension &&
+                      !ce.uses_shader_float_controls2,
+                  "extension-only module records only extension metadata");
+            if (cb.ok) CHECK(ce.code == cb.code,
+                             "extension-only module keeps AISA identical");
+        }
+        if (cf.ok && cb.ok)
+            CHECK(cf.code == cb.code,
+                  "decoration-only Fast mask keeps AISA identical");
+    }
+
+    // Missing capability/extension and SPIR-V version dependency.
+    {
+        const auto missing_cap =
+            aurora_spirv13_test::shader_float_controls2_module(
+                false, true, true, false);
+        aurora::CompileResult r =
+            aurora::compile_spirv(missing_cap.data(), missing_cap.size());
+        CHECK(!r.ok &&
+                  r.error.find("FloatControls2") != std::string::npos,
+              "FPFastMathDefault without FloatControls2 capability rejected");
+        const auto missing_cap_deco =
+            aurora_spirv13_test::shader_float_controls2_module(
+                false, true, false, true);
+        r = aurora::compile_spirv(missing_cap_deco.data(),
+                                  missing_cap_deco.size());
+        CHECK(!r.ok &&
+                  r.error.find("FloatControls2") != std::string::npos,
+              "FPFastMathMode without FloatControls2 capability rejected");
+        const auto missing_ext =
+            aurora_spirv13_test::shader_float_controls2_module(
+                true, false, false, false);
+        r = aurora::compile_spirv(missing_ext.data(), missing_ext.size());
+        CHECK(!r.ok &&
+                  r.error.find("SPV_KHR_float_controls2") !=
+                      std::string::npos,
+              "FloatControls2 capability without extension rejected");
+        const auto old_version =
+            aurora_spirv13_test::shader_float_controls2_module(
+                true, true, false, false, 0u, 0u, 0x00010100u);
+        r = aurora::compile_spirv(old_version.data(), old_version.size());
+        CHECK(!r.ok &&
+                  r.error.find("1.2") != std::string::npos,
+              "SPV_KHR_float_controls2 on SPIR-V 1.1 rejected");
+    }
+
+    // Mode/decoration mask and inter-mode negative matrix.
+    {
+        const auto bad_default_mask =
+            aurora_spirv13_test::shader_float_controls2_module(
+                true, true, true, false, 0u, 0x80000u);
+        aurora::CompileResult r = aurora::compile_spirv(
+            bad_default_mask.data(), bad_default_mask.size());
+        CHECK(!r.ok && r.error.find("mask") != std::string::npos,
+              "FPFastMathDefault unknown mask bits rejected");
+        const auto transform_default =
+            aurora_spirv13_test::shader_float_controls2_module(
+                true, true, true, false, 0u, 0x40000u);
+        r = aurora::compile_spirv(transform_default.data(),
+                                  transform_default.size());
+        CHECK(!r.ok && r.error.find("AllowTransform") != std::string::npos,
+              "AllowTransform without Contract/Reassoc rejected");
+        const auto fast_default =
+            aurora_spirv13_test::shader_float_controls2_module(
+                true, true, true, false, 0u, 0x10u);
+        r = aurora::compile_spirv(fast_default.data(), fast_default.size());
+        CHECK(!r.ok && r.error.find("Fast") != std::string::npos,
+              "FPFastMathDefault including Fast rejected");
+        const auto bad_deco_mask =
+            aurora_spirv13_test::shader_float_controls2_module(
+                true, true, false, true, 0x80000u, 0u);
+        r = aurora::compile_spirv(bad_deco_mask.data(),
+                                  bad_deco_mask.size());
+        CHECK(!r.ok && r.error.find("mask") != std::string::npos,
+              "FPFastMathMode unknown mask bits rejected");
+        const auto transform_deco =
+            aurora_spirv13_test::shader_float_controls2_module(
+                true, true, false, true, 0x40000u, 0u);
+        r = aurora::compile_spirv(transform_deco.data(),
+                                  transform_deco.size());
+        CHECK(!r.ok && r.error.find("AllowTransform") != std::string::npos,
+              "FPFastMathMode AllowTransform without bits rejected");
+        const auto fast_with_default =
+            aurora_spirv13_test::shader_float_controls2_module(
+                true, true, true, true, 0x10u, 0u);
+        r = aurora::compile_spirv(fast_with_default.data(),
+                                  fast_with_default.size());
+        CHECK(!r.ok && r.error.find("Fast") != std::string::npos,
+              "Fast decoration in FPFastMathDefault entry point rejected");
+    }
+
+    // Probe matrix for FPFastMathDefault operand/type rules and
+    // NoContraction/SignedZeroInfNanPreserve/Fast interactions.
+    {
+        FloatControls2ProbeOptions o;
+        o.with_default_mode = false;
+        o.with_decoration = false;
+        run_probe(o, true, "", "declaration-only float-controls2 module ok");
+
+        o = {};
+        o.float16_capability = true;
+        o.default_target = 3;  // float16
+        run_probe(o, true, "", "FPFastMathDefault float16 target accepted");
+
+        o = {};
+        o.default_target = 1;  // vec2 float
+        run_probe(o, false, "scalar",
+                  "FPFastMathDefault vector target rejected");
+        o = {};
+        o.default_target = 2;  // uint32
+        run_probe(o, false, "scalar",
+                  "FPFastMathDefault integer target rejected");
+        o = {};
+        o.mode_opcode = 50;  // OpSpecConstant
+        run_probe(o, false, "specialization",
+                  "FPFastMathDefault spec-constant mode rejected");
+        o = {};
+        o.mode_type = 1;  // float constant
+        run_probe(o, false, "32-bit integer",
+                  "FPFastMathDefault float mode constant rejected");
+        o = {};
+        o.mode_opcode = 0;  // undefined mode id
+        run_probe(o, false, "FPFastMathDefault",
+                  "FPFastMathDefault undefined mode id rejected");
+        o = {};
+        o.mode_opcode = 46;  // OpConstantNull
+        run_probe(o, true, "", "FPFastMathDefault OpConstantNull mode accepted");
+        o = {};
+        o.duplicate_default_mode = true;
+        run_probe(o, false, "more than once",
+                  "duplicate FPFastMathDefault target rejected");
+        o = {};
+        o.literal_default_mode = true;
+        run_probe(o, false, "OpExecutionModeId",
+                  "FPFastMathDefault in OpExecutionMode rejected");
+
+        o = {};
+        o.with_decoration = true;
+        o.decoration_mask = 0x7001Fu;  // includes Fast, no default conflict
+        o.with_default_mode = false;
+        run_probe(o, true, "", "Fast decoration without default accepted");
+        o = {};
+        o.with_decoration = true;
+        o.decoration_mask = 0u;
+        o.decorate_constant = true;
+        run_probe(o, true, "", "FPFastMathMode on float constant accepted");
+        o = {};
+        o.with_decoration = true;
+        o.decoration_mask = 0u;
+        o.decorate_type = true;
+        run_probe(o, false, "FPFastMathMode",
+                  "FPFastMathMode on type id rejected");
+        o = {};
+        o.with_decoration = true;
+        o.decoration_mask = 0u;
+        o.decorate_duplicate = true;
+        run_probe(o, false, "duplicate",
+                  "duplicate FPFastMathMode decoration rejected");
+        o = {};
+        o.with_decoration = true;
+        o.decoration_mask = 0u;
+        o.body_opcode = 128;  // OpIAdd
+        run_probe(o, false, "floating-point",
+                  "FPFastMathMode on non-FP instruction rejected");
+        o = {};
+        o.with_decoration = true;
+        o.decoration_mask = 0u;
+        o.no_contraction_on_body = true;
+        run_probe(o, false, "NoContraction",
+                  "FPFastMathMode + NoContraction same target rejected");
+
+        o = {};
+        o.with_default_mode = true;
+        o.no_contraction_on_body = true;
+        o.with_decoration = false;
+        run_probe(o, false, "NoContraction",
+                  "NoContraction in FPFastMathDefault entry rejected");
+        o = {};
+        o.with_decoration = true;
+        o.decoration_mask = 0x10u;  // Fast
+        run_probe(o, false, "Fast",
+                  "Fast decoration in FPFastMathDefault entry rejected");
+        o = {};
+        o.signed_zero_inf_nan_preserve_capability = true;
+        o.signed_zero_inf_nan_preserve_mode = true;
+        o.with_default_mode = true;
+        o.with_decoration = false;
+        run_probe(o, false, "SignedZeroInfNanPreserve",
+                  "SignedZeroInfNanPreserve with FPFastMathDefault rejected");
+        o = {};
+        o.signed_zero_inf_nan_preserve_capability = true;
+        o.signed_zero_inf_nan_preserve_mode = true;
+        o.with_default_mode = false;
+        o.with_decoration = false;
+        run_probe(o, true, "",
+                  "SignedZeroInfNanPreserve without default accepted");
+        o = {};
+        o.with_unreachable_function = true;
+        o.unreachable_fast = true;
+        o.unreachable_no_contraction = true;
+        o.with_decoration = false;
+        run_probe(o, true, "",
+                  "unreachable Fast/NoContraction with default accepted");
+    }
+    std::printf("  shader_float_controls2: lowering, metadata, AISA parity "
+                "and validation matrix ok\n");
+}
+
 void test_workgroup_memory_explicit_layout() {
     auto run_words = [](const aurora::CompileResult& cr,
                         std::vector<uint32_t>* words) -> bool {
@@ -2845,6 +3131,7 @@ int main() {
     test_shader_expect_assume();
     test_shader_relaxed_extended_instruction();
     test_shader_replicated_composites();
+    test_shader_float_controls2();
     test_workgroup_memory_explicit_layout();
     test_storage_image_1d();
     test_texel_buffers();

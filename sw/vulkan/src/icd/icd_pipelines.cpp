@@ -314,6 +314,21 @@ bool validate_vulkan12_shader_features(VkDevice_T* d,
         *error = VK_ERROR_FEATURE_NOT_PRESENT;
         return false;
     }
+    if (cr.uses_shader_float_controls2_extension &&
+        d->enabled_extensions.count("VK_KHR_shader_float_controls2") == 0) {
+        ICD_ERROR("%s: %s stage '%s' declares SPV_KHR_float_controls2 but the "
+                  "VK_KHR_shader_float_controls2 extension is not enabled",
+                  api, stage, entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
+    if (cr.uses_shader_float_controls2 && !d->shader_float_controls2) {
+        ICD_ERROR("%s: %s stage '%s' declares the FloatControls2 capability "
+                  "but the shaderFloatControls2 feature is not enabled", api,
+                  stage, entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
     if (cr.uses_non_semantic_info &&
         d->instance_api_version < VK_API_VERSION_1_3 &&
         d->enabled_extensions.count("VK_KHR_shader_non_semantic_info") == 0) {
